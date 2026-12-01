@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentExecutionLevel, AgentExecutionPolicy, InboundEnvelope, LineWorkerCommand, LineWorkerEvent,
-  SetAgentExecutionPolicyInput, SetAgentPermissionInput, WorkerBinding } from '@line-agent/contracts';
+  SetAgentExecutionPolicyInput, SetAgentGroupAdminInput, SetAgentPermissionInput, WorkerBinding } from '@line-agent/contracts';
 import { AgentPermissionError, type PermissionState } from '@line-agent/database';
 import { AccountRepository } from '@line-agent/database';
 import type { PoolClient } from 'pg';
@@ -22,9 +22,10 @@ const TARGET_LIST = '選擇要設定的對象，回覆數字（2 分鐘內有效
 const PERSON_LIST = '「HA」的白名單成員，回覆數字（2 分鐘內有效）：\n1. 劉禹玹\n2. Bob';
 const CAP_FOOTER = '回覆編號切換 是／否，可一次多選（如 1 3 或 1、3）；回覆 0 或「完成」結束（2 分鐘內有效）\n請在桌面版設定中變更「使用本機工作區（讀檔／執行指令）」。';
 /** The capability list of 劉禹玹 in HA; `values` are the six 是/否 marks in order. */
-const capList = (values: string[], scope = 'HA', prefix = '') => `${prefix}劉禹玹（${scope}）目前的權限：\n${[
-  '查詢本聊天室紀錄', '查詢所有聊天室紀錄', '讀取本聊天室資料夾', '寫入本聊天室資料夾', '讀取專案資料夾', '寫入專案資料夾']
-  .map((name, index) => `${index + 1}. ${name} [${values[index]}]`).join('\n')}\n${CAP_FOOTER}`;
+const capList = (values: string[], scope = 'HA', prefix = '', admin = '否') => `${prefix}劉禹玹（${scope}）目前的權限：\n${[
+  '查詢本聊天室紀錄', '查詢所有聊天室紀錄', '讀取本聊天室資料夾', '寫入本聊天室資料夾', '讀取專案資料夾', '寫入專案資料夾',
+  ...(scope === '個人' ? [] : ['群組管理者'])]
+  .map((name, index) => `${index + 1}. ${name} [${index === 6 ? admin : values[index]}]`).join('\n')}\n${CAP_FOOTER}`;
 const CAP_DEFAULT = ['是', '否', '是', '是', '是', '否'];
 const CONFLICT = '權限已變更，請重新輸入 /權限';
 const FAILURE = '權限變更失敗，請稍後再試';
@@ -72,7 +73,7 @@ class FakeRepository {
       { kind: 'USER', mid: 'u-alice', displayName: '劉禹玹', grantScope: 'ACCOUNT', chatScopes: [] },
       { kind: 'USER', mid: 'u-bob', displayName: 'Bob', grantScope: 'CHAT', chatScopes: [{ chatType: 'group', chatId: 'g1' }] },
     ],
-    rules: [], defaults: [], links: [], folders: [],
+    rules: [], defaults: [], links: [], folders: [], groupAdmins: [],
     eligibleChats: [{ chatType: 'group', chatId: 'g1', title: 'HA' }, { chatType: 'room', chatId: 'r1', title: 'Room' }],
   };
   stateReads = 0;
@@ -103,6 +104,18 @@ class FakeRepository {
       this.state.rules.push({ subject: { kind: 'USER', mid: input.subject.mid }, chatType: input.chatType, chatId: input.chatId,
         permission: input.permission, effect, version: 1 });
       return 1;
+    });
+  }
+  /** Every attempted group admin write, committed or not. */
+  adminWrites: Array<{ input: SetAgentGroupAdminInput; actor: string | undefined }> = [];
+  setGroupAdmin(input: SetAgentGroupAdminInput, actor?: string): Promise<number> {
+    return this.outstanding.track(async () => {
+      this.adminWrites.push({ input, actor });
+      const row = this.state.groupAdmins.find((item) => item.mid === input.mid && item.chatType === input.chatType && item.chatId === input.chatId);
+      if ((row?.version ?? 0) !== input.expectedVersion) throw new AgentPermissionError('PERMISSION_VERSION_CONFLICT', 'changed');
+      if (!input.enabled) { this.state.groupAdmins = this.state.groupAdmins.filter((item) => item !== row); return input.expectedVersion + 1; }
+      this.state.groupAdmins.push({ mid: input.mid, chatType: input.chatType, chatId: input.chatId, version: input.expectedVersion + 1 });
+      return input.expectedVersion + 1;
     });
   }
   getExecutionPolicy(): Promise<AgentExecutionPolicy> {
@@ -355,11 +368,40 @@ describe('PermissionCommandService', () => {
     expect(no.repository.permissionWrites).toEqual([]);
   });
 
+  it('lists 群組管理者 only for a group subject; ON asks for confirmation, OFF applies at once, a stale version replies with the conflict text', async () => {
+    const on = setup();
+    await on.say('/權限'); await on.say('2'); await on.say('1');
+    expect(on.replies().at(-1)).toContain('7. 群組管理者 [否]');
+    expect(await on.say('7')).toBe(true);
+    expect(on.replies().at(-1)).toBe('要開啟「群組管理者」嗎？這會放寬 Agent 權限（同一次選擇的其他項目會一併套用）。\n回覆 y 確認／n 取消（2 分鐘內有效）');
+    expect(on.repository.adminWrites).toEqual([]);
+    expect(await on.say('y')).toBe(true);
+    expect(on.repository.adminWrites).toEqual([{ input: { accountId: 'a', mid: 'u-alice', chatType: 'group', chatId: 'g1', enabled: true, expectedVersion: 0 }, actor: 'line_primary_admin' }]);
+    expect(on.repository.permissionWrites).toEqual([]);
+    expect(on.replies().at(-1)).toBe(capList(CAP_DEFAULT, 'HA', '已變更：群組管理者 → 是\n\n', '是'));
+    expect(await on.say('7')).toBe(true);
+    expect(on.repository.adminWrites.at(-1)!.input).toMatchObject({ enabled: false, expectedVersion: 1 });
+    expect(on.replies().at(-1)).toBe(capList(CAP_DEFAULT, 'HA', '已變更：群組管理者 → 否\n\n', '否'));
+    // The personal view has no such item.
+    const personal = setup();
+    await personal.say('/權限'); await personal.say('4');
+    expect(personal.replies().at(-1)).not.toContain('群組管理者');
+    await personal.say('7');
+    expect(personal.replies().at(-1)).toBe('已取消');
+    expect(personal.repository.adminWrites).toEqual([]);
+    // The row changed after the list was shown.
+    const stale = setup();
+    await stale.say('/權限'); await stale.say('2'); await stale.say('1');
+    stale.repository.state.groupAdmins.push({ mid: 'u-alice', chatType: 'group', chatId: 'g1', version: 3 });
+    await stale.say('7'); await stale.say('y');
+    expect(stale.replies().at(-1)).toBe(CONFLICT);
+  });
+
   it('never writes the local workspace capability: it is not listed and a crafted number cancels', async () => {
-    for (const crafted of ['7', '0 7', 'agent.local_tools']) {
+    for (const crafted of ['8', '0 8', 'agent.local_tools']) {
       const { say, replies, repository } = setup();
       await say('/權限'); await say('2'); await say('1');
-      expect(replies().at(-1)!.split('\n').slice(1, 7).join('\n')).not.toContain('本機工作區');
+      expect(replies().at(-1)!.split('\n').slice(1, 8).join('\n')).not.toContain('本機工作區');
       expect(await say(crafted)).toBe(true);
       expect(replies().at(-1)).toBe('已取消');
       expect(repository.permissionWrites).toEqual([]);
@@ -375,7 +417,7 @@ describe('PermissionCommandService', () => {
       expect(service.sizes().pending).toBe(0);
       expect(await say('1')).toBe(false);
     }
-    for (const bad of ['hello', '8', '1 x']) {
+    for (const bad of ['hello', '9', '1 x']) {
       const { say, replies, repository } = setup();
       await say('/權限'); await say('2'); await say('1');
       expect(await say(bad)).toBe(true);

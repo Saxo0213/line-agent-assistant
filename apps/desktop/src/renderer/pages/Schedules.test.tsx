@@ -718,7 +718,7 @@ describe('Mention rules in the list and the run history', () => {
   const mention: AgentSchedule = {
     ...base, scheduleId: '33333333-1111-4111-8111-111111111111', title: '提及我', prompt: '', recurrence: { kind: 'message' }, execution: 'program', mayUseLlm: false,
     task: { type: 'message_forward', match: { mode: 'mention', admin: true, members: [{ accountId: 'a', mid: 'u1', label: '小明' }], all: true },
-      actions: { forward: false, notify: true, agent: { prompt: '', target: { accountId: 'agent-1', chatType: 'direct', chatId: 'admin', title: '管理員' } } } },
+      actions: { forward: false, notify: true, todo: false, agent: { prompt: '', target: { accountId: 'agent-1', chatType: 'direct', chatId: 'admin', title: '管理員' } } } },
     delivery: { mode: 'record_only' }, nextFireAt: null, lastFireAt: null, lastOutcome: 'notified',
   };
   const run = (patch: Partial<AgentScheduleRun>, forwarding: NonNullable<AgentScheduleRun['forwarding']>): AgentScheduleRun => ({

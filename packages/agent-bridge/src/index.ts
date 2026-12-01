@@ -6,7 +6,7 @@ import {AgentRunRequestSchema, type AgentEvent,type AgentProvider,type AgentRunR
 import {AuthController,type AuthStatus} from './auth.js';
 import {accountCredentialFile} from './account-directory.js';
 import {accountEnvironment,buildChildEnvironment,CLAUDE_GIT_BASH_PATH_ENV,gitBashPath,type AccountEnv,type AccountRef} from './child-environment.js';
-import {claudeArguments,ClaudeEvents,claudeResidentArguments} from './claude.js';
+import {claudeArguments,ClaudeEvents,claudeResidentArguments,claudeResumeNotFound} from './claude.js';
 import {codexArguments,codexResumeNotFound,CodexEvents,isValidCodexModel} from './codex.js';
 import {extensionEnvironment} from './extensions.js';
 import {projectInstructionDigest} from './project-instructions.js';
@@ -234,7 +234,11 @@ export class AgentCliBridge {
     catch {job.cancellationFailed=true;throw new Error('Unable to confirm job termination.');}
   }
   /** Change the resident settings after the bridge exists (the idle time of the reaper). */
-  configureResidents(options:{idleMs?:number}):void {if(options.idleMs!==undefined) this.host.setIdleMs(options.idleMs);}
+  /** Change the resident limits at run time. maxResidents is clamped to 1..the constructor limit; the host keeps at least 60 s of idle time. */
+  setResidentLimits(limits:{maxResidents?:number;idleMs?:number}):void {
+    if(limits.maxResidents!==undefined) this.host.setMaxResidents(limits.maxResidents);
+    if(limits.idleMs!==undefined) this.host.setIdleMs(limits.idleMs);
+  }
   hasResident(key:string):boolean {return this.host.has(key);}
   /** Kill and remove each resident that the predicate accepts. Returns the number of residents. */
   resetResidents(predicate:(key:string)=>boolean):number {return this.host.resetWhere(key=>predicate(key));}
@@ -424,9 +428,11 @@ export class AgentCliBridge {
         return text?{type:'completed',finalText:`回覆逾時，保留已收到的內容：\n\n${text}`,partial:true}:failed('TIMEOUT','The CLI did not finish in time.');
       };
       // CliTalkAgent should_retry_without_resume: the saved Codex thread is gone. The raw text is only tested, never shown.
+      // The same for a one-shot Claude run: `--resume` names a session that does not exist (the text is in the stderr diagnostic).
       const resumeFix=(event:AgentEvent,diagnostic:string):AgentEvent=>
-        event.type==='failed' && parser instanceof CodexEvents && executionRequest.resumeSessionId!==undefined && codexResumeNotFound(`${parser.rawError ?? ''}\n${diagnostic}`)
-          ?{type:'failed',code:'RESUME_NOT_FOUND',message:'The saved Codex thread was not found.',retryable:true,detail:'resume_not_found',
+        event.type==='failed' && executionRequest.resumeSessionId!==undefined
+          && (parser instanceof CodexEvents?codexResumeNotFound(`${parser.rawError ?? ''}\n${diagnostic}`):claudeResumeNotFound(diagnostic))
+          ?{type:'failed',code:'RESUME_NOT_FOUND',message:parser instanceof CodexEvents?'The saved Codex thread was not found.':'The saved Claude session was not found.',retryable:true,detail:'resume_not_found',
             ...(event.hadToolActivity!==undefined?{hadToolActivity:event.hadToolActivity}:{}),...(event.hadEffectiveOutput!==undefined?{hadEffectiveOutput:event.hadEffectiveOutput}:{})}
           :event;
       // A failure after the CLI started carries the activity flags of the run.

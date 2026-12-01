@@ -12,8 +12,10 @@ type EnrollmentWorker = {
   isCurrentActiveControlBinding(binding: WorkerBinding): boolean;
   send(command: LineWorkerCommand): Promise<Extract<LineWorkerEvent, { type: 'sendResult' }>>;
 };
+// `primary`: the Primary Admin. `group_admin`: a group admin of the origin chat; the scope is always CHAT of that chat
+// and the Primary Admin approves the code in the Primary Admin's 1:1 chat.
 type FlowContext = { flowId: string; accountId: string; originChatType: 'direct' | 'group' | 'room'; originChatId: string;
-  adminSenderId: string; primaryChatId: string; binding: ActiveBinding; expiresAt: number;
+  actor: 'primary' | 'group_admin'; adminSenderId: string; primaryChatId: string; binding: ActiveBinding; expiresAt: number;
   adminVersion: number; selectedSourceId: string | null; selectedSourceGeneration: number | null };
 type Flow =
   | { phase: 'starting'; flowId: string; accountId: string; originChatType: 'direct' | 'group' | 'room';
@@ -30,6 +32,17 @@ const MAX_ATTEMPTS = 5;
 const MAX_FLOWS = 512;
 const MAX_TARGETS = 10;
 const TTL_MS = 10 * 60_000;
+// Texts of the group admin flow. The code text goes to the Primary Admin's 1:1 chat; the notice goes to the group.
+const GROUP_ADMIN_TEXTS: Record<string, { challenge: (code: string, names: string) => string; notice: string }> = {
+  en: { challenge: (code, names) => `A group admin asks to add users to a group: ${names}\nReply here with this TOKEN within 10 minutes to approve:\n${code}`,
+    notice: 'The request was sent to the Primary Admin.' },
+  'zh-TW': { challenge: (code, names) => `群組管理者要求在群組新增使用者：${names}\n請在 10 分鐘內於此回覆以下 TOKEN 以核准：\n${code}`,
+    notice: '已將請求送交主要管理者。' },
+  ja: { challenge: (code, names) => `グループ管理者がグループへのユーザー追加を申請しました：${names}\n承認するには、10分以内にここで次のTOKENを返信してください：\n${code}`,
+    notice: '主管理者に申請を送信しました。' },
+  ko: { challenge: (code, names) => `그룹 관리자가 그룹에 사용자 추가를 요청했습니다: ${names}\n승인하려면 10분 안에 여기에 다음 TOKEN을 답장하세요:\n${code}`,
+    notice: '기본 관리자에게 요청을 보냈습니다.' },
+};
 function keyFor(accountId: string, chatType: string, chatId: string, senderId: string): string {
   return JSON.stringify([accountId, chatType, chatId, senderId]);
 }
@@ -134,6 +147,8 @@ export class FriendEnrollmentService {
     locale?: Locale | string;
     /** Known display name of a LINE user in the chat, or null. Used only in texts for several targets. */
     displayName?: (accountId: string, chatType: 'group' | 'room', chatId: string, mid: string) => Promise<string | null>;
+    /** True when `memberMid` is an active group admin of the chat. When absent, the group admin path is closed. */
+    isGroupAdmin?: (accountId: string, chatType: 'group' | 'room', chatId: string, memberMid: string) => Promise<boolean>;
   }) {
     this.now = deps.now ?? Date.now;
     this.digestKey = deps.digestKey ?? randomBytes(32);
@@ -147,13 +162,23 @@ export class FriendEnrollmentService {
     return (await this.deps.accounts.resolveCapabilities(accountId))?.canWriteLine === true;
   }
 
+  private async isGroupAdminOf(accountId: string, chatType: 'direct' | 'group' | 'room', chatId: string, mid: string): Promise<boolean> {
+    if (chatType === 'direct' || !this.deps.isGroupAdmin) return false;
+    try { return await this.deps.isGroupAdmin(accountId, chatType, chatId, mid) === true; } catch { return false; }
+  }
+
+  private groupAdminHolds(context: FlowContext): Promise<boolean> {
+    return this.isGroupAdminOf(context.accountId, context.originChatType, context.originChatId, context.adminSenderId);
+  }
+
   async classify(envelope: InboundEnvelope, candidate: SecretCandidate, ownMid: string | null = null): Promise<boolean> {
     if (envelope.ingestion.source !== 'live' || envelope.senderId === ownMid) return false;
     if (candidate && CODE_PATTERN.test(candidate.code)) return true;
     const primary = envelope.chatType === 'direct'
       ? await this.deps.admins.isPrimaryAdministrator(envelope.accountId, envelope.chatId, envelope.senderId)
       : await this.deps.admins.isPrimaryUser(envelope.accountId, envelope.senderId);
-    if (!primary) return false;
+    if (!primary && !(envelope.chatType !== 'direct'
+      && await this.isGroupAdminOf(envelope.accountId, envelope.chatType, envelope.chatId, envelope.senderId))) return false;
     if (exactCommand(envelope, ownMid) || (envelope.kind === 'contact' && envelope.chatType === 'direct')) return true;
     if (ownMid && targetMentions(envelope, ownMid)) return true;
     const flow = this.liveFlow(keyFor(envelope.accountId, envelope.chatType, envelope.chatId, envelope.senderId));
@@ -245,15 +270,26 @@ export class FriendEnrollmentService {
     if (!isStarting()) return;
     if (command.kind === 'direct' && !directPrimary) { this.deleteIfCurrent(key, flowId); return; }
     let primaryChatId = envelope.chatId;
+    let actor: 'primary' | 'group_admin' = 'primary';
     if (command.kind === 'group') {
-      if (!ownMid || !await this.deps.admins.isPrimaryUser(envelope.accountId, envelope.senderId) || !isStarting()) {
-        if (isStarting()) this.deleteIfCurrent(key, flowId);
-        return;
-      }
-      const primary = await this.deps.admins.getPrimaryAdministrator(envelope.accountId);
+      if (!ownMid) { this.deleteIfCurrent(key, flowId); return; }
+      const primaryUser = await this.deps.admins.isPrimaryUser(envelope.accountId, envelope.senderId);
       if (!isStarting()) return;
-      if (!primary || primary.userId !== envelope.senderId) { this.deleteIfCurrent(key, flowId); return; }
-      primaryChatId = primary.chatId;
+      if (primaryUser) {
+        const primary = await this.deps.admins.getPrimaryAdministrator(envelope.accountId);
+        if (!isStarting()) return;
+        if (!primary || primary.userId !== envelope.senderId) { this.deleteIfCurrent(key, flowId); return; }
+        primaryChatId = primary.chatId;
+      } else {
+        // A group admin may start the flow only in its own group or room. The code goes to the Primary Admin's 1:1 chat.
+        const groupAdmin = await this.isGroupAdminOf(envelope.accountId, originChatType, envelope.chatId, envelope.senderId);
+        if (!isStarting()) return;
+        const primary = groupAdmin ? await this.deps.admins.getPrimaryAdministrator(envelope.accountId) : null;
+        if (!isStarting()) return;
+        if (!primary) { this.deleteIfCurrent(key, flowId); return; }
+        primaryChatId = primary.chatId;
+        actor = 'group_admin';
+      }
     }
     const account = await this.deps.accounts.getAccount(envelope.accountId);
     if (!isStarting()) return;
@@ -268,7 +304,7 @@ export class FriendEnrollmentService {
     const capabilities = await this.deps.accounts.resolveCapabilities(envelope.accountId);
     if (!isStarting() || adminVersion === null || !capabilities?.canWriteLine) { this.deleteIfCurrent(key, flowId); return; }
     const context: FlowContext = { flowId, accountId: envelope.accountId, originChatType,
-      originChatId: envelope.chatId, adminSenderId: envelope.senderId, primaryChatId, binding, expiresAt: this.now() + TTL_MS,
+      originChatId: envelope.chatId, actor, adminSenderId: envelope.senderId, primaryChatId, binding, expiresAt: this.now() + TTL_MS,
       adminVersion, selectedSourceId: capabilities.selectedSourceId, selectedSourceGeneration: capabilities.selectedSourceGeneration };
     if (command.tooMany) {
       this.putFlow(key, { phase: 'processing', context });
@@ -289,13 +325,19 @@ export class FriendEnrollmentService {
       () => this.current(key, flowId, 'selection') !== null) !== 'sent') this.deleteIfCurrent(key, flowId);
   }
 
-  private async isPrimary(context: FlowContext): Promise<boolean> {
+  // For a group admin flow this checks the Primary Admin side (version and 1:1 chat) and, with `requireRole`, the group admin role.
+  private async isPrimary(context: FlowContext, requireRole = true): Promise<boolean> {
     const capabilities = await this.deps.accounts.resolveCapabilities(context.accountId);
     if (!capabilities?.canWriteLine || capabilities.selectedSourceId !== context.selectedSourceId
       || capabilities.selectedSourceGeneration !== context.selectedSourceGeneration) return false;
     if (await this.deps.admins.getPrimaryAdministratorVersion(context.accountId) !== context.adminVersion) return false;
     if (context.originChatType === 'direct') {
       return await this.deps.admins.isPrimaryAdministrator(context.accountId, context.primaryChatId, context.adminSenderId);
+    }
+    if (context.actor === 'group_admin') {
+      const primary = await this.deps.admins.getPrimaryAdministrator(context.accountId);
+      if (primary?.chatId !== context.primaryChatId) return false;
+      return !requireRole || await this.groupAdminHolds(context);
     }
     if (!await this.deps.admins.isPrimaryUser(context.accountId, context.adminSenderId)) return false;
     const primary = await this.deps.admins.getPrimaryAdministrator(context.accountId);
@@ -361,12 +403,14 @@ export class FriendEnrollmentService {
         () => this.current(key, context.flowId, 'selection') !== null);
       return;
     }
-    const primaryUser = await this.deps.admins.isPrimaryUser(context.accountId, context.adminSenderId);
+    const asGroupAdmin = context.actor === 'group_admin';
+    const holder = asGroupAdmin ? await this.groupAdminHolds(context)
+      : await this.deps.admins.isPrimaryUser(context.accountId, context.adminSenderId);
     if (!this.selectionIsCurrent(key, context)) return;
-    if (!primaryUser) { this.deleteIfCurrent(key, context.flowId); return; }
+    if (!holder) { this.deleteIfCurrent(key, context.flowId); return; }
     const primary = await this.deps.admins.getPrimaryAdministrator(context.accountId);
     if (!this.selectionIsCurrent(key, context)) return;
-    if (!primary || primary.chatId !== context.primaryChatId || primary.userId !== context.adminSenderId) {
+    if (!primary || primary.chatId !== context.primaryChatId || (!asGroupAdmin && primary.userId !== context.adminSenderId)) {
       this.deleteIfCurrent(key, context.flowId);
       return;
     }
@@ -403,7 +447,12 @@ export class FriendEnrollmentService {
     if (!CODE_PATTERN.test(code)) { this.deleteIfCurrent(key, context.flowId); return; }
     const locale = this.deps.locale ?? 'en';
     let instruction: string;
-    if (context.originChatType !== 'direct' && targetMids.length > 1) {
+    const groupAdminTexts = GROUP_ADMIN_TEXTS[String(locale)] ?? GROUP_ADMIN_TEXTS.en!;
+    if (context.actor === 'group_admin') {
+      const names = await Promise.all(targetMids.map((mid) => this.shortName(context, mid)));
+      if (this.current(key, context.flowId) === null) return;
+      instruction = groupAdminTexts.challenge(code, names.join(', '));
+    } else if (context.originChatType !== 'direct' && targetMids.length > 1) {
       const names = await Promise.all(targetMids.map((mid) => this.shortName(context, mid)));
       if (this.current(key, context.flowId) === null) return;
       instruction = linePrompt(locale, 'enrollmentGroupChallengeMulti',
@@ -421,13 +470,20 @@ export class FriendEnrollmentService {
       () => {
         const latest = this.flows.get(key);
         return latest?.phase === 'challenge' && latest.challengeId === challengeId;
-      }) !== 'sent') this.deleteIfCurrent(key, challengeId);
+      }) !== 'sent') { this.deleteIfCurrent(key, challengeId); return; }
+    if (context.actor === 'group_admin') {
+      // Neutral notice in the group only. The code never goes to the group, the group admin or a target.
+      await this.sendText(challengeContext, challengeContext.originChatType, challengeContext.originChatId, groupAdminTexts.notice,
+        () => this.flows.get(key)?.phase === 'challenge');
+    }
   }
 
   private exactConfirmation(envelope: InboundEnvelope, candidate: Exclude<SecretCandidate, null | undefined>,
     context: FlowContext, targetMids: string[], ownMid: string | null): boolean {
     if (!candidate.exact || !CODE_PATTERN.test(candidate.code) || envelope.kind !== 'text'
       || envelope.ingestion.source !== 'live') return false;
+    // Group admin flow: the Primary Admin approves in the Primary Admin's 1:1 chat. The sender is checked in `consume`.
+    if (context.actor === 'group_admin') return envelope.chatType === 'direct' && envelope.chatId === context.primaryChatId;
     if (context.originChatType === 'direct') {
       // Direct challenges are initiated in the administrator's chat, but proof
       // must arrive from the selected target in that target's own 1:1 chat.
@@ -448,14 +504,23 @@ export class FriendEnrollmentService {
       const targetFlow = [...this.flows.entries()].find(([, flow]) => flow.phase === 'challenge'
         && flow.context.accountId === envelope.accountId && flow.context.originChatType === 'direct'
         && flow.targetMids[0] === envelope.senderId);
-      if (!targetFlow) return;
-      [key, captured] = targetFlow;
+      if (targetFlow) [key, captured] = targetFlow;
+      else {
+        // A group admin flow: the Primary Admin sends the code in the Primary Admin's 1:1 chat.
+        const adminFlow = [...this.flows.entries()].find(([, flow]) => flow.phase === 'challenge'
+          && flow.context.actor === 'group_admin' && flow.context.accountId === envelope.accountId
+          && flow.context.primaryChatId === envelope.chatId && this.matchesCode(candidate.code, flow.digest));
+        if (!adminFlow) return;
+        if (!await this.deps.admins.isPrimaryAdministrator(envelope.accountId, envelope.chatId, envelope.senderId)) return;
+        [key, captured] = adminFlow;
+      }
     }
     if (captured?.phase !== 'challenge') return;
     const challengeId = captured.challengeId;
     const flowId = captured.context.flowId;
     if (!this.exactConfirmation(envelope, candidate, captured.context, captured.targetMids, ownMid)) return;
-    if (!await this.isPrimary(captured.context)) {
+    // A lost group admin role is handled in `activateOne`, which stops the flow with the normal failure text.
+    if (!await this.isPrimary(captured.context, false)) {
       this.deleteIfCurrent(key, challengeId);
       return;
     }
@@ -537,6 +602,7 @@ export class FriendEnrollmentService {
     // A failed target keeps its real error code in the audit; the group reply only names the user.
     const failed = (errorCode: AuditErrorCode | undefined, silent = false): TargetOutcome =>
       ({ targetMid, status: 'failed', silent, ...(errorCode ? { errorCode } : {}) });
+    if (context.actor === 'group_admin' && !await this.groupAdminHolds(context)) return failed('ENROLLMENT_BINDING_CHANGED');
     try {
       if (!await admitted()) return failed('ENROLLMENT_BINDING_CHANGED', true);
       try { auditCorrelation = this.deps.audit?.request('friend_enrollment', auditFields) ?? randomUUID(); }
@@ -577,6 +643,7 @@ export class FriendEnrollmentService {
       authorizationStage = 'grant';
       await this.deps.whitelist.activateForEnrollment({ ...workerFields(context.binding), targetMid, scope,
         adminUserId: context.adminSenderId, adminChatId: context.primaryChatId, adminVersion: context.adminVersion,
+        ...(context.actor === 'group_admin' ? { actorKind: 'GROUP_ADMIN' as const } : {}),
         selectedSourceId: context.selectedSourceId, selectedSourceGeneration: context.selectedSourceGeneration });
       committed = true;
       observed('friend_grant_commit', 'grant_committed');
@@ -601,7 +668,7 @@ export class FriendEnrollmentService {
   private async sendText(context: FlowContext, chatType: 'direct' | 'group' | 'room', chatId: string, text: string,
     stillCurrent: () => boolean = () => true): Promise<'sent' | 'failed' | 'unknown'> {
     try {
-      if (!await this.canWriteLine(context.accountId) || !await this.isPrimary(context)
+      if (!await this.canWriteLine(context.accountId) || !await this.isPrimary(context, false)
         || !await this.bindingCurrent(context.binding) || !stillCurrent()) return 'failed';
       const requestId = randomUUID();
       const result = await this.deps.workers.send({ type: 'sendText', ...workerFields(context.binding), chatType, chatId,

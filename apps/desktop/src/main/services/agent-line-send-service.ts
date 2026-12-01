@@ -80,7 +80,7 @@ export interface AgentLineSendOptions {
   /** Operational audit: one row for each failed or unknown item, with the real cause as bounded enums and numbers. */
   audit?: Pick<OperationalAudit, 'observed'>;
   /** Sessions of external MCP clients (docs/design/external-session-reply.md). Without it, `session` is refused. */
-  sessions?: Pick<ExternalSessionRepository, 'upsertSession' | 'recordMessage'>;
+  sessions?: Pick<ExternalSessionRepository, 'upsertSession' | 'recordMessage' | 'openOrExtendWatch'>;
   /** Test hook: per-call budget. */
   callBudgetMs?: number;
 }
@@ -144,7 +144,7 @@ export interface SendPlan {
    * External session of the call. Each sent message is stored with its LINE message id for this session.
    * `tagOnlyText` is set when no text item carries the tag: the tag goes out first as one extra text message that is not an item.
    */
-  session?: { key: string; seq: number; label: string; tagOnlyText?: true };
+  session?: { key: string; seq: number; label: string; tagOnlyText?: true; contact?: true };
 }
 export type AuthorizeOutcome = { kind: 'rejected'; output: McpSendToTargetOutput } | { kind: 'plan'; plan: SendPlan };
 
@@ -276,16 +276,18 @@ export class AgentLineSendService implements AgentLineSendHandler {
     if (!accountId || !await this.options.canWriteLine(accountId)) return reject(0, 'send_line_unavailable');
     const target = await messages.getAgentSendTarget(accountId, chatType, chatId, client);
     if (!target) return reject(0, 'send_target_invalid');
-    // `session` is valid for an external MCP call to the direct chat of the Primary Admin only.
+    // `session` is valid for an external MCP call to a direct chat: the Primary Admin (tagged) or a contact (docs/design/external-session-contact-reply.md).
     const sessionInput = parsed.data.session;
+    let contactSession = false;
     if (sessionInput) {
       if (!input.principalId.startsWith(EXTERNAL_PRINCIPAL_PREFIX) || !this.options.sessions) {
         throw new McpDomainError('INVALID_INPUT', 'session is available to external MCP clients only.');
       }
-      const admin = await findSharedAdminChat(client).catch(() => null);
-      if (!admin || admin.accountId !== accountId || target.chatType !== 'direct' || target.chatId !== admin.adminMid) {
-        throw new McpDomainError('INVALID_INPUT', 'session is valid only when the target is the direct chat of the Primary Admin (role primary_admin in list_send_targets).');
+      if (target.chatType !== 'direct') {
+        throw new McpDomainError('INVALID_INPUT', 'session is valid only when the target is a direct chat (the Primary Admin or a contact in list_send_targets).');
       }
+      const admin = await findSharedAdminChat(client).catch(() => null);
+      contactSession = !(admin && admin.accountId === accountId && target.chatId === admin.adminMid);
     }
     const sentSoFar = await messages.countJobLineSends(input.jobId, client);
     if (sentSoFar + this.pendingForJob(input.jobId) + items.length > SEND_ITEMS_PER_JOB_MAX) return reject(0, 'send_limit_exceeded');
@@ -314,14 +316,16 @@ export class AgentLineSendService implements AgentLineSendHandler {
     if (sessionInput) {
       const record = await this.options.sessions!.upsertSession(client, { accountId, sessionKey: sessionInput.key, label: sessionInput.label });
       const tag = sessionTag(record.label, record.seq);
-      const firstText = items.findIndex((item) => item.type === 'text');
+      // A contact gets the message as written: no tag in front of the text and no tag-only text.
+      const firstText = contactSession ? -1 : items.findIndex((item) => item.type === 'text');
       if (firstText >= 0) {
         const original = items[firstText] as Extract<McpSendItem, { type: 'text' }>;
         const tagged = await this.planItem(client, { type: 'text', text: `${tag}\n${original.text}` }, firstText, workspacePath, input.accountScope, redactText);
         if ('code' in tagged) return reject(firstText, tagged.code);
         planned[firstText] = tagged;
       }
-      session = { key: record.sessionKey, seq: record.seq, label: record.label, ...(firstText < 0 ? { tagOnlyText: true as const } : {}) };
+      session = { key: record.sessionKey, seq: record.seq, label: record.label,
+        ...(contactSession ? { contact: true as const } : firstText < 0 ? { tagOnlyText: true as const } : {}) };
     }
     return { kind: 'plan', plan: { jobId: input.jobId, principalId: input.principalId, accountId, chatType: target.chatType,
       chatId: target.chatId, workspacePath, ...(projectFolders.length > 0 ? { projectFolders } : {}), items: planned, ...(target.newDirect ? { createDirectConversation: true } : {}),
@@ -614,11 +618,17 @@ export class AgentLineSendService implements AgentLineSendHandler {
       }
       return workerFault(result, result.status === 'failed' ? 'failed' : 'unknown');
     };
-    /** Stores the LINE message id of the message that was just sent for the session of the call. A failure never changes the result. */
+    /**
+     * Stores the LINE message id of the message that was just sent for the session of the call. For a contact it also opens or extends
+     * the watch of the chat. A failure never changes the result.
+     */
     const rememberSessionMessage = async (): Promise<void> => {
       if (!plan.session || !this.options.sessions || sentMessageId === null) return;
       try {
         await this.options.sessions.recordMessage({ accountId: plan.accountId, lineMessageId: sentMessageId, sessionKey: plan.session.key });
+        if (plan.session.contact) {
+          await this.options.sessions.openOrExtendWatch({ sessionKey: plan.session.key, accountId: plan.accountId, chatId: plan.chatId });
+        }
       } catch {
         recordSendFault(this.options.audit, { accountId: plan.accountId, jobId: plan.jobId, requestId: randomUUID(), operation: 'sendText' },
           { source: 'local', outcome: 'failed', code: 'session_write_failed' });

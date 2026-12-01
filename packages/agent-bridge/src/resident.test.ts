@@ -416,4 +416,37 @@ describe('resident capacity',()=>{
     expect(events).toEqual([{key:'b',live:1,max:1}]);
     release();
   });
+  it('setMaxResidents closes idle entries, oldest activity first, and keeps a busy entry',async()=>{
+    let time=1000;
+    const host=makeHost({maxResidents:5,now:()=>time});
+    const reaped:string[]=[];
+    host.onReaped(event=>reaped.push(event.key));
+    spawnAt(host,'a');
+    time=2000;
+    spawnAt(host,'b');
+    time=3000;
+    spawnAt(host,'c');
+    time=4000;
+    spawnAt(host,'d');
+    const release=await host.lockKey('a');
+    host.setMaxResidents(2);
+    expect(reaped).toEqual(['b','c']);
+    expect(host.has('a')&&host.has('d')).toBe(true);
+    host.setMaxResidents(1);
+    expect(host.has('d')).toBe(false);
+    expect(reaped).toEqual(['b','c','d']);
+    expect(host.has('a')).toBe(true);
+    release();
+  });
+  it('setMaxResidents clamps the limit to 1 and to the constructor limit',()=>{
+    const host=makeHost({maxResidents:2});
+    host.setMaxResidents(9);
+    spawnAt(host,'a');
+    spawnAt(host,'b');
+    spawnAt(host,'c');
+    expect(host.has('a')).toBe(false);
+    host.setMaxResidents(0);
+    expect(host.has('b')).toBe(false);
+    expect(host.has('c')).toBe(true);
+  });
 });

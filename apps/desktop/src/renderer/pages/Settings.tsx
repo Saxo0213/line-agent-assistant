@@ -21,6 +21,9 @@ import { AttentionDot } from '../HeaderDialog.js';
 import { environmentTextFor } from '../../desktop-environment-copy.js';
 import { AgentExtensionsSettings } from './AgentExtensionsSettings.js';
 import { AgentPersonaSettings } from './AgentPersonaSettings.js';
+import { AgentResidentSettings } from './AgentResidentSettings.js';
+import { AutoStartSwitch } from './AutoStartSwitch.js';
+import { TodoAutoCaptureSwitch } from './TodoAutoCaptureSwitch.js';
 
 const EMPTY_PROVIDERS: ProviderStatus[] = [];
 const EMPTY_ACCOUNTS: LineAccountSummary[] = [];
@@ -46,7 +49,7 @@ function splitDisplayPath(path: string): { start: string; middle: string; tail: 
   };
 }
 
-export function Settings({ api, headingRef, defaultProvider = 'claude', providers = EMPTY_PROVIDERS, agentAccountSources, agentAutoFailoverEnabled = true, accounts = EMPTY_ACCOUNTS, components = [], initialTab = 'system', live = null, conversations = EMPTY_CONVERSATIONS, onOpenWorkConversation = () => undefined, onNotice }: { conversations?: readonly ProjectFolderChat[]; api: DesktopApi; headingRef: React.RefObject<HTMLHeadingElement | null>; defaultProvider?: 'codex' | 'claude'; providers?: ProviderStatus[]; agentAccountSources?: AgentAccountSource[] | undefined; agentAutoFailoverEnabled?: boolean | undefined; accounts?: LineAccountSummary[]; components?: ComponentHealth[]; initialTab?: SettingsTabId; live?: LineLoginView | null; onOpenWorkConversation?: (key: ConversationKey) => void; onNotice?: (message: string) => void }) {
+export function Settings({ api, headingRef, defaultProvider = 'claude', providers = EMPTY_PROVIDERS, agentAccountSources, agentAutoFailoverEnabled = true, addFriendBasisEnabled = false, accounts = EMPTY_ACCOUNTS, components = [], initialTab = 'system', live = null, conversations = EMPTY_CONVERSATIONS, onOpenWorkConversation = () => undefined, onNotice }: { conversations?: readonly ProjectFolderChat[]; api: DesktopApi; headingRef: React.RefObject<HTMLHeadingElement | null>; defaultProvider?: 'codex' | 'claude'; providers?: ProviderStatus[]; agentAccountSources?: AgentAccountSource[] | undefined; agentAutoFailoverEnabled?: boolean | undefined; addFriendBasisEnabled?: boolean | undefined; accounts?: LineAccountSummary[]; components?: ComponentHealth[]; initialTab?: SettingsTabId; live?: LineLoginView | null; onOpenWorkConversation?: (key: ConversationKey) => void; onNotice?: (message: string) => void }) {
   const [tab, setTabState] = useState<SettingsTabId>(initialTab);
   // Only the user's own tab choices are remembered; the app's default and redirects are stored by App.
   const setTab = (next: SettingsTabId) => { setTabState(next); storeSettingsTab(next); };
@@ -531,7 +534,9 @@ export function Settings({ api, headingRef, defaultProvider = 'claude', provider
           <label><input type="radio" name="manual-unsend-window" value="7d" checked={manualUnsendWindow === '7d'} onChange={() => void saveManualUnsendWindow('7d')} />{desktopText('unsendSevenDays')}</label>
         </fieldset>
       </div></div>
-    </div></section></div>
+      <AutoStartSwitch api={api} />
+      <TodoAutoCaptureSwitch api={api} />
+    </div></section><AgentResidentSettings api={api} /></div>
       : tab === 'folders' ? <div role="tabpanel" className="settings-card-stack"><ProjectFolders api={api} accounts={accounts} conversations={conversations} /><div className="settings-card-stack folder-sections-gap"><DownloadFolders api={api} accounts={accounts} conversations={conversations} /></div></div>
       : tab === 'conversation' ? <div role="tabpanel" className="settings-card-stack"><section className="panel conversation-settings">
       <div className="panel-top"><div><h2>{desktopText('conversations')}</h2></div><button className="primary"

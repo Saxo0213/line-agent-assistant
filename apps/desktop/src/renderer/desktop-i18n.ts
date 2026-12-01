@@ -79,6 +79,7 @@ export function safeErrorTextFor(locale: Locale, error: unknown, fallback?: stri
     ADMIN_IDENTITY_MISMATCH: 'adminIdentityMismatch', ADMIN_NOT_SET: 'adminNotSet', ADMIN_CHANGE_STALE: 'adminChangeStale',
     ADMIN_VERSION_CHANGED: 'adminVersionChanged', ADMIN_IDENTITY_INVALID: 'adminIdentityInvalid', ADMIN_CHANGE_FAILED: 'adminChangeFailed',
     QUEUE_FULL: 'lineWorkerQueueFull', AUTH_INVALIDATED: 'lineLoginIsNoLongerValid', ATTACHMENT_EXPIRED: 'attachmentExpired',
+    GROUP_ADMIN_NOT_MEMBER: 'groupAdminNotMember',
     PERMISSION_TARGET_NOT_ELIGIBLE: 'thisChatOrAllowlistedUserIsNoLongerEligible', INVALID_CHAT: 'thisChatOrAllowlistedUserIsNoLongerEligible',
   };
   const key = typeof code === 'string' && Object.hasOwn(keys, code) ? keys[code] : undefined;

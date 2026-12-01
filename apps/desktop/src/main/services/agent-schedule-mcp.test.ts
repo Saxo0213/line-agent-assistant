@@ -108,7 +108,7 @@ describe('schedule tools (mocked repository)', () => {
     const forward = properties.task.oneOf[0]!;
     for (const needle of ['match:{mode:"mention"', 'task.actions', 'An empty `targets` array means every readable chat', '{mode:"record_only"}']) expect(forward.description).toContain(needle);
     expect(forward.properties?.match?.oneOf.map((variant) => variant.properties.mode.const)).toEqual(['contains', 'exact', 'image_text', 'sender', 'mention']);
-    expect(Object.keys(forward.properties?.actions?.properties ?? {})).toEqual(['forward', 'notify', 'agent']);
+    expect(Object.keys(forward.properties?.actions?.properties ?? {})).toEqual(['forward', 'notify', 'todo', 'agent']);
     await h.service.shutdown();
   });
 

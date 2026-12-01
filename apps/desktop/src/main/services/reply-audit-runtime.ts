@@ -1,6 +1,6 @@
 import { mkdir } from 'node:fs/promises';
 import type { AgentEvent, AgentProvider } from '@line-agent/contracts';
-import type { JobPolicy } from '@line-agent/database';
+import { FREE_MODE_MEMBER_ID, type JobPolicy } from '@line-agent/database';
 import { ReplyAuditService, type ReplyAuditRecord, type ReplyRequester } from './reply-audit-service.js';
 
 export interface ReplyAuditRuntimeOptions {
@@ -10,6 +10,8 @@ export interface ReplyAuditRuntimeOptions {
   /** App-owned empty folder; the audit session works there and has no other file access. Absent: no audit runs. */
   directory: string | undefined;
   resolvePolicy(jobId: string): Promise<JobPolicy | null>;
+  /** True when a free-mode job was triggered by a message of the Primary Admin. Absent: a free-mode job stays `member`. */
+  freeModeAdminTrigger?(jobId: string): Promise<boolean>;
   /** The default provider, resolved when a judge turn starts (the same rule as the free-mode judge). */
   provider(): Promise<AgentProvider>;
   /** The effective default account source of the provider. */
@@ -21,10 +23,19 @@ export interface ReplyAuditRuntimeOptions {
   onError?(error: unknown): void;
 }
 
-/** The requester of a job from its durable policy: the Primary Admin and the operator are `admin`, every other principal is `member`. */
-export async function requesterOfJob(resolvePolicy: ReplyAuditRuntimeOptions['resolvePolicy'], jobId: string): Promise<ReplyRequester> {
+/**
+ * The requester of a job from its durable policy: the Primary Admin and the operator are `admin`, every other principal is `member`.
+ * A free-mode job runs as the stand-in member; it is `admin` when its trigger message came from the Primary Admin.
+ * An error of `freeModeAdminTrigger` reaches the caller, which counts a requester failure as `member`.
+ */
+export async function requesterOfJob(resolvePolicy: ReplyAuditRuntimeOptions['resolvePolicy'], jobId: string,
+  freeModeAdminTrigger?: ReplyAuditRuntimeOptions['freeModeAdminTrigger']): Promise<ReplyRequester> {
   const policy = await resolvePolicy(jobId);
-  return policy?.principal.kind === 'admin' || policy?.principal.kind === 'operator' ? 'admin' : 'member';
+  if (policy?.principal.kind === 'admin' || policy?.principal.kind === 'operator') return 'admin';
+  if (policy?.groupAdmin === true) return 'admin';
+  if (freeModeAdminTrigger && policy?.principal.kind === 'user' && policy.principal.senderMid === FREE_MODE_MEMBER_ID
+    && await freeModeAdminTrigger(jobId)) return 'admin';
+  return 'member';
 }
 
 /** The audit service of the app, or undefined when the app has no judge or no audit folder. */
@@ -32,7 +43,7 @@ export function createReplyAuditService(options: ReplyAuditRuntimeOptions): Repl
   const { judge, directory } = options;
   if (!judge || !directory) return undefined;
   return new ReplyAuditService({
-    requester: (jobId) => requesterOfJob(options.resolvePolicy, jobId),
+    requester: (jobId) => requesterOfJob(options.resolvePolicy, jobId, options.freeModeAdminTrigger),
     judge: async ({ prompt, systemPrompt, timeoutMs }) => {
       const provider = await options.provider();
       const account = await options.account(provider);

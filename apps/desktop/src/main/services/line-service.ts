@@ -130,6 +130,8 @@ export class LineService {
     private readonly externalSessions?: ExternalSessionRouting,
     /** `/rules` of the Primary Administrator in a group/room. Without it the command is an ordinary message. */
     private readonly chatRules?: ChatRulesControl,
+    /** True when the member is the active group admin of the group or room. Without it no sender is a group admin. */
+    private readonly isGroupAdmin?: (key: WritableConversationKey, senderMid: string) => Promise<boolean>,
   ) { this.quotaService = quotaService ?? new ProviderQuotaService((provider, account) => this.agents.queryQuota!(provider, account)); }
 
   private reportFailure(stage: SafeDiagnostic['stage'], error?: unknown): void {
@@ -388,6 +390,26 @@ export class LineService {
     if (!this.sendSystemText) return;
     try { await this.sendSystemText({ runId: randomUUID(), target: key, text, principalId: 'system:external_session' }); }
     catch (error) { this.reportFailure('persist', error); }
+  }
+
+  /**
+   * Live message of a contact in a direct chat with an open watch of an external session
+   * (docs/design/external-session-contact-reply.md). It becomes a `contact` reply of the session. The contact gets nothing back.
+   * A failure never reaches the ingest path.
+   */
+  private async applyExternalSessionContactReply(envelope: InboundEnvelope, session: { sessionKey: string }): Promise<void> {
+    const routing = this.externalSessions;
+    if (!routing) return;
+    try {
+      const key: WritableConversationKey = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
+      const attachmentIds: string[] = [];
+      for (const descriptor of envelope.attachments) {
+        const attachment = await this.messages.getAttachmentBySource(key, envelope.messageId, descriptor.id);
+        if (attachment) attachmentIds.push(attachment.attachmentId);
+      }
+      await routing.addContactReply({ sessionKey: session.sessionKey, inboundMessageId: envelope.messageId, text: envelope.text ?? '',
+        attachmentIds, chatId: envelope.chatId, senderId: envelope.senderId });
+    } catch (error) { this.reportFailure('persist', error); }
   }
 
   /** Primary Administrator's `/agent claude|codex|default`, or the usage hint for a served non-administrator. */
@@ -872,10 +894,11 @@ export class LineService {
     }
     if (event.type === 'conversationCatalog') {
       await this.messages.upsertConversationCatalog(event.accountId, event.conversations.map((conversation) => {
-        const { picturePath, members, ...catalog } = conversation;
+        const { picturePath, members, canAddMemberAsFriend, ...catalog } = conversation;
         return {
         ...catalog,
         ...(picturePath === undefined ? {} : { picturePath }),
+        ...(canAddMemberAsFriend === undefined ? {} : { canAddMemberAsFriend }),
         members: members.map((member) => {
           const { picturePath: memberPicturePath, nickname, friend, ...memberData } = member;
           return { ...memberData, ...(nickname === undefined ? {} : { nickname }),
@@ -983,6 +1006,7 @@ export class LineService {
       const quotaDispatches = new Set<string>();
     const permissionHintDispatches = new Set<string>();
     const helpDispatches = new Set<string>();
+    const groupAdminHelpIds = new Set<string>();
     const primaryAdminMessageIds = new Set<string>();
     const noAutoReplyIds = new Set<string>();
     const folderDispatches = new Map<string, FolderCommand>();
@@ -992,6 +1016,7 @@ export class LineService {
     const rulesDispatches = new Map<string, RulesCommand>();
     const primaryAdminLookupFailedIds = new Set<string>();
     const quoteDispatches = new Map<string, { sessionKey: string; seq: number; label: string; closed: boolean }>();
+    const contactSessionDispatches = new Map<string, { sessionKey: string }>();
     let monitorLiveFallback = false;
     for (const [preparedIndex, { envelope, ownMid, control, sensitive }] of prepared.entries()) {
       const key: WritableConversationKey = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
@@ -1019,15 +1044,20 @@ export class LineService {
         : envelope.chatType === 'direct' || shouldCheckGroupAuthorization
           ? await this.friendWhitelist?.getActiveAuthorization(envelope.accountId, envelope.senderId,
             envelope.chatType === 'direct' ? { kind: 'ACCOUNT' } : { kind: 'CHAT', chatType: envelope.chatType, chatId: envelope.chatId }) ?? null : null;
+      // A group admin is a member with a friend authorization for this chat plus an active group-admin row. It gets the Primary Admin
+      // routing in its own group or room only; `/folder` stays with the Primary Admin.
+      const groupAdmin = envelope.chatType !== 'direct' && shouldCheckGroupAuthorization && !primaryAdmin && friendAuthorization !== null
+        && await this.isGroupAdmin?.(key, envelope.senderId).catch(() => false) === true;
       const roomAgentEnabled = envelope.chatType === 'direct'
         ? conversation?.enabled ?? false
         : primaryAdmin || (shouldCheckGroupAuthorization && friendAuthorization !== null);
       const senderIsPrimaryAdmin = envelope.chatType === 'direct'
         ? primaryAdmin || friendAuthorization !== null
-        : primaryAdmin;
+        : primaryAdmin || groupAdmin;
       const routedBase = permissionClaimed || primaryAdminLookupFailed ? { type: 'ignore' as const } : routeTrigger(envelope, { ownMid,
         agentEnabled: roomAgentEnabled, defaultProvider: await resolveChatProvider(this.settings, conversation?.provider),
-        senderIsPrimaryAdmin, primaryAdmin: primaryAdmin === true, senderIsFolderAdmin: primaryAdmin, workspaceConfigured: true, freeModeActive: this.freeMode?.isActive(key) ?? false });
+        senderIsPrimaryAdmin, primaryAdmin: primaryAdmin === true || groupAdmin, senderIsFolderAdmin: primaryAdmin, groupAdmin,
+        workspaceConfigured: true, freeModeActive: this.freeMode?.isActive(key) ?? false });
       // A lone Agent mention calls the Agent with the recent messages of the chat; the batch messages before it are not stored yet.
       const routed: TriggerDecision = routedBase.type === 'prompt' && routedBase.mentionOnly
         && !existingRoutes.has(envelope.messageId) && control.type === 'none' && !administrative.has(envelope.messageId) && !sensitive
@@ -1038,7 +1068,8 @@ export class LineService {
       // Free-mode decisions are applied after ingestion; for storage and admission they are plain ignored messages.
       const freeDispatch: FreeDispatch | null = !this.freeMode ? null : routed.type === 'free' || routed.type === 'free_range' ? { command: routed }
         : routed.type === 'free_message' ? { message: true } : null;
-      if (primaryAdmin === true) primaryAdminMessageIds.add(envelope.messageId);
+      if (primaryAdmin === true || groupAdmin) primaryAdminMessageIds.add(envelope.messageId);
+      if (groupAdmin && routed.type === 'help') groupAdminHelpIds.add(envelope.messageId);
       // The auto-reply answers only a sender that the Agent does not serve in any other way.
       if (primaryAdmin === true || friendAuthorization !== null || routed.type !== 'ignore') noAutoReplyIds.add(envelope.messageId);
       const agentDispatch = routed.type === 'agent_provider' || routed.type === 'agent_usage' || routed.type === 'agent_model' ? routed : null;
@@ -1067,7 +1098,21 @@ export class LineService {
         if (quotedSession?.closed && routed.type !== 'prompt') quotedSession = null;
       }
       if (quotedSession) quoteDispatches.set(envelope.messageId, quotedSession);
-      const decision: typeof routedDecision = quotedSession && !quotedSession.closed ? { type: 'ignore' } : routedDecision;
+      // A live message of a contact (not the Primary Admin, not the account itself) in a direct chat that has an open watch of an
+      // external session (docs/design/external-session-contact-reply.md). Commands win. The session gets the message; no Agent job,
+      // no auto-reply. A chat without an open watch keeps its route.
+      let contactSession: { sessionKey: string } | null = null;
+      if (this.externalSessions && envelope.chatType === 'direct' && directAdmin !== true && !recovered && !routeIsClosed
+        && envelope.ingestion.source === 'live' && envelope.senderId !== ownMid && ownMid !== null
+        && control.type === 'none' && !sensitive && !permissionClaimed && !administrative.has(envelope.messageId)
+        && (routed.type === 'prompt' || routed.type === 'ignore')) {
+        try {
+          contactSession = await this.externalSessions.findContactSession({ accountId: envelope.accountId, chatId: envelope.chatId,
+            quotedMessageId: envelope.replyToMessageId });
+        } catch (error) { this.reportFailure('persist', error); }
+      }
+      if (contactSession) { contactSessionDispatches.set(envelope.messageId, contactSession); noAutoReplyIds.add(envelope.messageId); }
+      const decision: typeof routedDecision = (quotedSession && !quotedSession.closed) || contactSession ? { type: 'ignore' } : routedDecision;
       // `/folder` is applied after ingestion like free mode; for storage and admission it is a plain ignored message.
       if (routed.type === 'folder') folderAdminCommandIds.add(envelope.messageId);
       if (routed.type === 'folder' && this.projectFolders && !routeIsClosed && !permissionClaimed && control.type === 'none'
@@ -1272,12 +1317,18 @@ export class LineService {
       if (!helpDispatches.has(envelope.messageId) || administrative.has(envelope.messageId)
         || primaryAdminLookupFailedIds.has(envelope.messageId) || this.bindings.get(binding.workerInstanceId) !== binding) continue;
       const helpKey: WritableConversationKey = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
-      this.scheduleRoomEffect(() => this.sendChatText(binding, helpKey, lineHelpText(this.locale), envelope.messageId));
+      this.scheduleRoomEffect(() => this.sendChatText(binding, helpKey, lineHelpText(this.locale,
+        groupAdminHelpIds.has(envelope.messageId) ? 'group_admin' : 'primary_admin'), envelope.messageId));
     }
     for (const { envelope } of admitted) {
       const quote = quoteDispatches.get(envelope.messageId);
       if (!quote || this.bindings.get(binding.workerInstanceId) !== binding) continue;
       this.scheduleRoomEffect(() => this.applyExternalSessionQuote(envelope, quote));
+    }
+    for (const { envelope } of admitted) {
+      const contactSession = contactSessionDispatches.get(envelope.messageId);
+      if (!contactSession || this.bindings.get(binding.workerInstanceId) !== binding) continue;
+      this.scheduleRoomEffect(() => this.applyExternalSessionContactReply(envelope, contactSession));
     }
     for (const attachmentId of attachmentIds) this.queueAttachmentDownload(attachmentId, liveAttachmentIds.has(attachmentId));
     for (const { control, envelope, ownMid } of admitted) {

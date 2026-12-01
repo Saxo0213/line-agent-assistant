@@ -33,6 +33,9 @@ export type UnsendDto = z.infer<typeof UnsendSchema>;
 
 const Bound = WorkerBindingSchema;
 export const WORKER_PROTOCOL_VERSION = 5 as const;
+/** The relation of one `getContactsV3` entry (APK `sx6/u.java` enum without UNREGISTERED, which the APK never keeps). */
+export const CONTACT_RELATIONS = ['DELETED_BLOCKED', 'BLOCKED', 'BLOCKED_RECOMMENDED', 'FRIEND', 'RECOMMENDED', 'UNSPECIFIED'] as const;
+export type ContactRelation = (typeof CONTACT_RELATIONS)[number];
 const SquareToken = z.string().min(1).max(4096);
 /** Upper bound of envelopes in one squareBatch (LINE returns at most 100 events per fetch). */
 export const SQUARE_BATCH_MAX_ENVELOPES = 500;
@@ -45,6 +48,12 @@ const WorkerErrorCodeSchema = z.union([z.enum(WORKER_ERROR_CODES),
   z.custom<LineServerErrorCode>((value) => lineServerErrorMessage(value) !== null)]);
 const UserMid = z.string().regex(/^u[0-9a-fA-F]{32}$/);
 const SourceChatMid = z.string().regex(/^[ucr][0-9a-fA-F]{32}$/);
+const TicketIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/);
+const AddFriendBasisSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('sharedChat'), chatMid: SourceChatMid }),
+  z.strictObject({ kind: z.literal('reciprocal') }),
+  z.strictObject({ kind: z.literal('qrTicket'), ticket: TicketIdSchema }),
+]);
 const Conversation = Bound.merge(WritableConversationKeySchema);
 const LoginAttempt = Bound.extend({ loginAttemptId: Id });
 export const LOGIN_FAILURES = {
@@ -75,6 +84,8 @@ export const ConversationCatalogItemSchema = z.strictObject({
   chatId: Id,
   title: z.string().nullable(),
   picturePath: z.string().max(2048).nullable().optional(),
+  /** Group only. `!GroupExtra.addFriendDisabled` (APK canAddMemberAsFriend). Absent when LINE did not send the field. */
+  canAddMemberAsFriend: z.boolean().optional(),
   members: z.array(ConversationCatalogMemberSchema),
 });
 export type ConversationCatalogItem = z.infer<typeof ConversationCatalogItemSchema>;
@@ -212,7 +223,10 @@ export const LineWorkerCommandSchema = z.discriminatedUnion('type', [
     reaction: z.enum(['NICE', 'AMAZING', 'FUN', 'LOVE', 'SAD', 'OMG', 'UNDO']) }),
   Conversation.extend({ type: z.literal('unsendMessage'), requestId: Id, messageId: Decimal }),
   Bound.extend({ type: z.literal('checkFriendRelation'), requestId: Id, targetMid: UserMid }),
+  Bound.extend({ type: z.literal('readContactRelation'), requestId: Id, targetMid: UserMid }),
   Bound.extend({ type: z.literal('addFriendByMid'), requestId: Id, targetMid: UserMid, sourceChatMid: SourceChatMid.optional() }),
+  Bound.extend({ type: z.literal('addFriendByBasis'), requestId: Id, targetMid: UserMid, basis: AddFriendBasisSchema, enabled: z.boolean() }),
+  Bound.extend({ type: z.literal('generateOwnTicket'), requestId: Id }),
   Conversation.extend({ type: z.literal('downloadAttachment'), requestId: Id, attemptToken: z.uuid(), messageId: Id, attachmentId: z.uuid(), externalAttachmentId: Id, kind: z.enum(['image', 'video', 'audio', 'file']), occurredAt: z.iso.datetime({ offset: true }), originalFileName: z.string(), senderId: Id.optional(), senderDisplayName: z.string().max(256).nullable().optional(), lineMessage: JsonValueSchema, maxBytes: z.number().int().positive(), timeoutMs: z.number().int().positive() }),
   Bound.extend({ type: z.literal('cancelAttachmentDownload'), attachmentId: z.uuid(), attemptToken: z.uuid() }),
   Bound.extend({ type: z.literal('revokeControl') }),
@@ -276,8 +290,21 @@ export const LineWorkerEventSchema = z.union([
       context.addIssue({ code: 'custom', path: ['failureKind'], message: 'Failure diagnostics require a failed friend-detail read' });
     }
   }),
+  /** One `getContactsV3` read (the relation the APK reads before it shows the group add-friend button). `error` is the real LINE code or a worker code. */
+  z.discriminatedUnion('ok', [
+    Bound.extend({ type: z.literal('contactRelationResult'), requestId: Id, targetMid: UserMid, ok: z.literal(true),
+      relation: z.enum(CONTACT_RELATIONS) }),
+    Bound.extend({ type: z.literal('contactRelationResult'), requestId: Id, targetMid: UserMid, ok: z.literal(false), error: z.string().max(80) }),
+  ]),
   Bound.extend({ type: z.literal('addFriendResult'), requestId: Id, targetMid: UserMid,
     status: z.enum(['added', 'failed', 'unknown']), error: z.string().nullable() }),
+  /** The own add-friend ticket id. `ticketId` exists only with status `ok`; it is never logged. */
+  Bound.extend({ type: z.literal('ownTicketResult'), requestId: Id, status: z.enum(['ok', 'failed', 'unknown']),
+    ticketId: z.string().min(1).optional(), error: z.string().nullable() }).superRefine((result, context) => {
+    if ((result.status === 'ok') !== (result.ticketId !== undefined)) {
+      context.addIssue({ code: 'custom', path: ['ticketId'], message: 'ticketId is required with status ok and not allowed otherwise' });
+    }
+  }),
   Bound.extend({ type: z.literal('error'), code: WorkerErrorCodeSchema, message: Id, retryable: z.boolean(),
     diagnostic: SafeDiagnosticSchema.optional(), requestId: Id.max(128).optional(),
     /** Status of the CHROMEOS ltsm store; present only with code CHROME_LTSM_UNAVAILABLE. */

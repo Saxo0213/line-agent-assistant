@@ -1,11 +1,14 @@
 import type { Pool, PoolClient } from 'pg';
 import { McpDomainError } from './mcp-token-repository.js';
+import { CONVERSATION_TITLE_SQL } from './name-resolution.js';
 
 type Queryable = Pick<Pool, 'query'> | Pick<PoolClient, 'query'>;
 
 /** A session with no activity for this long is closed (docs/design/external-session-reply.md section 5). */
 export const EXTERNAL_SESSION_IDLE_DAYS = 7;
 export const EXTERNAL_SESSION_REPLY_LIST_MAX = 50;
+/** A watch for a contact reply lasts this long after the last send (docs/design/external-session-contact-reply.md section 3). */
+export const EXTERNAL_SESSION_WATCH_HOURS = 24;
 
 export interface ExternalSessionRecord {
   sessionKey: string;
@@ -36,11 +39,14 @@ export interface ExternalSessionReplyAttachment { attachmentId: string; kind: st
 export interface ExternalSessionReplyRecord {
   replyId: string;
   sessionKey: string;
-  source: 'quote' | 'agent';
+  source: 'quote' | 'agent' | 'contact';
   inboundMessageId: string;
   text: string;
   attachmentIds: string[];
   note: string | null;
+  /** Set for a `contact` reply only: the direct chat and the sender. */
+  chatId: string | null;
+  senderId: string | null;
   createdAt: string;
   deliveredAt: string | null;
 }
@@ -50,12 +56,13 @@ interface SessionRow {
   created_at: Date; last_seen_at: Date; closed_at: Date | null;
 }
 interface ReplyRow {
-  reply_id: string; session_key: string; source: 'quote' | 'agent'; inbound_message_id: string; text: string;
-  attachment_ids: string[]; note: string | null; created_at: Date; delivered_at: Date | null;
+  reply_id: string; session_key: string; source: 'quote' | 'agent' | 'contact'; inbound_message_id: string; text: string;
+  attachment_ids: string[]; note: string | null; chat_id: string | null; sender_id: string | null;
+  created_at: Date; delivered_at: Date | null;
 }
 
 const SESSION_COLUMNS = 'session_key, account_id, seq, label, created_at, last_seen_at, closed_at';
-const REPLY_COLUMNS = 'reply_id, session_key, source, inbound_message_id, text, attachment_ids, note, created_at, delivered_at';
+const REPLY_COLUMNS = 'reply_id, session_key, source, inbound_message_id, text, attachment_ids, note, chat_id, sender_id, created_at, delivered_at';
 
 const sessionOf = (row: SessionRow): ExternalSessionRecord => ({
   sessionKey: row.session_key, accountId: row.account_id, seq: row.seq, label: row.label,
@@ -64,7 +71,7 @@ const sessionOf = (row: SessionRow): ExternalSessionRecord => ({
 });
 const replyOf = (row: ReplyRow): ExternalSessionReplyRecord => ({
   replyId: row.reply_id, sessionKey: row.session_key, source: row.source, inboundMessageId: row.inbound_message_id,
-  text: row.text, attachmentIds: row.attachment_ids, note: row.note,
+  text: row.text, attachmentIds: row.attachment_ids, note: row.note, chatId: row.chat_id, senderId: row.sender_id,
   createdAt: row.created_at.toISOString(), deliveredAt: row.delivered_at ? row.delivered_at.toISOString() : null,
 });
 
@@ -110,10 +117,55 @@ export class ExternalSessionRepository {
 
   /** Closes every open session without activity for EXTERNAL_SESSION_IDLE_DAYS days. Returns the number closed. */
   async closeIdleSessions(queryable: Queryable = this.pool): Promise<number> {
-    const result = await queryable.query(
+    const result = await queryable.query<{ session_key: string }>(
       `UPDATE external_sessions SET closed_at = clock_timestamp()
-       WHERE closed_at IS NULL AND last_seen_at < clock_timestamp() - make_interval(days => $1)`, [EXTERNAL_SESSION_IDLE_DAYS]);
+       WHERE closed_at IS NULL AND last_seen_at < clock_timestamp() - make_interval(days => $1) RETURNING session_key`, [EXTERNAL_SESSION_IDLE_DAYS]);
+    if (result.rows.length > 0) {
+      await queryable.query(
+        'UPDATE external_session_watches SET closed_at = clock_timestamp() WHERE closed_at IS NULL AND session_key = ANY($1::text[])',
+        [result.rows.map((row) => row.session_key)]);
+    }
     return result.rowCount ?? 0;
+  }
+
+  /**
+   * Opens the watch of a session for one direct chat, or extends it: last_sent_at is now and the watch ends
+   * EXTERNAL_SESSION_WATCH_HOURS hours later. A closed watch is reopened.
+   */
+  async openOrExtendWatch(input: { sessionKey: string; accountId: string; chatId: string }, queryable: Queryable = this.pool): Promise<void> {
+    await queryable.query(
+      `INSERT INTO external_session_watches (session_key, account_id, chat_id, last_sent_at, expires_at, closed_at)
+       VALUES ($1, $2, $3, clock_timestamp(), clock_timestamp() + make_interval(hours => $4), NULL)
+       ON CONFLICT (session_key, account_id, chat_id) DO UPDATE
+         SET last_sent_at = EXCLUDED.last_sent_at, expires_at = EXCLUDED.expires_at, closed_at = NULL`,
+      [input.sessionKey, input.accountId, input.chatId, EXTERNAL_SESSION_WATCH_HOURS]);
+  }
+
+  /**
+   * The session that gets an inbound message of a contact in a direct chat. Only an open session with an open watch for the chat
+   * counts. A quoted message that was sent for such a session wins; otherwise the watch with the newest last_sent_at. Null when no
+   * watch is open. An idle session is closed first.
+   */
+  async findSessionForContactMessage(input: { accountId: string; chatId: string; quotedMessageId?: string | null },
+    queryable: Queryable = this.pool): Promise<ExternalSessionRecord | null> {
+    await this.closeIdleSessions(queryable);
+    const columns = SESSION_COLUMNS.split(', ').map((column) => `s.${column}`).join(', ');
+    const open = `w.account_id = $1 AND w.chat_id = $2 AND w.closed_at IS NULL AND w.expires_at > clock_timestamp() AND s.closed_at IS NULL`;
+    if (input.quotedMessageId) {
+      const quoted = await queryable.query<SessionRow>(
+        `SELECT ${columns}
+         FROM external_session_messages m
+         JOIN external_sessions s ON s.session_key = m.session_key
+         JOIN external_session_watches w ON w.session_key = s.session_key
+         WHERE m.account_id = $1 AND m.line_message_id = $3 AND ${open}`, [input.accountId, input.chatId, input.quotedMessageId]);
+      if (quoted.rows[0]) return sessionOf(quoted.rows[0]);
+    }
+    const newest = await queryable.query<SessionRow>(
+      `SELECT ${columns}
+       FROM external_session_watches w JOIN external_sessions s ON s.session_key = w.session_key
+       WHERE ${open}
+       ORDER BY w.last_sent_at DESC, s.seq DESC LIMIT 1`, [input.accountId, input.chatId]);
+    return newest.rows[0] ? sessionOf(newest.rows[0]) : null;
   }
 
   async getSession(accountId: string, sessionKey: string, queryable: Queryable = this.pool): Promise<ExternalSessionRecord | null> {
@@ -190,6 +242,9 @@ export class ExternalSessionRepository {
     const result = await queryable.query(
       'UPDATE external_sessions SET closed_at = clock_timestamp() WHERE session_key = $1 AND account_id = $2 AND closed_at IS NULL',
       [sessionKey, accountId]);
+    await queryable.query(
+      'UPDATE external_session_watches SET closed_at = clock_timestamp() WHERE session_key = $1 AND account_id = $2 AND closed_at IS NULL',
+      [sessionKey, accountId]);
     return (result.rowCount ?? 0) > 0;
   }
 
@@ -197,12 +252,14 @@ export class ExternalSessionRepository {
    * Writes one reply. An inbound message goes to one session only: a second write of the same inbound message returns
    * the existing row with `inserted` false.
    */
-  async insertReply(input: { sessionKey: string; source: 'quote' | 'agent'; inboundMessageId: string; text: string;
-    attachmentIds: readonly string[]; note?: string | null }, queryable: Queryable = this.pool): Promise<{ reply: ExternalSessionReplyRecord; inserted: boolean }> {
+  async insertReply(input: { sessionKey: string; source: 'quote' | 'agent' | 'contact'; inboundMessageId: string; text: string;
+    attachmentIds: readonly string[]; note?: string | null; chatId?: string | null; senderId?: string | null },
+  queryable: Queryable = this.pool): Promise<{ reply: ExternalSessionReplyRecord; inserted: boolean }> {
     const inserted = await queryable.query<ReplyRow>(
-      `INSERT INTO external_session_replies (session_key, source, inbound_message_id, text, attachment_ids, note)
-       VALUES ($1,$2,$3,$4,$5::uuid[],$6) ON CONFLICT (inbound_message_id) DO NOTHING RETURNING ${REPLY_COLUMNS}`,
-      [input.sessionKey, input.source, input.inboundMessageId, input.text, [...input.attachmentIds], input.note ?? null]);
+      `INSERT INTO external_session_replies (session_key, source, inbound_message_id, text, attachment_ids, note, chat_id, sender_id)
+       VALUES ($1,$2,$3,$4,$5::uuid[],$6,$7,$8) ON CONFLICT (inbound_message_id) DO NOTHING RETURNING ${REPLY_COLUMNS}`,
+      [input.sessionKey, input.source, input.inboundMessageId, input.text, [...input.attachmentIds], input.note ?? null,
+        input.chatId ?? null, input.senderId ?? null]);
     if (inserted.rows[0]) return { reply: replyOf(inserted.rows[0]), inserted: true };
     const existing = await queryable.query<ReplyRow>(
       `SELECT ${REPLY_COLUMNS} FROM external_session_replies WHERE inbound_message_id = $1`, [input.inboundMessageId]);
@@ -239,6 +296,21 @@ export class ExternalSessionRepository {
        FROM attachments a WHERE a.attachment_id = ANY($1::uuid[])`, [ids]);
     const byId = new Map(result.rows.map((row) => [row.attachment_id, { attachmentId: row.attachment_id, kind: row.kind, name: row.name }]));
     return ids.flatMap((id) => byId.get(id.toLowerCase()) ?? []);
+  }
+
+  /**
+   * Title of a direct chat and display name of its contact, by the shared name rules (CONVERSATION_TITLE_SQL: conversation title, else
+   * contact nickname, else contact display name). Both are null when no name is stored. `chatIds` is a set of direct chat ids.
+   */
+  async describeContacts(accountId: string, chatIds: readonly string[], queryable: Queryable = this.pool): Promise<Map<string, { title: string | null; name: string | null }>> {
+    if (chatIds.length === 0) return new Map();
+    const result = await queryable.query<{ chat_id: string; title: string | null; name: string | null }>(
+      `SELECT ids.chat_id, ${CONVERSATION_TITLE_SQL} AS title,
+              COALESCE(NULLIF(peer_contact.nickname, ''), NULLIF(peer_contact.display_name, ''), ${CONVERSATION_TITLE_SQL}) AS name
+       FROM unnest($2::text[]) AS ids(chat_id)
+       LEFT JOIN conversations c ON c.account_id = $1 AND c.chat_type = 'direct' AND c.chat_id = ids.chat_id
+       LEFT JOIN line_contacts peer_contact ON peer_contact.account_id = $1 AND peer_contact.mid = ids.chat_id`, [accountId, [...chatIds]]);
+    return new Map(result.rows.map((row) => [row.chat_id, { title: row.title, name: row.name }]));
   }
 
   /** True when a reply of this account lists the attachment id; read_message_attachment of an external client needs it. */

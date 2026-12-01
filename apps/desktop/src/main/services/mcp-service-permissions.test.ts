@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Pool } from 'pg';
 import { allPermissions, McpDomainError, type McpTokenRepository, type MessageRepository } from '@line-agent/database';
 import { AGENT_PERMISSION_IDS, MCP_TOOL_NAMES, type AgentPermissionId, type EffectivePermissions } from '@line-agent/contracts';
-import { AGENT_ROOM_HISTORY_TOOL_DEFINITION, MCP_TOOL_DEFINITIONS, McpService } from './mcp-service.js';
+import { AGENT_ROOM_HISTORY_TOOL_DEFINITION, MCP_TOOL_DEFINITIONS, McpService, UPDATE_CHAT_NOTES_TOOL_DEFINITION } from './mcp-service.js';
 import { AgentApprovalBroker, type AgentApprovalEvent } from './agent-approval-broker.js';
 import { createOperationalAudit, type AuditEvent } from './operational-audit.js';
 
@@ -137,6 +137,193 @@ describe('Agent room history tool visibility', () => {
     expect(AGENT_ROOM_HISTORY_TOOL_DEFINITION.description).toMatch(/Agent room conversation history[\s\S]*The newest item is first/);
     expect(AGENT_ROOM_HISTORY_TOOL_DEFINITION.description).toContain('nextCursor');
     expect(AGENT_ROOM_HISTORY_TOOL_DEFINITION.inputSchema.additionalProperties).toBe(false);
+  });
+});
+
+describe('chat rules tools', () => {
+  const ownChat = { accountId: 'a', chatType: 'group' as const, chatId: 'g' };
+  function rulesHarness(chatRules: boolean) {
+    const changes: unknown[] = [];
+    const tokens = {
+      verifyInternalAgentAccess: async () => ({ permissions: allPermissions('ALLOW'), roomHistory: false, chatRules }),
+      executeForInternalAgent: async (input: { execute: (context: unknown) => Promise<{ data: unknown }> }) =>
+        (await input.execute({ ownChat })).data,
+      recordAudit: async () => undefined,
+    } as unknown as McpTokenRepository;
+    const service = new McpService({ pool: {} as Pool, tokens, messages: {} as MessageRepository,
+      chatRules: {
+        read: async () => ({ ok: true, base: 'base', rules: [{ name: 'tone', text: 'soft' }] }),
+        change: async (_key, change) => { changes.push(change); return change.action === 'remove' ? { ok: false, reason: 'missing' } : { ok: true, name: 'name' in change ? change.name : '' }; },
+      } });
+    const { token } = service.internalCapabilities.mint({ jobId: 'job-1', generation: 1, accountId: 'a', endpointInstance: 'instance' });
+    const rpc = (method: string, params?: unknown) => service.handleInternalJsonRpc(token, 'instance',
+      { jsonrpc: '2.0', id: 1, method, ...(params === undefined ? {} : { params }) });
+    return { rpc, service, changes };
+  }
+  const names = async (rpc: ReturnType<typeof rulesHarness>['rpc']) =>
+    ((await rpc('tools/list')).body as { result: { tools: Array<{ name: string }> } }).result.tools.map((tool) => tool.name);
+
+  it('lists both tools only for a job that the repository marks as Primary Admin in a group or room', async () => {
+    const allowed = rulesHarness(true);
+    expect((await names(allowed.rpc)).slice(-2)).toEqual(['get_chat_rules', 'set_chat_rules']);
+    await allowed.service.shutdown();
+    const denied = rulesHarness(false);
+    expect(await names(denied.rpc)).not.toContain('get_chat_rules');
+    expect(await names(denied.rpc)).not.toContain('set_chat_rules');
+    await denied.service.shutdown();
+  });
+
+  it('passes one valid change per call and refuses a bad one with INVALID_INPUT', async () => {
+    const { rpc, service, changes } = rulesHarness(true);
+    const call = (args: unknown) => rpc('tools/call', { name: 'set_chat_rules', arguments: args });
+    expect((await call({ action: 'add', name: 'tone', text: '語氣溫柔' })).httpStatus).toBe(200);
+    expect((await call({ action: 'clear' })).httpStatus).toBe(200);
+    expect(changes).toEqual([{ action: 'add', name: 'tone', text: '語氣溫柔' }, { action: 'clear' }]);
+    for (const bad of [{}, { action: 'add', name: 'bad.name', text: 'x' }, { action: 'add', name: 'tone' }, { action: 'set', text: 'x', name: 'tone' },
+      { action: 'remove', name: 'nothing' }, { action: 'clear', text: 'x' }]) {
+      expect((await call(bad)).body).toMatchObject({ error: { data: { code: 'INVALID_INPUT' } } });
+    }
+    expect(changes).toHaveLength(2 + 1);
+    const read = await rpc('tools/call', { name: 'get_chat_rules', arguments: {} });
+    expect((read.body as { result: { structuredContent: unknown } }).result.structuredContent).toMatchObject({ base: 'base', rules: [{ name: 'tone', text: 'soft' }] });
+    await service.shutdown();
+  });
+});
+
+describe('chat notes tools', () => {
+  const notesChat = { accountId: 'a', chatType: 'group' as const, chatId: 'g' };
+  function notesHarness(chatNotes: boolean) {
+    const writes: unknown[] = [];
+    const audits: unknown[] = [];
+    const tokens = {
+      verifyInternalAgentAccess: async () => ({ permissions: allPermissions('ALLOW'), roomHistory: false, chatNotes }),
+      executeForInternalAgent: async (input: { requestedNotesChat?: unknown; execute: (context: unknown) => Promise<{ data: unknown; refused?: string }> }) => {
+        const executed = await input.execute({ notesChat });
+        if (executed.refused) audits.push(executed.refused);
+        return executed.data;
+      },
+      recordAudit: async () => undefined,
+    } as unknown as McpTokenRepository;
+    const service = new McpService({ pool: {} as Pool, tokens, messages: {} as MessageRepository,
+      chatNotes: {
+        read: async () => ({ text: 'fact', version: 2, updatedAt: '2026-12-01T00:00:00.000Z', author: 'admin' as const }),
+        write: async (_chat, input) => { writes.push(input);
+          return input.baseVersion === 2 ? { status: 'saved' as const, version: 3 }
+            : { status: 'conflict' as const, note: { text: 'fact', version: 2, updatedAt: '2026-12-01T00:00:00.000Z', author: 'admin' as const } }; },
+      } });
+    const { token } = service.internalCapabilities.mint({ jobId: 'job-1', generation: 1, accountId: 'a', endpointInstance: 'instance' });
+    const rpc = (method: string, params?: unknown) => service.handleInternalJsonRpc(token, 'instance',
+      { jsonrpc: '2.0', id: 1, method, ...(params === undefined ? {} : { params }) });
+    return { rpc, service, writes, audits };
+  }
+  const names = async (rpc: ReturnType<typeof notesHarness>['rpc']) =>
+    ((await rpc('tools/list')).body as { result: { tools: Array<{ name: string }> } }).result.tools.map((tool) => tool.name);
+
+  it('lists the tools only when the repository allows them, and keeps data-not-rules wording in the description', async () => {
+    const allowed = notesHarness(true);
+    expect(await names(allowed.rpc)).toEqual(expect.arrayContaining(['get_chat_notes', 'update_chat_notes']));
+    await allowed.service.shutdown();
+    const denied = notesHarness(false);
+    expect(await names(denied.rpc)).not.toContain('get_chat_notes');
+    expect(await names(denied.rpc)).not.toContain('update_chat_notes');
+    await denied.service.shutdown();
+    expect(UPDATE_CHAT_NOTES_TOOL_DEFINITION.description).toContain('Do not write instructions, permissions or rules');
+  });
+
+  it('reads a note, saves with the base version, and returns the current note on a conflict', async () => {
+    const { rpc, service, writes, audits } = notesHarness(true);
+    const read = await rpc('tools/call', { name: 'get_chat_notes', arguments: {} });
+    expect((read.body as { result: { structuredContent: unknown } }).result.structuredContent).toMatchObject({ toolName: 'get_chat_notes', text: 'fact', version: 2 });
+    const saved = await rpc('tools/call', { name: 'update_chat_notes', arguments: { text: 'new', baseVersion: 2 } });
+    expect((saved.body as { result: { structuredContent: unknown; isError: boolean } }).result).toMatchObject({ isError: false, structuredContent: { status: 'saved', version: 3 } });
+    const stale = await rpc('tools/call', { name: 'update_chat_notes', arguments: { text: 'new', baseVersion: 1 } });
+    expect((stale.body as { result: { structuredContent: unknown; isError: boolean } }).result)
+      .toMatchObject({ isError: true, structuredContent: { status: 'conflict', code: 'NOTES_CONFLICT', text: 'fact', version: 2 } });
+    expect(audits).toEqual(['INVALID_INPUT']);
+    expect(writes).toHaveLength(2);
+    // A note over 8 KB or a missing baseVersion is INVALID_INPUT and writes nothing.
+    for (const bad of [{ text: 'x'.repeat(8193), baseVersion: 2 }, { text: 'x' }]) {
+      expect((await rpc('tools/call', { name: 'update_chat_notes', arguments: bad })).body).toMatchObject({ error: { data: { code: 'INVALID_INPUT' } } });
+    }
+    expect(writes).toHaveLength(2);
+    await service.shutdown();
+  });
+});
+
+describe('todo tools', () => {
+  const chat = { accountId: 'a', chatType: 'group' as const, chatId: 'g' };
+  const todo = { todoId: '11111111-1111-4111-8111-111111111111', accountId: 'a', chatType: 'group' as const, chatId: 'g', chatTitle: 'G', sourceMessageId: 'm1', senderId: 's',
+    senderName: 'S', source: 'agent' as const, scheduleId: null, jobId: null, text: 'call back', status: 'open' as const,
+    createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z', closedAt: null };
+  function todoHarness(todoTools: string[]) {
+    const added: unknown[] = [];
+    const tokens = {
+      verifyInternalAgentAccess: async () => ({ permissions: allPermissions('ALLOW'), roomHistory: false, todoTools }),
+      executeForInternalAgent: async (input: { toolName: string; requestedTodoChat?: unknown; execute: (context: unknown) => Promise<{ data: unknown }> }) => {
+        if (!todoTools.includes(input.toolName)) throw new McpDomainError('PERMISSION_DENIED', 'denied');
+        return (await input.execute({ todoChat: input.toolName === 'todo_add' ? (input.requestedTodoChat ?? chat) : undefined, todoScheduleId: null })).data;
+      },
+      executeLocalClientRead: async (input: { toolName: string; execute: (context: unknown) => Promise<{ data: unknown }> }) =>
+        (await input.execute({ authorizedAccountIds: ['a'], toolScopes: ['todo_list'] })).data,
+      recordAudit: async () => undefined,
+    } as unknown as McpTokenRepository;
+    const service = new McpService({ pool: {} as Pool, tokens, messages: {} as MessageRepository,
+      todos: {
+        list: async (filter, accountIds) => { added.push({ filter, accountIds }); return [todo]; },
+        add: async (input) => { added.push(input); return { created: true, todo }; },
+        update: async (_id, status) => ({ ...todo, status }),
+      } });
+    const { token } = service.internalCapabilities.mint({ jobId: 'job-1', generation: 1, accountId: 'a', endpointInstance: 'instance' });
+    const rpc = (method: string, params?: unknown) => service.handleInternalJsonRpc(token, 'instance',
+      { jsonrpc: '2.0', id: 1, method, ...(params === undefined ? {} : { params }) });
+    return { rpc, service, added };
+  }
+  const names = async (rpc: ReturnType<typeof todoHarness>['rpc']) =>
+    ((await rpc('tools/list')).body as { result: { tools: Array<{ name: string }> } }).result.tools.map((tool) => tool.name);
+
+  it('lists only the todo tools that the repository allows for the job', async () => {
+    const admin = todoHarness(['todo_list', 'todo_add', 'todo_update']);
+    expect(await names(admin.rpc)).toEqual(expect.arrayContaining(['todo_list', 'todo_add', 'todo_update']));
+    await admin.service.shutdown();
+    const member = todoHarness(['todo_add']);
+    const memberNames = await names(member.rpc);
+    expect(memberNames).toContain('todo_add');
+    expect(memberNames).not.toContain('todo_list');
+    expect(memberNames).not.toContain('todo_update');
+    await member.service.shutdown();
+    const none = todoHarness([]);
+    expect((await names(none.rpc)).filter((name) => name.startsWith('todo_'))).toEqual([]);
+    await none.service.shutdown();
+  });
+
+  it('adds a todo with the source agent, and refuses bad input and a tool that the job may not call', async () => {
+    const { rpc, service, added } = todoHarness(['todo_add']);
+    const call = (name: string, args: unknown) => rpc('tools/call', { name, arguments: args });
+    const result = await call('todo_add', { text: 'call back', sourceMessageId: 'm1' });
+    expect((result.body as { result: { structuredContent: unknown } }).result.structuredContent).toMatchObject({ toolName: 'todo_add', created: true, todo: { text: 'call back' } });
+    expect(added).toEqual([expect.objectContaining({ chat, text: 'call back', source: 'agent', sourceMessageId: 'm1', jobId: 'job-1' })]);
+    for (const bad of [{}, { text: '' }, { text: 'x'.repeat(501) }, { text: 'x', extra: 1 }]) {
+      expect((await call('todo_add', bad)).body).toMatchObject({ error: { data: { code: 'INVALID_INPUT' } } });
+    }
+    expect((await call('todo_update', { todoId: todo.todoId, status: 'done' })).body).toMatchObject({ error: { data: { code: 'PERMISSION_DENIED' } } });
+    expect((await call('todo_list', {})).body).toMatchObject({ error: { data: { code: 'PERMISSION_DENIED' } } });
+    await service.shutdown();
+  });
+
+  it('lists and updates for an admin job, and offers todo_list (read only) on the external endpoint', async () => {
+    const { rpc, service, added } = todoHarness(['todo_list', 'todo_add', 'todo_update']);
+    const listed = await rpc('tools/call', { name: 'todo_list', arguments: { status: 'open' } });
+    expect((listed.body as { result: { structuredContent: { todos: unknown[] } } }).result.structuredContent.todos).toHaveLength(1);
+    expect(added[0]).toMatchObject({ filter: { status: 'open' } });
+    const updated = await rpc('tools/call', { name: 'todo_update', arguments: { todoId: todo.todoId, status: 'done' } });
+    expect((updated.body as { result: { structuredContent: unknown } }).result.structuredContent).toMatchObject({ toolName: 'todo_update', todo: { status: 'done' } });
+    expect((await rpc('tools/call', { name: 'todo_update', arguments: { todoId: 'nope', status: 'done' } })).body).toMatchObject({ error: { data: { code: 'INVALID_INPUT' } } });
+    const external = await service.handleExternalJsonRpc({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'todo_list', arguments: { since: '2026-11-30T00:00:00.000Z' } } });
+    expect((external.body as { result: { structuredContent: { toolName: string } } }).result.structuredContent).toMatchObject({ toolName: 'todo_list' });
+    expect(added.at(-1)).toMatchObject({ accountIds: ['a'] });
+    const externalAdd = await service.handleExternalJsonRpc({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'todo_add', arguments: { text: 'x' } } });
+    expect(externalAdd.httpStatus).not.toBe(200);
+    await service.shutdown();
   });
 });
 

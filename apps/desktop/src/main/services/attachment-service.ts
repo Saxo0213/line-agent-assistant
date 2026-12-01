@@ -383,7 +383,7 @@ export class AttachmentService {
   /** The Chrome extension supports direct, group and room chats. Community and thread chats are not supported. */
   private isBridgeChatType(attachment: Attachment): boolean {
     return (attachment.chatType === 'direct' || attachment.chatType === 'group' || attachment.chatType === 'room')
-      && (attachment.kind === 'image' || attachment.kind === 'file');
+      && (attachment.kind === 'image' || attachment.kind === 'file' || attachment.kind === 'video' || attachment.kind === 'audio');
   }
 
   /** Download of an External Monitor row through the bridge. Only a row that is not older than 7 days. */
@@ -442,7 +442,7 @@ export class AttachmentService {
   }
 
   private bridgeKind(attachment: Attachment): BridgeKind | null {
-    return attachment.kind === 'image' || attachment.kind === 'file' ? attachment.kind : null;
+    return attachment.kind === 'image' || attachment.kind === 'file' || attachment.kind === 'video' || attachment.kind === 'audio' ? attachment.kind : null;
   }
 
   /**
@@ -606,7 +606,7 @@ export class AttachmentService {
         throw planned;
       }
       const kind = this.bridgeKind(attachment);
-      if (!kind) throw new BridgeDownloadError('BRIDGE_CONTENT_TYPE_UNSUPPORTED', 'precheck', 'attachment is not an image or a file');
+      if (!kind) throw new BridgeDownloadError('BRIDGE_CONTENT_TYPE_UNSUPPORTED', 'precheck', 'attachment is not a supported media kind');
       const stored: BridgeStoredAttachment = await bridge.downloader.run({
         chatType: attachment.chatType, messageId: attachment.messageId, kind, source: plan.source, live,
         nativeRow: nativeRowFromEnvelope(attachment.nativeEnvelope), expectedSizeBytes: attachment.sizeBytes,

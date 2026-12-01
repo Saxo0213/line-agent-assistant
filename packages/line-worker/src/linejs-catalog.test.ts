@@ -30,7 +30,7 @@ it('mirrors LINEJS fetchJoinedChats and resolves direct and group member display
   expect(calls.filter((call) => call.method === 'getContactsV2').map((call) => call.mids.length)).toEqual([100, 3]);
   expect(catalog[0]).toEqual({ chatType: 'direct', chatId: 'u-peer', title: 'Alice',
     members: [{ memberId: 'u-peer', displayName: 'Alice' }] });
-  expect(catalog[1]).toEqual({ chatType: 'group', chatId: 'c-group-0', title: 'Group 0', members: [
+  expect(catalog[1]).toEqual({ chatType: 'group', chatId: 'c-group-0', title: 'Group 0', canAddMemberAsFriend: true, members: [
     { memberId: 'u-member-0', displayName: 'Alice' }, { memberId: 'u-self', displayName: 'Agent' },
   ] });
 });
@@ -56,6 +56,21 @@ it('carries the owner-set contact name (displayNameOverridden) from the existing
     { memberId: 'u-friend', displayName: 'Profile u-friend', nickname: '張襄君' },
     { memberId: 'u-stranger', displayName: 'Profile u-stranger', nickname: '' },
   ]);
+});
+
+it('maps GroupExtra addFriendDisabled to canAddMemberAsFriend and gives true when the field is absent and leaves the key out without groupExtra', async () => {
+  const groups = { 'c-off': { addFriendDisabled: true }, 'c-on': { addFriendDisabled: false }, 'c-none': {} } as Record<string, object>;
+  const items = await fetchLinejsConversationDetails({
+    getChats: async ({ chatMids }) => ({ chats: chatMids.map((chatMid) => ({ chatMid, chatName: chatMid,
+      ...(chatMid === 'c-noextra' ? {} : { extra: { groupExtra: { memberMids: {}, ...groups[chatMid] } } }) })) }),
+    getContactsV2: async () => ({ contacts: {} }),
+  }, async (call) => await call(), ['c-off', 'c-on', 'c-none', 'c-noextra']);
+  const byId = new Map(items.map((item) => [item.chatId, item]));
+  expect(byId.get('c-off')!.canAddMemberAsFriend).toBe(false);
+  expect(byId.get('c-on')!.canAddMemberAsFriend).toBe(true);
+  // APK iu8/wb.java:468: field 6 defaults to false, so an absent field with groupExtra present means true.
+  expect(byId.get('c-none')!.canAddMemberAsFriend).toBe(true);
+  expect(Object.hasOwn(byId.get('c-noextra')!, 'canAddMemberAsFriend')).toBe(false);
 });
 
 it('normalizes LINE picture paths with unknown, explicit-empty, allowlisted, and rejected states', () => {
@@ -125,7 +140,7 @@ it('reads conversation details with getChats then getContactsV2 in chunks of 100
     getContactsV2: talk.getContactsV2,
   }, async (call) => await call());
   expect(first).toEqual(catalog[0]);
-  expect(first).toEqual({ chatType: 'group', chatId: 'c-new-0', title: 'Name c-new-0', picturePath: 'https://profile.line-scdn.net/0hGroup', members: [
+  expect(first).toEqual({ chatType: 'group', chatId: 'c-new-0', title: 'Name c-new-0', picturePath: 'https://profile.line-scdn.net/0hGroup', canAddMemberAsFriend: true, members: [
     { memberId: 'u-c-new-0', displayName: 'D u-c-new-0' }, { memberId: 'u-self', displayName: 'D u-self', nickname: 'Me' },
   ] });
 });

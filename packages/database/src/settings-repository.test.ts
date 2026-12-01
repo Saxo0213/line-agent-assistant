@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AGENT_RUNTIME_DEFAULTS, resolveAgentRuntimeSettings, SettingsRepository } from './settings-repository.js';
 import { createTestDatabase } from './test-database.js';
-import { DEFAULT_AGENT_STATUS_ICONS, DEFAULT_DOWNLOAD_BRIDGE_INTERVALS } from '@line-agent/contracts';
+import { DEFAULT_AGENT_RESIDENT_LIMITS, DEFAULT_AGENT_STATUS_ICONS, DEFAULT_DOWNLOAD_BRIDGE_INTERVALS } from '@line-agent/contracts';
 
 describe('agent runtime settings', () => {
   it('gives the defaults when no value is set', () => {
@@ -96,6 +96,17 @@ database('conversation settings repository', () => {
     }
   });
 
+  it('gives the default resident limits, saves valid ones and falls back to the defaults for an invalid row', async () => {
+    expect(await repository.getAgentResidentLimits()).toEqual(DEFAULT_AGENT_RESIDENT_LIMITS);
+    await repository.setAgentResidentLimits({ maxResidents: 2, idleMinutes: 30 });
+    expect(await repository.getAgentResidentLimits()).toEqual({ maxResidents: 2, idleMinutes: 30 });
+    await expect(repository.setAgentResidentLimits({ maxResidents: 6, idleMinutes: 10 })).rejects.toThrow();
+    await expect(repository.setAgentResidentLimits({ maxResidents: 2, idleMinutes: 0 })).rejects.toThrow();
+    expect(await repository.getAgentResidentLimits()).toEqual({ maxResidents: 2, idleMinutes: 30 });
+    await pool.query("UPDATE app_settings SET value = '{\"maxResidents\":9,\"idleMinutes\":10}'::jsonb WHERE key = 'agent_resident_limits'");
+    expect(await repository.getAgentResidentLimits()).toEqual(DEFAULT_AGENT_RESIDENT_LIMITS);
+  });
+
   it('keeps the community receive setting off by default and stores only a boolean', async () => {
     expect(await repository.getLineSquareReceive()).toBe(false);
     await repository.setLineSquareReceive(true);
@@ -105,5 +116,42 @@ database('conversation settings repository', () => {
     expect(await repository.getLineSquareReceive()).toBe(false);
     await repository.setLineSquareReceive(false);
     expect(await repository.getLineSquareReceive()).toBe(false);
+  });
+
+  it('keeps the add friend from chat setting off by default and stores only a boolean', async () => {
+    expect(await repository.getLineAddFriendBasis()).toBe(false);
+    await repository.setLineAddFriendBasis(false);
+    expect(await repository.getLineAddFriendBasis()).toBe(false);
+    await repository.setLineAddFriendBasis(true);
+    expect(await repository.getLineAddFriendBasis()).toBe(true);
+    await expect(repository.setLineAddFriendBasis('yes' as never)).rejects.toThrow();
+    await pool.query("UPDATE app_settings SET value = '\"text\"'::jsonb WHERE key = 'line_add_friend_basis'");
+    expect(await repository.getLineAddFriendBasis()).toBe(false);
+    await repository.setLineAddFriendBasis(false);
+    expect(await repository.getLineAddFriendBasis()).toBe(false);
+  });
+
+  it('keeps one validated add-friend ticket for each account', async () => {
+    expect(await repository.getLineOwnTicket('account-a')).toBeNull();
+    await repository.setLineOwnTicket('account-a', 'ticket_A-1');
+    await repository.setLineOwnTicket('account-b', 'ticket_B-1');
+    await repository.setLineOwnTicket('account-a', 'ticket_A-2');
+    expect(await repository.getLineOwnTicket('account-a')).toBe('ticket_A-2');
+    expect(await repository.getLineOwnTicket('account-b')).toBe('ticket_B-1');
+    await expect(repository.setLineOwnTicket('account-a', '')).rejects.toThrow();
+    await repository.setLineOwnTicket('account-a', 'any ticket/id');
+    expect(await repository.getLineOwnTicket('account-a')).toBe('any ticket/id');
+    await pool.query("UPDATE app_settings SET value = '\"text\"'::jsonb WHERE key = 'line_own_ticket'");
+    expect(await repository.getLineOwnTicket('account-a')).toBeNull();
+    await repository.setLineOwnTicket('account-a', 'ticket_A-4');
+    expect(await repository.getLineOwnTicket('account-a')).toBe('ticket_A-4');
+    await pool.query(`UPDATE app_settings SET value = '{"accounts":{"account-a":{"ticketId":""}}}'::jsonb WHERE key = 'line_own_ticket'`);
+    expect(await repository.getLineOwnTicket('account-a')).toBeNull();
+  });
+
+  it('reads a stored add-friend ticket entry that still has an ownMid key', async () => {
+    await pool.query(`INSERT INTO app_settings (key, value) VALUES ('line_own_ticket', '{"accounts":{"account-a":{"ownMid":"u${'a'.repeat(32)}","ticketId":"old_Ticket-1"}}}'::jsonb)
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`);
+    expect(await repository.getLineOwnTicket('account-a')).toBe('old_Ticket-1');
   });
 });

@@ -30,7 +30,9 @@ type PersonPending = Base & { stage: 'person'; group: GroupRef; people: PersonRe
 type CapSubject = PersonRef & { chatType: 'group' | 'room' | 'direct'; chatId: string; scope: string };
 /** Step 3: the capability list. `values` and `versions` are the snapshot that the user saw (versions guard each write). */
 type CapsPending = Base & { stage: 'caps'; subject: CapSubject; values: boolean[]; versions: number[]; changed: number };
-type Toggle = { permission: AgentPermissionId; effect: 'ALLOW' | 'DENY'; expectedVersion: number; label: string };
+/** The group admin role is one more item after the catalog items; it is shown only for a group or room subject. */
+const GROUP_ADMIN_TOGGLE = 'group_admin';
+type Toggle = { permission: AgentPermissionId | typeof GROUP_ADMIN_TOGGLE; effect: 'ALLOW' | 'DENY'; expectedVersion: number; label: string };
 type CapConfirmPending = Base & { stage: 'capConfirm'; subject: CapSubject; toggles: Toggle[]; riskyLabels: string[]; changed: number };
 type Pending = ChoosePending | ConfirmPending | TargetPending | PersonPending | CapsPending | CapConfirmPending;
 type Queued = { envelope: Envelope; ticket: PermissionTicket };
@@ -163,7 +165,7 @@ export class PermissionCommandService {
   private queued = 0;
   private nextId = 1;
 
-  constructor(private readonly repository: Pick<AgentPermissionRepository, 'getExecutionPolicy' | 'setExecutionPolicy' | 'getState' | 'setPermission'>,
+  constructor(private readonly repository: Pick<AgentPermissionRepository, 'getExecutionPolicy' | 'setExecutionPolicy' | 'getState' | 'setPermission' | 'setGroupAdmin'>,
     private readonly transport: PermissionCommandTransport, options: PermissionCommandOptions = {}) {
     this.now = options.now ?? Date.now;
     this.onPolicyChanged = options.onPolicyChanged;
@@ -434,11 +436,15 @@ export class PermissionCommandService {
   /** Sends the capability list of one subject and waits for the next number reply. */
   private async showCapabilities(key: string, envelope: Envelope, state: PermissionState, subject: CapSubject, changed: number, prefix: string): Promise<void> {
     if (this.closed) return;
-    const states = capabilityStates(state, subject);
+    const states: Array<{ allowed: boolean; version: number; label: string }> = capabilityStates(state, subject)
+      .map((item) => ({ allowed: item.allowed, version: item.version, label: linePrompt(this.locale, capabilityKeys[item.id]) }));
+    if (subject.chatType !== 'direct') {
+      const admin = state.groupAdmins.find((item) => item.mid === subject.mid && item.chatType === subject.chatType && item.chatId === subject.chatId);
+      states.push({ allowed: !!admin, version: admin?.version ?? 0, label: linePrompt(this.locale, 'permissionCapGroupAdmin') });
+    }
     const pending = this.create<CapsPending>(key, { stage: 'caps', subject, values: states.map((item) => item.allowed),
       versions: states.map((item) => item.version), changed });
-    const items = states.map((item, index) =>
-      `${index + 1}. ${linePrompt(this.locale, capabilityKeys[item.id])} [${this.yesNo(item.allowed)}]`);
+    const items = states.map((item, index) => `${index + 1}. ${item.label} [${this.yesNo(item.allowed)}]`);
     await this.prompt(key, pending, envelope, `${prefix}${linePrompt(this.locale, 'permissionCapHeader', { name: subject.name, scope: subject.scope })}\n`
       + `${items.join('\n')}\n${linePrompt(this.locale, 'permissionCapReply')}\n${linePrompt(this.locale, 'permissionCapLocalOnly')}`);
   }
@@ -450,11 +456,16 @@ export class PermissionCommandService {
     const picked = parseToggles(text, pending.values.length);
     if (!picked) { await this.reply(envelope, linePrompt(this.locale, 'permissionCancelled')); return; }
     const toggles = picked.map((index): Toggle => {
+      const effect = pending.values[index] ? 'DENY' : 'ALLOW', expectedVersion = pending.versions[index]!;
+      if (index >= dialogueCapabilities.length) {
+        return { permission: GROUP_ADMIN_TOGGLE, effect, expectedVersion, label: linePrompt(this.locale, 'permissionCapGroupAdmin') };
+      }
       const permission = dialogueCapabilities[index]!.id as DialogueCapability;
-      return { permission, effect: pending.values[index] ? 'DENY' : 'ALLOW', expectedVersion: pending.versions[index]!,
-        label: linePrompt(this.locale, capabilityKeys[permission]) };
+      return { permission, effect, expectedVersion, label: linePrompt(this.locale, capabilityKeys[permission]) };
     });
-    const risky = toggles.filter((toggle) => toggle.effect === 'ALLOW' && riskyCapabilities.has(toggle.permission));
+    // Turning on the group admin role also needs a confirmation: it opens the management commands of the group.
+    const risky = toggles.filter((toggle) => toggle.effect === 'ALLOW'
+      && (toggle.permission === GROUP_ADMIN_TOGGLE || riskyCapabilities.has(toggle.permission)));
     if (!risky.length) { await this.applyToggles(key, envelope, pending.subject, toggles, pending.changed); return; }
     // Turning on a risky item needs a confirmation; the whole selection is applied together or not at all.
     if (this.closed) return;
@@ -471,6 +482,13 @@ export class PermissionCommandService {
         if (this.closed) throw new Error('Permission command service closed.');
         // Defense in depth: no reply can reach the Settings-only capability.
         if (toggle.permission === SETTINGS_ONLY_CAPABILITY) throw new AgentPermissionError('UNKNOWN_PERMISSION', 'This permission can be changed only in Settings.');
+        if (toggle.permission === GROUP_ADMIN_TOGGLE) {
+          if (subject.chatType === 'direct') throw new AgentPermissionError('INVALID_CHAT', 'A group admin belongs to a group or room.');
+          await this.repository.setGroupAdmin({ accountId: envelope.accountId, mid: subject.mid, chatType: subject.chatType, chatId: subject.chatId,
+            enabled: toggle.effect === 'ALLOW', expectedVersion: toggle.expectedVersion }, 'line_primary_admin');
+          written += 1;
+          continue;
+        }
         await this.repository.setPermission({ accountId: envelope.accountId, subject: { kind: 'USER', mid: subject.mid },
           chatType: subject.chatType, chatId: subject.chatId, permission: toggle.permission, effect: toggle.effect,
           expectedVersion: toggle.expectedVersion }, 'line_primary_admin');

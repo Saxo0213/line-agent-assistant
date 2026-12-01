@@ -160,6 +160,31 @@ describe('/rules execution', () => {
   });
 });
 
+describe('the set_chat_rules write path', () => {
+  it('reads, sets, adds, removes and clears through the path of /rules and keeps the write during a job', async () => {
+    const restored: ChatRulesRestored[] = [];
+    const svc = service(restored);
+    expect(await svc.read(key)).toEqual({ ok: true, base: '', rules: [] });
+    await svc.begin('job-1', directory, { protect: true });
+    expect(await svc.change(key, { action: 'set', text: '基本規則' })).toEqual({ ok: true, name: '' });
+    expect(await svc.change(key, { action: 'add', name: 'tone', text: '語氣溫柔' })).toEqual({ ok: true, name: 'tone' });
+    await svc.end('job-1');
+    expect(restored).toEqual([]);
+    expect(await read('AGENTS.md')).toBe(`基本規則\n\n${RULES_BEGIN}\n## tone\n\n語氣溫柔\n${RULES_END}\n`);
+    expect(await svc.read(key)).toEqual({ ok: true, base: '基本規則', rules: [{ name: 'tone', text: '語氣溫柔' }] });
+    expect(await svc.change(key, { action: 'clear' })).toEqual({ ok: true, name: '' });
+    expect(await svc.change(key, { action: 'remove', name: 'tone' })).toEqual({ ok: true, name: 'tone' });
+    expect(await exists('AGENTS.md')).toBe(false);
+    expect(await svc.change(key, { action: 'remove', name: 'tone' })).toEqual({ ok: false, reason: 'missing' });
+  });
+  it('refuses a marker in the text and a text above the size limit', async () => {
+    const svc = service();
+    expect(await svc.change(key, { action: 'add', name: 'x', text: RULES_BEGIN })).toEqual({ ok: false, reason: 'marker' });
+    expect(await svc.change(key, { action: 'set', text: 'a'.repeat(AGENTS_MAX_BYTES + 1) })).toEqual({ ok: false, reason: 'too_large' });
+    expect(await exists('AGENTS.md')).toBe(false);
+  });
+});
+
 describe('protection of the rule files', () => {
   it('restores and reports a change made by a protected job', async () => {
     const restored: ChatRulesRestored[] = [];

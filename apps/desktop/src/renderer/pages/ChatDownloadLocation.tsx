@@ -120,7 +120,12 @@ function FolderSettingsDialog({ api, route, accessFolders }: { api: DesktopApi; 
   const close = () => { setIsOpen(false); trigger.current?.focus(); };
   useLayoutEffect(() => {
     if (!isOpen) return;
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.stopPropagation(); close(); } };
+    // A nested alertdialog (for example the folder confirm dialog) handles its own Escape.
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (event.target instanceof Element && event.target.closest('[role="alertdialog"]')) return;
+      event.stopPropagation(); close();
+    };
     document.addEventListener('keydown', onKeyDown, true);
     return () => document.removeEventListener('keydown', onKeyDown, true);
   }, [isOpen]);

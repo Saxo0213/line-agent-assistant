@@ -54,6 +54,18 @@ describe('safe operational diagnostics', () => {
     expect(() => safeErrorCode(Object.defineProperty({}, 'code', { get() { throw new Error('private'); } }))).not.toThrow();
   });
 
+  it('uses a safe error name as detail only when there is no safe code', () => {
+    const named = diagnosticFailure('ipc', 'execute', new TypeError('private-sentinel'));
+    expect(named.detail).toBe('name:TypeError');
+    expect(parseSafeDiagnostic(named)).toEqual(named);
+    expect(JSON.stringify(named)).not.toContain('private-sentinel');
+    const coded = Object.assign(new TypeError('private'), { code: 'ECONNRESET' });
+    expect(diagnosticFailure('ipc', 'execute', coded).detail).toBe('code:ECONNRESET');
+    for (const name of ['a b', 'Bad<Name>', '1Error', '', 'X'.repeat(65), 7]) {
+      expect(diagnosticFailure('ipc', 'execute', { name }).detail).toBeUndefined();
+    }
+  });
+
   it('contains hostile diagnostic and exception getters', () => {
     const hostile = Object.defineProperty({}, 'name', { get() { throw new Error('private'); } });
     expect(() => diagnosticFailure('ipc', 'read', hostile)).not.toThrow();

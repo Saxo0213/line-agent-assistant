@@ -31,11 +31,11 @@ it('pins Relation AddFriendResult separately from TalkException numbers', () => 
   expect(Object.entries(RELATION_ADD_SERVER_ERRORS).map(([name, [number]]) => [number, name])).toEqual([
     [0, 'UNKNOWN'], [1, 'INVALID_TARGET_USER'], [2, 'AGE_VALIDATION'], [3, 'TOO_MANY_FRIENDS'],
     [4, 'TOO_MANY_REQUESTS'], [5, 'MALFORMED_REQUEST'], [6, 'TRACKING_META_QRCODE_FAVORED'],
-    [7, 'TRACKING_META_UPGRADE_FAVORED'],
+    [7, 'TRACKING_META_UPGRADE_FAVORED'], [8, 'NOT_FOUND'], [9, 'FEATURE_RESTRICTED'], [10, 'SELF_CONTACT'], [11, 'NOT_PREMIUM'],
   ]);
   expect(relationAddServerError('INVALID_TARGET_USER')?.code).toBe('LINE_RELATION_ADD_INVALID_TARGET_USER');
   expect(relationAddServerError('INVALID_TARGET_USER')?.code).not.toBe(talkServerError('AUTHENTICATION_FAILED')?.code);
-  expect(LINE_SERVER_ERROR_CODES).toHaveLength(129);
+  expect(LINE_SERVER_ERROR_CODES).toHaveLength(133);
 });
 
 it('uses a safe fallback for unknown names and poisoned text', () => {

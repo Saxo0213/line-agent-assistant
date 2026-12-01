@@ -292,6 +292,281 @@ describe('linejs client engine', () => {
       expect(started).not.toHaveBeenCalled();
       expect(calls).toHaveLength(0);
     });
+
+    it('addFriendByBasis is denied unless enabled, and makes no request', async () => {
+      const { instance, calls } = engine(() => success('addFriendByMid'));
+      await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+      expect(await instance.addFriendByBasis(PEER, { kind: 'sharedChat', chatMid: GROUP }, lease, {}))
+        .toEqual({ status: 'failed', error: 'SIDE_EFFECT_DENIED' });
+      expect(calls).toHaveLength(0);
+    });
+
+    it('addFriendByBasis is denied outside ACTIVE_CONTROL', async () => {
+      const { instance, calls } = engine(() => success('addFriendByMid'), { mode: 'MONITOR_ONLY' });
+      await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+      expect(await instance.addFriendByBasis(PEER, { kind: 'reciprocal' }, lease, { enabled: true }))
+        .toEqual({ status: 'failed', error: 'SIDE_EFFECT_DENIED' });
+      expect(calls).toHaveLength(0);
+    });
+
+    it('addFriendByBasis fails closed with BASIS_NOT_VERIFIED and sends nothing', async () => {
+      const { instance, calls } = engine(() => success('addFriendByMid'));
+      await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+      for (const basis of [{ kind: 'sharedChat', chatMid: GROUP }] as const) {
+        expect(await instance.addFriendByBasis(PEER, basis, lease, { enabled: true }))
+          .toEqual({ status: 'failed', error: 'BASIS_NOT_VERIFIED' });
+      }
+      expect(calls).toHaveLength(0);
+    });
+
+    describe('sharedChat basis', () => {
+      async function withGroup(mockMembers: string[]) {
+        const { Client } = await import('@evex/linejs');
+        vi.spyOn(Client.prototype, 'fetchJoinedChats').mockResolvedValue([
+          { mid: GROUP, raw: { chatName: 'G', extra: { groupExtra: { memberMids: mockMembers } } } }] as never);
+        vi.spyOn(Client.prototype, 'fetchUsers').mockResolvedValue([] as never);
+        const made = engine((call) => call.method === 'getProfile' ? profileReply() : success('addFriendByMid'));
+        await made.instance.loginToken(TOKEN);
+        await made.instance.listConversations();
+        made.calls.length = 0;
+        return made;
+      }
+
+      it('sends the talkroom:message reference and the chat tracking meta', async () => {
+        const { instance, calls } = await withGroup([PEER]);
+        expect(await instance.addFriendByBasis(PEER, { kind: 'sharedChat', chatMid: GROUP }, lease, { enabled: true }))
+          .toEqual({ status: 'added', error: null });
+        const sent = calls.filter((call) => call.method === 'addFriendByMid');
+        expect(sent).toHaveLength(1);
+        const text = JSON.stringify(sent[0]!.data, (_key, value) => typeof value === 'bigint' ? value.toString() : value);
+        expect(text).toContain('{\\"screen\\":\\"talkroom:message\\",\\"spec\\":\\"native\\"}');
+        expect(text).not.toContain('groupMemberList');
+        expect(text).toContain(GROUP);
+        instance.revoke();
+      });
+    });
+
+    describe('generateOwnTicket', () => {
+      async function generateSpy() {
+        const { TalkService } = await import(new URL('../../../node_modules/@evex/linejs/base/service/talk/mod.js', import.meta.url).href) as {
+          TalkService: { prototype: Record<string, (...args: any[]) => Promise<unknown>> };
+        };
+        return vi.spyOn(TalkService.prototype, 'generateUserTicket');
+      }
+
+      it('calls generateUserTicket with the official values and returns the id', async () => {
+        const spy = await generateSpy();
+        spy.mockResolvedValue({ id: 'tk-1_A' });
+        const { instance } = engine(() => success('generateUserTicket'));
+        await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+        expect(await instance.generateOwnTicket(lease)).toEqual({ status: 'ok', ticketId: 'tk-1_A' });
+        expect(spy).toHaveBeenCalledTimes(1);
+        expect(spy).toHaveBeenCalledWith({ expirationTime: 9223372036854775807n, maxUseCount: 2147483647 });
+      });
+
+      it('returns TICKET_INVALID for an id that is missing, empty or not a string, and passes any other string', async () => {
+        const spy = await generateSpy();
+        const { instance } = engine(() => success('generateUserTicket'));
+        await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+        for (const result of [{}, null, { id: '' }, { id: 5 }]) {
+          spy.mockResolvedValueOnce(result);
+          expect(await instance.generateOwnTicket(lease)).toEqual({ status: 'failed', error: 'TICKET_INVALID' });
+        }
+        const odd = `a b/${'c'.repeat(200)}`;
+        spy.mockResolvedValueOnce({ id: odd });
+        expect(await instance.generateOwnTicket(lease)).toEqual({ status: 'ok', ticketId: odd });
+      });
+
+      it('is denied without write permission and makes no call', async () => {
+        const spy = await generateSpy();
+        spy.mockResolvedValue({ id: 'tk-1_A' });
+        const { instance, calls } = engine(() => success('generateUserTicket'), { mode: 'MONITOR_ONLY' });
+        await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+        expect(await instance.generateOwnTicket(lease)).toEqual({ status: 'failed', error: 'SIDE_EFFECT_DENIED' });
+        expect(spy).not.toHaveBeenCalled();
+        expect(calls).toHaveLength(0);
+      });
+    });
+
+    describe('reciprocal basis', () => {
+      async function incomingSpy() {
+        const { TalkService } = await import(new URL('../../../node_modules/@evex/linejs/base/service/talk/mod.js', import.meta.url).href) as {
+          TalkService: { prototype: Record<string, (...args: any[]) => Promise<unknown>> };
+        };
+        return vi.spyOn(TalkService.prototype, 'getRecentFriendRequests');
+      }
+
+      it('sends and returns added when the target is in the incoming list', async () => {
+        (await incomingSpy()).mockResolvedValue({ recentIncomings: [{ mid: PEER }] });
+        const { instance, calls } = engine(() => success('addFriendByMid'));
+        await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+        expect(await instance.addFriendByBasis(PEER, { kind: 'reciprocal' }, lease, { enabled: true }))
+          .toEqual({ status: 'added', error: null });
+        expect(calls.filter((call) => call.method === 'addFriendByMid')).toHaveLength(1);
+      });
+
+      it.each([
+        ['be rejectionReason 3', [[12, 1, [[8, 1, 3], [11, 2, 'hint']]]], { status: 'failed', error: 'LINE_RELATION_ADD_TOO_MANY_FRIENDS' }],
+        ['be rejectionReason 7', [[12, 1, [[8, 1, 7], [11, 2, 'hint']]]], { status: 'failed', error: 'LINE_RELATION_ADD_TRACKING_META_UPGRADE_FAVORED' }],
+        ['te code NOT_FOUND', [[12, 3, [[8, 1, 5], [11, 2, 'reason']]]], { status: 'failed', error: 'LINE_TALK_NOT_FOUND' }],
+        ['ce', [[12, 2, [[11, 1, 'hint']]]], { status: 'unknown', error: 'TRANSPORT_OUTCOME_UNKNOWN' }],
+      ])('keeps the real LINE code of a %s reply of addFriendByMid', async (_name, fields, expected) => {
+        (await incomingSpy()).mockResolvedValue({ recentIncomings: [{ mid: PEER }] });
+        const { instance } = engine(() => reply('addFriendByMid', fields as unknown[]));
+        await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+        expect(await instance.addFriendByBasis(PEER, { kind: 'reciprocal' }, lease, { enabled: true })).toEqual(expected);
+      });
+
+      it('returns BASIS_NOT_VERIFIED and sends nothing when the target is not in the incoming list', async () => {
+        (await incomingSpy()).mockResolvedValue({ recentIncomings: [{ mid: `u${'d'.repeat(32)}` }] });
+        const { instance, calls } = engine(() => success('addFriendByMid'));
+        await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+        expect(await instance.addFriendByBasis(PEER, { kind: 'reciprocal' }, lease, { enabled: true }))
+          .toEqual({ status: 'failed', error: 'BASIS_NOT_VERIFIED' });
+        expect(calls).toHaveLength(0);
+      });
+
+      it('returns BASIS_NOT_VERIFIED and sends nothing when the incoming read throws', async () => {
+        (await incomingSpy()).mockRejectedValue(new Error('read failed'));
+        const { instance, calls } = engine(() => success('addFriendByMid'));
+        await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+        expect(await instance.addFriendByBasis(PEER, { kind: 'reciprocal' }, lease, { enabled: true }))
+          .toEqual({ status: 'failed', error: 'BASIS_NOT_VERIFIED' });
+        expect(calls).toHaveLength(0);
+      });
+    });
+
+    describe('qrTicket basis', () => {
+      async function ticketSpy() {
+        const { TalkService } = await import(new URL('../../../node_modules/@evex/linejs/base/service/talk/mod.js', import.meta.url).href) as {
+          TalkService: { prototype: Record<string, (...args: any[]) => Promise<unknown>> };
+        };
+        return vi.spyOn(TalkService.prototype, 'findContactByUserTicket');
+      }
+
+      it('sends with userTicket when the ticket owner is the target', async () => {
+        const spy = await ticketSpy();
+        spy.mockResolvedValue({ mid: PEER });
+        const { instance, calls } = engine(() => success('addFriendByMid'));
+        await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+        expect(await instance.addFriendByBasis(PEER, { kind: 'qrTicket', ticket: 'tk-1_A' }, lease, { enabled: true }))
+          .toEqual({ status: 'added', error: null });
+        expect(spy).toHaveBeenCalledWith({ ticketIdWithTag: 'tk-1_A' });
+        expect(calls.filter((call) => call.method === 'addFriendByMid')).toHaveLength(1);
+        expect(JSON.stringify(calls.find((call) => call.method === 'addFriendByMid'))).toContain('tk-1_A');
+      });
+
+      it('returns BASIS_NOT_VERIFIED and sends nothing when the ticket owner is another MID', async () => {
+        (await ticketSpy()).mockResolvedValue({ mid: `u${'d'.repeat(32)}` });
+        const { instance, calls } = engine(() => success('addFriendByMid'));
+        await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+        expect(await instance.addFriendByBasis(PEER, { kind: 'qrTicket', ticket: 'tk' }, lease, { enabled: true }))
+          .toEqual({ status: 'failed', error: 'BASIS_NOT_VERIFIED' });
+        expect(calls).toHaveLength(0);
+      });
+
+      it('returns BASIS_NOT_VERIFIED and sends nothing when the ticket read throws', async () => {
+        (await ticketSpy()).mockRejectedValue(new Error('read failed'));
+        const { instance, calls } = engine(() => success('addFriendByMid'));
+        await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+        expect(await instance.addFriendByBasis(PEER, { kind: 'qrTicket', ticket: 'tk' }, lease, { enabled: true }))
+          .toEqual({ status: 'failed', error: 'BASIS_NOT_VERIFIED' });
+        expect(calls).toHaveLength(0);
+      });
+
+      it('returns BASIS_NOT_VERIFIED with no read and no send when the ticket format is bad', async () => {
+        const spy = await ticketSpy();
+        spy.mockResolvedValue({ mid: PEER });
+        const { instance, calls } = engine(() => success('addFriendByMid'));
+        await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+        expect(await instance.addFriendByBasis(PEER, { kind: 'qrTicket', ticket: 'a b' }, lease, { enabled: true }))
+          .toEqual({ status: 'failed', error: 'BASIS_NOT_VERIFIED' });
+        expect(spy).not.toHaveBeenCalled();
+        expect(calls).toHaveLength(0);
+      });
+    });
+  });
+
+  describe('readContactRelation', () => {
+    const entry = (fields: unknown[]) => [[11, 1, PEER], [8, 2, 1], ...fields];
+    // UserFriendDetail field 6 `hidden` (bool) keeps the union member non-empty; linejs drops an empty struct.
+    const friendEntry = entry([[12, 4, [[12, 1, [[2, 6, false]]]]]]);
+    const contactsReply = (entries: unknown[][]) => success('getContactsV3', [[15, 1, [12, entries]]]);
+
+    it('sends the linejs getContactsV3 request on /RE4 and maps the entry of the target', async () => {
+      const { instance, calls } = engine(() => contactsReply([[[11, 1, `u${'d'.repeat(32)}`]], friendEntry]));
+      await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+      expect(await instance.readContactRelation(PEER, lease)).toEqual({ ok: true, relation: 'FRIEND' });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({ method: 'getContactsV3', path: '/RE4', token: TOKEN });
+      // linejs relation.getContactsV3({ mids }): request 1; targetUsers 1 (targetUserMid 1), syncReason 2 (AUTO_REPAIR is 5), no strict flag.
+      expect(calls[0]!.data).toEqual({ 1: { 1: [{ 1: PEER }], 2: 5 } });
+    });
+
+    // linejs builds the message as `Request internal failed, <method>(<path>) -> <JSON of the reply>`, so a server text in the reply
+    // reaches `isApiNotCapable`. The reply here is a real thrift exception reply that carries that text.
+    const notCapable = (method: string) => reply(method, [[12, 3, [[8, 1, 5], [11, 2, `API method not capable: '${method}'`]]]]);
+    const v2Reply = (status: number | null) => success('getContactsV2', [[13, 1, [11, 12, {
+      [PEER]: status === null ? [[8, 2, 1]] : [[12, 3, [[11, 1, PEER], [8, 11, status]]]],
+    }]]]);
+
+    it('falls back to getContactsV2 when getContactsV3 is not capable, and maps ContactStatus FRIEND', async () => {
+      const { instance, calls } = engine((call) => call.method === 'getContactsV3' ? notCapable('getContactsV3') : v2Reply(1));
+      await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+      expect(await instance.readContactRelation(PEER, lease)).toEqual({ ok: true, relation: 'FRIEND' });
+      expect(calls.map((call) => call.method)).toEqual(['getContactsV3', 'getContactsV2']);
+      // linejs talk.getContactsV2({ mids }): request 1; mids 1.
+      expect(calls[1]!.data).toEqual({ 1: { 1: [PEER] } });
+    });
+
+    it('maps ContactStatus RECOMMEND of a getContactsV2 entry to RECOMMENDED', async () => {
+      const { instance } = engine((call) => call.method === 'getContactsV3' ? notCapable('getContactsV3') : v2Reply(3));
+      await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+      expect(await instance.readContactRelation(PEER, lease)).toEqual({ ok: true, relation: 'RECOMMENDED' });
+    });
+
+    it('fails with RELATION_STATUS_UNAVAILABLE when the getContactsV2 entry has no contact status', async () => {
+      const { instance } = engine((call) => call.method === 'getContactsV3' ? notCapable('getContactsV3') : v2Reply(null));
+      await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+      expect(await instance.readContactRelation(PEER, lease)).toEqual({ ok: false, error: 'RELATION_STATUS_UNAVAILABLE' });
+    });
+
+    it('keeps the real LINE code when getContactsV2 also fails', async () => {
+      const { instance, calls } = engine((call) => call.method === 'getContactsV3' ? notCapable('getContactsV3')
+        : reply('getContactsV2', [[12, 1, [[8, 1, 3], [11, 2, 'hint']]]]));
+      await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+      expect((await instance.readContactRelation(PEER, lease)).ok).toBe(false);
+      expect(calls.map((call) => call.method)).toEqual(['getContactsV3', 'getContactsV2']);
+    });
+
+    it('does not call getContactsV2 for a V3 reply that is not "API method not capable"', async () => {
+      const { instance, calls } = engine(() => reply('getContactsV3', [[12, 1, [[8, 1, 9], [11, 2, 'hint']]]]));
+      await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+      expect(await instance.readContactRelation(PEER, lease)).toEqual({ ok: false, error: 'LINE_RELATION_ADD_FEATURE_RESTRICTED' });
+      expect(calls.map((call) => call.method)).toEqual(['getContactsV3']);
+    });
+
+    it('maps a friend entry', async () => {
+      const { instance } = engine(() => contactsReply([friendEntry]));
+      await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+      expect(await instance.readContactRelation(PEER, lease)).toEqual({ ok: true, relation: 'FRIEND' });
+    });
+
+    it('fails with RELATION_STATUS_UNAVAILABLE when no entry has the target MID', async () => {
+      const { instance } = engine(() => contactsReply([]));
+      await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+      expect(await instance.readContactRelation(PEER, lease)).toEqual({ ok: false, error: 'RELATION_STATUS_UNAVAILABLE' });
+    });
+
+    it.each([
+      ['be rejectionReason 3', [[12, 1, [[8, 1, 3], [11, 2, 'hint']]]], 'LINE_RELATION_ADD_TOO_MANY_FRIENDS'],
+      ['te code NOT_FOUND', [[12, 3, [[8, 1, 5], [11, 2, 'reason']]]], 'LINE_TALK_NOT_FOUND'],
+      ['ce', [[12, 2, [[11, 1, 'hint']]]], 'RELATION_OUTCOME_UNKNOWN'],
+    ])('keeps the real LINE code of a %s reply of getContactsV3', async (_name, fields, error) => {
+      const { instance } = engine(() => reply('getContactsV3', fields as unknown[]));
+      await instance.installSecrets({ token: TOKEN, qrCert: null, e2eeStorage: null });
+      expect(await instance.readContactRelation(PEER, lease)).toEqual({ ok: false, error });
+    });
   });
 
   it('emits authInvalidated and keeps the real LINE error code when linejs reports NOT_AUTHORIZED_DEVICE', async () => {
@@ -330,6 +605,36 @@ describe('linejs client engine', () => {
     expect(items.map((item) => [item.title, item.members[0]!.displayName, item.members[0]!.nickname, item.members[0]!.friend]))
       .toEqual([['Annie', 'Ann', 'Annie', true], ['Bob', 'Bob', undefined, false]]);
     expect(items[0]!.picturePath).toEqual(expect.any(String));
+    instance.revoke();
+  });
+
+  it('maps GroupExtra field 6 (addFriendDisabled) to canAddMemberAsFriend and gives true when the field is absent', async () => {
+    const chat =(mid: string, groupExtra: unknown[]) => [[8, 1, 0], [11, 2, mid], [11, 6, 'G'], [12, 8, [[12, 1, groupExtra]]]];
+    const disabled = `c${'1'.repeat(32)}`;
+    const enabled = `c${'2'.repeat(32)}`;
+    const unknown = `c${'3'.repeat(32)}`;
+    const { Client } = await import('@evex/linejs');
+    vi.spyOn(Client.prototype, 'fetchUsers').mockResolvedValue([]);
+    const { instance } = engine((call) => {
+      if (call.method === 'getAllChatMids') return success('getAllChatMids', [[14, 1, [11, [disabled, enabled, unknown]]]]);
+      if (call.method === 'getChats') return success('getChats', [[15, 1, [12, [
+        chat(disabled, [[11, 1, OWN], [2, 6, true]]), chat(enabled, [[11, 1, OWN], [2, 6, false]]), chat(unknown, [[11, 1, OWN]])]]]]);
+      return success(call.method);
+    });
+    const items = await instance.listConversations();
+    const byId = new Map(items.map((item) => [item.chatId, item]));
+    expect(byId.get(disabled)!.canAddMemberAsFriend).toBe(false);
+    expect(byId.get(enabled)!.canAddMemberAsFriend).toBe(true);
+    // APK iu8/wb.java:468: field 6 defaults to false, so an absent field with groupExtra present means true.
+    expect(byId.get(unknown)!.canAddMemberAsFriend).toBe(true);
+    instance.revoke();
+  });
+
+  it('reports RELATION_DETAIL_RPC_FAILED when the friend detail read fails', async () => {
+    const { Client } = await import('@evex/linejs');
+    vi.spyOn(Client.prototype, 'getUser').mockRejectedValue(new Error('read failed'));
+    const { instance } = engine(() => profileReply());
+    expect(await instance.checkFriendRelationDiagnostic(PEER, lease)).toMatchObject({ status: 'unknown', error: 'RELATION_DETAIL_RPC_FAILED' });
     instance.revoke();
   });
 

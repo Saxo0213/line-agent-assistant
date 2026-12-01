@@ -57,6 +57,20 @@ describe('Jobs for the account-less Agent room', () => {
   });
 });
 
+describe('Jobs: timing', () => {
+  it('shows start, finish, queue and run time of a completed job', () => {
+    const timed: AgentJobSummary = { jobId: 'job-timed', accountId: null, chatType: null, chatId: null, provider: 'codex', prompt: '計時任務', status: 'completed',
+      createdAt: '2026-10-16T00:00:00.000Z', startedAt: '2026-10-16T00:00:12.000Z', completedAt: '2026-10-16T00:03:17.000Z' };
+    render(<Jobs api={api()} jobs={[timed]} headingRef={React.createRef()} />);
+    const row = screen.getByRole('row', { name: /計時任務/ });
+    expect(row.querySelector('time[datetime="2026-10-16T00:00:12.000Z"]')).not.toBeNull();
+    expect(row.querySelector('time[datetime="2026-10-16T00:03:17.000Z"]')).not.toBeNull();
+    expect(within(row).getByText(/^開始/)).toBeTruthy();
+    expect(within(row).getByText(/^完成/)).toBeTruthy();
+    expect(within(row).getByText('排隊 12 秒 · 執行 3 分 05 秒')).toBeTruthy();
+  });
+});
+
 describe('Jobs: scheduled runs', () => {
   const scheduled: AgentJobSummary = { jobId: 'job-schedule', accountId: null, chatType: null, chatId: null, origin: 'schedule', provider: 'claude',
     prompt: '[排程] 每日晨報\n任務：總結\n輸出：傳給管理員', status: 'completed', createdAt: '2026-10-16T02:00:00.000Z', replyPreview: '晨報重點' };

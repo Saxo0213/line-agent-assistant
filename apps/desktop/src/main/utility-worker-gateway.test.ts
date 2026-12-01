@@ -563,6 +563,50 @@ describe('utility worker gateway', () => {
     await gateway.shutdown();
   });
 
+  it('reads a contact relation through the strict command, keeps the real worker code, times out, and refuses a stale or paused binding', async () => {
+    const child = new FakeChild();
+    const gateway = createUtilityWorkerGateway({ spawn: () => child, pollIntervalMs: 60_000, responseTimeoutMs: 80 });
+    const binding = { accountId: 'contact-relation', workerInstanceId: 'contact-relation-worker', controlEpoch: 3, mode: 'ACTIVE_CONTROL' as const };
+    await gateway.start(binding.accountId, binding);
+    child.emit({ type: 'modeAck', ...binding, drained: true });
+    await gateway.waitModeAck(binding.accountId, 'ACTIVE_CONTROL', 1_000);
+    const { mode: _mode, ...current } = (await gateway.binding(binding.accountId))!;
+    const targetMid = `u${'a'.repeat(32)}`;
+    const base = (requestId: string) => ({ type: 'contactRelationResult', accountId: current.accountId, workerInstanceId: current.workerInstanceId,
+      controlEpoch: current.controlEpoch, transportOwnerId: current.transportOwnerId, transportGeneration: current.transportGeneration,
+      writeGrantVersion: current.writeGrantVersion, requestId, targetMid });
+
+    const ok = gateway.readContactRelation!({ type: 'readContactRelation', ...current, requestId: 'rel-ok', targetMid });
+    const posted = child.posted.find((value) => (value as { type?: string }).type === 'readContactRelation');
+    expect(() => LineWorkerCommandSchema.parse(posted)).not.toThrow();
+    child.emitRaw({ ...base('rel-ok'), targetMid: `u${'b'.repeat(32)}`, ok: true, relation: 'FRIEND' }); // other MID: ignored
+    child.emitRaw({ ...base('rel-ok'), workerInstanceId: 'stale-worker', ok: true, relation: 'FRIEND' }); // stale binding: ignored
+    child.emitRaw({ ...base('rel-ok'), ok: true, relation: 'RECOMMENDED' });
+    await expect(ok).resolves.toMatchObject({ ok: true, relation: 'RECOMMENDED', targetMid });
+    await expect(gateway.readContactRelation!({ type: 'readContactRelation', ...current, requestId: 'rel-ok', targetMid }))
+      .rejects.toThrow(/Duplicate worker Relation request ID/);
+
+    const rejected = gateway.readContactRelation!({ type: 'readContactRelation', ...current, requestId: 'rel-error', targetMid });
+    child.emitRaw({ type: 'error', accountId: current.accountId, workerInstanceId: current.workerInstanceId, controlEpoch: current.controlEpoch,
+      transportOwnerId: current.transportOwnerId, transportGeneration: current.transportGeneration, writeGrantVersion: current.writeGrantVersion,
+      requestId: 'rel-error', code: 'INVALID_COMMAND', message: 'bad', retryable: false });
+    await expect(rejected).resolves.toMatchObject({ type: 'contactRelationResult', ok: false, error: 'INVALID_COMMAND' });
+
+    await expect(gateway.readContactRelation!({ type: 'readContactRelation', ...current, requestId: 'rel-timeout', targetMid }))
+      .resolves.toMatchObject({ ok: false, error: 'RELATION_RESPONSE_TIMEOUT' });
+    await expect(gateway.readContactRelation!({ type: 'readContactRelation', ...current, workerInstanceId: 'stale-worker', requestId: 'rel-stale', targetMid }))
+      .rejects.toThrow(/stale worker binding/i);
+
+    const pending = gateway.readContactRelation!({ type: 'readContactRelation', ...current, requestId: 'rel-paused', targetMid });
+    child.emit({ type: 'modeAck', ...binding, mode: 'PAUSED', drained: true });
+    await expect(pending).resolves.toMatchObject({ ok: false, error: 'RELATION_BINDING_REVOKED' });
+    await vi.waitFor(async () => expect((await gateway.binding(binding.accountId))?.mode).toBe('PAUSED'));
+    const { mode: _pausedMode, ...pausedBinding } = (await gateway.binding(binding.accountId))!;
+    await expect(gateway.readContactRelation!({ type: 'readContactRelation', ...pausedBinding, requestId: 'rel-paused-new', targetMid }))
+      .rejects.toThrow(/mode not acknowledged/i);
+    await gateway.shutdown();
+  });
+
   it('settles a posted Relation add as unknown when its worker exits', async () => {
     const child = new FakeChild();
     const gateway = createUtilityWorkerGateway({ spawn: () => child, pollIntervalMs: 60_000 });
@@ -574,6 +618,60 @@ describe('utility worker gateway', () => {
     await vi.waitFor(() => expect(child.posted.some((value) => (value as { type?: string }).type === 'addFriendByMid')).toBe(true));
     await gateway.stop(binding.accountId);
     await expect(pending).resolves.toMatchObject({ type: 'addFriendResult', status: 'unknown', requestId: 'add-stop' });
+  });
+
+  it('posts addFriendByBasis and resolves with the add friend result event', async () => {
+    const child = new FakeChild();
+    const gateway = createUtilityWorkerGateway({ spawn: () => child, pollIntervalMs: 60_000 });
+    const binding = { accountId: 'relation-basis', workerInstanceId: 'relation-basis-worker', controlEpoch: 3, mode: 'ACTIVE_CONTROL' as const };
+    await gateway.start(binding.accountId, binding);
+    child.emit({ type: 'modeAck', ...binding, drained: true });
+    await gateway.waitModeAck(binding.accountId, 'ACTIVE_CONTROL', 1_000);
+    const { mode: _mode, ...current } = (await gateway.binding(binding.accountId))!;
+    const command = { type: 'addFriendByBasis' as const, ...current, requestId: 'basis-add-id', targetMid: `u${'d'.repeat(32)}`,
+      basis: { kind: 'reciprocal' as const }, enabled: true };
+    const pending = gateway.addFriendByBasis!(command);
+    await vi.waitFor(() => expect(child.posted.some((value) => (value as { type?: string }).type === 'addFriendByBasis')).toBe(true));
+    expect(child.posted.at(-1)).toMatchObject({ type: 'addFriendByBasis', requestId: 'basis-add-id', basis: { kind: 'reciprocal' }, enabled: true });
+    child.emitRaw({ type: 'addFriendResult', ...current, requestId: command.requestId,
+      targetMid: command.targetMid, status: 'failed', error: 'LINE_TALK_NOT_AUTHORIZED_DEVICE' });
+    await expect(pending).resolves.toMatchObject({ type: 'addFriendResult', status: 'failed', error: 'LINE_TALK_NOT_AUTHORIZED_DEVICE' });
+    await gateway.shutdown();
+  });
+
+  it('resolves a pending addFriendByBasis at once as failed when the worker rejects it at admission', async () => {
+    const child = new FakeChild();
+    const gateway = createUtilityWorkerGateway({ spawn: () => child, pollIntervalMs: 60_000 });
+    const binding = { accountId: 'relation-basis-admission', workerInstanceId: 'relation-basis-admission-worker', controlEpoch: 3, mode: 'ACTIVE_CONTROL' as const };
+    await gateway.start(binding.accountId, binding);
+    child.emit({ type: 'modeAck', ...binding, drained: true });
+    await gateway.waitModeAck(binding.accountId, 'ACTIVE_CONTROL', 1_000);
+    const { mode: _mode, ...current } = (await gateway.binding(binding.accountId))!;
+    const command = { type: 'addFriendByBasis' as const, ...current, requestId: 'basis-admission-id', targetMid: `u${'d'.repeat(32)}`,
+      basis: { kind: 'reciprocal' as const }, enabled: true };
+    const pending = gateway.addFriendByBasis!(command);
+    await vi.waitFor(() => expect(child.posted.some((value) => (value as { type?: string }).type === 'addFriendByBasis')).toBe(true));
+    child.emit({ type: 'error', ...current, code: 'INVALID_COMMAND', message: 'Worker command rejected', retryable: false,
+      requestId: command.requestId, diagnostic: { operation: 'addFriendByMid', stage: 'admission', category: 'invalid_input', recovery: 'none' } });
+    await expect(pending).resolves.toMatchObject({ type: 'addFriendResult', status: 'failed', error: 'INVALID_COMMAND', requestId: command.requestId });
+    await gateway.shutdown();
+  });
+
+  it('posts generateOwnTicket and resolves with the own ticket result event', async () => {
+    const child = new FakeChild();
+    const gateway = createUtilityWorkerGateway({ spawn: () => child, pollIntervalMs: 60_000 });
+    const binding = { accountId: 'relation-ticket', workerInstanceId: 'relation-ticket-worker', controlEpoch: 3, mode: 'ACTIVE_CONTROL' as const };
+    await gateway.start(binding.accountId, binding);
+    child.emit({ type: 'modeAck', ...binding, drained: true });
+    await gateway.waitModeAck(binding.accountId, 'ACTIVE_CONTROL', 1_000);
+    const { mode: _mode, ...current } = (await gateway.binding(binding.accountId))!;
+    const command = { type: 'generateOwnTicket' as const, ...current, requestId: 'own-ticket-id' };
+    const pending = gateway.generateOwnTicket!(command);
+    await vi.waitFor(() => expect(child.posted.some((value) => (value as { type?: string }).type === 'generateOwnTicket')).toBe(true));
+    expect(child.posted.at(-1)).toMatchObject({ type: 'generateOwnTicket', requestId: 'own-ticket-id' });
+    child.emitRaw({ type: 'ownTicketResult', ...current, requestId: command.requestId, status: 'ok', ticketId: 'tk-1_A', error: null });
+    await expect(pending).resolves.toMatchObject({ type: 'ownTicketResult', status: 'ok', ticketId: 'tk-1_A', requestId: 'own-ticket-id' });
+    await gateway.shutdown();
   });
 
   it('does not reopen a completed add ID where its previous result could satisfy a new operation', async () => {

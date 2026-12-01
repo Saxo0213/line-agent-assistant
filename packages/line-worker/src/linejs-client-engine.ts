@@ -4,7 +4,7 @@
 import { InternalError } from '@evex/linejs/base';
 import type { Chat, Client } from '@evex/linejs';
 import {
-  buildMentionContentMetadata, normalizeNativePicturePath, type AccountMode, type ChatResourceReadCommand, type ConversationCatalogItem,
+  buildMentionContentMetadata, contactRelationOfContactStatus, normalizeNativePicturePath, type AccountMode, type ChatResourceReadCommand, type ConversationCatalogItem,
   type JsonValue, type LinejsTransportKind, type OutgoingMention, type TalkCursorV1Dto,
 } from '@line-agent/contracts';
 import type { HistoryCursorV1 } from './cursor.js';
@@ -13,15 +13,23 @@ import { safeRaw } from './normalizer.js';
 import { SafeAttachmentError } from './attachment-error.js';
 import { validateAttachmentMessage } from './attachment-download.js';
 import { safeChatResourceFailureDetails } from './chat-resource-error.js';
-import { authInvalidationDetailOfName, decodeLinejsServerRejection, decodeSquareRejection, isTalkAuthInvalidation,
+import { buildAddFriendV2Args, type AddFriendBasis } from './linejs-relation-add.js';
+import { decodeRelationAddFailure } from './friend-add-error.js';
+import { authInvalidationDetailOfName, decodeLinejsServerRejection, decodeSquareRejection, isLineServerRejection, isTalkAuthInvalidation,
   talkAuthInvalidationDetail, type AuthInvalidationDetail } from './line-server-error.js';
 import { classifyLinejsFailure, hasLinejsMethodTag, tagLinejsFailure } from './login-failure-detail.js';
-import type { FriendAddResult, FriendRelation, FriendRelationDiagnostic, LineTransport, RelationCancellation,
+import { contactRelationOfEntry } from './linejs-contact-relation.js';
+import type { ContactRelationOutcome, FriendAddResult, FriendRelation, FriendRelationDiagnostic, LineTransport, OwnTicketResult, RelationCancellation,
   SquareSyncResult, SyncItem, SyncResult, TransportIdentity } from './worker-loop.js';
 import { ObservedMemoryStorage } from './linejs-client-engine-storage.js';
 import { OperationCollector, decimal } from './linejs-client-engine-ops.js';
 import { readLinejsChatResource, type ChatResourceValue } from './linejs-client-engine-resources.js';
 import { LinejsFullClient, type LinejsFetchOption } from './linejs-client-full.js';
+
+/** The fallback test of linejs `Client.fetchUsers` (client/client.js:20-23), the same regex on the same text. */
+function isApiNotCapable(error: unknown): boolean {
+  return /API method not capable/i.test(error instanceof Error ? error.message : String(error));
+}
 
 type EventName = 'qr' | 'pin' | 'token' | 'qrCert' | 'storage' | 'credentials' | 'authInvalidated' | 'refreshFailure';
 type Conversation = { chatType: 'direct' | 'group' | 'room'; chatId: string };
@@ -120,6 +128,8 @@ export class LinejsClientEngine implements LineTransport {
   readonly #users = new Map<string, UserInfo>();
   /** Profiles of group members who are not in the friend list. Never marked as friends. */
   readonly #profiles = new Map<string, UserInfo>();
+  /** Member MIDs of each group or room, as the last chat read gave them. The proof for the `sharedChat` basis. */
+  readonly #chatMembers = new Map<string, Set<string>>();
   #talkQueue: TalkEntry[] = [];
   #squareQueue: unknown[] = [];
   #talkStarted = false;
@@ -419,11 +429,16 @@ export class LinejsClientEngine implements LineTransport {
   #chatItem(chat: Chat): ConversationCatalogItem | null {
     const type = chatKind(chat.mid);
     if (type !== 'group' && type !== 'room') return null;
-    const raw = chat.raw as unknown as { chatName?: unknown; picturePath?: unknown; extra?: { groupExtra?: { memberMids?: unknown } } };
+    const raw = chat.raw as unknown as { chatName?: unknown; picturePath?: unknown; extra?: { groupExtra?: { memberMids?: unknown; addFriendDisabled?: unknown } } };
     const memberIds = stringIds(raw.extra?.groupExtra?.memberMids).sort();
+    this.#chatMembers.set(chat.mid, new Set(memberIds));
     const path = picturePath(raw.picturePath, Object.hasOwn(raw, 'picturePath'));
+    const groupExtra = raw.extra?.groupExtra;
     return { chatType: type, chatId: chat.mid, title: typeof raw.chatName === 'string' && raw.chatName.length > 0 ? raw.chatName : null,
-      members: memberIds.map((memberId) => this.#member(memberId)), ...(path === undefined ? {} : { picturePath: path }) };
+      members: memberIds.map((memberId) => this.#member(memberId)), ...(path === undefined ? {} : { picturePath: path }),
+      // APK iu8/wb.java:113-116,468: GroupExtra field 6 addFriendDisabled is optional and defaults to false, so a missing field means true.
+      // Group chats only. The key is left out when groupExtra itself is absent.
+      ...(type === 'group' && groupExtra !== null && typeof groupExtra === 'object' ? { canAddMemberAsFriend: groupExtra.addFriendDisabled !== true } : {}) };
   }
 
   /**
@@ -776,7 +791,53 @@ export class LinejsClientEngine implements LineTransport {
       return unknown('RELATION_STATUS_UNAVAILABLE');
     } catch (error) {
       if (signal.aborted) return unknown('RELATION_CANCELLED');
-      return { status: 'unknown', error: 'RELATION_LIST_RPC_FAILED', ...safeChatResourceFailureDetails(error) };
+      return { status: 'unknown', error: 'RELATION_DETAIL_RPC_FAILED', ...safeChatResourceFailureDetails(error) };
+    }
+  }
+
+  /**
+   * The relation read before the add-friend button shows in a group chat. It makes the calls of linejs `Client.fetchUsers`
+   * (client/client.js:224-258) in the same order and with the same fallback rule, and no other option:
+   * 1. linejs `relation.getContactsV3({ mids })`. The entry is the one whose `targetUserMid` is the target; `contactRelationOfEntry`
+   *    maps it (APK `contact/w.java:238-256`).
+   * 2. When call 1 throws an error whose message matches `API method not capable` (`isApiNotCapable`, client.js:20), linejs
+   *    `talk.getContactsV2({ mids })`. The entry is `contacts[target]`; the `ContactStatus` is `ContactEntry.contact` (field 3)
+   *    `.status` (`Contact` field 11), mapped by `contactRelationOfContactStatus`.
+   * Any other failure keeps its real LINE code (`decodeRelationAddFailure`, the pattern of `addFriendByBasis`; the reply union is the same).
+   * Like `checkFriendRelationDiagnostic` it is a read: it has no write permission check.
+   */
+  async readContactRelation(targetMid: string, _lease: ControlLease, signal: RelationCancellation = { aborted: false }): Promise<ContactRelationOutcome> {
+    const failed = (error: string): ContactRelationOutcome => ({ ok: false, error });
+    if (this.#revoked) return failed('RELATION_BINDING_REVOKED');
+    if (signal.aborted) return failed('RELATION_CANCELLED');
+    try {
+      let response: Awaited<ReturnType<LinejsFullClient['getContactsV3']>> | undefined;
+      try {
+        response = await this.#full.getContactsV3([targetMid]);
+      } catch (error) {
+        // `#translate` replaces a decoded LINE rejection with its code, so the not-capable test reads the linejs error first.
+        const translated = this.#translate(error);
+        if (!isApiNotCapable(error)) throw translated;
+      }
+      if (signal.aborted) return failed('RELATION_CANCELLED');
+      if (response !== undefined) {
+        const entries = Array.isArray(response?.responses) ? response.responses as unknown[] : [];
+        const entry = entries.find((item) => (item as { targetUserMid?: unknown } | null | undefined)?.targetUserMid === targetMid);
+        return entry === undefined ? failed('RELATION_STATUS_UNAVAILABLE') : { ok: true, relation: contactRelationOfEntry(entry) };
+      }
+      const v2 = await this.#linejs(() => this.#full.getContactsV2([targetMid]));
+      if (signal.aborted) return failed('RELATION_CANCELLED');
+      const contacts = v2?.contacts;
+      const v2Entry = contacts && typeof contacts === 'object' && Object.hasOwn(contacts, targetMid)
+        ? (contacts as Record<string, { contact?: { status?: unknown } | null } | null | undefined>)[targetMid] : undefined;
+      const relation = contactRelationOfContactStatus(v2Entry?.contact?.status);
+      return relation === null ? failed('RELATION_STATUS_UNAVAILABLE') : { ok: true, relation };
+    } catch (error) {
+      if (signal.aborted) return failed('RELATION_CANCELLED');
+      if (isLineServerRejection(error)) return failed(error.code);
+      const decoded = decodeRelationAddFailure(ownData(error));
+      if (decoded) return failed(decoded.status === 'failed' ? decoded.error : 'RELATION_OUTCOME_UNKNOWN');
+      return failed('RELATION_DETAIL_RPC_FAILED');
     }
   }
 
@@ -787,6 +848,65 @@ export class LinejsClientEngine implements LineTransport {
   async addFriendByMid(_targetMid: string, _lease: ControlLease, _onPhysicalStart: () => void,
     _signal: RelationCancellation = { aborted: false }, _sourceChatMid?: string): Promise<FriendAddResult> {
     return { status: 'failed', error: 'SIDE_EFFECT_DENIED' };
+  }
+
+  /**
+   * Add a friend only from a verifiable basis (shared chat, QR ticket, reciprocal add). Default off: `opts.enabled` must be true.
+   * No cold add exists in `AddFriendBasis`. For `reciprocal` it reads the "users who added you" list; for `qrTicket` it reads the ticket owner
+   * (`findContactByUserTicket`) and requires the owner to equal `targetMid`. It fails closed with `BASIS_NOT_VERIFIED` and sends nothing when the basis is not proven.
+   * The request is the V2 `trackingMetaV2` form (`LinejsFullClient.addFriendByBasisV2`). It does not change `addFriendByMid` above.
+   */
+  async addFriendByBasis(targetMid: string, basis: AddFriendBasis, lease: ControlLease,
+    opts: { enabled?: boolean }): Promise<FriendAddResult> {
+    if (opts.enabled !== true) return { status: 'failed', error: 'SIDE_EFFECT_DENIED' };
+    try { this.#requireWrite(lease); } catch { return { status: 'failed', error: 'SIDE_EFFECT_DENIED' }; }
+    if (!this.#basisVerified(targetMid, basis)) return { status: 'failed', error: 'BASIS_NOT_VERIFIED' };
+    if (basis.kind === 'reciprocal') {
+      // The target must be in the account's "users who added you" list. A failed read fails closed.
+      let incoming: string[];
+      try { incoming = await this.#linejs(() => this.#full.incomingFriendRequestMids()); } catch { return { status: 'failed', error: 'BASIS_NOT_VERIFIED' }; }
+      if (!incoming.includes(targetMid)) return { status: 'failed', error: 'BASIS_NOT_VERIFIED' };
+    }
+    if (basis.kind === 'qrTicket') {
+      // The ticket must belong to the target (`findContactByUserTicket`). A failed read fails closed.
+      let owner: string | null;
+      try { owner = await this.#linejs(() => this.#full.contactMidByUserTicket(basis.ticket)); } catch { return { status: 'failed', error: 'BASIS_NOT_VERIFIED' }; }
+      if (owner !== targetMid) return { status: 'failed', error: 'BASIS_NOT_VERIFIED' };
+    }
+    try {
+      const reqSeq = await this.#linejs(() => this.#full.getReqSeq());
+      await this.#linejs(() => this.#full.addFriendByBasisV2(buildAddFriendV2Args(reqSeq, targetMid, basis)));
+      // linejs throws on every exception of the reply union (be, ce, te), so a returned reply is a success.
+      return { status: 'added', error: null };
+    } catch (error) {
+      if (isLineServerRejection(error)) return { status: 'failed', error: error.code };
+      return decodeRelationAddFailure(ownData(error)) ?? { status: 'unknown', error: 'TRANSPORT_OUTCOME_UNKNOWN' };
+    }
+  }
+
+  /**
+   * Generate the add-friend QR ticket of this account (`LinejsFullClient.generateOwnTicketId`). It needs the write permission.
+   * A bad id gives `TICKET_INVALID`; a LINE rejection gives its code; any other failure gives `unknown`.
+   */
+  async generateOwnTicket(lease: ControlLease): Promise<OwnTicketResult> {
+    try { this.#requireWrite(lease); } catch { return { status: 'failed', error: 'SIDE_EFFECT_DENIED' }; }
+    try {
+      const ticketId = await this.#linejs(() => this.#full.generateOwnTicketId());
+      return ticketId === null ? { status: 'failed', error: 'TICKET_INVALID' } : { status: 'ok', ticketId };
+    } catch (error) {
+      if (isLineServerRejection(error)) return { status: 'failed', error: error.code };
+      return { status: 'unknown', error: 'TRANSPORT_OUTCOME_UNKNOWN' };
+    }
+  }
+
+  /** True only when the engine can prove the basis from data it holds. Every other case is false (fail closed). */
+  #basisVerified(targetMid: string, basis: AddFriendBasis): boolean {
+    if (!/^u[0-9a-f]{32}$/i.test(targetMid)) return false;
+    if (basis.kind === 'sharedChat') return this.#chatMembers.get(basis.chatMid)?.has(targetMid) === true;
+    // reciprocal: the MID format is the sync proof. `addFriendByBasis` then reads the "users who added you" list before it sends.
+    if (basis.kind === 'reciprocal') return true;
+    // qrTicket: the ticket format is the sync proof. `addFriendByBasis` then reads the ticket owner before it sends.
+    return typeof basis.ticket === 'string' && basis.ticket.length > 0 && basis.ticket.length <= 128 && /^[A-Za-z0-9_-]+$/.test(basis.ticket);
   }
 
   revoke(): void {

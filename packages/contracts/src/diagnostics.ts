@@ -77,7 +77,13 @@ export function safeErrorCode(error: unknown): string | undefined {
   return undefined;
 }
 
-/** Inspect only platform-controlled discriminants; exception text/cause never leaves the caller. */
+const SAFE_ERROR_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9]{0,63}$/;
+
+/**
+ * Inspect only platform-controlled discriminants; exception text/cause never leaves the caller.
+ * The detail is `code:<code>` when the error has a safe code. Without a safe code, the detail is
+ * `name:<name>` when the error name is a safe identifier. Without both, there is no detail.
+ */
 export function diagnosticFailure(operation: SafeDiagnostic['operation'], stage: SafeDiagnostic['stage'], error?: unknown,
   outcome: SafeDiagnostic['outcome'] = 'failed'): SafeDiagnostic {
   let value: { name?: unknown; code?: unknown } = {};
@@ -95,10 +101,12 @@ export function diagnosticFailure(operation: SafeDiagnostic['operation'], stage:
           : stage === 'spawn' ? 'process_start_failed' : stage === 'parse' || stage === 'response' ? 'invalid_response'
             : stage === 'publish' ? 'event_publish_failed' : 'unknown';
   const errorCode = safeErrorCode(error);
+  const errorName = typeof value.name === 'string' && SAFE_ERROR_NAME_PATTERN.test(value.name) ? value.name : undefined;
+  const detail = errorCode ? `code:${errorCode}` : errorName ? `name:${errorName}` : undefined;
   return { operation, stage, category, outcome,
     recovery: outcome === 'unknown' ? 'inspect_outcome' : category === 'cancelled' ? 'none'
       : category === 'denied' || category === 'unavailable' ? 'check_configuration' : 'retry',
-    ...(errorCode ? { detail: `code:${errorCode}` } : {}) };
+    ...(detail ? { detail } : {}) };
 }
 
 /** Numeric timing of one slow live ingest batch. Counters and millisecond spans only; never message text or ids. */

@@ -44,10 +44,10 @@ type State = { binding: Bound; child: Child; poll: ReturnType<typeof setInterval
   sendQueue: string[]; activeSendId: string | undefined;
   uncertainSends: Map<string, { operationId: string; attemptId: string; writeGrantVersion: number }>;
   downloads: Map<string, Pending<Extract<LineWorkerEvent, { type: 'attachmentResult' }>>>;
-  relations: Map<string, Pending<Extract<LineWorkerEvent, { type: 'friendRelationResult' | 'addFriendResult' }>>>;
+  relations: Map<string, Pending<Extract<LineWorkerEvent, { type: 'friendRelationResult' | 'addFriendResult' | 'ownTicketResult' | 'contactRelationResult' }>>>;
   chatResources: Map<string, Pending<Extract<LineWorkerEvent, { type: 'chatResourceResult' }>>>;
   ownProfiles: Map<string, Pending<Extract<LineWorkerEvent, { type: 'ownProfileResult' }>>>;
-  usedRelationRequests: Map<string, { type: 'check' | 'add'; targetMid: string }>;
+  usedRelationRequests: Map<string, { type: 'check' | 'add' | 'ticket'; targetMid: string }>;
   modeWaiters: Map<string, Set<(value: boolean) => void>>;
   rawModeWaiters: Map<string, Set<(value: boolean) => void>>; exited: Promise<void>; resolveExited(): void };
 type BatchTrack = { recvAt: number; queueLength: number; minOccurredAt: number | undefined; messageCount: number;
@@ -178,8 +178,13 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
     for (const pending of state.ownProfiles.values()) { if (pending.timer) clearTimeout(pending.timer); pending.reject(new Error(reason)); }
     for (const pending of state.relations.values()) {
       if (pending.timer) clearTimeout(pending.timer);
-      const command = pending.command as Extract<LineWorkerCommand, { type: 'addFriendByMid' }> | undefined;
-      if (pending.started && command?.type === 'addFriendByMid' && (reason === 'Worker exited' || reason === 'Worker stopped')) {
+      const command = pending.command as Extract<LineWorkerCommand, { type: 'addFriendByMid' | 'addFriendByBasis' | 'generateOwnTicket' }> | undefined;
+      if (pending.started && command?.type === 'generateOwnTicket' && (reason === 'Worker exited' || reason === 'Worker stopped')) {
+        pending.resolve({ accountId: state.binding.accountId, workerInstanceId: state.binding.workerInstanceId,
+          controlEpoch: state.binding.controlEpoch, transportOwnerId: state.binding.transportOwnerId,
+          transportGeneration: state.binding.transportGeneration, writeGrantVersion: state.binding.writeGrantVersion,
+          type: 'ownTicketResult', requestId: command.requestId, status: 'unknown', error: 'TRANSPORT_OUTCOME_UNKNOWN' });
+      } else if (pending.started && (command?.type === 'addFriendByMid' || command?.type === 'addFriendByBasis') && (reason === 'Worker exited' || reason === 'Worker stopped')) {
         pending.resolve({ accountId: state.binding.accountId, workerInstanceId: state.binding.workerInstanceId,
           controlEpoch: state.binding.controlEpoch, transportOwnerId: state.binding.transportOwnerId,
           transportGeneration: state.binding.transportGeneration, writeGrantVersion: state.binding.writeGrantVersion,
@@ -284,8 +289,14 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
     && left.writeGrantVersion === right.writeGrantVersion;
   const workerBindingFields = (binding: WorkerBinding) => ({ accountId: binding.accountId,
     workerInstanceId: binding.workerInstanceId, controlEpoch: binding.controlEpoch, ...ownerFields(binding) });
-  const relationUnknown = (state: State, command: Extract<LineWorkerCommand, { type: 'checkFriendRelation' | 'addFriendByMid' }>, relationError = 'RELATION_OUTCOME_UNKNOWN') =>
-    command.type === 'checkFriendRelation'
+  const relationUnknown = (state: State, command: Extract<LineWorkerCommand, { type: 'checkFriendRelation' | 'readContactRelation' | 'addFriendByMid' | 'addFriendByBasis' | 'generateOwnTicket' }>, relationError = 'RELATION_OUTCOME_UNKNOWN') =>
+    command.type === 'generateOwnTicket'
+      ? { ...workerBindingFields(state.binding), type: 'ownTicketResult' as const, requestId: command.requestId,
+        status: 'unknown' as const, error: 'TRANSPORT_OUTCOME_UNKNOWN' }
+      : command.type === 'readContactRelation'
+      ? { ...workerBindingFields(state.binding), type: 'contactRelationResult' as const, requestId: command.requestId,
+        targetMid: command.targetMid, ok: false as const, error: relationError }
+      : command.type === 'checkFriendRelation'
       ? { ...workerBindingFields(state.binding), type: 'friendRelationResult' as const, requestId: command.requestId,
         targetMid: command.targetMid, status: 'unknown' as const, error: relationError }
       : { ...workerBindingFields(state.binding), type: 'addFriendResult' as const, requestId: command.requestId,
@@ -293,9 +304,15 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
   const failPendingRelations = (state: State, relationError = 'RELATION_WORKER_EXIT') => {
     for (const [requestId, pending] of state.relations) {
       if (pending.timer) clearTimeout(pending.timer);
-      const command = pending.command as Extract<LineWorkerCommand, { type: 'checkFriendRelation' | 'addFriendByMid' }>;
+      const command = pending.command as Extract<LineWorkerCommand, { type: 'checkFriendRelation' | 'readContactRelation' | 'addFriendByMid' | 'addFriendByBasis' | 'generateOwnTicket' }>;
       state.relations.delete(requestId);
-      if (command.type === 'checkFriendRelation') {
+      if (command.type === 'generateOwnTicket') {
+        pending.resolve(pending.started
+          ? relationUnknown(state, command) as Extract<LineWorkerEvent, { type: 'ownTicketResult' }>
+          : { ...workerBindingFields(state.binding), type: 'ownTicketResult', requestId, status: 'failed', error: 'SIDE_EFFECT_DENIED' });
+      } else if (command.type === 'readContactRelation') {
+        pending.resolve(relationUnknown(state, command, relationError) as Extract<LineWorkerEvent, { type: 'contactRelationResult' }>);
+      } else if (command.type === 'checkFriendRelation') {
         pending.resolve(relationUnknown(state, command, relationError) as Extract<LineWorkerEvent, { type: 'friendRelationResult' }>);
       } else if (pending.started) {
         pending.resolve(relationUnknown(state, command) as Extract<LineWorkerEvent, { type: 'addFriendResult' }>);
@@ -528,12 +545,28 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
       state.ownProfiles.get(event.requestId)?.reject(failure);
       state.chatResources.get(event.requestId)?.reject(chatResourceGatewayError(failure.message, 'pending_request', 'unknown'));
       const relation = state.relations.get(event.requestId);
-      if (relation && (relation.command as { type?: string } | undefined)?.type === 'checkFriendRelation') {
+      const relationType = (relation?.command as { type?: string } | undefined)?.type;
+      if (relation && relationType === 'checkFriendRelation') {
         state.relations.delete(event.requestId); if (relation.timer) clearTimeout(relation.timer); relation.reject(failure);
+      } else if (relation && relationType === 'readContactRelation') {
+        // A read changes nothing at LINE. The result is failed with the real worker code.
+        const command = relation.command as Extract<LineWorkerCommand, { type: 'readContactRelation' }>;
+        state.relations.delete(event.requestId); if (relation.timer) clearTimeout(relation.timer);
+        relation.resolve({ ...workerBindingFields(state.binding), type: 'contactRelationResult', requestId: event.requestId,
+          targetMid: command.targetMid, ok: false, error: event.code.slice(0, 80) });
+      } else if (relation && event.diagnostic?.stage === 'admission'
+        && (relationType === 'addFriendByMid' || relationType === 'addFriendByBasis' || relationType === 'generateOwnTicket')) {
+        // The worker rejected the command before it ran. Nothing reached LINE, so the result is failed with the real code.
+        const command = relation.command as Extract<LineWorkerCommand, { type: 'addFriendByMid' | 'addFriendByBasis' | 'generateOwnTicket' }>;
+        state.relations.delete(event.requestId); if (relation.timer) clearTimeout(relation.timer);
+        relation.resolve(command.type === 'generateOwnTicket'
+          ? { ...workerBindingFields(state.binding), type: 'ownTicketResult', requestId: event.requestId, status: 'failed', error: event.code }
+          : { ...workerBindingFields(state.binding), type: 'addFriendResult', requestId: event.requestId,
+            targetMid: command.targetMid, status: 'failed', error: event.code });
       }
     }
     if (event.type !== 'sendResult' && event.type !== 'unsendResult' && event.type !== 'attachmentResult' && event.type !== 'attachmentCancelAck'
-      && event.type !== 'friendRelationResult' && event.type !== 'addFriendResult'
+      && event.type !== 'friendRelationResult' && event.type !== 'addFriendResult' && event.type !== 'ownTicketResult' && event.type !== 'contactRelationResult'
       && event.type !== 'chatResourceResult' && event.type !== 'ownProfileResult'
       && event.type !== 'modeAck' && event.type !== 'workerProtocolAck') {
       if (event.type === 'batch' && trackBatch(state, event)) return;
@@ -565,11 +598,15 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
         || !sameWorkerBinding(state.binding, command) || !sameWorkerBinding(state.binding, event)) return;
       state.unsends.delete(event.requestId); if (pending.timer) clearTimeout(pending.timer); pending.cleanup?.(); pending.resolve(event);
     }
-    else if (event.type === 'friendRelationResult' || event.type === 'addFriendResult') {
+    else if (event.type === 'friendRelationResult' || event.type === 'addFriendResult' || event.type === 'ownTicketResult' || event.type === 'contactRelationResult') {
       const pending = state.relations.get(event.requestId);
-      const command = pending?.command as Extract<LineWorkerCommand, { type: 'checkFriendRelation' | 'addFriendByMid' }> | undefined;
-      const expectedType = command?.type === 'checkFriendRelation' ? 'friendRelationResult' : 'addFriendResult';
-      if (!pending || !command || event.type !== expectedType || event.targetMid !== command.targetMid
+      const command = pending?.command as Extract<LineWorkerCommand, { type: 'checkFriendRelation' | 'readContactRelation' | 'addFriendByMid' | 'addFriendByBasis' | 'generateOwnTicket' }> | undefined;
+      const expectedType = command?.type === 'checkFriendRelation' ? 'friendRelationResult'
+        : command?.type === 'readContactRelation' ? 'contactRelationResult'
+        : command?.type === 'generateOwnTicket' ? 'ownTicketResult' : 'addFriendResult';
+      const targetMatches = event.type === 'ownTicketResult' || (command !== undefined && command.type !== 'generateOwnTicket'
+        && event.targetMid === command.targetMid);
+      if (!pending || !command || event.type !== expectedType || !targetMatches
         || !sameWorkerBinding(state.binding, command) || !sameWorkerBinding(state.binding, event)) return;
       if (!relationControlCurrent(state)) { failPendingRelations(state, 'RELATION_BINDING_REVOKED'); return; }
       state.relations.delete(event.requestId);
@@ -1151,6 +1188,31 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
         }
       });
     },
+    async readContactRelation(command) {
+      const state = currentFor(command);
+      if (!sameWorkerBinding(state.binding, command)) throw new Error('Incomplete or stale worker binding');
+      if (!relationControlCurrent(state)) throw new Error('Worker mode not acknowledged for Relation read');
+      if (state.relations.size >= 64) throw new Error('Worker Relation queue is full (QUEUE_FULL)');
+      if (state.usedRelationRequests.has(command.requestId)) throw new Error('Duplicate worker Relation request ID');
+      if (state.usedRelationRequests.size >= maxUsedRelationRequests) throw new Error('Worker Relation request ledger is full (QUEUE_FULL)');
+      state.usedRelationRequests.set(command.requestId, { type: 'check', targetMid: command.targetMid });
+      return new Promise((resolve, reject) => {
+        const pending: Pending<Extract<LineWorkerEvent, { type: 'contactRelationResult' }>> = {
+          command, resolve: (value) => resolve(value as Extract<LineWorkerEvent, { type: 'contactRelationResult' }>), reject,
+        };
+        pending.timer = setTimeout(() => {
+          if (state.relations.get(command.requestId) !== pending) return;
+          state.relations.delete(command.requestId);
+          pending.resolve(relationUnknown(state, command, 'RELATION_RESPONSE_TIMEOUT') as Extract<LineWorkerEvent, { type: 'contactRelationResult' }>);
+        }, responseTimeoutMs);
+        state.relations.set(command.requestId, pending);
+        try { state.child.postMessage({ ...command, ...ownerFields(state.binding) }); }
+        catch (error) {
+          state.relations.delete(command.requestId); clearTimeout(pending.timer);
+          reject(error instanceof Error ? error : new Error('Worker Relation read failed'));
+        }
+      });
+    },
     async addFriendByMid(command) {
       const state = currentFor(command);
       if (!sameWorkerBinding(state.binding, command)) throw new Error('Incomplete or stale worker binding');
@@ -1175,6 +1237,60 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
         } catch (error) {
           state.relations.delete(command.requestId); clearTimeout(pending.timer);
           reject(error instanceof Error ? error : new Error('Worker Relation add failed'));
+        }
+      });
+    },
+    async addFriendByBasis(command) {
+      const state = currentFor(command);
+      if (!sameWorkerBinding(state.binding, command)) throw new Error('Incomplete or stale worker binding');
+      if (!relationControlCurrent(state)) throw new Error('Worker mode not acknowledged for Relation mutation');
+      if (state.relations.size >= 64) throw new Error('Worker Relation queue is full (QUEUE_FULL)');
+      if (state.usedRelationRequests.has(command.requestId)) throw new Error('Duplicate worker Relation request ID');
+      if (state.usedRelationRequests.size >= maxUsedRelationRequests) throw new Error('Worker Relation request ledger is full (QUEUE_FULL)');
+      state.usedRelationRequests.set(command.requestId, { type: 'add', targetMid: command.targetMid });
+      return new Promise((resolve, reject) => {
+        const pending: Pending<Extract<LineWorkerEvent, { type: 'friendRelationResult' | 'addFriendResult' }>> = {
+          command, resolve: (value) => resolve(value as Extract<LineWorkerEvent, { type: 'addFriendResult' }>), reject,
+        };
+        pending.timer = setTimeout(() => {
+          if (state.relations.get(command.requestId) !== pending) return;
+          state.relations.delete(command.requestId);
+          pending.resolve(relationUnknown(state, command) as Extract<LineWorkerEvent, { type: 'friendRelationResult' | 'addFriendResult' }>);
+        }, responseTimeoutMs);
+        state.relations.set(command.requestId, pending);
+        try {
+          state.child.postMessage({ ...command, ...ownerFields(state.binding) });
+          pending.started = true;
+        } catch (error) {
+          state.relations.delete(command.requestId); clearTimeout(pending.timer);
+          reject(error instanceof Error ? error : new Error('Worker Relation add failed'));
+        }
+      });
+    },
+    async generateOwnTicket(command) {
+      const state = currentFor(command);
+      if (!sameWorkerBinding(state.binding, command)) throw new Error('Incomplete or stale worker binding');
+      if (!relationControlCurrent(state)) throw new Error('Worker mode not acknowledged for Relation mutation');
+      if (state.relations.size >= 64) throw new Error('Worker Relation queue is full (QUEUE_FULL)');
+      if (state.usedRelationRequests.has(command.requestId)) throw new Error('Duplicate worker Relation request ID');
+      if (state.usedRelationRequests.size >= maxUsedRelationRequests) throw new Error('Worker Relation request ledger is full (QUEUE_FULL)');
+      state.usedRelationRequests.set(command.requestId, { type: 'ticket', targetMid: '' });
+      return new Promise((resolve, reject) => {
+        const pending: Pending<Extract<LineWorkerEvent, { type: 'friendRelationResult' | 'addFriendResult' | 'ownTicketResult' }>> = {
+          command, resolve: (value) => resolve(value as Extract<LineWorkerEvent, { type: 'ownTicketResult' }>), reject,
+        };
+        pending.timer = setTimeout(() => {
+          if (state.relations.get(command.requestId) !== pending) return;
+          state.relations.delete(command.requestId);
+          pending.resolve(relationUnknown(state, command) as Extract<LineWorkerEvent, { type: 'ownTicketResult' }>);
+        }, responseTimeoutMs);
+        state.relations.set(command.requestId, pending);
+        try {
+          state.child.postMessage({ ...command, ...ownerFields(state.binding) });
+          pending.started = true;
+        } catch (error) {
+          state.relations.delete(command.requestId); clearTimeout(pending.timer);
+          reject(error instanceof Error ? error : new Error('Worker ticket generation failed'));
         }
       });
     },

@@ -33,33 +33,46 @@ function environment(policy: JobPolicy | null, getExecutionLevel?: () => Promise
     folders: new ChatFolderService(store, { current: async () => workspace }), workspace: { current: async () => workspace } });
 }
 const user = (chatType: JobPolicy['chatType'], chatId: string, extra: Partial<JobPolicy> = {}): JobPolicy => ({
-  principal: { kind: 'user', senderMid: 'U1' }, accountId: 'acc', chatType, chatId, permissions: userPermissions(), linkedChats: [], ...extra });
+  principal: { kind: 'user', senderMid: 'U1' }, accountId: 'acc', chatType, chatId, permissions: userPermissions(), linkedChats: [], groupAdmin: false, ...extra });
 
 describe('job workspace and provider tools are selected from the job row', () => {
   it('fails closed when the durable execution policy cannot be loaded', async () => {
     expect(await environment({ principal:{kind:'operator'}, accountId:null, chatType:null, chatId:null,
-      permissions:allPermissions('ALLOW'), linkedChats:[] }, async () => { throw new Error('db unavailable'); }).prepare('j'))
+      permissions:allPermissions('ALLOW'), linkedChats:[], groupAdmin: false }, async () => { throw new Error('db unavailable'); }).prepare('j'))
       .toEqual({ ok:false, code:'EXECUTION_POLICY_UNAVAILABLE', message:'The Agent execution policy could not be loaded.' });
   });
   it('row 1/4c: operator and primary-admin 1:1 run in the top layer with the default workspace-write policy', async () => {
     const full = { localTools: true, fileRead: true, fileWrite: true, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level: 'workspace_write' as const, webTools: true, interactiveApproval:true };
     const operator = await environment({ principal: { kind: 'operator' }, accountId: 'acc', chatType: 'direct', chatId: '__local_agent_room__',
-      permissions: allPermissions('ALLOW'), linkedChats: [] }).prepare('j');
+      permissions: allPermissions('ALLOW'), linkedChats: [], groupAdmin: false }).prepare('j');
     expect(operator).toEqual({ ok: true, workspacePath: workspace, tools: full, requester: 'admin' });
     const admin = await environment({ principal: { kind: 'admin', userId: 'A' }, accountId: 'acc', chatType: 'direct', chatId: 'A',
-      permissions: allPermissions('ALLOW'), linkedChats: [] }).prepare('j');
+      permissions: allPermissions('ALLOW'), linkedChats: [], groupAdmin: false }).prepare('j');
     expect(admin).toEqual({ ok: true, workspacePath: workspace, tools: { ...full, interactiveApproval:false }, requester: 'admin' });
+  });
+
+  it('a group admin job has the requester admin and no extensions', async () => {
+    let extensionCalls = 0;
+    const service = new AgentJobEnvironmentService({
+      resolvePolicy: async () => user('group', 'g-admin', { groupAdmin: true,
+        permissions: userPermissions({ 'project_folder.read': 'ALLOW', 'chat_folder.write': 'ALLOW' }) }),
+      resolveExtensions: async () => { extensionCalls += 1; return { mcpServers: [], toolAdditions: [] } as never; },
+      folders: new ChatFolderService(store, { current: async () => workspace }), workspace: { current: async () => workspace } });
+    const plan = await service.prepare('j');
+    expect(plan).toMatchObject({ ok: true, requester: 'admin' });
+    expect(plan).not.toHaveProperty('extensions');
+    expect(extensionCalls).toBe(0);
   });
 
   it('keeps the workspace stored on the job row for top-layer jobs', async () => {
     const plan = await environment({ principal: { kind: 'operator' }, accountId: 'acc', chatType: 'direct', chatId: 'x',
-      permissions: allPermissions('ALLOW'), linkedChats: [] }).prepare('j', 'Z:\\stored-on-job');
+      permissions: allPermissions('ALLOW'), linkedChats: [], groupAdmin: false }).prepare('j', 'Z:\\stored-on-job');
     expect(plan).toMatchObject({ ok: true, workspacePath: 'Z:\\stored-on-job' });
   });
 
   it('row 2/4b: the primary admin inside a group runs in that group\'s folder with full tools; two groups never share a cwd', async () => {
     const adminIn = (chatId: string): JobPolicy => ({ principal: { kind: 'admin', userId: 'A' }, accountId: 'acc', chatType: 'group', chatId,
-      permissions: allPermissions('ALLOW'), linkedChats: [] });
+      permissions: allPermissions('ALLOW'), linkedChats: [], groupAdmin: false });
     const g1 = await environment(adminIn('g-one')).prepare('j');
     const g2 = await environment(adminIn('g-two')).prepare('j');
     expect(g1).toMatchObject({ ok: true, tools: { localTools: true } });
@@ -71,7 +84,7 @@ describe('job workspace and provider tools are selected from the job row', () =>
     expect(g1.tools.linkedReadDirs).toEqual([]);
     // Top-layer jobs already run in the root and mount nothing extra.
     const top = await environment({ principal: { kind: 'admin', userId: 'A' }, accountId: 'acc', chatType: 'direct', chatId: 'A',
-      permissions: allPermissions('ALLOW'), linkedChats: [] }).prepare('j');
+      permissions: allPermissions('ALLOW'), linkedChats: [], groupAdmin: false }).prepare('j');
     expect(top).toMatchObject({ ok: true, tools: { workspaceRootDir: null } });
   });
 
@@ -97,7 +110,7 @@ describe('job workspace and provider tools are selected from the job row', () =>
     expect(plan).toMatchObject({ ok: true, tools: { chatRulesProtected: true } });
     await grouped.finish('job-g');
     const admin = await withRules({ principal: { kind: 'admin', userId: 'A' }, accountId: 'acc', chatType: 'direct', chatId: 'A',
-      permissions: allPermissions('ALLOW'), linkedChats: [] }).prepare('job-a');
+      permissions: allPermissions('ALLOW'), linkedChats: [], groupAdmin: false }).prepare('job-a');
     expect(admin).toMatchObject({ ok: true });
     if (admin.ok) expect(admin.tools.chatRulesProtected).toBeUndefined();
     expect(calls).toEqual([['begin', 'job-g', true], ['end', 'job-g', true]]);
@@ -152,11 +165,11 @@ describe('extra Agent tools are loaded only for eligible principals', () => {
   const all = allPermissions('ALLOW');
 
   it('gives extensions to the operator (Agent room and schedules) and to the Primary Admin, direct or in a group', async () => {
-    const operator = await withExtras({ principal: { kind: 'operator' }, accountId: null, chatType: null, chatId: null, permissions: all, linkedChats: [] }).prepare('j');
+    const operator = await withExtras({ principal: { kind: 'operator' }, accountId: null, chatType: null, chatId: null, permissions: all, linkedChats: [], groupAdmin: false }).prepare('j');
     expect(operator).toMatchObject({ ok: true, extensions: extras });
-    const adminDirect = await withExtras({ principal: { kind: 'admin', userId: 'A' }, accountId: 'acc', chatType: 'direct', chatId: 'A', permissions: all, linkedChats: [] }).prepare('j');
+    const adminDirect = await withExtras({ principal: { kind: 'admin', userId: 'A' }, accountId: 'acc', chatType: 'direct', chatId: 'A', permissions: all, linkedChats: [], groupAdmin: false }).prepare('j');
     expect(adminDirect).toMatchObject({ ok: true, extensions: extras });
-    const adminGroup = await withExtras({ principal: { kind: 'admin', userId: 'A' }, accountId: 'acc', chatType: 'group', chatId: 'g1', permissions: all, linkedChats: [] }).prepare('j');
+    const adminGroup = await withExtras({ principal: { kind: 'admin', userId: 'A' }, accountId: 'acc', chatType: 'group', chatId: 'g1', permissions: all, linkedChats: [], groupAdmin: false }).prepare('j');
     expect(adminGroup).toMatchObject({ ok: true, extensions: extras });
   });
 
@@ -174,7 +187,7 @@ describe('extra Agent tools are loaded only for eligible principals', () => {
   });
 
   it('leaves the plan unchanged when nothing is configured or the lookup fails', async () => {
-    const policy: JobPolicy = { principal: { kind: 'operator' }, accountId: null, chatType: null, chatId: null, permissions: all, linkedChats: [] };
+    const policy: JobPolicy = { principal: { kind: 'operator' }, accountId: null, chatType: null, chatId: null, permissions: all, linkedChats: [], groupAdmin: false };
     expect('extensions' in await withExtras(policy, async () => null).prepare('j')).toBe(false);
     expect(await withExtras(policy, async () => { throw new Error('decrypt failed'); }).prepare('j')).toMatchObject({ ok: true, tools: { localTools: true } });
     const without = await environment(policy).prepare('j');
@@ -190,7 +203,7 @@ describe('project folders (/folder) are mounted per principal', () => {
       resolveProjectFolders: async (key) => { seen.push(key); return resolve(); },
       folders: new ChatFolderService(store, { current: async () => workspace }), workspace: { current: async () => workspace } });
   const adminIn = (chatType: JobPolicy['chatType'], chatId: string): JobPolicy => ({ principal: { kind: 'admin', userId: 'A' }, accountId: 'acc', chatType, chatId,
-    permissions: allPermissions('ALLOW'), linkedChats: [] });
+    permissions: allPermissions('ALLOW'), linkedChats: [], groupAdmin: false });
   const dirs = (plan: Awaited<ReturnType<AgentJobEnvironmentService['prepare']>>) => { if (!plan.ok) throw new Error('expected plan'); return plan.tools.projectDirs; };
 
   it('mounts every bound folder for the admin (group and 1:1) and makes only READ_WRITE ones writable', async () => {
@@ -210,7 +223,7 @@ describe('project folders (/folder) are mounted per principal', () => {
 
   it('mounts nothing for a whitelisted user without project_folder.read, and for the operator', async () => {
     expect(dirs(await withFolders(user('group', 'g1')).prepare('j'))).toEqual([]);
-    const operator = await withFolders({ principal: { kind: 'operator' }, accountId: null, chatType: null, chatId: null, permissions: allPermissions('ALLOW'), linkedChats: [] }).prepare('j');
+    const operator = await withFolders({ principal: { kind: 'operator' }, accountId: null, chatType: null, chatId: null, permissions: allPermissions('ALLOW'), linkedChats: [], groupAdmin: false }).prepare('j');
     expect(dirs(operator)).toEqual([]);
   });
 

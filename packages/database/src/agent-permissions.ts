@@ -9,6 +9,7 @@ import {
   type ConversationKey,
   type EffectivePermissions,
   type SetAgentFolderLinkInput,
+  type SetAgentGroupAdminInput,
   type SetAgentPermissionInput,
   type SetAgentPermissionDefaultInput,
   LINK_WRITE_UNSUPPORTED_MESSAGE,
@@ -37,6 +38,8 @@ export class AgentPermissionError extends Error {
 /** Who a job acts as. Derived only from the durable job row, never from tool arguments or prompt text. */
 export type JobPrincipal =
   | { kind: 'operator' }
+  /** A task run: the operator's own authority, unattended (no interactive approval). */
+  | { kind: 'task'; taskId: string }
   | { kind: 'admin'; userId: string }
   | { kind: 'user'; senderMid: string }
   | { kind: 'unresolved' };
@@ -71,13 +74,47 @@ export async function resolveUserPermissions(queryable: Queryable, accountId: st
     else if (row.chat_type !== null) scoped.set(row.permission, row.effect);
     else user.set(row.permission, row.effect);
   }
-  return Object.fromEntries(AGENT_PERMISSIONS.map((entry) => [entry.id,
+  const resolved = Object.fromEntries(AGENT_PERMISSIONS.map((entry) => [entry.id,
     scoped.get(entry.id) ?? user.get(entry.id) ?? everyone.get(entry.id) ?? globalDefaults.get(entry.id) ?? entry.defaultEffect])) as EffectivePermissions;
+  // A group admin gets these permissions in the chat of the admin row only. The free-mode stand-in never has such a row.
+  if (chat && senderMid !== FREE_MODE_MEMBER_ID && await isGroupAdmin(queryable, accountId, chat.chatType, chat.chatId, senderMid)) {
+    return { ...resolved, ...Object.fromEntries(GROUP_ADMIN_ALLOWED_PERMISSIONS.map((id) => [id, 'ALLOW'])) } as EffectivePermissions;
+  }
+  return resolved;
+}
+
+/** The permissions that a group admin gets in the chat of the group admin row. agent.local_tools and records.query_all_chats stay as they are. */
+export const GROUP_ADMIN_ALLOWED_PERMISSIONS: readonly AgentPermissionId[] = [
+  'records.query_current_chat', 'chat_folder.read', 'chat_folder.write', 'project_folder.read', 'project_folder.write',
+];
+
+/**
+ * SQL condition (no leading keyword): an ACTIVE group admin row exists for the given chat and member, AND an ACTIVE AGENT_USE grant
+ * still covers that chat for that member (scope ACCOUNT, or scope CHAT of the same chat). The grant is read in the same statement,
+ * so a revoked grant ends the role at once. No friend or contact relation is read.
+ */
+function groupAdminExistsSql(account: string, chatType: string, chatId: string, member: string): string {
+  return `EXISTS (
+    SELECT 1 FROM agent_group_admins ga
+    WHERE ga.account_id = ${account} AND ga.chat_type = ${chatType} AND ga.chat_id = ${chatId} AND ga.member_mid = ${member}
+      AND ga.state = 'ACTIVE'
+      AND EXISTS (
+        SELECT 1 FROM line_friend_whitelist_grants g
+        WHERE g.account_id = ga.account_id AND g.target_mid = ga.member_mid AND g.capability = 'AGENT_USE' AND g.state = 'ACTIVE'
+          AND (g.scope_kind = 'ACCOUNT' OR (g.scope_kind = 'CHAT' AND g.chat_type = ga.chat_type AND g.chat_id = ga.chat_id))))`;
+}
+
+/** True when the member is an ACTIVE group admin of this group or room and an ACTIVE AGENT_USE grant covers the chat for the member. */
+export async function isGroupAdmin(queryable: Queryable, accountId: string, chatType: ConversationKey['chatType'], chatId: string, memberMid: string): Promise<boolean> {
+  if (chatType !== 'group' && chatType !== 'room') return false;
+  const result = await queryable.query<{ ok: boolean }>(
+    `SELECT ${groupAdminExistsSql('$1', '$2', '$3', '$4')} AS ok`, [accountId, chatType, chatId, memberMid]);
+  return result.rows[0]?.ok === true;
 }
 
 export async function resolvePrincipalPermissions(queryable: Queryable, accountId: string, principal: JobPrincipal,
   chat?: { chatType: ConversationKey['chatType']; chatId: string }): Promise<EffectivePermissions> {
-  if (principal.kind === 'operator' || principal.kind === 'admin') return allPermissions('ALLOW');
+  if (principal.kind === 'operator' || principal.kind === 'task' || principal.kind === 'admin') return allPermissions('ALLOW');
   if (principal.kind === 'unresolved') return allPermissions('DENY');
   return resolveUserPermissions(queryable, accountId, principal.senderMid, chat);
 }
@@ -93,6 +130,26 @@ export async function findPrimaryAdminUser(queryable: Queryable, accountId: stri
     [accountId, messageId],
   );
   return result.rows[0]?.user_id ?? null;
+}
+
+/**
+ * True when the job is a free-mode LINE job and its trigger message was sent by the account's Primary Administrator,
+ * or by a group admin of the job chat (an ACTIVE group admin row with a covering ACTIVE AGENT_USE grant).
+ */
+export async function isFreeModePrimaryAdminTrigger(queryable: Queryable, jobId: string): Promise<boolean> {
+  const result = await queryable.query<{ ok: boolean }>(
+    `SELECT 1 AS ok
+     FROM agent_jobs j
+     JOIN messages m
+       ON m.account_id = j.account_id AND m.message_id = j.source_message_id
+     WHERE j.job_id = $1 AND j.source_type = 'line' AND j.free_mode = true
+       AND (
+         EXISTS (SELECT 1 FROM account_administrators aa
+           WHERE aa.account_id = m.account_id AND aa.user_id = m.sender_id AND aa.role = 'PRIMARY_ADMIN')
+         OR (j.chat_type IN ('group', 'room') AND ${groupAdminExistsSql('j.account_id', 'j.chat_type', 'j.chat_id', 'm.sender_id')}))`,
+    [jobId],
+  );
+  return result.rows.length > 0;
 }
 
 async function findPrimaryAdminSender(queryable: Queryable, accountId: string, senderMid: string): Promise<string | null> {
@@ -128,6 +185,8 @@ export interface JobPolicy {
   permissions: EffectivePermissions;
   /** Group/room folders linked to the trigger user; only populated for whitelisted users with current-chat records ALLOW. */
   linkedChats: LinkedChat[];
+  /** True only for a non-free-mode LINE job in a group or room whose sender is a group admin of that chat. False for admin and operator. */
+  groupAdmin: boolean;
 }
 
 /** Job-start resolution used by agent-service; unresolvable state is all-DENY, never ALLOW. */
@@ -136,12 +195,16 @@ export const FREE_MODE_MEMBER_ID = 'free-mode:member';
 
 export async function resolveJobPolicy(queryable: Queryable, jobId: string): Promise<JobPolicy | null> {
   const job = (await queryable.query<{ account_id: string | null; chat_type: ConversationKey['chatType'] | null; chat_id: string | null; source_type: string;
-    source_message_id: string | null; source_sender_id: string | null; free_mode: boolean }>(
-    'SELECT account_id, chat_type, chat_id, source_type, source_message_id, source_sender_id, free_mode FROM agent_jobs WHERE job_id = $1', [jobId])).rows[0];
+    source_message_id: string | null; source_sender_id: string | null; free_mode: boolean; task_id: string | null }>(
+    'SELECT account_id, chat_type, chat_id, source_type, source_message_id, source_sender_id, free_mode, task_id FROM agent_jobs WHERE job_id = $1', [jobId])).rows[0];
   if (!job) return null;
   // The shared Agent room and scheduled runs are the operator's own: account-less, full permissions, no chat folders.
   if (job.source_type === 'ui' || job.source_type === 'schedule') {
-    return { principal: { kind: 'operator' }, accountId: null, chatType: null, chatId: null, permissions: allPermissions('ALLOW'), linkedChats: [] };
+    return { principal: { kind: 'operator' }, accountId: null, chatType: null, chatId: null, permissions: allPermissions('ALLOW'), linkedChats: [], groupAdmin: false };
+  }
+  // A task run has the same authority, but nobody is there to approve a prompt.
+  if (job.source_type === 'task' && job.task_id !== null) {
+    return { principal: { kind: 'task', taskId: job.task_id }, accountId: null, chatType: null, chatId: null, permissions: allPermissions('ALLOW'), linkedChats: [], groupAdmin: false };
   }
   if (job.account_id === null || job.chat_type === null || job.chat_id === null) return null;
   let principal: JobPrincipal = { kind: 'unresolved' };
@@ -161,7 +224,9 @@ export async function resolveJobPolicy(queryable: Queryable, jobId: string): Pro
   }
   const permissions = await resolvePrincipalPermissions(queryable, job.account_id, principal, { chatType: job.chat_type, chatId: job.chat_id });
   const linkedChats = principal.kind === 'user' ? await resolveLinkedChats(queryable, job.account_id, principal.senderMid) : [];
-  return { principal, accountId: job.account_id, chatType: job.chat_type, chatId: job.chat_id, permissions, linkedChats };
+  const groupAdmin = principal.kind === 'user' && !job.free_mode
+    && await isGroupAdmin(queryable, job.account_id, job.chat_type, job.chat_id, principal.senderMid);
+  return { principal, accountId: job.account_id, chatType: job.chat_type, chatId: job.chat_id, permissions, linkedChats, groupAdmin };
 }
 
 /**
@@ -170,7 +235,7 @@ export async function resolveJobPolicy(queryable: Queryable, jobId: string): Pro
  */
 export function deriveToolPolicy(policy: Pick<JobPolicy, 'principal' | 'permissions'>, level: AgentExecutionLevel = 'workspace_write'): AgentToolPolicy {
   const { principal, permissions } = policy;
-  if (principal.kind === 'operator' || principal.kind === 'admin') return { localTools: true, fileRead: true, fileWrite: level !== 'read_only', linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level, webTools: true, interactiveApproval: principal.kind === 'operator' };
+  if (principal.kind === 'operator' || principal.kind === 'task' || principal.kind === 'admin') return { localTools: true, fileRead: true, fileWrite: level !== 'read_only', linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level, webTools: true, interactiveApproval: principal.kind === 'operator' };
   if (principal.kind === 'unresolved') return { localTools: false, fileRead: false, fileWrite: false, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level: 'read_only', webTools: false, interactiveApproval: false };
   return {
     localTools: permissions['agent.local_tools'] === 'ALLOW',
@@ -220,6 +285,8 @@ export interface PermissionState {
   links: Array<{ subjectMid: string; folderId: string; access: 'READ' | 'WRITE'; version: number }>;
   folders: ChatFolderRow[];
   eligibleChats: Array<{ chatType: ChatFolderChatType; chatId: string; title: string }>;
+  /** ACTIVE group admin rows of the account. */
+  groupAdmins: Array<{ mid: string; chatType: 'group' | 'room'; chatId: string; version: number }>;
 }
 
 export class AgentPermissionRepository {
@@ -342,8 +409,12 @@ export class AgentPermissionRepository {
        ORDER BY c.chat_type, 3, c.chat_id`, [accountId]);
     const links = await this.pool.query<{ subject_mid: string; folder_id: string; access: 'READ' | 'WRITE'; version: string }>(
       'SELECT subject_mid, folder_id, access, version FROM agent_folder_links WHERE account_id = $1 ORDER BY subject_mid, folder_id', [accountId]);
+    const groupAdmins = await this.pool.query<{ member_mid: string; chat_type: 'group' | 'room'; chat_id: string; version: string }>(
+      `SELECT member_mid, chat_type, chat_id, version FROM agent_group_admins
+       WHERE account_id = $1 AND state = 'ACTIVE' ORDER BY chat_type, chat_id, member_mid`, [accountId]);
     const known = new Set<string>(AGENT_PERMISSION_IDS);
     return {
+      groupAdmins: groupAdmins.rows.map((row) => ({ mid: row.member_mid, chatType: row.chat_type, chatId: row.chat_id, version: Number(row.version) })),
       links: links.rows.map((row) => ({ subjectMid: row.subject_mid, folderId: row.folder_id, access: row.access, version: Number(row.version) })),
       subjects: subjects.rows.map((row) => ({ kind: 'USER' as const, mid: row.target_mid, displayName: row.display_name ?? row.target_mid, grantScope: row.scope_kind,
         chatScopes: row.chat_scopes.map((scope) => ({ chatType: scope.chat_type, chatId: scope.chat_id })) })),
@@ -458,6 +529,75 @@ export class AgentPermissionRepository {
          VALUES ($1, 'USER', $2, $3, $4, $5, $6, $7, $8, $9)`,
         [input.accountId, subjectMid, input.chatType, input.chatId, input.permission, current?.effect ?? null,
           input.effect === 'INHERIT' ? null : input.effect, nextVersion, actor]);
+      await client.query('COMMIT');
+      return nextVersion;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Names or removes a group admin of one group or room. Returns the new row version (the unchanged version when nothing changes).
+   * The member needs no friend or contact relation: an ACTIVE AGENT_USE grant of scope ACCOUNT, or of scope CHAT for this chat, is enough.
+   * expectedVersion is the version of the ACTIVE row, or 0 when no ACTIVE row exists (no row, or a REVOKED row).
+   * Throws PERMISSION_VERSION_CONFLICT on a stale expectedVersion. The stored row counter keeps growing: the new version is the stored version plus 1.
+   */
+  async setGroupAdmin(input: SetAgentGroupAdminInput, actor: string): Promise<number> {
+    if (input.chatType !== 'group' && input.chatType !== 'room') throw new AgentPermissionError('INVALID_CHAT', 'A group admin belongs to a group or room.');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query("SET LOCAL statement_timeout = '2000ms'");
+      await client.query("SET LOCAL lock_timeout = '1000ms'");
+      const account = await client.query('SELECT 1 FROM line_accounts WHERE account_id=$1 AND product_role=\'AGENT\' FOR SHARE', [input.accountId]);
+      if (!account.rowCount) throw new AgentPermissionError('INVALID_CHAT', 'A group admin can only be changed for the Agent account.');
+      const chat = await client.query('SELECT 1 FROM conversations WHERE account_id=$1 AND chat_type=$2 AND chat_id=$3', [input.accountId, input.chatType, input.chatId]);
+      if (!chat.rowCount) throw new AgentPermissionError('INVALID_CHAT', 'The selected chat is not a group or room of the Agent account.');
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+        [JSON.stringify(['agent-group-admin', input.accountId, input.chatType, input.chatId, input.mid])]);
+      if (input.enabled) {
+        // FOR SHARE: a concurrent revoke of the grant waits for this transaction, so the row never outlives its grant by a race.
+        const grant = await client.query(
+          `SELECT 1 FROM line_friend_whitelist_grants g WHERE g.account_id=$1 AND g.target_mid=$2 AND g.capability='AGENT_USE' AND g.state='ACTIVE'
+           AND (g.scope_kind='ACCOUNT' OR (g.scope_kind='CHAT' AND g.chat_type=$3 AND g.chat_id=$4)) FOR SHARE OF g`,
+          [input.accountId, input.mid, input.chatType, input.chatId]);
+        if (!grant.rowCount) throw new AgentPermissionError('INVALID_CHAT', 'The selected user is not allowed to use the Agent in this chat.');
+      }
+      const current = (await client.query<{ state: 'ACTIVE' | 'REVOKED'; version: string }>(
+        `SELECT state, version FROM agent_group_admins
+         WHERE account_id=$1 AND chat_type=$2 AND chat_id=$3 AND member_mid=$4 FOR UPDATE`,
+        [input.accountId, input.chatType, input.chatId, input.mid])).rows[0];
+      const stored = current ? Number(current.version) : 0;
+      const actual = current?.state === 'ACTIVE' ? stored : 0;
+      if (actual !== input.expectedVersion) {
+        throw new AgentPermissionError('PERMISSION_VERSION_CONFLICT', 'The group admin was changed elsewhere; reload and retry.');
+      }
+      const target = input.enabled ? 'ACTIVE' : 'REVOKED';
+      if ((current?.state ?? 'REVOKED') === target) {
+        await client.query('COMMIT');
+        return actual;
+      }
+      const nextVersion = stored + 1;
+      if (!current) {
+        await client.query(
+          `INSERT INTO agent_group_admins (account_id, chat_type, chat_id, member_mid, state, version, actor)
+           VALUES ($1,$2,$3,$4,'ACTIVE',$5,$6)`,
+          [input.accountId, input.chatType, input.chatId, input.mid, nextVersion, actor]);
+      } else {
+        await client.query(
+          `UPDATE agent_group_admins
+           SET state=$5, version=$6, actor=$7, updated_at=clock_timestamp(),
+               revoked_at=CASE WHEN $5='REVOKED' THEN clock_timestamp() ELSE NULL END
+           WHERE account_id=$1 AND chat_type=$2 AND chat_id=$3 AND member_mid=$4`,
+          [input.accountId, input.chatType, input.chatId, input.mid, target, nextVersion, actor]);
+      }
+      await client.query(
+        `INSERT INTO agent_group_admin_audit (account_id, chat_type, chat_id, member_mid, old_state, new_state, version, actor)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [input.accountId, input.chatType, input.chatId, input.mid, current?.state ?? null, target, nextVersion, actor]);
       await client.query('COMMIT');
       return nextVersion;
     } catch (error) {

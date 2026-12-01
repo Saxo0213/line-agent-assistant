@@ -4,6 +4,12 @@ import {
   AgentSchedulePreviewNewMessagesInputSchema,
   PendingAgentApprovalSchema,
   type DownloadBridgeIntervals,
+  type Todo,
+  type TodoAddFromAdminInput,
+  type TodoListFilter,
+  type TodoPage,
+  type TodoStatus,
+  type AgentResidentLimits,
   type OutgoingMention,
   type AgentApprovalDecision,
   type AgentExtensionTools,
@@ -26,6 +32,7 @@ import {
   type ProjectFolderChatInput,
   type ProjectFolderUnbindInput,
   type SetAgentPermissionInput,
+  type SetAgentGroupAdminInput,
   type SetAgentPermissionDefaultInput,
   type AgentExecutionPolicy,
   type AgentToolAllowlistEntry,
@@ -80,6 +87,7 @@ import { DatabaseSetupResultSchema, SETUP_PROGRESS_CHANNEL, SetupProgressEventSc
   type EmbeddedConnectionInfo, type SetupProgressEvent } from '../setup-protocol.js';
 import type { FriendRow, MessagePage, MessageReader, WorkRecord } from '../main/service-facade.js';
 import { LocaleSnapshotSchema, type LocalePreference, type LocaleSnapshot } from '../locale.js';
+import { AUTO_START_CHANNEL, AutoStartStateSchema, type AutoStartRequest, type AutoStartState } from '../auto-start-protocol.js';
 import { UPDATE_CHECK_CHANNEL, UPDATE_CHECK_STATE_CHANNEL, UpdateCheckStateSchema, type UpdateCheckRequest, type UpdateCheckState } from '../update-check-protocol.js';
 
 import { ENVIRONMENT_CHECK_CHANGED_CHANNEL, ENVIRONMENT_CHECK_CHANNEL, EnvironmentCheckResultSchema, EnvironmentInstallResultSchema,
@@ -93,6 +101,9 @@ export type DesktopApi = {
   reportRendererFailure?(): Promise<IpcResult>;
   getLocale(): Promise<LocaleSnapshot>;
   setLocale(preference: LocalePreference): Promise<LocaleSnapshot>;
+  /** Start at Windows login (Settings > System). A set updates the login item at once. */
+  getAutoStart?(): Promise<AutoStartState>;
+  setAutoStart?(enabled: boolean): Promise<AutoStartState>;
   /** Update check against the public repository (Settings → About). Optional so older test doubles stay valid. */
   getUpdateCheckState?(): Promise<UpdateCheckState>;
   setUpdateCheckEnabled?(enabled: boolean): Promise<UpdateCheckState>;
@@ -133,6 +144,11 @@ export type DesktopApi = {
   replyText(key: WritableConversationKey, replyToMessageId: string, text: string, mentions?: readonly OutgoingMention[]): Promise<IpcResult>;
   /** A manual reaction on one message. `UNDO` removes the own reaction. */
   reactMessage?(key: WritableConversationKey, messageId: string, reaction: 'NICE' | 'AMAZING' | 'FUN' | 'LOVE' | 'SAD' | 'OMG' | 'UNDO'): Promise<IpcResult>;
+  /** Add the sender of a chat as a LINE friend. Main chooses the basis. The result carries `status` and the real `error` code. */
+  addFriendFromChat?(key: ConversationKey, targetMid: string): Promise<IpcResult>;
+  /** Read the contact relation of a group or room member and whether the add-friend button shows. Main decides; the result carries `relation` and `addable`. */
+  readChatMemberCard?(key: ConversationKey, targetMid: string): Promise<IpcResult>;
+  setLineAddFriendBasis?(enabled: boolean): Promise<IpcResult>;
   sendManualMedia?(key: WritableConversationKey, files: AgentAttachmentUpload[]): Promise<IpcResult>;
   unsendMessage(key: ConversationKey, messageId: string): Promise<IpcResult>;
   getManualUnsendWindow(): Promise<'1h' | '7d'>;
@@ -141,6 +157,9 @@ export type DesktopApi = {
   setLineLegyEncrypted(enabled: boolean): Promise<boolean>;
   getLineSquareReceive(): Promise<boolean>;
   setLineSquareReceive(enabled: boolean): Promise<boolean>;
+  /** Limits of the resident Claude processes (Settings > System). A save applies at once. */
+  getAgentResidentLimits(): Promise<AgentResidentLimits>;
+  setAgentResidentLimits(limits: AgentResidentLimits): Promise<AgentResidentLimits>;
   /** The global Agent persona (Settings > Assistant). */
   getAgentPersona(): Promise<AgentPersona>;
   setAgentPersona(persona: AgentPersona): Promise<AgentPersona>;
@@ -229,6 +248,8 @@ export type DesktopApi = {
   revokeAgentWhitelistUser(accountId: string, targetMid: string): Promise<IpcResult>;
   /** Resolves to `{ type: 'setAgentPermission', version }` or an error result (code `PERMISSION_VERSION_CONFLICT` on a stale expectedVersion). */
   setAgentPermission(input: SetAgentPermissionInput): Promise<IpcResult>;
+  /** Resolves to the new group admin row version. Rejects with an error named by the code (`PERMISSION_VERSION_CONFLICT`, `INVALID_CHAT`). */
+  setAgentGroupAdmin(input: SetAgentGroupAdminInput): Promise<number>;
   getAgentExecutionPolicy(): Promise<AgentExecutionPolicy>;
   setAgentExecutionPolicy(input: SetAgentExecutionPolicyInput): Promise<IpcResult>;
   listAgentToolAllowlist(): Promise<AgentToolAllowlistEntry[]>;
@@ -244,6 +265,17 @@ export type DesktopApi = {
   setAgentFolderLink(input: SetAgentFolderLinkInput): Promise<IpcResult>;
   createChatFolder(input: { accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string }): Promise<IpcResult>;
   openChatFolder(folderId: string): Promise<IpcResult>;
+  /** The 筆記 window. Each resolves to its own result type (`view`, `version`, `result`) or an error result. A save writes a version with the author `admin`. */
+  getChatWorkNotes(input: { accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string }): Promise<IpcResult>;
+  getChatWorkNoteVersion(input: { accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string; version: number }): Promise<IpcResult>;
+  saveChatWorkNote(input: { accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string; text: string; baseVersion: number }): Promise<IpcResult>;
+  /** The 待辦 page (docs/design/group-todos.md). Local data only. Each rejects with the error code of an error result. */
+  listTodos(filter?: TodoListFilter): Promise<TodoPage>;
+  addTodo(input: TodoAddFromAdminInput): Promise<{ created: boolean; todo: Todo }>;
+  updateTodo(todoId: string, status: TodoStatus): Promise<Todo>;
+  getTodoOpenCount(): Promise<number>;
+  getTodoAutoCapture(): Promise<boolean>;
+  setTodoAutoCapture(enabled: boolean): Promise<boolean>;
   /** Settings → 資料夾. Each resolves to its own result type or an error result with a PROJECT_FOLDER_* code. */
   listProjectFolders(input: ProjectFolderChatInput): Promise<IpcResult>;
   /** Opens the OS folder picker in Main; resolves to `{ type: 'chooseProjectFolder', path }` (path is null when cancelled). */
@@ -324,10 +356,13 @@ export function createDesktopApi(transport: Transport): DesktopApi {
     if (!result.ok) throw Object.assign(new Error(result.message), { ...(result.errorCode ? { errorCode: result.errorCode } : {}), ...(result.restartRequired ? { restartRequired: true } : {}) });
     return result;
   };
+  const autoStart = async (body: AutoStartRequest) => AutoStartStateSchema.parse(await transport.invoke(AUTO_START_CHANNEL, body));
   const updateCheck = async (body: UpdateCheckRequest) => UpdateCheckStateSchema.parse(await transport.invoke(UPDATE_CHECK_CHANNEL, body));
   return Object.freeze({
     async getLocale() { return LocaleSnapshotSchema.parse(await transport.invoke('line-agent:locale', { type: 'getLocale' })); },
     async setLocale(preference) { return LocaleSnapshotSchema.parse(await transport.invoke('line-agent:locale', { type: 'setLocale', preference })); },
+    getAutoStart: () => autoStart({ type: 'getState' }),
+    setAutoStart: (enabled) => autoStart({ type: 'setEnabled', enabled }),
     getUpdateCheckState: () => updateCheck({ type: 'getState' }),
     setUpdateCheckEnabled: (enabled) => updateCheck({ type: 'setEnabled', enabled }),
     setUpdateAutoInstall: (autoInstall) => updateCheck({ type: 'setAutoInstall', autoInstall }),
@@ -378,6 +413,9 @@ export function createDesktopApi(transport: Transport): DesktopApi {
     sendText: (key, text, mentions) => request({ type: 'sendText', ...key, text, ...(mentions?.length ? { mentions: [...mentions] } : {}) }),
     replyText: (key, replyToMessageId, text, mentions) => request({ type: 'replyText', ...key, replyToMessageId, text, ...(mentions?.length ? { mentions: [...mentions] } : {}) }),
     reactMessage: (key, messageId, reaction) => request({ type: 'reactMessage', ...key, messageId, reaction }),
+    addFriendFromChat: (key, targetMid) => request({ type: 'addFriendFromChat', ...key, targetMid }),
+    readChatMemberCard: (key, targetMid) => request({ type: 'readChatMemberCard', ...key, targetMid }),
+    setLineAddFriendBasis: (enabled) => request({ type: 'setLineAddFriendBasis', enabled }),
     sendManualMedia: (key, files) => request({ type: 'sendManualMedia', ...key, files }),
     unsendMessage: (key, messageId) => request({ type: 'unsendMessage', ...key, messageId }),
     async getManualUnsendWindow() { const result = await request({ type: 'getManualUnsendWindow' }); if (result.type !== 'getManualUnsendWindow') throwIpcErrorOrUnexpected(result, 'Unexpected unsend setting response'); return result.window; },
@@ -385,6 +423,8 @@ export function createDesktopApi(transport: Transport): DesktopApi {
     async setLineLegyEncrypted(enabled) { const result = await request({ type: 'setLineLegyEncrypted', enabled }); if (result.type !== 'setLineLegyEncrypted') throwIpcErrorOrUnexpected(result, 'Unexpected transport setting response'); return result.enabled; },
     async getLineSquareReceive() { const result = await request({ type: 'getLineSquareReceive' }); if (result.type !== 'getLineSquareReceive') throwIpcErrorOrUnexpected(result, 'Unexpected community receive setting response'); return result.enabled; },
     async setLineSquareReceive(enabled) { const result = await request({ type: 'setLineSquareReceive', enabled }); if (result.type !== 'setLineSquareReceive') throwIpcErrorOrUnexpected(result, 'Unexpected community receive setting response'); return result.enabled; },
+    async getAgentResidentLimits() { const result = await request({ type: 'getAgentResidentLimits' }); if (result.type !== 'getAgentResidentLimits') throwIpcErrorOrUnexpected(result, 'Unexpected resident limits response'); return result.limits; },
+    async setAgentResidentLimits(limits) { const result = await request({ type: 'setAgentResidentLimits', limits }); if (result.type !== 'setAgentResidentLimits') throwIpcErrorOrUnexpected(result, 'Unexpected resident limits response'); return result.limits; },
     async setManualUnsendWindow(window) { const result = await request({ type: 'setManualUnsendWindow', window }); if (result.type !== 'setManualUnsendWindow') throwIpcErrorOrUnexpected(result, 'Unexpected unsend setting response'); return result.window; },
     async getAgentPersona() { const result = await request({ type: 'getAgentPersona' }); if (result.type !== 'getAgentPersona') throwIpcErrorOrUnexpected(result, 'Unexpected persona response'); return result.persona; },
     async setAgentPersona(persona) { const result = await request({ type: 'setAgentPersona', persona }); if (result.type !== 'setAgentPersona') throwIpcErrorOrUnexpected(result, 'Unexpected persona response'); return result.persona; },
@@ -497,6 +537,11 @@ export function createDesktopApi(transport: Transport): DesktopApi {
     },
     setAgentPermissionDefault: (input) => request({ type: 'setAgentPermissionDefault', ...input }),
     setAgentPermission: (input) => request({ type: 'setAgentPermission', ...input }),
+    async setAgentGroupAdmin(input) {
+      const result = await request({ type: 'setAgentGroupAdmin', ...input });
+      if (result.type !== 'setAgentGroupAdmin') throwIpcErrorOrUnexpected(result, 'Unexpected group admin response');
+      return result.version;
+    },
     revokeAgentWhitelistUser: (accountId, targetMid) => request({ type: 'revokeAgentWhitelistUser', accountId, targetMid }),
     async getAgentExecutionPolicy() {
       const result = await request({ type: 'getAgentExecutionPolicy' });
@@ -521,6 +566,15 @@ export function createDesktopApi(transport: Transport): DesktopApi {
     setAgentFolderLink: (input) => request({ type: 'setAgentFolderLink', ...input }),
     createChatFolder: (input) => request({ type: 'createChatFolder', ...input }),
     openChatFolder: (folderId) => request({ type: 'openChatFolder', folderId }),
+    getChatWorkNotes: (input) => request({ type: 'getChatWorkNotes', ...input }),
+    getChatWorkNoteVersion: (input) => request({ type: 'getChatWorkNoteVersion', ...input }),
+    saveChatWorkNote: (input) => request({ type: 'saveChatWorkNote', ...input }),
+    async listTodos(filter) { const result = await request({ type: 'listTodos', ...(filter ?? {}) }); if (result.type !== 'listTodos') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.page; },
+    async addTodo(input) { const result = await request({ type: 'addTodo', ...input }); if (result.type !== 'addTodo') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return { created: result.created, todo: result.todo }; },
+    async updateTodo(todoId, status) { const result = await request({ type: 'updateTodo', todoId, status }); if (result.type !== 'updateTodo') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.todo; },
+    async getTodoOpenCount() { const result = await request({ type: 'getTodoOpenCount' }); if (result.type !== 'getTodoOpenCount') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.count; },
+    async getTodoAutoCapture() { const result = await request({ type: 'getTodoAutoCapture' }); if (result.type !== 'getTodoAutoCapture') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.enabled; },
+    async setTodoAutoCapture(enabled) { const result = await request({ type: 'setTodoAutoCapture', enabled }); if (result.type !== 'setTodoAutoCapture') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.enabled; },
     listProjectFolders: (input) => request({ type: 'listProjectFolders', ...input }),
     chooseProjectFolder: () => request({ type: 'chooseProjectFolder' }),
     bindProjectFolder: (input) => request({ type: 'bindProjectFolder', ...input }),

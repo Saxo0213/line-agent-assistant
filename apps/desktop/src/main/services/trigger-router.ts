@@ -243,6 +243,8 @@ export interface TriggerContext {
   freeModeActive?: boolean;
   /** The sender is the account's Primary Administrator (strictly: in a 1:1 chat a whitelisted friend is not). Only they can use `/folder`. */
   senderIsFolderAdmin?: boolean;
+  /** The sender is the group admin of this group or room. Only this chat's `/help` depends on it; the other gates use `primaryAdmin`. */
+  groupAdmin?: boolean;
 }
 
 export type TriggerDecision =
@@ -348,7 +350,9 @@ function routeNormalTrigger(envelope: InboundEnvelope, context: TriggerContext):
   if (text === '/new') return { type: 'new' };
   if (text === '/status') return { type: 'status' };
   // `/help` is a command only for the Primary Administrator in the one-to-one chat; anywhere else it is ordinary text.
-  if (envelope.chatType === 'direct' && (context.primaryAdmin ?? context.senderIsPrimaryAdmin) && HELP_COMMAND_PATTERN.test(text)) return { type: 'help' };
+  // A group admin also gets `/help` in its own group or room (after the Agent mention).
+  if (((envelope.chatType === 'direct' && (context.primaryAdmin ?? context.senderIsPrimaryAdmin))
+    || (envelope.chatType !== 'direct' && context.groupAdmin === true)) && HELP_COMMAND_PATTERN.test(text)) return { type: 'help' };
   const switchCommand = parseAgentSwitch(text);
   if (switchCommand) {
     if (context.primaryAdmin ?? context.senderIsPrimaryAdmin) return { type: 'agent_provider', provider: switchCommand.provider };

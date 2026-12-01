@@ -1,0 +1,6 @@
+.todo-filters{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end;margin-bottom:16px}.todo-filters label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--secondary);min-width:140px}
+.todo-list{list-style:none;margin:0 0 24px;padding:0;display:grid;gap:10px}.todo-row{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:12px 14px;min-width:0}
+.todo-row[data-status="done"],.todo-row[data-status="dismissed"]{opacity:.7}.todo-meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px}.todo-meta strong{font-size:14px}
+.todo-text{margin:6px 0 10px;white-space:pre-wrap;overflow-wrap:anywhere}.todo-add{display:grid;gap:10px;max-width:640px}.todo-add label{display:flex;flex-direction:column;gap:4px}.todo-add h2{margin-bottom:0}
+.nav-count{position:absolute;top:2px;right:6px;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#06C755;color:#fff;font-size:11px;font-weight:700;line-height:18px;text-align:center}
+.nav-item{position:relative}

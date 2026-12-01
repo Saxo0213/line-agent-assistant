@@ -15,7 +15,7 @@ export interface BridgeMessage {
 }
 
 const MAX_TEXT_BYTES = 64 * 1024;
-const NATIVE_CONTENT_TYPES: readonly number[] = [1, 14];
+const NATIVE_CONTENT_TYPES: readonly number[] = [1, 2, 3, 14];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -70,8 +70,8 @@ function scalarText(value: unknown): string | null {
 }
 
 /**
- * Returns null when `_id`, `_contentType` (1 or 14), `SID`, `keyMaterial` or the e2ee version is missing.
- * Image and file only. Other fields of the row are not copied.
+ * Returns null when `_id`, `_contentType` (1, 2, 3 or 14), `SID`, `keyMaterial` or the e2ee version is missing.
+ * Image, video, audio and file only. Other fields of the row are not copied.
  */
 export function buildMessageFromNativeRow(row: NativeRowInput | null | undefined): BridgeMessage | null {
   if (!row || !Array.isArray(row.columns) || !Array.isArray(row.cells)) return null;
@@ -137,7 +137,7 @@ const INT64_MAX = 9223372036854775807n;
 
 /**
  * Message of a plain (V1, not E2EE) official row. It has no `SID`, no key and no e2ee version.
- * Returns null unless `_id` is a LINE int64, `_contentType` is 1 or 14, the row is not encrypted and not `UNSENT`.
+ * Returns null unless `_id` is a LINE int64, `_contentType` is 1, 2, 3 or 14, the row is not encrypted and not `UNSENT`.
  */
 export function buildPlainMessageFromNativeRow(row: NativeRowInput | null | undefined): BridgeMessage | null {
   if (!row || !Array.isArray(row.columns) || !Array.isArray(row.cells)) return null;

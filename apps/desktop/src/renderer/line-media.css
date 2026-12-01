@@ -77,6 +77,21 @@
 
 .message-identity { display: contents; }
 
+/* Profile entries exist only for an Agent account. They keep the look of the avatar and the name they wrap. */
+.profile-entry { margin: 0; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.message-row .profile-entry-avatar { grid-column: 1; grid-row: var(--bubble-row); align-self: start; display: inline-flex; border-radius: 50%; }
+.message-row.has-sender-name .profile-entry-avatar { grid-row: 1 / span 2; }
+.profile-entry-header { display: inline-flex; flex: 0 0 auto; border-radius: 50%; }
+.profile-entry:focus-visible { outline: 2px solid var(--primary, #06c755); outline-offset: 2px; }
+
+.profile-popup { position: fixed; top: 96px; left: 50%; z-index: 40; display: grid; justify-items: center; gap: 8px; width: min(260px, calc(100vw - 32px)); padding: 20px 16px 16px;
+  transform: translateX(-50%); border: 1px solid var(--border); border-radius: 12px; background: var(--surface, #fff); box-shadow: 0 4px 18px rgba(0, 0, 0, 0.22); text-align: center; }
+.profile-popup-close { position: absolute; top: 4px; right: 6px; width: 28px; height: 28px; border: 0; border-radius: 50%; background: transparent; color: inherit; font-size: 18px; line-height: 1; cursor: pointer; }
+.profile-popup-close:hover, .profile-popup-close:focus-visible { background: rgba(127, 127, 127, 0.22); }
+.profile-popup-avatar { width: 64px; height: 64px; display: inline-grid; place-items: center; overflow: hidden; border-radius: 50%; object-fit: cover; }
+.profile-popup-name { max-width: 100%; overflow-wrap: anywhere; }
+.profile-popup-note, .profile-popup p { margin: 0; font-size: 13px; }
+
 .message-row .sender-avatar {
   grid-column: 1;
   grid-row: var(--bubble-row);

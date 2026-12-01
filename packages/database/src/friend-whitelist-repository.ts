@@ -6,6 +6,11 @@ export type EnrollmentActivation = WorkerBinding & {
   selectedSourceId: string | null; selectedSourceGeneration: number | null;
   adminChatId: string; adminUserId: string; adminVersion: number;
   targetMid: string; scope: FriendWhitelistScope;
+  /**
+   * Who acts. Default PRIMARY_ADMIN. GROUP_ADMIN: adminUserId is a group admin of the group or room of `scope`;
+   * only scope CHAT of that same chat is allowed, and adminChatId and adminVersion are not used.
+   */
+  actorKind?: 'PRIMARY_ADMIN' | 'GROUP_ADMIN';
 };
 
 export type FriendWhitelistScope =
@@ -106,13 +111,28 @@ export class FriendWhitelistRepository {
           || (currentAccount.selected_source_generation === null ? null : Number(currentAccount.selected_source_generation)) !== enrollment.selectedSourceGeneration) {
           throw new Error('ENROLLMENT_AUTHORITY_CHANGED');
         }
-        const version = await client.query<{ version: string }>(
-          'SELECT version FROM account_administrator_versions WHERE account_id=$1 FOR SHARE', [accountId]);
-        if (!version.rows[0] || Number(version.rows[0].version) !== enrollment.adminVersion) throw new Error('ENROLLMENT_AUTHORITY_CHANGED');
-        const admin = await client.query(
-          `SELECT 1 FROM account_administrators WHERE account_id=$1 AND chat_type='direct'
-           AND chat_id=$2 AND user_id=$3 AND role='PRIMARY_ADMIN'`, [accountId, enrollment.adminChatId, enrollment.adminUserId]);
-        if (admin.rowCount !== 1) throw new Error('ENROLLMENT_AUTHORITY_CHANGED');
+        if (enrollment.actorKind === 'GROUP_ADMIN') {
+          if (scope.kind !== 'CHAT') throw new Error('ENROLLMENT_AUTHORITY_CHANGED');
+          // Recheck in this transaction: the group admin row of this chat is ACTIVE, and an ACTIVE AGENT_USE grant still covers
+          // the chat for that member. FOR SHARE blocks a concurrent revoke until this transaction ends.
+          const groupAdmin = await client.query(
+            `SELECT 1 FROM agent_group_admins ga
+             WHERE ga.account_id=$1 AND ga.chat_type=$2 AND ga.chat_id=$3 AND ga.member_mid=$4 AND ga.state='ACTIVE'
+               AND EXISTS (SELECT 1 FROM line_friend_whitelist_grants g
+                 WHERE g.account_id=ga.account_id AND g.target_mid=ga.member_mid AND g.capability='AGENT_USE' AND g.state='ACTIVE'
+                   AND (g.scope_kind='ACCOUNT' OR (g.scope_kind='CHAT' AND g.chat_type=ga.chat_type AND g.chat_id=ga.chat_id)))
+             FOR SHARE OF ga`,
+            [accountId, scope.chatType, scope.chatId, enrollment.adminUserId]);
+          if (groupAdmin.rowCount !== 1) throw new Error('ENROLLMENT_AUTHORITY_CHANGED');
+        } else {
+          const version = await client.query<{ version: string }>(
+            'SELECT version FROM account_administrator_versions WHERE account_id=$1 FOR SHARE', [accountId]);
+          if (!version.rows[0] || Number(version.rows[0].version) !== enrollment.adminVersion) throw new Error('ENROLLMENT_AUTHORITY_CHANGED');
+          const admin = await client.query(
+            `SELECT 1 FROM account_administrators WHERE account_id=$1 AND chat_type='direct'
+             AND chat_id=$2 AND user_id=$3 AND role='PRIMARY_ADMIN'`, [accountId, enrollment.adminChatId, enrollment.adminUserId]);
+          if (admin.rowCount !== 1) throw new Error('ENROLLMENT_AUTHORITY_CHANGED');
+        }
       }
       const predicate = scopePredicate(scope, 3);
       const current = await client.query<GrantRow>(

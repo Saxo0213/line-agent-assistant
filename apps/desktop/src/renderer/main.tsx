@@ -7,6 +7,7 @@ import './theme.css';
 import './line-media.css';
 import './permissions.css';
 import './chat-resources.css';
+import './todos.css';
 import { install as installScrollbarVisibility } from './scrollbar-visibility.js';
 
 installScrollbarVisibility();

@@ -61,6 +61,9 @@ import { createFileUpdateCheckStore, createUpdateCheckService, type AutoInstallE
 import { loadAppUpdater } from './services/app-updater.js';
 import { createUpdateCheckIpcAdapter } from './update-check-ipc.js';
 import { UPDATE_CHECK_CHANNEL, UPDATE_CHECK_STATE_CHANNEL } from '../update-check-protocol.js';
+import { createAutoStartService, createFileAutoStartStore, type AutoStartService } from './services/auto-start-service.js';
+import { createAutoStartIpcAdapter } from './auto-start-ipc.js';
+import { AUTO_START_CHANNEL } from '../auto-start-protocol.js';
 import { ENVIRONMENT_CHECK_CHANGED_CHANNEL, ENVIRONMENT_CHECK_CHANNEL } from '../environment-check-protocol.js';
 import { createEnvironmentCheckIpcAdapter } from './environment-check-ipc.js';
 import { EnvironmentCheckService, probeDesktopLine } from './services/environment-check.js';
@@ -171,6 +174,13 @@ let window: BrowserWindow | null = null;
 let localeSettings: ReturnType<typeof createLocaleSettings> | undefined;
 let updateCheck: UpdateCheckService | undefined;
 let environmentCheck: EnvironmentCheckService | undefined;
+let autoStart: AutoStartService | undefined;
+/** Start at Windows login. The setting lives in userData/auto-start.json; no saved value means on. */
+function getAutoStart(): AutoStartService {
+  autoStart ??= createAutoStartService({ store: createFileAutoStartStore(path.join(app.getPath('userData'), 'auto-start.json')),
+    setLoginItemSettings: (settings) => app.setLoginItemSettings(settings), execPath: process.execPath, appPath: app.getAppPath(), packaged: app.isPackaged });
+  return autoStart;
+}
 // Set by initializeServices. The environment check reports `unknown` for these items until they exist.
 let environmentBridge: AgentCliBridge | undefined;
 let environmentLtsm: ChromeLtsmService | undefined;
@@ -539,6 +549,9 @@ async function createWindow(setupOnly = false) {
     store: createFileUpdateCheckStore(path.join(app.getPath('userData'), 'update-check.json')),
     openExternal: (url) => shell.openExternal(url),
     onChange: (state) => { if (window && !window.isDestroyed()) window.webContents.send(UPDATE_CHECK_STATE_CHANNEL, state); } });
+  const autoStartRequest = createAutoStartIpcAdapter({ webContentsId: view.id, rendererUrl, service: getAutoStart() });
+  ipcMain.removeHandler(AUTO_START_CHANNEL);
+  ipcMain.handle(AUTO_START_CHANNEL, (event, payload: unknown) => autoStartRequest({ senderId: event.sender.id, url: event.senderFrame?.url ?? '' }, payload));
   const updateCheckRequest = createUpdateCheckIpcAdapter({ webContentsId: view.id, rendererUrl, service: updateCheck });
   ipcMain.removeHandler(UPDATE_CHECK_CHANNEL);
   ipcMain.handle(UPDATE_CHECK_CHANNEL, (event, payload: unknown) => updateCheckRequest({ senderId: event.sender.id, url: event.senderFrame?.url ?? '' }, payload));
@@ -727,6 +740,7 @@ if (!hasSingleInstanceLock) {
 
   app.whenReady().then(async () => {
     await initializeLocaleSettings();
+    if (!headlessPackagedSmoke && !runtimeInventoryMode) await getAutoStart().sync().catch((error: unknown) => console.warn('[auto-start] sync failed', error instanceof Error ? error.message : error));
     installSecurity();
     try { await initializeServices(); }
     catch (error) { reportRuntimeFailure(diagnosticFailure('startup', 'bootstrap', error)); service = createDisconnectedFacade('System startup failed. Check configuration and System Errors.'); }

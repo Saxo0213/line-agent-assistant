@@ -25,8 +25,19 @@ export function isAgentScheduleQueueKey(key: { accountId: string | null; chatTyp
   return key.accountId === null && key.chatType === 'schedule';
 }
 
+/**
+ * Account-less queue key of Agent task runs (migration 126, source_type 'task'). It is not the room and not the schedule queue:
+ * a task job has its own queue and its own running slot. The key exists only in memory; job rows store NULL columns.
+ */
+export interface AgentTaskQueueKey { accountId: null; chatType: 'task'; chatId: null }
+export const AGENT_TASK_QUEUE_KEY: Readonly<AgentTaskQueueKey> = Object.freeze({ accountId: null, chatType: 'task', chatId: null });
+
+export function isAgentTaskQueueKey(key: { accountId: string | null; chatType?: string | null }): key is AgentTaskQueueKey {
+  return key.accountId === null && key.chatType === 'task';
+}
+
 export function isAgentRoomKey(key: { accountId: string | null; chatType?: string | null }): key is AgentRoomKey {
-  return key.accountId === null && key.chatType !== 'schedule';
+  return key.accountId === null && key.chatType !== 'schedule' && key.chatType !== 'task';
 }
 
 export function localAgentRoomKey(accountId: string): ConversationKey {

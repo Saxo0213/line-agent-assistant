@@ -9,7 +9,7 @@ type CatalogChat = Readonly<{
   chatMid?: unknown;
   chatName?: unknown;
   picturePath?: unknown;
-  extra?: { groupExtra?: { memberMids?: unknown } };
+  extra?: { groupExtra?: { memberMids?: unknown; addFriendDisabled?: unknown } };
 }>;
 type CatalogTalk = Readonly<{
   ownMid: string;
@@ -123,8 +123,12 @@ async function buildConversationCatalogItems(
     const picturePath = type === 'direct'
       ? picturePaths.get(chatId)
       : normalizeLinePicturePath(raw.picturePath, Object.hasOwn(raw, 'picturePath'));
+    const groupExtra = raw.extra?.groupExtra;
     return { chatType: type, chatId, title, members,
-      ...(picturePath === undefined ? {} : { picturePath }) };
+      ...(picturePath === undefined ? {} : { picturePath }),
+      // APK iu8/wb.java:113-116,468: GroupExtra field 6 addFriendDisabled is optional and defaults to false, so a missing field means true.
+      // Group chats only. The key is left out when groupExtra itself is absent.
+      ...(type === 'group' && groupExtra !== null && typeof groupExtra === 'object' ? { canAddMemberAsFriend: groupExtra.addFriendDisabled !== true } : {}) };
   });
 }
 

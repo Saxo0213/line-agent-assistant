@@ -96,7 +96,10 @@ describe('mention rules and rule actions', () => {
   it('validates actions', () => {
     expect(issue(mention({ actions: { forward: false } }, { all: true }))).toContain('A forwarding rule needs at least one action');
     const ok = AgentScheduleForwardTaskSchema.parse(mention({ actions: { notify: true } }, { all: true }));
-    expect(ok.actions).toEqual({ forward: true, notify: true, agent: null });
+    expect(ok.actions).toEqual({ forward: true, notify: true, agent: null, todo: false });
+    // A todo-only rule is valid. A photo text rule cannot add todos.
+    expect(AgentScheduleForwardTaskSchema.parse(mention({ actions: { forward: false, todo: true } }, { all: true })).actions).toMatchObject({ forward: false, todo: true });
+    expect(issue({ type: 'message_forward', match: { mode: 'image_text', keywords: ['x'], verifyUnclear: false }, actions: { forward: true, todo: true } })).toContain('A photo text rule cannot add todos');
     const agent = AgentScheduleForwardTaskSchema.parse(mention({ actions: { forward: false, agent: { target: agentTarget } } }, { all: true }));
     expect(agent.actions).toMatchObject({ forward: false, notify: false, agent: { prompt: '', target: agentTarget } });
     expect(parse(mention({ actions: { forward: false, agent: { prompt: 'x'.repeat(4001), target: agentTarget } } }, { all: true })).success).toBe(false);

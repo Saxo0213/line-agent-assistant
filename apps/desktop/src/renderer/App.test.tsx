@@ -201,6 +201,7 @@ function fakeApi(): DesktopApi {
     listAgentStatuses: vi.fn(async () => []),
     listWorkRecords: vi.fn(async () => []),
     listFriends: vi.fn(async () => []),
+    readChatMemberCard: vi.fn(async () => ({ type: 'readChatMemberCard' as const, requestId: 'x', ok: true as const, relation: 'RECOMMENDED' as const, addable: true })),
     listMessageReaders: vi.fn(async () => ({ readers: [] })),
     listSystemActivity: vi.fn(async () => ({ activity: [], partial: false })),
     listSystemErrors: vi.fn(async () => ({ errors: [], partial: false })),
@@ -220,6 +221,8 @@ function fakeApi(): DesktopApi {
     setLineLegyEncrypted: vi.fn(async (enabled) => enabled),
     getLineSquareReceive: vi.fn(async () => false),
     setLineSquareReceive: vi.fn(async (enabled) => enabled),
+    getAgentResidentLimits: vi.fn(async () => ({ maxResidents: 5, idleMinutes: 10 })),
+    setAgentResidentLimits: vi.fn(async (limits) => limits),
     getAgentPersona: vi.fn(async () => ({ description: '', liveliness: 'normal' as const })),
     setAgentPersona: vi.fn(async (persona) => persona),
     submitAgentRoomPrompt: vi.fn(async () => ({ type: 'submitAgentRoomPrompt', requestId: 'x', ok: true, jobId: 'job-1' } as const)),
@@ -289,11 +292,12 @@ function fakeApi(): DesktopApi {
     mcpLocalClientConnect: vi.fn(async (client) => ({ client, installed: true, connected: true })),
     mcpLocalClientDisconnect: vi.fn(async () => undefined),
     mcpCallInternalTool: vi.fn(async () => ({ toolName: 'list_targets' as const, targets: [] })),
-    getAgentPermissions: vi.fn(async () => ({ catalog: [], defaults: [], subjects: [], rules: [], links: [], folders: [], eligibleChats: [], workspaceRoot: null })),
+    getAgentPermissions: vi.fn(async () => ({ catalog: [], defaults: [], subjects: [], rules: [], links: [], folders: [], eligibleChats: [], groupAdmins: [], workspaceRoot: null })),
     getAgentPermissionDefaults: vi.fn(async () => ({ rules: [] })),
     setAgentPermissionDefault: vi.fn(async () => ({ type: 'setAgentPermissionDefault' as const, requestId: 'r', ok: true as const, version: 1 })),
     revokeAgentWhitelistUser: vi.fn(async () => ({ type: 'revokeAgentWhitelistUser' as const, requestId: 'r', ok: true as const, revoked: 0 })),
     setAgentPermission: vi.fn(async () => ({ type: 'accepted' as const, requestId: 'r', ok: true as const })),
+    setAgentGroupAdmin: vi.fn(async () => 1),
     getAgentExecutionPolicy: vi.fn(async () => ({ level: 'workspace_write' as const, approvalTimeoutSeconds: 180, timeoutAction: 'DENY' as const, version: 1, updatedAt: new Date(0).toISOString() })),
     setAgentExecutionPolicy: vi.fn(async () => accepted),
     listAgentToolAllowlist: vi.fn(async () => []),
@@ -304,6 +308,15 @@ function fakeApi(): DesktopApi {
     setAgentFolderLink: vi.fn(async () => ({ type: 'accepted' as const, requestId: 'r', ok: true as const })),
     createChatFolder: vi.fn(async () => ({ type: 'accepted' as const, requestId: 'r', ok: true as const })),
     openChatFolder: vi.fn(async () => ({ type: 'accepted' as const, requestId: 'r', ok: true as const })),
+    getChatWorkNotes: vi.fn(async () => ({ type: 'accepted' as const, requestId: 'r', ok: true as const })),
+    getChatWorkNoteVersion: vi.fn(async () => ({ type: 'accepted' as const, requestId: 'r', ok: true as const })),
+    saveChatWorkNote: vi.fn(async () => ({ type: 'accepted' as const, requestId: 'r', ok: true as const })),
+    listTodos: vi.fn(async () => ({ todos: [], openCount: 0, chats: [] })),
+    addTodo: vi.fn(),
+    updateTodo: vi.fn(),
+    getTodoOpenCount: vi.fn(async () => 0),
+    getTodoAutoCapture: vi.fn(async () => true),
+    setTodoAutoCapture: vi.fn(async (enabled: boolean) => enabled),
     listProjectFolders: vi.fn(async () => ({ type: 'listProjectFolders' as const, requestId: 'r', ok: true as const, folders: [] })),
     chooseProjectFolder: vi.fn(async () => ({ type: 'chooseProjectFolder' as const, requestId: 'r', ok: true as const, path: null })),
     bindProjectFolder: vi.fn(async () => ({ type: 'accepted' as const, requestId: 'r', ok: true as const })),
@@ -716,6 +729,119 @@ describe('operator console', () => {
     expect(rows[0]?.querySelector('.message-sender-name')).toBeNull();
     expect(rows[1]?.querySelector('.message')).toBeTruthy();
     expect(rows[1]?.querySelector('.message-sender-name')).toBeNull();
+  });
+
+  describe('profile popup', () => {
+    const mid = `u${'a1'.repeat(16)}`;
+    const profileMessage = (chatType: 'group' | 'direct' = 'group') => ({ ...message('account-A', 'profile-msg'), chatType, chatId: chatType === 'direct' ? mid : 'same-chat', senderId: mid, senderName: '小美' });
+    const asRole = (productRole: 'AGENT' | 'PRIMARY_ADMIN', chatType: 'group' | 'direct' = 'group') => ({ ...snapshot, addFriendBasisEnabled: true,
+      accounts: [{ ...snapshot.accounts[0]!, productRole }, snapshot.accounts[1]!],
+      conversations: [{ ...snapshot.conversations[0]!, chatType, chatId: chatType === 'direct' ? mid : 'same-chat' }, snapshot.conversations[1]!] });
+
+    it('gives the Primary Admin account no avatar button, name button or popup', async () => {
+      const api = fakeApi();
+      api.getSnapshot = vi.fn(async () => asRole('PRIMARY_ADMIN'));
+      api.listMessages = vi.fn(async () => ({ messages: [profileMessage()], olderCursor: null }));
+      const { container } = await renderLineApp(api);
+      await screen.findByText('profile-msg');
+      expect(screen.queryByRole('button', { name: /小美/ })).toBeNull();
+      expect(container.querySelector('.profile-entry')).toBeNull();
+      fireEvent.click(container.querySelector('.sender-avatar')!);
+      fireEvent.click(screen.getByText('小美'));
+      expect(screen.queryByRole('dialog', { name: '小美' })).toBeNull();
+      expect(api.listFriends).not.toHaveBeenCalled();
+      expect(api.readChatMemberCard).not.toHaveBeenCalled();
+    });
+
+    const memberCard = (addable: boolean, relation = 'RECOMMENDED') => ({ type: 'readChatMemberCard', requestId: 'x', ok: true, relation, addable });
+    const agentGroupApi = (card: () => Promise<unknown>) => {
+      const api = fakeApi();
+      api.getSnapshot = vi.fn(async () => asRole('AGENT'));
+      api.listMessages = vi.fn(async () => ({ messages: [profileMessage()], olderCursor: null }));
+      api.readChatMemberCard = vi.fn(card) as unknown as NonNullable<DesktopApi['readChatMemberCard']>;
+      return api;
+    };
+
+    it('gives the Agent group sender avatar the profile entry and the sender name none', async () => {
+      const api = agentGroupApi(async () => memberCard(true));
+      const { container } = await renderLineApp(api);
+      await screen.findByText('profile-msg');
+      expect(screen.getAllByRole('button', { name: /小美/ })).toHaveLength(1);
+      expect(container.querySelectorAll('.profile-entry')).toHaveLength(1);
+      expect(container.querySelector('.profile-entry-avatar .sender-avatar')).toBeTruthy();
+      const name = container.querySelector('.message-sender-name')!;
+      expect(name.tagName).toBe('SPAN');
+      expect(name.closest('.profile-entry')).toBeNull();
+      fireEvent.click(name);
+      expect(screen.queryByRole('dialog', { name: '小美' })).toBeNull();
+    });
+
+    it('opens the popup from the Agent sender avatar and sends addFriendFromChat after the confirm', async () => {
+      const api = agentGroupApi(async () => memberCard(true));
+      const addFriendFromChat = vi.fn(async () => ({ type: 'addFriendFromChat', requestId: 'x', ok: true, status: 'added', error: null }));
+      api.addFriendFromChat = addFriendFromChat as unknown as NonNullable<DesktopApi['addFriendFromChat']>;
+      const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+      await renderLineApp(api);
+      await screen.findByText('profile-msg');
+      fireEvent.click(screen.getAllByRole('button', { name: /小美/ })[0]!);
+      const dialog = await screen.findByRole('dialog', { name: '小美' });
+      expect(api.readChatMemberCard).toHaveBeenCalledWith({ accountId: 'account-A', chatType: 'group', chatId: 'same-chat' }, mid);
+      fireEvent.click(await within(dialog).findByRole('button', { name: '+好友' }));
+      expect(confirm).toHaveBeenCalledWith('確定要把「小美」加為好友？');
+      await waitFor(() => expect(addFriendFromChat).toHaveBeenCalledWith({ accountId: 'account-A', chatType: 'group', chatId: 'same-chat' }, mid));
+      expect(await within(dialog).findByText('已加為好友')).toBeTruthy();
+      expect(dialog.textContent).not.toContain(mid);
+      expect(api.listFriends).not.toHaveBeenCalled();
+    });
+
+    it('shows no +好友 button when the member card is not addable', async () => {
+      const api = agentGroupApi(async () => memberCard(false, 'FRIEND'));
+      await renderLineApp(api);
+      await screen.findByText('profile-msg');
+      fireEvent.click(screen.getAllByRole('button', { name: /小美/ })[0]!);
+      const dialog = await screen.findByRole('dialog', { name: '小美' });
+      await waitFor(() => expect(within(dialog).queryByText('正在確認好友狀態…')).toBeNull());
+      expect(within(dialog).queryByRole('button', { name: '+好友' })).toBeNull();
+    });
+
+    it('shows the failure text when the member card read fails', async () => {
+      const api = agentGroupApi(async () => ({ type: 'readChatMemberCard', requestId: 'x', ok: false, code: 'X' }));
+      await renderLineApp(api);
+      await screen.findByText('profile-msg');
+      fireEvent.click(screen.getAllByRole('button', { name: /小美/ })[0]!);
+      const dialog = await screen.findByRole('dialog', { name: '小美' });
+      expect(await within(dialog).findByText('無法確認 LINE 好友關係。')).toBeTruthy();
+      expect(within(dialog).queryByRole('button', { name: '+好友' })).toBeNull();
+    });
+
+    it('hides the +好友 button after an add that returns no relation, without a second card read', async () => {
+      const api = agentGroupApi(async () => memberCard(true));
+      const addFriendFromChat = vi.fn(async () => ({ type: 'addFriendFromChat', requestId: 'x', ok: true, status: 'added', error: null }));
+      api.addFriendFromChat = addFriendFromChat as unknown as NonNullable<DesktopApi['addFriendFromChat']>;
+      vi.spyOn(window, 'confirm').mockReturnValue(true);
+      await renderLineApp(api);
+      await screen.findByText('profile-msg');
+      fireEvent.click(screen.getAllByRole('button', { name: /小美/ })[0]!);
+      const dialog = await screen.findByRole('dialog', { name: '小美' });
+      fireEvent.click(await within(dialog).findByRole('button', { name: '+好友' }));
+      expect(await within(dialog).findByText('已加為好友')).toBeTruthy();
+      expect(within(dialog).queryByRole('button', { name: '+好友' })).toBeNull();
+      expect(api.readChatMemberCard).toHaveBeenCalledTimes(1);
+    });
+
+    it('opens the popup for the peer from the header avatar of an Agent direct chat', async () => {
+      const api = fakeApi();
+      api.getSnapshot = vi.fn(async () => asRole('AGENT', 'direct'));
+      api.listMessages = vi.fn(async () => ({ messages: [profileMessage('direct')], olderCursor: null }));
+      await renderLineApp(api);
+      await screen.findByText('profile-msg');
+      fireEvent.click(screen.getByRole('button', { name: '查看「同名群組」的資料' }));
+      const dialog = await screen.findByRole('dialog', { name: '同名群組' });
+      expect(await within(dialog).findByRole('button', { name: '+好友' })).toBeTruthy();
+      expect(api.listFriends).toHaveBeenCalledWith('account-A');
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(screen.queryByRole('dialog', { name: '同名群組' })).toBeNull();
+    });
   });
 
   describe('read receipts', () => {
@@ -1460,7 +1586,7 @@ describe('operator console', () => {
     render(<App api={fakeApi()} />);
     const navigation = await screen.findByRole('navigation', { name: '主要導覽' });
     expect(Array.from(navigation.querySelectorAll('.nav-short'), (item) => item.textContent)).toEqual([
-      '聊天', '助理', '排程', '搜尋', '任務', '設定',
+      '聊天', '助理', '排程', '搜尋', '待辦', '任務', '設定',
     ]);
     fireEvent.click(screen.getByRole('button', { name: '設定' }));
     expect(await screen.findByRole('tab', { name: '紀錄' })).toBeTruthy();

@@ -1,8 +1,8 @@
-import { EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME, GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, isExternalSessionToolName, AGENT_ROOM_HISTORY_TOOL_NAME, isChatDownloadFolderToolName, SET_CHAT_DEFAULT_DOWNLOAD_FOLDER_TOOL_NAME,LIST_SEND_TARGETS_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, SCHEDULE_TOOL_NAMES, isScheduleToolName, MCP_TOOL_EFFECTS, MCP_TOOL_PERMISSIONS, MCP_TOOL_NAMES, McpToolNameSchema, type McpInternalToolName, type EffectivePermissions, type ConversationKey, type McpToolName } from '@line-agent/contracts';
+import { type ChatNotesChat, type TodoChat, type TodoToolName, TODO_ADD_TOOL_NAME, TODO_LIST_TOOL_NAME, TODO_UPDATE_TOOL_NAME, isTodoToolName, GET_CHAT_NOTES_TOOL_NAME, UPDATE_CHAT_NOTES_TOOL_NAME, AGENT_TASK_ADMIN_TOOL_NAMES,AGENT_TASK_JOB_TOOL_NAMES, isAgentTaskToolName, EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME, GET_CHAT_RULES_TOOL_NAME, SET_CHAT_RULES_TOOL_NAME, GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, isExternalSessionToolName, AGENT_ROOM_HISTORY_TOOL_NAME, isChatDownloadFolderToolName, SET_CHAT_DEFAULT_DOWNLOAD_FOLDER_TOOL_NAME,LIST_SEND_TARGETS_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, SCHEDULE_TOOL_NAMES, isScheduleToolName, MCP_TOOL_EFFECTS, MCP_TOOL_PERMISSIONS, MCP_TOOL_NAMES, McpToolNameSchema, type McpInternalToolName, type EffectivePermissions, type ConversationKey, type McpToolName } from '@line-agent/contracts';
 import type { Pool, PoolClient } from 'pg';
 import { lockAndCheckAgentAuthorization, lockAndCheckFreeMode } from './agent-authorization.js';
 import { findSharedAdminChat, type SharedAdminChat } from './agent-repository.js';
-import { FREE_MODE_MEMBER_ID, allPermissions, findPrimaryAdminUser, resolveLinkedChats, resolveUserPermissions } from './agent-permissions.js';
+import { FREE_MODE_MEMBER_ID, allPermissions, findPrimaryAdminUser, isGroupAdmin, resolveLinkedChats, resolveUserPermissions } from './agent-permissions.js';
 import { parseRoleScope, type ProductRole } from './managed-mcp-scopes.js';
 
 /** Fixed principal and account scopes of the token-less external local MCP client. */
@@ -36,7 +36,29 @@ export class McpDomainError extends Error {
  * never a friend, room-grant user or external token.
  */
 export const mayLineSend = (principalId: string): boolean =>
-  principalId === 'internal:ui' || principalId === SCHEDULE_PRINCIPAL_ID || principalId.startsWith('internal:primary_admin:');
+  principalId === 'internal:ui' || principalId === SCHEDULE_PRINCIPAL_ID || principalId.startsWith('internal:primary_admin:')
+  || principalId.startsWith(TASK_PRINCIPAL_PREFIX);
+
+/** Principal of a task run: `internal:task:<taskId>`. Same data scope and permissions as the room operator, one audit identity per task. */
+export const TASK_PRINCIPAL_PREFIX = 'internal:task:';
+
+/** The Primary Admin's LINE jobs and the desktop operator list, add and update todos. Every other principal may only add (see todoSourceChat). */
+export const mayManageTodos = (principalId: string): boolean => principalId === 'internal:ui' || principalId.startsWith('internal:primary_admin:');
+/** The request id of a mention Agent job of a forwarding rule (`schedule:<scheduleId>:forward:<workId>`, see agent-schedule-service). */
+const FORWARD_REQUEST_ID = /^schedule:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):forward:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+/** Who calls the task tools: an admin principal (the room or the Primary Admin), a task job with its own task id, or nobody that may. */
+export type AgentTaskCaller = { kind: 'admin' } | { kind: 'task'; taskId: string };
+export function agentTaskCallerOf(principalId: string): AgentTaskCaller | null {
+  if (principalId === 'internal:ui' || principalId.startsWith('internal:primary_admin:')) return { kind: 'admin' };
+  if (principalId.startsWith(TASK_PRINCIPAL_PREFIX) && principalId.length > TASK_PRINCIPAL_PREFIX.length) return { kind: 'task', taskId: principalId.slice(TASK_PRINCIPAL_PREFIX.length) };
+  return null;
+}
+/** True when the caller may call the tool. A task job may call only the job tools, an admin only the admin tools. */
+export function mayCallTaskTool(caller: AgentTaskCaller | null, toolName: string): boolean {
+  if (!caller || !isAgentTaskToolName(toolName)) return false;
+  return (caller.kind === 'admin' ? AGENT_TASK_ADMIN_TOOL_NAMES : AGENT_TASK_JOB_TOOL_NAMES).includes(toolName);
+}
 
 /**
  * Full authority over the download folders of any chat of the account: only the Primary Admin's LINE jobs and the desktop
@@ -222,7 +244,8 @@ export class McpTokenRepository {
       // Agent-room history remains internal-only.
       const externalTool = input.toolName === null ? null : McpToolNameSchema.safeParse(input.toolName);
       const localEffectTool = input.toolName === LIST_SEND_TARGETS_TOOL_NAME || input.toolName === SEND_TO_TARGET_TOOL_NAME || isScheduleToolName(input.toolName)
-        || isExternalSessionToolName(input.toolName) || input.toolName === READ_MESSAGE_ATTACHMENT_TOOL_NAME;
+        || isExternalSessionToolName(input.toolName) || input.toolName === READ_MESSAGE_ATTACHMENT_TOOL_NAME
+        || input.toolName === GET_CHAT_NOTES_TOOL_NAME || input.toolName === TODO_LIST_TOOL_NAME;
       if (input.toolName !== null && !externalTool?.success && !localEffectTool) {
         await reject([], 'SCOPE_DENIED');
         throw new McpDomainError('SCOPE_DENIED', `The external MCP endpoint does not offer tool "${input.toolName}".`);
@@ -268,7 +291,7 @@ export class McpTokenRepository {
           client,
           principalId,
           authorizedAccountIds,
-          toolScopes: [...MCP_TOOL_NAMES, LIST_SEND_TARGETS_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME, ...SCHEDULE_TOOL_NAMES, ...EXTERNAL_SESSION_TOOL_NAMES],
+          toolScopes: [...MCP_TOOL_NAMES, LIST_SEND_TARGETS_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME, GET_CHAT_NOTES_TOOL_NAME, TODO_LIST_TOOL_NAME, ...SCHEDULE_TOOL_NAMES, ...EXTERNAL_SESSION_TOOL_NAMES],
         }));
       } catch (stepError) {
         if (stepError instanceof McpDomainError && stepError.code === 'INVALID_INPUT') {
@@ -336,20 +359,27 @@ export class McpTokenRepository {
     includeHistory = toolName === AGENT_ROOM_HISTORY_TOOL_NAME,
   ): Promise<{ principalId: string; scope: InternalDataScope; permissions: EffectivePermissions; history: { allowed: boolean; shared: SharedAdminChat | null };
     chatFolderScope: ChatFolderScope | null }> {
-    let context: { sourceType: 'ui' } | { sourceType: 'schedule'; accountScope: string[] | null } | { sourceType: 'line'; jobId: string };
+    let context: { sourceType: 'ui' } | { sourceType: 'schedule'; accountScope: string[] | null } | { sourceType: 'task'; taskId: string } | { sourceType: 'line'; jobId: string };
     if (initial.sourceType === 'job') {
-      const row = (await client.query<{ account_id: string | null; generation: string | number; status: string; source_type: string; mcp_account_scope: string[] | null }>(
-        `SELECT account_id, generation, status, source_type, mcp_account_scope FROM agent_jobs WHERE job_id = $1`,
+      const row = (await client.query<{ account_id: string | null; generation: string | number; status: string; source_type: string; mcp_account_scope: string[] | null; task_id: string | null }>(
+        `SELECT account_id, generation, status, source_type, mcp_account_scope, task_id FROM agent_jobs WHERE job_id = $1`,
         [initial.jobId],
       )).rows[0];
       // A UI job of the shared Agent room has no account (NULL === NULL); a LINE job must match its account exactly,
       // and the DB CHECK guarantees a LINE job is never account-less.
       if (!row || row.status !== 'running' || Number(row.generation) !== initial.generation || row.account_id !== initial.accountId
-        || (row.source_type !== 'ui' && row.source_type !== 'line' && row.source_type !== 'schedule') || (row.source_type === 'line' && row.account_id === null)) {
+        || (row.source_type !== 'ui' && row.source_type !== 'line' && row.source_type !== 'schedule' && row.source_type !== 'task') || (row.source_type === 'line' && row.account_id === null)
+        || (row.source_type === 'task' && row.task_id === null)) {
         return this.rejectInternal(client, toolName, row?.account_id ? [row.account_id] : [], 'The Agent job is no longer authorized to use LINEJS MCP tools.');
       }
-      context = row.source_type === 'ui' ? { sourceType: 'ui' } : row.source_type === 'schedule' ? { sourceType: 'schedule', accountScope: row.mcp_account_scope } : { sourceType: 'line', jobId: initial.jobId };
+      context = row.source_type === 'ui' ? { sourceType: 'ui' } : row.source_type === 'schedule' ? { sourceType: 'schedule', accountScope: row.mcp_account_scope }
+        : row.source_type === 'task' ? { sourceType: 'task', taskId: row.task_id! } : { sourceType: 'line', jobId: initial.jobId };
     } else context = initial.sourceType === 'schedule' ? { sourceType: 'schedule', accountScope: initial.accountScope == null ? null : [...initial.accountScope] } : initial;
+    if (context.sourceType === 'task') {
+      // The principal names the task of the job row, never a tool argument. Full operator data scope; no room history, no chat folders.
+      return { principalId: `${TASK_PRINCIPAL_PREFIX}${context.taskId}`, scope: { kind: 'full' }, permissions: allPermissions('ALLOW'),
+        history: { allowed: false, shared: null }, chatFolderScope: null };
+    }
     if (context.sourceType === 'schedule') {
       // NULL is legacy/internal full operator scope; externally created schedules carry their fixed account scope.
       return { principalId: SCHEDULE_PRINCIPAL_ID,
@@ -455,14 +485,75 @@ export class McpTokenRepository {
     /** True only for a job of the Primary Admin in the direct chat of the Agent account (forward_to_session). */
     forwardToSession: boolean;
     /** True only for a job of the Primary Admin in the 1:1 chat, or an Agent room job (set_summary_guide). */
-    summaryGuideWrite: boolean }> {
+    summaryGuideWrite: boolean;
+    /** True only for a LINE job of the Primary Admin in a group or room (get_chat_rules, set_chat_rules). */
+    chatRules: boolean;
+    /** True for every principal except the task and schedule jobs (get_chat_notes, update_chat_notes; tools/call re-checks the chat). */
+    chatNotes: boolean;
+    /** The todo tools the principal may call (a hint for tools/list; tools/call re-checks). */
+    todoTools: TodoToolName[];
+    /** The task tools the principal may call (admin tools, job tools, or none); a hint for tools/list, tools/call re-checks. */
+    taskCaller: AgentTaskCaller | null }> {
     return this.withMcpTransaction(input.signal, async (client) => {
       const resolved = await this.resolveInternalPrincipal(client, input.context, null, true);
       const adminDirect = (await this.primaryAdminDirectJobAccount(client, input.context, resolved.principalId)) !== null;
-      return { permissions: resolved.permissions, roomHistory: resolved.history.allowed, lineSend: mayLineSend(resolved.principalId),
+      return { taskCaller: agentTaskCallerOf(resolved.principalId),
+        permissions: resolved.permissions, roomHistory: resolved.history.allowed, lineSend: mayLineSend(resolved.principalId),
         chatFolders: resolved.chatFolderScope !== null, chatFolderScope: resolved.chatFolderScope,
-        forwardToSession: adminDirect, summaryGuideWrite: adminDirect || resolved.principalId === 'internal:ui' };
+        forwardToSession: adminDirect, summaryGuideWrite: adminDirect || resolved.principalId === 'internal:ui',
+        chatRules: (await this.primaryAdminRulesChat(client, input.context, resolved.principalId)) !== null,
+        chatNotes: !resolved.principalId.startsWith(TASK_PRINCIPAL_PREFIX) && resolved.principalId !== SCHEDULE_PRINCIPAL_ID,
+        todoTools: await this.todoToolsFor(client, input.context, resolved.principalId) };
     });
+  }
+
+  /**
+   * The group or room that a todo_add call of a chat job or a schedule job may use, or null. A chat job: the group or room of its job row.
+   * A schedule job: the source chat of the rule run that started it (the work row named by its request id `schedule:<id>:forward:<workId>`).
+   * The job row was already checked by resolveInternalPrincipal.
+   */
+  private async todoSourceChat(client: PoolClient, context: InternalAgentExecutionContext, principalId: string): Promise<{ chat: TodoChat; scheduleId: string | null } | null> {
+    if (context.sourceType !== 'job' && context.sourceType !== 'line') return null;
+    if (principalId === SCHEDULE_PRINCIPAL_ID) {
+      const job = (await client.query<{ source_request_id: string | null }>(
+        "SELECT source_request_id FROM agent_jobs WHERE job_id = $1 AND source_type = 'schedule'", [context.jobId])).rows[0];
+      const parts = job?.source_request_id ? FORWARD_REQUEST_ID.exec(job.source_request_id) : null;
+      if (!parts) return null;
+      const work = (await client.query<{ account_id: string; chat_type: string; chat_id: string }>(
+        'SELECT account_id, chat_type, chat_id FROM agent_schedule_forward_work WHERE schedule_id = $1 AND work_id = $2', [parts[1], parts[2]])).rows[0];
+      if (!work || (work.chat_type !== 'group' && work.chat_type !== 'room')) return null;
+      return { chat: { accountId: work.account_id, chatType: work.chat_type, chatId: work.chat_id }, scheduleId: parts[1]! };
+    }
+    if (principalId.startsWith(TASK_PRINCIPAL_PREFIX)) return null;
+    const own = (await client.query<{ account_id: string; chat_type: string; chat_id: string }>(
+      "SELECT account_id, chat_type, chat_id FROM agent_jobs WHERE job_id = $1 AND source_type = 'line'", [context.jobId])).rows[0];
+    if (!own || (own.chat_type !== 'group' && own.chat_type !== 'room')) return null;
+    return { chat: { accountId: own.account_id, chatType: own.chat_type, chatId: own.chat_id }, scheduleId: null };
+  }
+
+  /** The todo tools that the principal may call. Admin principals: all. A chat job or a schedule job of a rule: todo_add. A task job: none. */
+  private async todoToolsFor(client: PoolClient, context: InternalAgentExecutionContext, principalId: string): Promise<TodoToolName[]> {
+    if (mayManageTodos(principalId)) return [TODO_LIST_TOOL_NAME, TODO_ADD_TOOL_NAME, TODO_UPDATE_TOOL_NAME];
+    return (await this.todoSourceChat(client, context, principalId)) ? [TODO_ADD_TOOL_NAME] : [];
+  }
+
+  /**
+   * The group or room of a LINE job of the Primary Admin or of a group admin of that chat, or null. The job row was already checked by
+   * resolveInternalPrincipal. A group admin job is a non-free-mode LINE job whose sender is an ACTIVE group admin of the job chat
+   * (the covering grant is read in the same query).
+   */
+  private async primaryAdminRulesChat(client: PoolClient, context: InternalAgentExecutionContext, principalId: string): Promise<ConversationKey | null> {
+    if (context.sourceType !== 'job' && context.sourceType !== 'line') return null;
+    const row = (await client.query<{ account_id: string; chat_type: ConversationKey['chatType']; chat_id: string; free_mode: boolean;
+      source_type: string; source_message_id: string | null; source_sender_id: string | null }>(
+      'SELECT account_id, chat_type, chat_id, free_mode, source_type, source_message_id, source_sender_id FROM agent_jobs WHERE job_id = $1', [context.jobId])).rows[0];
+    if (!row || (row.chat_type !== 'group' && row.chat_type !== 'room')) return null;
+    const chat: ConversationKey = { accountId: row.account_id, chatType: row.chat_type, chatId: row.chat_id };
+    if (principalId.startsWith('internal:primary_admin:')) return chat;
+    if (row.source_type !== 'line' || row.free_mode) return null;
+    const senderMid = row.source_sender_id ?? (row.source_message_id === null ? null : (await client.query<{ sender_id: string }>(
+      'SELECT sender_id FROM messages WHERE account_id = $1 AND message_id = $2', [row.account_id, row.source_message_id])).rows[0]?.sender_id ?? null);
+    return senderMid !== null && await isGroupAdmin(client, row.account_id, row.chat_type, row.chat_id, senderMid) ? chat : null;
   }
 
   /**
@@ -481,6 +572,10 @@ export class McpTokenRepository {
     requestedAccountId?: string;
     /** Explicit chat the tool call asks for; a chat-scoped job asking for any other chat is denied. */
     requestedChat?: { chatType?: ConversationKey['chatType']; chatId?: string };
+    /** Chat notes tools only: the chat that the call names (`chat` argument). A chat job may not name one. */
+    requestedNotesChat?: ChatNotesChat;
+    /** todo_add only: the chat that the call names (`chat` argument). A chat job and a schedule job may not name one. */
+    requestedTodoChat?: TodoChat;
     signal?: AbortSignal;
     execute: (context: {
       client: PoolClient;
@@ -498,9 +593,17 @@ export class McpTokenRepository {
       sharedAdminChat?: SharedAdminChat | null;
       /** Download folder tools only: the authority of the principal, re-derived in this transaction. */
       chatFolderScope?: ChatFolderScope;
+      /** Chat rules tools only: the group or room of the job, read from the job row. */
+      ownChat?: ConversationKey;
+      /** Chat notes tools only: the chat whose note the call reads or writes, derived from the job row (a chat job) or the call (Primary Admin, internal:ui). */
+      notesChat?: ChatNotesChat;
+      /** todo_add only: the group or room of the new todo, derived from the job row (a chat job, a schedule job) or from the call (Primary Admin, internal:ui). */
+      todoChat?: TodoChat;
+      /** todo_add only: the rule that started a schedule job; null for every other caller. */
+      todoScheduleId?: string | null;
     }) => Promise<{ data: T; resultCount?: number;
-      /** Download folder tools only: the call was refused by the tool body; it is audited as AUTH_REJECTED with this disposition. */
-      refused?: 'SCOPE_DENIED' | 'PERMISSION_DENIED' }>;
+      /** Download folder and chat notes tools only: the call was refused by the tool body; it is audited as AUTH_REJECTED with this disposition. */
+      refused?: 'SCOPE_DENIED' | 'PERMISSION_DENIED' | 'INVALID_INPUT' }>;
   }): Promise<T> {
     return this.withMcpTransaction(input.signal, async (client) => {
 
@@ -626,6 +729,162 @@ export class McpTokenRepository {
           accountScopes: scope.kind === 'accounts' ? [...scope.accountIds] : [], grantVersion: null, disposition: 'ALLOWED', resultCount: resultCount ?? null,
         });
         return data;
+      }
+
+      // Task tools: an admin principal (admin tools) or a task job (job tools), re-derived on every call from the job row.
+      // The tool body works on the task of the principal only; it runs after this transaction (the caller reads the job row inside execute).
+      if (isAgentTaskToolName(input.toolName)) {
+        if (!mayCallTaskTool(agentTaskCallerOf(principalId), input.toolName)) {
+          await this.insertAudit(client, {
+            tokenId: null, principalId, initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
+            accountScopes: [], grantVersion: null, disposition: 'PERMISSION_DENIED', resultCount: null,
+          });
+          await client.query('COMMIT');
+          throw new McpDomainError('PERMISSION_DENIED', 'This Agent job does not have permission to use this tool.');
+        }
+        const { data, resultCount } = await input.execute({ client, principalId, authorizedAccountIds: [], ownLineNamesOnly: false });
+        await this.insertAudit(client, {
+          tokenId: null, principalId, initiator: 'internal_agent', action: 'TOOL_CALLED', toolName: input.toolName,
+          accountScopes: [], grantVersion: null, disposition: 'ALLOWED', resultCount: resultCount ?? null,
+        });
+        return data;
+      }
+
+      // get_chat_rules and set_chat_rules: only a LINE job of the Primary Admin in a group or room, re-derived on every call.
+      // The chat is the chat of the job row. The tool has no chat argument.
+      if (input.toolName === GET_CHAT_RULES_TOOL_NAME || input.toolName === SET_CHAT_RULES_TOOL_NAME) {
+        const ownChat = await this.primaryAdminRulesChat(client, input.context, principalId);
+        if (ownChat === null) {
+          await this.insertAudit(client, {
+            tokenId: null, principalId, initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
+            accountScopes: [], grantVersion: null, disposition: 'SCOPE_DENIED', resultCount: null,
+          });
+          await client.query('COMMIT');
+          throw new McpDomainError('SCOPE_DENIED', 'Only the Primary Admin or a group admin of this chat can use this tool, and only in a group or room chat.');
+        }
+        let executed: { data: T; resultCount?: number };
+        try { executed = await input.execute({ client, principalId, authorizedAccountIds: [ownChat.accountId], ownLineNamesOnly: false, ownChat }); }
+        catch (error) {
+          if (error instanceof McpDomainError && error.code === 'INVALID_INPUT') {
+            await this.insertAudit(client, {
+              tokenId: null, principalId, initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
+              accountScopes: [ownChat.accountId], grantVersion: null, disposition: 'INVALID_INPUT', resultCount: null,
+            });
+            await client.query('COMMIT');
+          }
+          throw error;
+        }
+        await this.insertAudit(client, {
+          tokenId: null, principalId, initiator: 'internal_agent', action: 'TOOL_CALLED', toolName: input.toolName,
+          accountScopes: [ownChat.accountId], grantVersion: null, disposition: 'ALLOWED', resultCount: executed.resultCount ?? null,
+        });
+        return executed.data;
+      }
+
+      // get_chat_notes and update_chat_notes: a LINE job reaches its own chat only. The Primary Admin job and the desktop operator
+      // (internal:ui) may name any chat. Task and schedule jobs never reach the notes. Re-derived on every call from the job row.
+      if (input.toolName === GET_CHAT_NOTES_TOOL_NAME || input.toolName === UPDATE_CHAT_NOTES_TOOL_NAME) {
+        const refuse = async (disposition: 'SCOPE_DENIED' | 'PERMISSION_DENIED' | 'INVALID_INPUT', message: string): Promise<never> => {
+          await this.insertAudit(client, {
+            tokenId: null, principalId, initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
+            accountScopes: [], grantVersion: null, disposition, resultCount: null,
+          });
+          await client.query('COMMIT');
+          throw new McpDomainError(disposition, message);
+        };
+        const requested = input.requestedNotesChat ?? null;
+        let notesChat: ChatNotesChat;
+        if (principalId === 'internal:ui') {
+          if (!requested) return refuse('INVALID_INPUT', 'chat is required.');
+          notesChat = requested;
+        } else if (principalId.startsWith(TASK_PRINCIPAL_PREFIX) || principalId === SCHEDULE_PRINCIPAL_ID
+          || (input.context.sourceType !== 'job' && input.context.sourceType !== 'line')) {
+          return refuse('PERMISSION_DENIED', 'This Agent job does not have permission to use this tool.');
+        } else {
+          const own = (await client.query<{ account_id: string; chat_type: ConversationKey['chatType']; chat_id: string }>(
+            "SELECT account_id, chat_type, chat_id FROM agent_jobs WHERE job_id = $1 AND source_type = 'line'", [input.context.jobId])).rows[0];
+          if (!own || (own.chat_type !== 'direct' && own.chat_type !== 'group' && own.chat_type !== 'room')) {
+            return refuse('PERMISSION_DENIED', 'This Agent job does not have permission to use this tool.');
+          }
+          const ownChat: ChatNotesChat = { accountId: own.account_id, chatType: own.chat_type, chatId: own.chat_id };
+          if (principalId.startsWith('internal:primary_admin:')) notesChat = requested ?? ownChat;
+          else if (requested) return refuse('SCOPE_DENIED', 'This Agent job may use the notes of its own chat only. Leave out chat.');
+          else notesChat = ownChat;
+        }
+        let executed: { data: T; resultCount?: number; refused?: 'SCOPE_DENIED' | 'PERMISSION_DENIED' | 'INVALID_INPUT' };
+        try {
+          executed = await input.execute({ client, principalId, authorizedAccountIds: [notesChat.accountId], ownLineNamesOnly: false, notesChat });
+        } catch (error) {
+          if (error instanceof McpDomainError && error.code === 'INVALID_INPUT') {
+            await this.insertAudit(client, {
+              tokenId: null, principalId, initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
+              accountScopes: [notesChat.accountId], grantVersion: null, disposition: 'INVALID_INPUT', resultCount: null,
+            });
+            await client.query('COMMIT');
+          }
+          throw error;
+        }
+        // A refusal of the tool body (a write that names an old version) is audited as AUTH_REJECTED; the caller still gets its result.
+        await this.insertAudit(client, executed.refused
+          ? { tokenId: null, principalId, initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
+            accountScopes: [notesChat.accountId], grantVersion: null, disposition: executed.refused, resultCount: null }
+          : { tokenId: null, principalId, initiator: 'internal_agent', action: 'TOOL_CALLED', toolName: input.toolName,
+            accountScopes: [notesChat.accountId], grantVersion: null, disposition: 'ALLOWED', resultCount: executed.resultCount ?? null });
+        return executed.data;
+      }
+
+      // todo_list, todo_add and todo_update (docs/design/group-todos.md). Re-derived on every call from the job row.
+      // The Primary Admin job and the desktop operator (internal:ui) may call all three. A chat job may add a todo to its own group or room.
+      // A schedule job may add a todo to the source chat of its rule. Task jobs never reach the todos. Only an admin changes a status.
+      if (isTodoToolName(input.toolName)) {
+        const refuse = async (disposition: 'SCOPE_DENIED' | 'PERMISSION_DENIED' | 'INVALID_INPUT', message: string): Promise<never> => {
+          await this.insertAudit(client, {
+            tokenId: null, principalId, initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
+            accountScopes: [], grantVersion: null, disposition, resultCount: null,
+          });
+          await client.query('COMMIT');
+          throw new McpDomainError(disposition, message);
+        };
+        const denied = 'This Agent job does not have permission to use this tool.';
+        let todoChat: TodoChat | undefined;
+        let todoScheduleId: string | null = null;
+        if (input.toolName !== TODO_ADD_TOOL_NAME) {
+          if (!mayManageTodos(principalId)) return refuse('PERMISSION_DENIED', denied);
+        } else {
+          const requested = input.requestedTodoChat ?? null;
+          if (mayManageTodos(principalId)) {
+            // The desktop operator names the chat. A Primary Admin job names it, or uses the group or room of the job.
+            const own = principalId === 'internal:ui' ? null : (await this.todoSourceChat(client, input.context, principalId))?.chat ?? null;
+            const chat = requested ?? own;
+            if (!chat) return refuse('INVALID_INPUT', 'chat is required.');
+            todoChat = chat;
+          } else {
+            if (principalId.startsWith(TASK_PRINCIPAL_PREFIX)) return refuse('PERMISSION_DENIED', denied);
+            if (requested) return refuse('SCOPE_DENIED', 'This Agent job may add todos to its own chat only. Leave out chat.');
+            const source = await this.todoSourceChat(client, input.context, principalId);
+            if (!source) return refuse('PERMISSION_DENIED', denied);
+            todoChat = source.chat;
+            todoScheduleId = source.scheduleId;
+          }
+        }
+        let executed: { data: T; resultCount?: number; refused?: 'SCOPE_DENIED' | 'PERMISSION_DENIED' | 'INVALID_INPUT' };
+        const accountScopes = todoChat ? [todoChat.accountId] : [];
+        try {
+          executed = await input.execute({ client, principalId, authorizedAccountIds: accountScopes, ownLineNamesOnly: false,
+            ...(todoChat ? { todoChat } : {}), todoScheduleId });
+        } catch (error) {
+          if (error instanceof McpDomainError && error.code === 'INVALID_INPUT') {
+            await this.insertAudit(client, {
+              tokenId: null, principalId, initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
+              accountScopes, grantVersion: null, disposition: 'INVALID_INPUT', resultCount: null,
+            });
+            await client.query('COMMIT');
+          }
+          throw error;
+        }
+        await this.insertAudit(client, { tokenId: null, principalId, initiator: 'internal_agent', action: 'TOOL_CALLED', toolName: input.toolName,
+          accountScopes, grantVersion: null, disposition: 'ALLOWED', resultCount: executed.resultCount ?? null });
+        return executed.data;
       }
 
       // set_summary_guide: only a job of the Primary Admin in the 1:1 chat, or an Agent room job, re-derived on every call.

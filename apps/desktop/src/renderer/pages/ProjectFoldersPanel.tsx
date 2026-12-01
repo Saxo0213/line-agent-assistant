@@ -1,13 +1,13 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { IpcResult, ProjectFolderEntry, ProjectFolderMode } from '@line-agent/contracts';
 import type { DesktopApi } from '../../preload/api.js';
 import { projectFoldersTextFor, type ProjectFoldersCopyKey } from '../../desktop-project-folders-copy.js';
 import { useDesktopLocale } from '../desktop-i18n.js';
+import { useDialog } from './AgentExtensionsSettings.js';
 
 export type OwnedChatType = 'direct' | 'group' | 'room';
 export type ProjectFolderRoute = { accountId: string; chatType: OwnedChatType; chatId: string };
 type Message = { kind: 'notice' | 'error'; text: string };
-type Pending = { path: string; mode: ProjectFolderMode };
 
 const ERROR_TEXT: Record<string, ProjectFoldersCopyKey> = {
   PROJECT_FOLDER_NOT_ABSOLUTE: 'errNotAbsolute',
@@ -27,8 +27,11 @@ export function ProjectFoldersPanel({ api, route }: { api: DesktopApi; route: Pr
   const [loading, setLoading] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [pending, setPending] = useState<Pending | null>(null);
   const [message, setMessage] = useState<Message | null>(null);
+  // The folder that the picker returned. The confirm dialog is open while this is set.
+  const [candidate, setCandidate] = useState<string | null>(null);
+  const [candidateMode, setCandidateMode] = useState<ProjectFolderMode>('READ');
+  const [candidateError, setCandidateError] = useState<string | null>(null);
   const requestSeq = useRef(0);
 
   const errorText = useCallback((result: IpcResult | null): string => {
@@ -53,7 +56,7 @@ export function ProjectFoldersPanel({ api, route }: { api: DesktopApi; route: Pr
 
   // Load when the panel mounts and when the chat changes. A title change does not reload.
   useEffect(() => {
-    setPending(null); setMessage(null); setFolders(null); setLoadFailed(false);
+    setMessage(null); setCandidate(null); setFolders(null); setLoadFailed(false);
     void load();
     return () => { requestSeq.current += 1; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -65,19 +68,37 @@ export function ProjectFoldersPanel({ api, route }: { api: DesktopApi; route: Pr
     try { await action(); } catch { setMessage({ kind: 'error', text: text('errGeneric') }); } finally { setBusy(false); }
   }
 
+  // Bind the folder, then show the notice. Returns an error text, or null when the bind worked.
+  const bindNow = async (path: string, mode: ProjectFolderMode): Promise<string | null> => {
+    const result = await api.bindProjectFolder({ accountId, chatType, chatId, path, mode });
+    if (result.type !== 'bindProjectFolder') return errorText(result);
+    const added = mode === 'READ_WRITE' ? 'addedReadWrite' : 'added';
+    setMessage({ kind: 'notice', text: result.status === 'created' ? text(added, { arg0: path }) : text(result.status === 'updated' ? 'modeChanged' : 'unchanged') });
+    await load();
+    return null;
+  };
+
+  // The picker only chooses a path. The confirm dialog binds it.
   const pick = () => run(async () => {
     const result = await api.chooseProjectFolder();
-    if (result.type === 'chooseProjectFolder') { if (result.path) setPending({ path: result.path, mode: 'READ' }); return; }
+    if (result.type === 'chooseProjectFolder') { if (result.path) { setCandidateMode('READ'); setCandidateError(null); setCandidate(result.path); } return; }
     setMessage({ kind: 'error', text: errorText(result) });
   });
 
-  const bind = (path: string, mode: ProjectFolderMode, fromPending: boolean) => run(async () => {
-    const result = await api.bindProjectFolder({ accountId, chatType, chatId, path, mode });
-    if (result.type !== 'bindProjectFolder') { setMessage({ kind: 'error', text: errorText(result) }); return; }
-    if (fromPending) setPending(null);
-    setMessage({ kind: 'notice', text: text(result.status === 'created' ? 'added' : result.status === 'updated' ? 'modeChanged' : 'unchanged') });
-    await load();
+  const bind = (path: string, mode: ProjectFolderMode) => run(async () => {
+    const error = await bindNow(path, mode);
+    if (error) setMessage({ kind: 'error', text: error });
   });
+
+  // The dialog stays open on an error and shows it inside the dialog.
+  const confirmCandidate = async () => {
+    if (busy || candidate === null) return;
+    setBusy(true); setCandidateError(null);
+    try {
+      const error = await bindNow(candidate, candidateMode);
+      if (error) setCandidateError(error); else setCandidate(null);
+    } catch { setCandidateError(text('errGeneric')); } finally { setBusy(false); }
+  };
 
   const remove = (path: string) => run(async () => {
     if (!window.confirm(text('removeConfirm', { arg0: path }))) return;
@@ -100,24 +121,42 @@ export function ProjectFoldersPanel({ api, route }: { api: DesktopApi; route: Pr
     {loadFailed && <p className="project-folders-note" role="alert">{text('loadFailed')} <button type="button" onClick={() => void load()}>{text('retry')}</button></p>}
     {folders !== null && <>
       <div className="project-folders-toolbar"><p className="project-folders-count" role="status">{text('count', { arg0: folders.length })}</p>
-        <button type="button" className="primary" disabled={busy || pending !== null} onClick={() => void pick()}>{busy && pending === null ? text('pickerBusy') : text('add')}</button></div>
-      {pending && <div className="project-folders-pending" role="group" aria-label={text('pendingTitle')}>
-        <span>{text('pendingTitle')}</span>
-        <span className="project-folders-path" title={pending.path}>{pending.path}</span>
-        {modeSelect(text('modeFor', { arg0: pending.path }), pending.mode, (mode) => setPending({ ...pending, mode }))}
-        <div className="project-folders-pending-actions">
-          <button type="button" className="primary" disabled={busy} onClick={() => void bind(pending.path, pending.mode, true)}>{text('confirmAdd')}</button>
-          <button type="button" disabled={busy} onClick={() => setPending(null)}>{text('cancel')}</button>
-        </div>
-      </div>}
+        <button type="button" className="primary" disabled={busy} onClick={() => void pick()}>{busy ? text('pickerBusy') : text('add')}</button></div>
       {folders.length === 0 ? <p className="project-folders-note" role="status">{text('empty')}</p> : <div className="conversation-help-table-wrap project-folders-table"><table aria-label={text('listLabel')}>
-        <thead><tr><th scope="col">{text('colPath')}</th><th scope="col">{text('colMode')}</th><th scope="col">{text('colAction')}</th></tr></thead>
+        <thead><tr><th scope="col" className="project-folders-col-path">{text('colPath')}</th><th scope="col" className="project-folders-col-mode">{text('colMode')}</th><th scope="col" className="project-folders-col-action">{text('colAction')}</th></tr></thead>
         <tbody>{folders.map((folder) => <tr key={folder.path}>
-          <td><code title={folder.path}>{folder.path}</code></td>
-          <td>{modeSelect(text('modeFor', { arg0: folder.path }), folder.mode, (mode) => { if (mode !== folder.mode) void bind(folder.path, mode, false); })}</td>
-          <td><button type="button" disabled={busy} aria-label={text('removeFor', { arg0: folder.path })} onClick={() => void remove(folder.path)}>{text('remove')}</button></td>
+          <td className="project-folders-col-path"><code title={folder.path}>{folder.path}</code></td>
+          <td className="project-folders-col-mode">{modeSelect(text('modeFor', { arg0: folder.path }), folder.mode, (mode) => { if (mode !== folder.mode) void bind(folder.path, mode); })}</td>
+          <td className="project-folders-col-action"><button type="button" disabled={busy} aria-label={text('removeFor', { arg0: folder.path })} onClick={() => void remove(folder.path)}>{text('remove')}</button></td>
         </tr>)}</tbody>
       </table></div>}
     </>}
+    {candidate !== null && <ConfirmDialog path={candidate} mode={candidateMode} busy={busy} error={candidateError} text={text} modeSelect={modeSelect}
+      onMode={setCandidateMode} onConfirm={() => void confirmCandidate()} onClose={() => setCandidate(null)} />}
+  </div>;
+}
+
+type ConfirmDialogProps = {
+  path: string; mode: ProjectFolderMode; busy: boolean; error: string | null;
+  text: (key: ProjectFoldersCopyKey, values?: Record<string, unknown>) => string;
+  modeSelect: (label: string, value: ProjectFolderMode, onChange: (mode: ProjectFolderMode) => void) => React.ReactElement;
+  onMode: (mode: ProjectFolderMode) => void; onConfirm: () => void; onClose: () => void;
+};
+
+/** Confirm dialog of a new folder: same conventions as the other app dialogs (focus on open, Esc and Cancel close it). */
+function ConfirmDialog({ path, mode, busy, error, text, modeSelect, onMode, onConfirm, onClose }: ConfirmDialogProps) {
+  const dialog = useDialog(onClose, busy);
+  const heading = useId(); const body = useId();
+  return <div className="modal-scrim" onMouseDown={(event) => { if (!busy && event.target === event.currentTarget) onClose(); }}>
+    <section ref={dialog.ref} className="modal" role="alertdialog" aria-modal="true" aria-labelledby={heading} aria-describedby={body} onKeyDown={dialog.onKeyDown}>
+      <h2 id={heading}>{text('confirmTitle')}</h2>
+      <p id={body} className="project-folders-confirm-path">{path}</p>
+      <div className="project-folders-confirm-mode"><span>{text('colMode')}</span>{modeSelect(text('modeFor', { arg0: path }), mode, onMode)}</div>
+      {error && <p role="alert" className="schedule-error">{error}</p>}
+      <div className="modal-actions">
+        <button type="button" disabled={busy} onClick={onClose}>{text('cancel')}</button>
+        <button type="button" className="primary" data-autofocus disabled={busy} onClick={onConfirm}>{text('confirm')}</button>
+      </div>
+    </section>
   </div>;
 }

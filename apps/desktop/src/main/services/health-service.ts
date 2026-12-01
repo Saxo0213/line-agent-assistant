@@ -264,9 +264,10 @@ export class HealthService {
       // While the shared admin-direct chat exists, that chat's LINE jobs are a third group (own limit, no overlap with the
       // generic LINE group) so the room can show them; Main stamps `origin`, the renderer never decides sharing itself.
       this.pool.query<{ job_id: string; account_id: string | null; chat_type: 'direct' | 'group' | 'room' | null; chat_id: string | null; provider: AgentProvider; prompt: string; status: AppSnapshot['jobs'][number]['status']; created_at: Date;
+        started_at: Date | null; completed_at: Date | null;
         attachments?: Array<{ name: string; size: number; kind: 'image' | 'file' }> | null; origin: 'agent_room' | 'line_admin_direct' | 'schedule' | null; reply_preview: string | null }>(
         `WITH shared AS (${sharedAdminChatSql} LIMIT 1)
-         SELECT recent.job_id, recent.account_id, recent.chat_type, recent.chat_id, recent.provider, recent.prompt, recent.status, recent.created_at, recent.attachments, recent.origin,
+         SELECT recent.job_id, recent.account_id, recent.chat_type, recent.chat_id, recent.provider, recent.prompt, recent.status, recent.created_at, recent.started_at, recent.completed_at, recent.attachments, recent.origin,
            CASE WHEN char_length(output.final_text) > 240 THEN left(output.final_text, 239) || '…' ELSE output.final_text END AS reply_preview
          FROM (
            (SELECT j.*, CASE WHEN j.account_id IS NULL THEN 'agent_room' END AS origin FROM agent_jobs j WHERE j.source_type = 'ui' ORDER BY j.created_at DESC, j.job_id DESC LIMIT 100)
@@ -305,6 +306,8 @@ export class HealthService {
       conversations: conversations.rows.map(mapConversation),
       jobs: jobs.rows.map((row) => ({ jobId: row.job_id, accountId: row.account_id, chatType: row.chat_type,
         chatId: row.chat_id, provider: row.provider, prompt: row.prompt, status: row.status, createdAt: row.created_at.toISOString(),
+        ...(row.started_at ? { startedAt: row.started_at.toISOString() } : {}),
+        ...(row.completed_at ? { completedAt: row.completed_at.toISOString() } : {}),
         ...(row.reply_preview !== null && row.reply_preview !== undefined ? { replyPreview: row.reply_preview } : {}),
         ...(row.origin ? { origin: row.origin } : {}),
         // Display-only projection: name, size and kind. Stored relative paths and hashes never leave Main.
@@ -346,10 +349,10 @@ export class HealthService {
     const limit = bind(query.limit + 1);
     const result = await this.pool.query<{ job_id: string; account_id: string | null; chat_type: 'direct' | 'group' | 'room' | null;
       chat_id: string | null; provider: AgentProvider; prompt: string; status: AgentJobSummary['status']; created_at: Date;
-      reply_preview: string | null; origin: 'agent_room' | 'line_admin_direct' | 'schedule' | null; cursor_created_at: string;
+      started_at: Date | null; completed_at: Date | null; reply_preview: string | null; origin: 'agent_room' | 'line_admin_direct' | 'schedule' | null; cursor_created_at: string;
       attachments: Array<{ name: string; size: number; kind: 'image' | 'file' }> | null }>(
       `WITH shared AS (${sharedAdminChatSql} LIMIT 1)
-       SELECT j.job_id, j.account_id, j.chat_type, j.chat_id, j.provider, j.prompt, j.status, j.created_at,
+       SELECT j.job_id, j.account_id, j.chat_type, j.chat_id, j.provider, j.prompt, j.status, j.created_at, j.started_at, j.completed_at,
          to_char(j.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
          CASE WHEN char_length(output.final_text) > 240 THEN left(output.final_text, 239) || '…' ELSE output.final_text END AS reply_preview,
          CASE WHEN j.source_type = 'schedule' THEN 'schedule'
@@ -366,7 +369,10 @@ export class HealthService {
     const pageRows = result.rows.slice(0, query.limit);
     const jobs = pageRows.map((row): AgentJobSummary => ({ jobId: row.job_id, accountId: row.account_id,
       chatType: row.chat_type, chatId: row.chat_id, provider: row.provider, prompt: row.prompt, status: row.status,
-      createdAt: row.created_at.toISOString(), ...(row.reply_preview !== null ? { replyPreview: row.reply_preview } : {}),
+      createdAt: row.created_at.toISOString(),
+      ...(row.started_at ? { startedAt: row.started_at.toISOString() } : {}),
+      ...(row.completed_at ? { completedAt: row.completed_at.toISOString() } : {}),
+      ...(row.reply_preview !== null ? { replyPreview: row.reply_preview } : {}),
       ...(row.origin ? { origin: row.origin } : {}),
       ...(row.attachments?.length ? { attachments: row.attachments.map((item) => ({ name: item.name, size: item.size, kind: item.kind })) } : {}) }));
     const last = pageRows[pageRows.length - 1];

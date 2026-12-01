@@ -12,8 +12,10 @@ const adminMessage = (overrides: Partial<InboundEnvelope> = {}): InboundEnvelope
 const batchOf = (envelopes: InboundEnvelope[]): Extract<LineWorkerEvent, { type: 'batch' }> => ({ type: 'batch', accountId: 'a', workerInstanceId: 'w1',
   controlEpoch: 1, batchId: 'b1', cursorBefore: cursor('0'), cursorAfter: cursor('1'), envelopes, startupSync: false, startupFinal: false });
 
-async function run(envelope: InboundEnvelope, session: { closed: boolean } | null) {
+async function run(envelope: InboundEnvelope, session: { closed: boolean } | null, watch: { sessionKey: string } | null = null) {
   const archived: Array<{ decisions: any[] }> = [];
+  const contactReplies: Array<Record<string, unknown>> = [];
+  const contactLookups: Array<{ accountId: string; chatId: string; quotedMessageId: string | null }> = [];
   const kicked: string[] = [];
   const quoteReplies: Array<{ sessionKey: string; inboundMessageId: string; text: string; attachmentIds: readonly string[] }> = [];
   const lookups: Array<{ accountId: string; messageId: string }> = [];
@@ -25,6 +27,8 @@ async function run(envelope: InboundEnvelope, session: { closed: boolean } | nul
       return session && messageId === 'm-out-1' ? { sessionKey: 'session-key-0001', seq: 2, label: 'Build', closed: session.closed } : null;
     },
     async addQuoteReply(input) { quoteReplies.push(input); },
+    async findContactSession(input) { contactLookups.push(input); return watch; },
+    async addContactReply(input) { contactReplies.push(input); },
   };
   const messages = { async listPendingRouteActions() { return []; }, async applyPendingRouteAction() {},
     async getAttachmentBySource() { return null; },
@@ -35,7 +39,7 @@ async function run(envelope: InboundEnvelope, session: { closed: boolean } | nul
         primaryAdminActionMessageIds: [] };
     } };
   const settings = { async getAppSetting() { return undefined; }, async getConversationAgent() { return { enabled: true, provider: 'claude' }; } };
-  const admins = { async isPrimaryAdministrator() { return true; }, async isPrimaryUser() { return true; } };
+  const admins = { async isPrimaryAdministrator(_accountId: string, _chatId: string, senderId: string) { return senderId === 'u-admin'; }, async isPrimaryUser() { return true; } };
   const service = new LineService(
     { async bindWorker() {}, async getAccount() { return { ownMid: 'agent-mid' }; } } as never, messages as never, settings as never,
     { async send(command: LineWorkerCommand) { commands.push(command); } },
@@ -48,8 +52,38 @@ async function run(envelope: InboundEnvelope, session: { closed: boolean } | nul
   await service.bind({ accountId: 'a', workerInstanceId: 'w1', controlEpoch: 1, mode: 'ACTIVE_CONTROL' });
   await service.handleWorkerEvent('w1', batchOf([envelope]));
   await service.idleRoomEffects();
-  return { archived, kicked, quoteReplies, lookups, systemTexts };
+  return { archived, kicked, quoteReplies, lookups, systemTexts, contactReplies, contactLookups };
 }
+
+const contactMessage = (overrides: Partial<InboundEnvelope> = {}): InboundEnvelope =>
+  adminMessage({ chatId: 'u-contact', senderId: 'u-contact', messageId: 'm-in-2', text: 'my id number is 123', ...overrides });
+
+describe('message of a contact in a chat with an open watch', () => {
+  it('writes a contact reply, creates no Agent job and sends nothing to the contact', async () => {
+    const h = await run(contactMessage({ replyToMessageId: 'm-out-9' }), null, { sessionKey: 'session-key-0001' });
+    expect(h.contactLookups).toEqual([{ accountId: 'a', chatId: 'u-contact', quotedMessageId: 'm-out-9' }]);
+    expect(h.contactReplies).toEqual([{ sessionKey: 'session-key-0001', inboundMessageId: 'm-in-2', text: 'my id number is 123',
+      attachmentIds: [], chatId: 'u-contact', senderId: 'u-contact' }]);
+    expect(h.archived[0]!.decisions[0]).toMatchObject({ eligible: false });
+    expect(h.kicked).toEqual([]);
+    expect(h.systemTexts).toEqual([]);
+  });
+
+  it('keeps the route of a contact message when no watch is open', async () => {
+    const h = await run(contactMessage(), null, null);
+    expect(h.contactLookups).toHaveLength(1);
+    expect(h.contactReplies).toEqual([]);
+  });
+
+  it('does not look up a watch for the Primary Admin or for a message of the account itself', async () => {
+    const admin = await run(adminMessage(), null, { sessionKey: 'session-key-0001' });
+    expect(admin.contactLookups).toEqual([]);
+    expect(admin.contactReplies).toEqual([]);
+    const own = await run(contactMessage({ senderId: 'agent-mid' }), null, { sessionKey: 'session-key-0001' });
+    expect(own.contactLookups).toEqual([]);
+    expect(own.contactReplies).toEqual([]);
+  });
+});
 
 describe('quoted reply of the Primary Admin to an external session', () => {
   it('gives the message to an open session, creates no Agent job and tells the admin', async () => {

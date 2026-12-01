@@ -45,7 +45,7 @@ export function describeForwardRule(schedule: AgentSchedule, text: Text): { cond
   const task = schedule.task;
   if (task.type !== 'message_forward') return { condition: '', tags: [] };
   const actions = scheduleForwardActions(task);
-  const tags = [...(actions.forward ? [text('tagForward')] : []), ...(actions.notify ? [text('tagNotify')] : []), ...(actions.agent ? [text('tagAgent')] : [])];
+  const tags = [...(actions.forward ? [text('tagForward')] : []), ...(actions.notify ? [text('tagNotify')] : []), ...(actions.agent ? [text('tagAgent')] : []), ...(actions.todo ? [text('tagTodo')] : [])];
   const match = task.match;
   if (match.mode === 'image_text') return { condition: text('summaryImageText', { arg0: match.keywords.join(text('listSeparator')) }), tags };
   if (match.mode !== 'mention') return { condition: '', tags };

@@ -284,6 +284,7 @@ export function ScheduleForm({ api, schedule, defaultProvider, providers, onSubm
             onChange={(targets) => set({ deliveryTarget: targets[0] ? toSendTarget(targets[0]) : null })} error={visible.delivery} errorId={errorIds.delivery} />}
           <label className="schedule-check"><input type="checkbox" checked={form.actNotify} onChange={(event)=>set({actNotify:event.target.checked})}/>{text('actionNotify')}</label>
           {!isImageText && <label className="schedule-check"><input type="checkbox" checked={form.actAgent} onChange={(event)=>{ set({actAgent:event.target.checked}); if(event.target.checked) defaultAgentTarget(); }}/>{text('actionAgent')}</label>}
+          {!isImageText && <label className="schedule-check"><input type="checkbox" checked={form.actTodo} onChange={(event)=>set({actTodo:event.target.checked})}/>{text('actionTodo')}</label>}
           {form.actAgent && !isImageText && <>
             <div className="schedule-field">
               <label htmlFor={ids.agentPrompt} className="schedule-label">{text('fieldAgentPrompt')}</label>

@@ -15,6 +15,8 @@ export const AgentSourceSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('ui'), requestId: IdSchema }),
   /** A scheduled run: its own queue and a brand-new provider session; it never touches the room's or a chat's session. */
   z.strictObject({ type: z.literal('schedule'), requestId: IdSchema }),
+  /** A task run: its own queue; it resumes the dedicated session of its task (agent_task_sessions). */
+  z.strictObject({ type: z.literal('task'), requestId: IdSchema }),
 ]);
 export type AgentSource = z.infer<typeof AgentSourceSchema>;
 

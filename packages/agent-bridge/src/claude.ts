@@ -5,6 +5,14 @@ import {claudeMcpConfig,claudeMcpToolNames,claudePermissionPromptToolName} from 
 import {claudeExtensionPlan} from './extensions.js';
 
 /**
+ * Claude Code writes `No conversation found with session ID: <id>` to stderr and exits with 1 when `--resume <id>` names a session that
+ * does not exist (checked in claude.exe 2.1.295). The text is only tested, never shown.
+ */
+export function claudeResumeNotFound(text:string):boolean {
+  return text.includes('No conversation found with session ID');
+}
+
+/**
  * Built-in tools from the Main-resolved policy. `--restricted` keeps file tools inside the working directory.
  * Write/Edit are pre-approved only when both the execution level and principal permissions grant file writes.
  * Bash prompts through the internal permission tool for interactive operator jobs. Non-interactive (LINE) jobs get Bash, WebSearch and WebFetch

@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { diagnosticFailure, type SafeDiagnostic } from '@line-agent/contracts';
-import { AGENT_ROOM_KEY, AGENT_SCHEDULE_QUEUE_KEY, isAgentScheduleQueueKey, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN, AgentProviderSchema, type AgentAttachmentUpload, type AgentEvent, type AgentProvider, type AgentRunRequest, type WritableConversationKey } from '@line-agent/contracts';
+import { AGENT_ROOM_KEY, AGENT_SCHEDULE_QUEUE_KEY, AGENT_TASK_QUEUE_KEY, isAgentScheduleQueueKey, isAgentTaskQueueKey, type AgentTaskStatus, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN, AgentProviderSchema, type AgentAttachmentUpload, type AgentEvent, type AgentProvider, type AgentRunRequest, type WritableConversationKey } from '@line-agent/contracts';
 import { AgentAttachmentError, DEFAULT_ATTACHMENT_PROMPT, attachmentPromptSection, removeJobAttachments, resolveStoredAttachments, storeAttachments, validateUploads, type ResolvedAttachment } from './agent-attachments.js';
 import { projectFolderPromptSection } from './project-folder-prompt.js';
-import { routeKeyFor, type AgentRepository, type AgentJob, type AgentJobStatusProjection, type ClaimedAgentJob, type AgentQueueKey, type PendingFailureInput, type PendingTurn, type RouteDecision, type SessionKey } from '@line-agent/database';
+import { AGENT_TASK_SESSION_LOST_LINE } from './agent-task-prompt.js';
+import { routeKeyFor, type AgentRepository, type AgentTaskSession, type TaskJobRequest, type AgentJob, type AgentJobStatusProjection, type ClaimedAgentJob, type AgentQueueKey, type PendingFailureInput, type PendingTurn, type RouteDecision, type SessionKey } from '@line-agent/database';
 import type { WorkspaceAuthority } from './workspace-authority.js';
 import { splitDeliveryText } from './delivery-service.js';
 import { personaPromptSection } from './agent-persona.js';
@@ -119,8 +120,20 @@ export interface AgentRunner {
   setRelayTarget?(hasTarget: (key: string) => boolean): void;
 }
 
+/** The reads and writes of a task run on the task rows (AgentTaskRepository satisfies it). */
+export interface AgentTaskStore {
+  getTask(taskId: string): Promise<{ status: AgentTaskStatus } | null>;
+  getSession(taskId: string): Promise<AgentTaskSession | null>;
+  resetSessionForProvider(taskId: string, provider: AgentProvider): Promise<boolean>;
+  bindSession(taskId: string, provider: AgentProvider, externalSessionId: string, generation: number): Promise<boolean>;
+  clearSession(taskId: string, expectedExternalSessionId: string): Promise<boolean>;
+  finishWakeForJob(jobId: string, state: 'done' | 'failed', error?: string): Promise<boolean>;
+}
+
 /** Options of the resident Claude path. */
 export interface AgentServiceResidentOptions {
+  /** The task rows. Without it a task job fails with TASK_UNAVAILABLE. */
+  tasks?: AgentTaskStore;
   /** Timeout of one resident turn. Default 900 000 ms. */
   residentTurnTimeoutMs?: number;
   /** Stall time of one resident turn (no CLI output). 0 = off. Default 120 000 ms. */
@@ -154,6 +167,11 @@ export interface AgentServiceResidentOptions {
    * the Agent account: text to add after the job prompt in the run request, or an empty string when no session waits. A throw adds nothing.
    */
   waitingSessionsSection?: (accountId: string) => Promise<string>;
+  /**
+   * The work note of the chat of a LINE job (docs/design/chat-work-notes.md): a data block to add after the job prompt, or an empty string
+   * when the chat has no note. A throw adds nothing. A task, schedule or Agent room job never takes it.
+   */
+  chatNotesSection?: (chat: { accountId: string; chatType: string; chatId: string }) => Promise<string>;
 }
 export const RESIDENT_TURN_TIMEOUT_MS = 900_000;
 export const RESIDENT_STALL_MS = 120_000;
@@ -212,8 +230,13 @@ const identity = (key: AgentQueueKey) => JSON.stringify([key.accountId, key.chat
 /** Concurrent scheduled runs. Raising it also needs the one-running index of migration 072 and the claim query changed. */
 export const SCHEDULE_MAX_CONCURRENT_RUNS = 1;
 /** Concurrency slot: a LINE account's, the shared Agent room's own, or the scheduled runs' own (neither belongs to an account). */
-const slotOf = (key: AgentQueueKey): string => key.accountId ?? (isAgentScheduleQueueKey(key) ? 'agent-schedule\u0000' : 'agent-room\u0000');
+const slotOf = (key: AgentQueueKey): string => key.accountId ?? (isAgentScheduleQueueKey(key) ? 'agent-schedule\u0000' : isAgentTaskQueueKey(key) ? 'agent-task\u0000' : 'agent-room\u0000');
 const SCHEDULE_IDENTITY = identity(AGENT_SCHEDULE_QUEUE_KEY);
+/** Concurrent task runs. Raising it also needs the one-running index of migration 126 and the claim query changed. */
+export const TASK_MAX_CONCURRENT_RUNS = 1;
+const TASK_IDENTITY = identity(AGENT_TASK_QUEUE_KEY);
+/** A queue with its own slot: scheduled runs and task runs neither wait for nor take a provider slot of the room or a LINE chat. */
+const hasOwnSlot = (key: AgentQueueKey): boolean => isAgentScheduleQueueKey(key) || isAgentTaskQueueKey(key);
 const jobFence = (key: AgentQueueKey, jobId: string) => JSON.stringify([identity(key), jobId]);
 
 export class AgentService {
@@ -375,7 +398,7 @@ export class AgentService {
 
   /** Resets the resident processes of a chat; the Agent room and the admin-direct chat are one pair while the room shares that chat. */
   private async resetResidentsOfChat(key: AgentQueueKey): Promise<void> {
-    if (!this.bridge.resetResidents || isAgentScheduleQueueKey(key)) return;
+    if (!this.bridge.resetResidents || hasOwnSlot(key)) return;
     try {
       const identities: ResidentIdentity[] = [residentIdentity(key)];
       const isRoom = key.accountId === null;
@@ -482,9 +505,9 @@ export class AgentService {
     this.pumps.set(id, pump);
   }
 
-  /** Running Agent room / LINE jobs. Scheduled runs have their own slot and never count against the global provider limit. */
+  /** Running Agent room / LINE jobs. Scheduled runs and task runs have their own slots and never count against the global provider limit. */
   private providerSlotsInUse(): number {
-    return this.activeJobs.size - (this.activeJobs.has(SCHEDULE_IDENTITY) ? 1 : 0);
+    return this.activeJobs.size - (this.activeJobs.has(SCHEDULE_IDENTITY) ? 1 : 0) - (this.activeJobs.has(TASK_IDENTITY) ? 1 : 0);
   }
 
   /** Reclaims bounded batches from the durable queue after startup/recovery. */
@@ -494,14 +517,14 @@ export class AgentService {
       let available = this.maxConcurrentExecutions - this.providerSlotsInUse() - this.reservedProviderSlots;
       const selectedByAccount = new Map<string, number>();
       for (const key of keys) {
-        const scheduled = isAgentScheduleQueueKey(key);
+        const scheduled = hasOwnSlot(key);
         if (available <= 0 && !scheduled) continue;
         const id = identity(key);
         if (this.stopping.has(id) || this.pumps.has(id)) continue;
         const accountSlots = (this.activeAccountSlots.get(slotOf(key)) ?? 0)
           + (this.reservedAccountSlots.get(slotOf(key)) ?? 0)
           + (selectedByAccount.get(slotOf(key)) ?? 0);
-        if (accountSlots >= (scheduled ? SCHEDULE_MAX_CONCURRENT_RUNS : this.maxConcurrentPerAccount)) continue;
+        if (accountSlots >= (scheduled ? (isAgentTaskQueueKey(key) ? TASK_MAX_CONCURRENT_RUNS : SCHEDULE_MAX_CONCURRENT_RUNS) : this.maxConcurrentPerAccount)) continue;
         this.kick(key);
         selectedByAccount.set(slotOf(key), (selectedByAccount.get(slotOf(key)) ?? 0) + 1);
         if (!scheduled) available -= 1;
@@ -582,6 +605,15 @@ export class AgentService {
     return result;
   }
 
+  /**
+   * Queues one task run on the task queue (idempotent on `task-wake:<wakeId>`). The run resumes the dedicated session of its task.
+   * Its output is stored in agent_outputs only: no LINE chat and no Agent room gets it.
+   */
+  async submitTask(request: TaskJobRequest, jobId?: string): Promise<{ disposition: 'inserted' | 'duplicate'; jobId: string }> {
+    const result = await this.agents.enqueueTaskJob(request, jobId);
+    this.kick(AGENT_TASK_QUEUE_KEY);
+    return result;
+  }
   /** Resolves true when a queued or running job was cancelled. */
   async stopChat(key: AgentQueueKey): Promise<boolean> {
     const id = identity(key);
@@ -659,6 +691,8 @@ export class AgentService {
   async resetChat(key: AgentQueueKey, commandMessageId?: string): Promise<void> {
     // Scheduled runs have no session to reset; resetting their queue only stops what is queued or running.
     if (isAgentScheduleQueueKey(key)) { await this.stopChat(key); return; }
+    // A task run has no chat session to reset: its session belongs to its task. This must never reset the Agent room.
+    if (isAgentTaskQueueKey(key)) return;
     const id = identity(key);
     this.holdStarts(id);
     try {
@@ -683,6 +717,7 @@ export class AgentService {
       const otherCancellations: Promise<void>[] = [];
       for (const projection of committed) {
         const ownerId = identity(projection.sourceType === 'ui' ? AGENT_ROOM_KEY : projection.sourceType === 'schedule' ? AGENT_SCHEDULE_QUEUE_KEY
+          : projection.sourceType === 'task' ? AGENT_TASK_QUEUE_KEY
           : { accountId: projection.accountId, chatType: projection.chatType, chatId: projection.chatId });
         const otherActive = ownerId === id ? undefined : this.activeJobs.get(ownerId);
         if (otherActive === projection.jobId) {
@@ -730,14 +765,14 @@ export class AgentService {
 
   private async pump(key: AgentQueueKey): Promise<boolean> {
     const id = identity(key);
-    const scheduledQueue = isAgentScheduleQueueKey(key);
+    const scheduledQueue = hasOwnSlot(key);
     let madeProgress = false;
     while (true) {
       if (this.shuttingDown || this.stopping.has(id)) return madeProgress;
       const accountSlots = (this.activeAccountSlots.get(slotOf(key)) ?? 0)
         + (this.reservedAccountSlots.get(slotOf(key)) ?? 0);
-      if (accountSlots >= (scheduledQueue ? SCHEDULE_MAX_CONCURRENT_RUNS : this.maxConcurrentPerAccount)) return madeProgress;
-      // Scheduled runs use only their own slot: they neither wait for nor take a provider slot of the room or a LINE chat.
+      if (accountSlots >= (scheduledQueue ? (isAgentTaskQueueKey(key) ? TASK_MAX_CONCURRENT_RUNS : SCHEDULE_MAX_CONCURRENT_RUNS) : this.maxConcurrentPerAccount)) return madeProgress;
+      // Scheduled runs and task runs use only their own slot: they neither wait for nor take a provider slot of the room or a LINE chat.
       if (!scheduledQueue && this.providerSlotsInUse() + this.reservedProviderSlots >= this.maxConcurrentExecutions) {
         return madeProgress;
       }
@@ -791,7 +826,37 @@ export class AgentService {
       const source: AgentRunRequest['source'] = job.sourceType === 'line'
         ? { type: 'line', accountId: job.accountId, chatType: job.chatType, chatId: job.chatId, messageId: job.sourceMessageId! }
         : { type: job.sourceType, requestId: job.sourceRequestId! };
+      // A task run: the task, its dedicated provider session (read before the turn) and the task rows. Other jobs leave these unset.
+      const taskId = job.sourceType === 'task' ? job.taskId ?? null : null;
+      const tasks = this.residentOptions.tasks;
+      let taskSession: AgentTaskSession | null = null;
       try {
+        if (job.sourceType === 'task') {
+          // A closed task runs nothing: the job is cancelled and its wake ends as failed (task_closed).
+          let closed = false;
+          let unavailable: string | null = null;
+          if (!tasks || taskId === null) unavailable = 'TASK_UNAVAILABLE';
+          else {
+            try {
+              const row = await tasks.getTask(taskId);
+              if (!row) unavailable = 'TASK_NOT_FOUND';
+              else closed = row.status === 'done' || row.status === 'canceled';
+            } catch (taskError) { this.reportFailure('prepare', taskError, job.jobId); unavailable = 'TASK_UNAVAILABLE'; }
+          }
+          if (closed) {
+            const projection = await this.agents.cancelJob(job.jobId);
+            if (projection) { execution.terminal = true; this.publishLifecycle(projection); }
+            await tasks!.finishWakeForJob(job.jobId, 'failed', 'task_closed').catch((error: unknown) => this.reportFailure('persist', error, job.jobId));
+            continue;
+          }
+          if (unavailable) {
+            const failEvent: AgentEvent = { type: 'failed', code: unavailable, message: 'The task of this job is unavailable.', retryable: false };
+            await this.agents.appendEvent(job.jobId, failEvent).catch((error: unknown) => this.reportFailure('persist', error, job.jobId));
+            const projection = await this.agents.failJob(job.jobId);
+            if (projection) { execution.terminal = true; this.publishLifecycle(projection); await this.onEvent?.(job.jobId, failEvent); }
+            continue;
+          }
+        }
         let effectivePrompt = job.prompt;
         if (this.resolvePromptContext) {
           try {
@@ -842,7 +907,8 @@ export class AgentService {
         foldWorkspace = plan.workspacePath;
         // A room job reads and writes the session the claim fixed for it (the admin-direct session while shared, else its own);
         // every other job uses its chat's session. A scheduled run has NO session (see below).
-        const scheduledRun = job.sourceType === 'schedule';
+        // A task run has no agent_sessions key either: its session is the row of its task (read below).
+        const scheduledRun = job.sourceType === 'schedule' || job.sourceType === 'task';
         const initialSessionKey = scheduledRun ? undefined : job.sessionKey ?? { ...key, provider: job.provider, sourceType: job.sourceType } as SessionKey;
         const initialGeneration = job.sessionGeneration ?? job.generation;
         // The CLI account source of the run (P4, decision D13; P5 routing, plan D21). A failed lookup or binding fails the job: it never runs on another account.
@@ -956,9 +1022,25 @@ export class AgentService {
         // A scheduled run has NO session: no lookup, no resume, no bind. Every run starts a brand-new provider session, and the
         // approval key below is unique to the job so nothing carries over to or from the room or another run.
         const resume = sessionKey ? await this.agents.lookupSession({ ...sessionKey, workspacePath: plan.workspacePath }) : null;
+        // A task run resumes the session of its task. The provider is final here (the route is applied), so a provider that differs
+        // from the one of the session starts the session again first. The generation read here guards the bind after the turn.
+        if (tasks && taskId !== null) {
+          try {
+            await tasks.resetSessionForProvider(taskId, job.provider);
+            taskSession = await tasks.getSession(taskId);
+          } catch (sessionError) {
+            this.reportFailure('prepare', sessionError, job.jobId);
+            const failEvent: AgentEvent = { type: 'failed', code: 'TASK_UNAVAILABLE', message: 'The session of the task could not be read.', retryable: true };
+            await this.agents.appendEvent(job.jobId, failEvent).catch((error: unknown) => this.reportFailure('persist', error, job.jobId));
+            const projection = await this.agents.failJob(job.jobId);
+            if (projection) { execution.terminal = true; this.publishLifecycle(projection); await this.onEvent?.(job.jobId, failEvent); }
+            continue;
+          }
+        }
         const request: AgentRunRequest = { jobId: job.jobId, provider: job.provider, source, prompt: effectivePrompt,
           workspacePath: plan.workspacePath, tools: plan.tools, account, ...(plan.extensions ? { extensions: plan.extensions } : {}),
-          ...(sessionGeneration === job.generation && resume?.generation === job.generation ? { resumeSessionId: resume.externalSessionId } : {}) };
+          ...(sessionGeneration === job.generation && resume?.generation === job.generation ? { resumeSessionId: resume.externalSessionId } : {}),
+          ...(taskSession?.externalSessionId ? { resumeSessionId: taskSession.externalSessionId } : {}) };
 
         const current = await this.agents.getJob(job.jobId);
         if (this.stopping.has(id) || this.stoppingJobs.has(jobFence(key, job.jobId)) || current?.status !== 'running') {
@@ -1107,10 +1189,21 @@ ${scheduleContext}` : request.prompt;
             else runRequest = { ...runRequest, prompt: `${runRequest.prompt}${section}` };
           }
         }
+        // The work note of the chat: a normal LINE job only (not a scheduled run). Run request only, after every other section.
+        let residentChatNotesSection = '';
+        const chatNotesSection = this.residentOptions.chatNotesSection;
+        if (chatNotesSection && job.sourceType === 'line' && job.accountId && job.chatType && job.chatId && !isScheduledRunRequestId(job.sourceRequestId)) {
+          const section = await chatNotesSection({ accountId: job.accountId, chatType: job.chatType, chatId: job.chatId })
+            .catch((error: unknown) => { this.reportFailure('prepare', error, job.jobId); return ''; });
+          if (section) {
+            if (residentTurn) residentChatNotesSection = section;
+            else runRequest = { ...runRequest, prompt: `${runRequest.prompt}${section}` };
+          }
+        }
         if (residentTurn) {
           const built = buildResidentPrompt({ sourceType: job.sourceType === 'ui' ? 'ui' : 'line', ...residentParts, requesterLine,
             projectFolderSection, personaSection: residentPersonaSection, replySection: residentReplySection, attachmentSection: residentAttachmentSection,
-            waitingSessionsSection: residentWaitingSessionsSection });
+            waitingSessionsSection: residentWaitingSessionsSection, chatNotesSection: residentChatNotesSection });
           // CliTalkAgent prompt_user_with_session_context: a new process without a session to resume gets the recent turns in front of the message.
           // It is computed once here, so the second attempt of a self-heal sends the same message.
           let message = built.message;
@@ -1179,7 +1272,7 @@ ${scheduleContext}` : request.prompt;
             && (await this.agents.getJob(job.jobId))?.status === 'running'
             && await this.shouldSelfHeal(job.jobId, event, execution.deadlineExceeded)) { heldFailure = event; break; }
           // CliTalkAgent should_retry_without_resume (decision D7): a Codex thread that is gone gets ONE more attempt without resume, under the D1 send rule.
-          if (event.type === 'failed' && codexOneShot && attempt === 1 && event.code === 'RESUME_NOT_FOUND' && attemptRequest.resumeSessionId !== undefined
+          if (event.type === 'failed' && (codexOneShot || taskId !== null) && attempt === 1 && event.code === 'RESUME_NOT_FOUND' && attemptRequest.resumeSessionId !== undefined
             && (await this.agents.getJob(job.jobId))?.status === 'running'
             && await this.shouldSelfHeal(job.jobId, event, execution.deadlineExceeded)) { heldFailure = event; break; }
           if (event.type === 'failed' && healed) event = markAfterSelfHeal(event);
@@ -1188,6 +1281,10 @@ ${scheduleContext}` : request.prompt;
           if (event.type === 'failed' && codexOneShot && event.code === 'RESUME_NOT_FOUND' && sessionKey && resume && resume.generation === sessionGeneration) {
             await this.agents.clearExternalSession(sessionKey, sessionGeneration, resume.externalSessionId)
               .catch((error: unknown) => this.reportFailure('persist', error, job.jobId));
+          }
+          // The same for a task run: the stored id of its task session is forgotten, so the next wake does not resume the dead session.
+          if (event.type === 'failed' && event.code === 'RESUME_NOT_FOUND' && tasks && taskId !== null && attemptRequest.resumeSessionId !== undefined) {
+            await tasks.clearSession(taskId, attemptRequest.resumeSessionId).catch((error: unknown) => this.reportFailure('persist', error, job.jobId));
           }
           if (event.type === 'completed' || event.type === 'failed' || event.type === 'cancelled') { execution.terminalPending = true; this.releaseMcp(job.jobId); }
           if ((await this.agents.getJob(job.jobId))?.status !== 'running') continue;
@@ -1199,6 +1296,10 @@ ${scheduleContext}` : request.prompt;
             if (event.partial) this.reportRecovered('timeout_partial', job.jobId);
             if (pendingSession && sessionKey) await this.agents.bindSession({ ...sessionKey,
               externalSessionId: pendingSession.externalSessionId, generation: sessionGeneration, workspacePath: pendingSession.workspacePath });
+            // A task run stores the provider session id of the turn in its task session, with the generation read before the turn.
+            else if (pendingSession && tasks && taskId !== null && taskSession) {
+              await tasks.bindSession(taskId, job.provider, pendingSession.externalSessionId, taskSession.generation);
+            }
             const projection = await this.agents.completeJob(job.jobId, event.finalText, splitDeliveryText(event.finalText), job.creationEpoch ?? 0);
             if (projection) {
               execution.terminal = true;
@@ -1230,7 +1331,7 @@ ${scheduleContext}` : request.prompt;
             }
           } else await this.onEvent?.(job.jobId, event);
         }
-        if (heldFailure && (residentTurn || codexOneShot) && !execution.deadlineExceeded && (await this.agents.getJob(job.jobId))?.status === 'running') {
+        if (heldFailure && (residentTurn || codexOneShot || taskId !== null) && !execution.deadlineExceeded && (await this.agents.getJob(job.jobId))?.status === 'running') {
           // Attempt 2: reset this key only, forget the stored provider session id, and run without a resume id.
           if (residentTurn) {
             this.reportSelfHeal(heldFailure.code, job.jobId);
@@ -1240,9 +1341,13 @@ ${scheduleContext}` : request.prompt;
             await this.agents.clearExternalSession(sessionKey, sessionGeneration, resume.externalSessionId)
               .catch((error: unknown) => this.reportFailure('persist', error, job.jobId));
           }
+          if (tasks && taskId !== null && attemptRequest.resumeSessionId !== undefined) {
+            await tasks.clearSession(taskId, attemptRequest.resumeSessionId).catch((error: unknown) => this.reportFailure('persist', error, job.jobId));
+          }
           const { resumeSessionId: _dropped, ...withoutResume } = attemptRequest;
           void _dropped;
-          attemptRequest = withoutResume;
+          // A task run that lost its session: the prompt was built for a resumed session (no full requirement), so the retry says so first.
+          attemptRequest = taskId !== null ? { ...withoutResume, prompt: `${AGENT_TASK_SESSION_LOST_LINE}\n\n${withoutResume.prompt}` } : withoutResume;
           attempt = 2;
           healed = true;
         } else heldFailure = undefined;
@@ -1294,6 +1399,12 @@ ${scheduleContext}` : request.prompt;
         // A protected job must leave the chat's rule files as it found them (restores and audits otherwise).
         await this.environment.finish?.(job.jobId).catch(() => undefined);
         const current = await this.agents.getJob(job.jobId).catch(() => null);
+        // The one place where a task job ends its wake: completed is done, any other end is failed with the job status as the error.
+        // A task job never queues a failover continuation (it has no session key), so no other job ends this wake for it.
+        if (job.sourceType === 'task' && tasks && current && current.status !== 'queued' && current.status !== 'running') {
+          await tasks.finishWakeForJob(job.jobId, current.status === 'completed' ? 'done' : 'failed', current.status === 'completed' ? undefined : current.status)
+            .catch((error: unknown) => this.reportFailure('persist', error, job.jobId));
+        }
         if (current && !execution.terminal) {
           if (current.status === 'cancelled') {
             execution.terminal = true;

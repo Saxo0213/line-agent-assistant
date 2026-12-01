@@ -138,6 +138,10 @@ export const RELATION_ADD_SERVER_ERRORS = {
   MALFORMED_REQUEST: [5, 'LINE 新增好友請求格式無效。'],
   TRACKING_META_QRCODE_FAVORED: [6, 'LINE 要求改用 QR 碼新增好友。'],
   TRACKING_META_UPGRADE_FAVORED: [7, 'LINE 要求更新後再新增好友。'],
+  NOT_FOUND: [8, 'LINE 找不到此使用者。'],
+  FEATURE_RESTRICTED: [9, 'LINE 限制了此功能。'],
+  SELF_CONTACT: [10, 'LINE 不允許對自己的帳號執行此操作。'],
+  NOT_PREMIUM: [11, '此 LINE 帳號沒有進階功能資格。'],
 } as const satisfies Record<string, readonly [number, string]>;
 export type RelationAddServerErrorName = keyof typeof RELATION_ADD_SERVER_ERRORS;
 export type RelationAddServerErrorCode = `LINE_RELATION_ADD_${RelationAddServerErrorName}`;

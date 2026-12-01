@@ -100,7 +100,7 @@ export class AgentFailoverTurns {
 
   /** LINE and UI jobs with a session only. A scheduled run has none (plan D25). */
   private eligible(context: FailoverTurnContext): context is FailoverTurnContext & { sessionKey: SessionKey } {
-    return context.job.sourceType !== 'schedule' && context.sessionKey !== undefined;
+    return context.job.sourceType !== 'schedule' && context.job.sourceType !== 'task' && context.sessionKey !== undefined;
   }
 
   private async active(context: FailoverTurnContext): Promise<boolean> {
@@ -221,7 +221,7 @@ export class AgentFailoverTurns {
   private async recoverRow(row: PendingTurn, getJob: (jobId: string) => Promise<AgentJob | null>): Promise<boolean> {
     const lastJobId = row.activeJobId ?? row.originJobId;
     const job = await getJob(lastJobId);
-    if (!job || job.sourceType === 'schedule') return false;
+    if (!job || job.sourceType === 'schedule' || job.sourceType === 'task') return false;
     // The session key of the failed turn is its lineage key: the claim stored routeKeyFor(sessionKey) there. A room job that shares
     // the admin-direct session therefore routes on the chat key, like its first turn did.
     const sessionKey = sessionKeyOf(row.lineageKey, job);

@@ -17,6 +17,8 @@ import { isChatResourceFailure, isChatResourceUnsupported, safeChatResourceFailu
 import { isLineServerRejection, isLineSquareRejection } from './line-server-error.js';
 import { buildLoginFailureDetail, tagLoginStage } from './login-failure-detail.js';
 import { flushTrafficLogSync } from './traffic-log.js';
+import type { AddFriendBasis } from './linejs-relation-add.js';
+import type { ContactRelation } from './linejs-contact-relation.js';
 import { normalizeSquareEvents } from './square-normalizer.js';
 
 export type TransportIdentity = Readonly<{ ownMid: string; displayName: string | null; picturePath?: string | null }>;
@@ -34,9 +36,13 @@ export type SquareSyncResult = Readonly<{ events: readonly unknown[]; syncToken:
 export type FriendRelation = 'friend' | 'not_friend' | 'unknown';
 export type FriendRelationDiagnostic = Readonly<{ status: FriendRelation; error: string | null; failureKind?: ChatResourceFailureKind;
   upstreamStatus?: number; upstreamCode?: ChatResourceResponseCode }>;
+/** One `getContactsV3` read: the APK relation, or the real LINE code (or a worker code) of the failure. */
+export type ContactRelationOutcome = Readonly<{ ok: true; relation: ContactRelation }> | Readonly<{ ok: false; error: string }>;
 export type FriendAddResult = Readonly<{ status: 'added' | 'failed' | 'unknown'; error: string | null }>;
+export type OwnTicketResult = Readonly<{ status: 'ok'; ticketId: string }> | Readonly<{ status: 'failed' | 'unknown'; error: string }>;
 
-const FRIEND_ADD_LOCAL_FAILURES = new Set(['SIDE_EFFECT_DENIED', 'NOT_STARTED', 'NOT_READY', 'REQUEST_ID_CONFLICT', 'QUEUE_FULL']);
+const FRIEND_ADD_LOCAL_FAILURES = new Set(['SIDE_EFFECT_DENIED', 'NOT_STARTED', 'NOT_READY', 'REQUEST_ID_CONFLICT', 'QUEUE_FULL', 'BASIS_NOT_VERIFIED']);
+const OWN_TICKET_LOCAL_FAILURES = new Set(['SIDE_EFFECT_DENIED', 'NOT_STARTED', 'TICKET_INVALID', 'QUEUE_FULL']);
 const CHAT_DETAIL_BATCH_LIMIT = 100;
 export const LOGOUT_DEADLINE_MS = 10_000;
 export const SYNC_CONFIRMED_INTERVAL_MS = 60_000;
@@ -59,8 +65,26 @@ function safeFriendAddResult(result: FriendAddResult): FriendAddResult {
   if (result.status === 'added') return { status: 'added', error: null };
   if (result.status === 'failed' && typeof result.error === 'string' &&
     (FRIEND_ADD_LOCAL_FAILURES.has(result.error)
-      || (result.error.startsWith('LINE_RELATION_ADD_') && isLineServerErrorCode(result.error)))) return result;
+      || isLineServerErrorCode(result.error))) return result;
   return { status: 'unknown', error: 'TRANSPORT_OUTCOME_UNKNOWN' };
+}
+function safeOwnTicketResult(result: OwnTicketResult): OwnTicketResult {
+  if (result.status === 'ok') {
+    return typeof result.ticketId === 'string' && result.ticketId.length > 0 ? { status: 'ok', ticketId: result.ticketId }
+      : { status: 'failed', error: 'TICKET_INVALID' };
+  }
+  if (result.status === 'failed' && typeof result.error === 'string' &&
+    (OWN_TICKET_LOCAL_FAILURES.has(result.error) || isLineServerErrorCode(result.error))) return { status: 'failed', error: result.error };
+  return { status: 'unknown', error: 'TRANSPORT_OUTCOME_UNKNOWN' };
+}
+const CONTACT_RELATION_LOCAL_FAILURES = new Set(['RELATION_STATUS_UNAVAILABLE', 'RELATION_DETAIL_RPC_FAILED', 'RELATION_CANCELLED',
+  'RELATION_BINDING_REVOKED', 'RELATION_OUTCOME_UNKNOWN']);
+const CONTACT_RELATIONS = new Set<string>(['DELETED_BLOCKED', 'BLOCKED', 'BLOCKED_RECOMMENDED', 'FRIEND', 'RECOMMENDED', 'UNSPECIFIED']);
+/** Keep a valid relation, a real LINE code or a known worker code. Any other value gives the unknown outcome. */
+function safeContactRelationOutcome(result: ContactRelationOutcome): ContactRelationOutcome {
+  if (result.ok) return CONTACT_RELATIONS.has(result.relation) ? { ok: true, relation: result.relation } : { ok: false, error: 'RELATION_OUTCOME_UNKNOWN' };
+  return typeof result.error === 'string' && (CONTACT_RELATION_LOCAL_FAILURES.has(result.error) || isLineServerErrorCode(result.error))
+    ? { ok: false, error: result.error } : { ok: false, error: 'RELATION_OUTCOME_UNKNOWN' };
 }
 export type RelationCancellation = Readonly<{ aborted: boolean }>;
 export interface LineTransport {
@@ -103,8 +127,14 @@ export interface LineTransport {
   unsend?(conversation: { chatType: 'direct' | 'group' | 'room'; chatId: string }, messageId: string, lease: ControlLease): Promise<void>;
   checkFriendRelation(targetMid: string, lease: ControlLease, signal?: RelationCancellation): Promise<FriendRelation>;
   checkFriendRelationDiagnostic?(targetMid: string, lease: ControlLease, signal?: RelationCancellation): Promise<FriendRelationDiagnostic>;
+  /** Optional: the relation read of the APK (`getContactsV3`). Only the linejs Client engine has it; the loop answers RELATION_STATUS_UNAVAILABLE when it is absent. */
+  readContactRelation?(targetMid: string, lease: ControlLease, signal?: RelationCancellation): Promise<ContactRelationOutcome>;
   addFriendByMid(targetMid: string, lease: ControlLease, onPhysicalStart: () => void, signal?: RelationCancellation,
     sourceChatMid?: string): Promise<FriendAddResult>;
+  /** Optional: add a friend from a verifiable basis. Only the linejs Client engine has it; the loop answers SIDE_EFFECT_DENIED when it is absent. */
+  addFriendByBasis?(targetMid: string, basis: AddFriendBasis, lease: ControlLease, opts: { enabled?: boolean }): Promise<FriendAddResult>;
+  /** Optional: generate the add-friend QR ticket of this account. Only the linejs Client engine has it; the loop answers SIDE_EFFECT_DENIED when it is absent. */
+  generateOwnTicket?(lease: ControlLease): Promise<OwnTicketResult>;
   /** Optional: one contact read. Only the linejs Client engine has it; the loop answers LOOKUP_UNSUPPORTED when it is absent. */
   /**
    * Optional: one read of the account settings after a login. It gives only `phoneRegistration`
@@ -255,6 +285,8 @@ export class LineWorkerLoop {
   #sending = false;
   #currentSend: Promise<void> | undefined;
   readonly #addLedger = new Map<string, { targetMid: string; sourceChatMid?: string; result: Promise<FriendAddResult> }>();
+  readonly #ownTicketInFlight = new Set<string>();
+  readonly #basisAddLedger = new Map<string, { targetMid: string; request: string; result: Promise<FriendAddResult> }>();
   #relationPending = 0;
   #relationTail: Promise<void> = Promise.resolve();
   #eventTail: Promise<void> = Promise.resolve();
@@ -371,7 +403,7 @@ export class LineWorkerLoop {
       this.#catalogRefreshGeneration += 1;
       if (command.type === 'stop') this.#receiveGeneration += 1;
     }
-    if (this.#eventFailure && ['setSecretState', 'loginQr', 'loginToken', 'poll', 'history', 'chatResourceRead', 'sendText', 'manualSendText', 'sendMedia', 'downloadAttachment', 'checkFriendRelation', 'addFriendByMid', 'unsendMessage'].includes(command.type)) {
+    if (this.#eventFailure && ['setSecretState', 'loginQr', 'loginToken', 'poll', 'history', 'chatResourceRead', 'sendText', 'manualSendText', 'sendMedia', 'downloadAttachment', 'checkFriendRelation', 'readContactRelation', 'addFriendByMid', 'addFriendByBasis', 'generateOwnTicket', 'unsendMessage'].includes(command.type)) {
       if (command.type === 'loginQr' || command.type === 'loginToken') tagLoginStage(this.#eventFailure, 'event_failure');
       throw this.#eventFailure;
     }
@@ -622,6 +654,14 @@ export class LineWorkerLoop {
         }
         await this.#checkFriendRelation(command);
         return;
+      case 'readContactRelation':
+        if (this.#connectionSuspended) {
+          await this.#emit({ type: 'contactRelationResult', ...this.#identity(), requestId: command.requestId,
+            targetMid: command.targetMid, ok: false, error: SUSPENDED });
+          return;
+        }
+        await this.#readContactRelation(command);
+        return;
       case 'refreshCatalog':
         this.#userCatalogRefresh();
         return;
@@ -632,6 +672,22 @@ export class LineWorkerLoop {
           return;
         }
         await this.#addFriend(command);
+        return;
+      case 'addFriendByBasis':
+        if (this.#connectionSuspended) {
+          await this.#emit({ type: 'addFriendResult', ...this.#identity(), requestId: command.requestId,
+            targetMid: command.targetMid, status: 'failed', error: SUSPENDED });
+          return;
+        }
+        await this.#addFriendByBasis(command);
+        return;
+      case 'generateOwnTicket':
+        if (this.#connectionSuspended) {
+          await this.#emit({ type: 'ownTicketResult', ...this.#identity(), requestId: command.requestId,
+            status: 'failed', error: SUSPENDED });
+          return;
+        }
+        await this.#generateOwnTicket(command);
         return;
       case 'revokeControl':
         if (this.#currentSend) await this.#currentSend;
@@ -1638,6 +1694,27 @@ export class LineWorkerLoop {
       ...(status === 'unknown' && error === 'RELATION_DETAIL_RPC_FAILED' ? failureDetails : {}) });
   }
 
+  /** Same flow as `#checkFriendRelation` (relation queue, 30 s deadline, abort signal, authorization before and after), for `readContactRelation`. */
+  async #readContactRelation(command: Extract<LineWorkerCommand, { type: 'readContactRelation' }>): Promise<void> {
+    const identity = this.#identity();
+    let outcome: ContactRelationOutcome = { ok: false, error: 'RELATION_OUTCOME_UNKNOWN' };
+    let expired = false;
+    const controller = new AbortController();
+    try {
+      outcome = await this.#withRelationDeadline(this.#enqueueRelation(async (): Promise<ContactRelationOutcome> => {
+        if (expired || !await this.#relationAuthorized() || expired) return { ok: false, error: 'RELATION_OUTCOME_UNKNOWN' };
+        if (!this.#transport.readContactRelation) return { ok: false, error: 'RELATION_STATUS_UNAVAILABLE' };
+        return safeContactRelationOutcome(await this.#withTransportCall(() => this.#transport.readContactRelation!(command.targetMid,
+          { accountId: this.#binding!.accountId, workerInstanceId: this.#binding!.workerInstanceId,
+            controlEpoch: this.#binding!.controlEpoch }, controller.signal)));
+      }), (): ContactRelationOutcome => ({ ok: false, error: 'RELATION_OUTCOME_UNKNOWN' }), () => { expired = true; controller.abort(); });
+      if (outcome.ok && !await this.#relationAuthorized()) outcome = { ok: false, error: 'RELATION_BINDING_REVOKED' };
+    } catch { outcome = { ok: false, error: this.#revoked ? 'RELATION_BINDING_REVOKED' : 'RELATION_OUTCOME_UNKNOWN' }; }
+    if (expired) outcome = { ok: false, error: 'RELATION_RESPONSE_TIMEOUT' };
+    if (this.#revoked) outcome = { ok: false, error: 'RELATION_BINDING_REVOKED' };
+    await this.#emit({ type: 'contactRelationResult', ...identity, requestId: command.requestId, targetMid: command.targetMid, ...outcome });
+  }
+
   async #addFriend(command: Extract<LineWorkerCommand, { type: 'addFriendByMid' }>): Promise<void> {
     const existing = this.#addLedger.get(command.requestId);
     if (existing) {
@@ -1682,6 +1759,95 @@ export class LineWorkerLoop {
     });
     this.#addLedger.set(command.requestId, { targetMid: command.targetMid,
       ...(command.sourceChatMid === undefined ? {} : { sourceChatMid: command.sourceChatMid }), result });
+    const outcome = await result;
+    await this.#emit({ type: 'addFriendResult', ...identity, requestId: command.requestId,
+      targetMid: command.targetMid, ...outcome });
+  }
+
+  /**
+   * Generate the own add-friend ticket on the relation queue (same mode, authorization and deadline rules as `#addFriendByBasis`).
+   * There is no ledger: a retry with the same requestId generates again. One requestId never runs twice at the same time.
+   * The ticket id goes only into the `ownTicketResult` event. It is never logged.
+   */
+  async #generateOwnTicket(command: Extract<LineWorkerCommand, { type: 'generateOwnTicket' }>): Promise<void> {
+    const identity = this.#identity();
+    if (this.#ownTicketInFlight.has(command.requestId)) {
+      await this.#emit({ type: 'ownTicketResult', ...identity, requestId: command.requestId, status: 'failed', error: 'QUEUE_FULL' });
+      return;
+    }
+    this.#ownTicketInFlight.add(command.requestId);
+    let expired = false;
+    let started = false;
+    let outcome: OwnTicketResult;
+    try {
+      const queued = this.#enqueueRelation(async (): Promise<OwnTicketResult> => {
+        if (expired) return { status: 'failed', error: 'NOT_STARTED' };
+        if (this.#binding!.mode !== 'ACTIVE_CONTROL' || this.#revoked) return { status: 'failed', error: 'SIDE_EFFECT_DENIED' };
+        if (!await this.#relationAuthorized()) return { status: 'failed', error: 'SIDE_EFFECT_DENIED' };
+        if (expired) return { status: 'failed', error: 'NOT_STARTED' };
+        if (!this.#transport.generateOwnTicket) return { status: 'failed', error: 'SIDE_EFFECT_DENIED' };
+        started = true;
+        return safeOwnTicketResult(await this.#withTransportCall(() => this.#transport.generateOwnTicket!(
+          { accountId: this.#binding!.accountId, workerInstanceId: this.#binding!.workerInstanceId,
+            controlEpoch: this.#binding!.controlEpoch })));
+      });
+      outcome = await this.#withRelationDeadline(queued,
+        (): OwnTicketResult => started ? { status: 'unknown', error: 'TRANSPORT_OUTCOME_UNKNOWN' } : { status: 'failed', error: 'NOT_STARTED' },
+        () => { expired = true; });
+    } catch {
+      outcome = started ? { status: 'unknown', error: 'TRANSPORT_OUTCOME_UNKNOWN' } : { status: 'failed', error: 'SIDE_EFFECT_DENIED' };
+    } finally { this.#ownTicketInFlight.delete(command.requestId); }
+    await this.#emit(outcome.status === 'ok'
+      ? { type: 'ownTicketResult', ...identity, requestId: command.requestId, status: 'ok', ticketId: outcome.ticketId, error: null }
+      : { type: 'ownTicketResult', ...identity, requestId: command.requestId, status: outcome.status, error: outcome.error });
+  }
+
+  /** Same flow as `#addFriend` (ledger, relation queue, deadline, authorization), for `addFriendByBasis`. */
+  async #addFriendByBasis(command: Extract<LineWorkerCommand, { type: 'addFriendByBasis' }>): Promise<void> {
+    const request = JSON.stringify([command.basis, command.enabled]);
+    const existing = this.#basisAddLedger.get(command.requestId);
+    if (existing) {
+      if (existing.targetMid === command.targetMid && existing.request === request) {
+        const outcome = await existing.result;
+        await this.#emit({ type: 'addFriendResult', ...this.#identity(), requestId: command.requestId,
+          targetMid: command.targetMid, ...outcome });
+      } else await this.#emit({ type: 'addFriendResult', ...this.#identity(), requestId: command.requestId,
+        targetMid: command.targetMid, status: 'failed', error: 'REQUEST_ID_CONFLICT' });
+      return;
+    }
+    const identity = this.#identity();
+    if (this.#basisAddLedger.size >= 1024) {
+      await this.#emit({ type: 'addFriendResult', ...identity, requestId: command.requestId,
+        targetMid: command.targetMid, status: 'failed', error: 'LEDGER_FULL' });
+      return;
+    }
+    let expired = false;
+    let started = false;
+    const result = Promise.resolve().then(async (): Promise<FriendAddResult> => {
+      try {
+        const queued = this.#enqueueRelation(async () => {
+          if (expired) return { status: 'failed', error: 'NOT_STARTED' } as const;
+          if (this.#binding!.mode !== 'ACTIVE_CONTROL' || this.#revoked) {
+            return { status: 'failed', error: 'SIDE_EFFECT_DENIED' } as const;
+          }
+          if (!this.#ownMid) return { status: 'failed', error: 'NOT_READY' } as const;
+          if (!await this.#relationAuthorized()) return { status: 'failed', error: 'SIDE_EFFECT_DENIED' } as const;
+          if (expired) return { status: 'failed', error: 'NOT_STARTED' } as const;
+          if (!this.#transport.addFriendByBasis) return { status: 'failed', error: 'SIDE_EFFECT_DENIED' } as const;
+          started = true;
+          return safeFriendAddResult(await this.#withTransportCall(() => this.#transport.addFriendByBasis!(command.targetMid, command.basis,
+            { accountId: this.#binding!.accountId, workerInstanceId: this.#binding!.workerInstanceId,
+              controlEpoch: this.#binding!.controlEpoch }, { enabled: command.enabled })));
+        });
+        return await this.#withRelationDeadline(queued,
+          () => started ? { status: 'unknown', error: 'TRANSPORT_OUTCOME_UNKNOWN' } : { status: 'failed', error: 'NOT_STARTED' },
+          () => { expired = true; });
+      } catch {
+        return started ? { status: 'unknown', error: 'TRANSPORT_OUTCOME_UNKNOWN' }
+          : { status: 'failed', error: 'SIDE_EFFECT_DENIED' };
+      }
+    });
+    this.#basisAddLedger.set(command.requestId, { targetMid: command.targetMid, request, result });
     const outcome = await result;
     await this.#emit({ type: 'addFriendResult', ...identity, requestId: command.requestId,
       targetMid: command.targetMid, ...outcome });

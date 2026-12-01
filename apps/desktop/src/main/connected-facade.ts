@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { ScheduleForwardRepository } from '@line-agent/database';
+import { AgentTaskRepository, ChatNotesError, ChatNotesRepository, ScheduleForwardRepository, TodoError, TodoRepository } from '@line-agent/database';
+import { ChatNotesService } from './services/chat-notes-service.js';
 import { ScheduleForwardService } from './services/schedule-forward-service.js';
 import { PhotoTextService } from './services/photo-text-service.js';
 import { createPhotoOcrEngine } from './services/photo-ocr.js';
@@ -10,7 +11,7 @@ import type {
   AgentEvent, AgentProvider, AgentRunRequest, ConversationKey, DiagnosticIdentity, IpcEvent, IpcRequest, IpcResult, LineWorkerCommand,
   LineWorkerEvent, WorkerBinding, ComponentHealth, LineServerErrorCode, LineTransportKind, ChromeLtsmUnavailableStatus,
 } from '@line-agent/contracts';
-import { CHROME_EXTENSION_STORE_URL, CHROME_LTSM_UNAVAILABLE_CODE, resolveLineTransport } from '@line-agent/contracts';
+import { CHROME_EXTENSION_STORE_URL, CHROME_LTSM_UNAVAILABLE_CODE, resolveLineTransport, type ContactRelation } from '@line-agent/contracts';
 import { ATTACHMENT_BLOCK_REASONS, isAttachmentBlockReason } from '@line-agent/contracts';
 import { CHROME_EXTENSION_VERSION } from '@line-agent/line-chrome';
 import type { ChromeLtsmControl } from './services/chrome-ltsm-service.js';
@@ -18,9 +19,9 @@ import { mkdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { AGENT_PERMISSIONS, AGENT_ROOM_KEY, AGENT_SCHEDULE_QUEUE_KEY, DEFAULT_AGENT_STATUS_ICONS, DEFAULT_DOWNLOAD_BRIDGE_INTERVALS, NativeAttachmentDescriptorSchema, NativeStickerMetadataSchema, isLocalAgentRoom, isWritableChatType, isLineServerErrorCode, lineResultErrorMessage, relationAddServerError, talkServerError } from '@line-agent/contracts';
+import { AGENT_PERMISSIONS, AGENT_ROOM_KEY, DEFAULT_AGENT_RESIDENT_LIMITS, AGENT_SCHEDULE_QUEUE_KEY, AGENT_TASK_QUEUE_KEY, DEFAULT_AGENT_STATUS_ICONS, DEFAULT_DOWNLOAD_BRIDGE_INTERVALS, NativeAttachmentDescriptorSchema, NativeStickerMetadataSchema, isLocalAgentRoom, isWritableChatType, isLineServerErrorCode, lineResultErrorMessage, relationAddServerError, talkServerError } from '@line-agent/contracts';
 import {
-  AccountRepository, AdminRepository, AgentPermissionError, AgentExtensionsRepository, AgentPermissionRepository, AGENT_RUNTIME_DEFAULTS, AgentRepository, AgentScheduleError, AgentScheduleRepository, resolveAgentLineage, resolveJobPolicy, resolveUserPermissions, deriveToolPolicy, FREE_MODE_MEMBER_ID, AlbumNotificationTaskRepository, ChatAlbumCatalogRepository, type AlbumNotificationTaskChat, type AlbumNotificationTaskErrorCode, walkAlbumTaskMessagePages, AutoResponderRepository, ExternalMonitorRepository, FriendWhitelistRepository, McpDomainError, McpTokenRepository, MessageRepository, AttachmentStorageRepository, bridgeNativeEnvelope, nativeMessageText, ProjectFolderRepository, RoomFreeModeRepository, ExternalSessionRepository, SettingsRepository, ProviderQuotaRepository, AccountSourceRepository, PendingTurnRepository, effectiveDefaultId, normalizedFallbackOrder, migrate, parseLineStickerDescriptor,
+  AccountRepository, AdminRepository, AgentPermissionError, AgentExtensionsRepository, AgentPermissionRepository, AGENT_RUNTIME_DEFAULTS, AgentRepository, AgentScheduleError, AgentScheduleRepository, resolveAgentLineage, resolveJobPolicy, isFreeModePrimaryAdminTrigger, isGroupAdmin, resolveUserPermissions, deriveToolPolicy, FREE_MODE_MEMBER_ID, AlbumNotificationTaskRepository, ChatAlbumCatalogRepository, type AlbumNotificationTaskChat, type AlbumNotificationTaskErrorCode, walkAlbumTaskMessagePages, AutoResponderRepository, ExternalMonitorRepository, FriendWhitelistRepository, McpDomainError, McpTokenRepository, MessageRepository, memberCardAddable, AttachmentStorageRepository, bridgeNativeEnvelope, nativeMessageText, ProjectFolderRepository, RoomFreeModeRepository, ExternalSessionRepository, SettingsRepository, ProviderQuotaRepository, AccountSourceRepository, PendingTurnRepository, effectiveDefaultId, normalizedFallbackOrder, migrate, parseLineStickerDescriptor,
   CONVERSATION_PICTURE_SQL, NAME_RESOLUTION_GROUP_COLUMNS, nativeReactions, ownMessageSql, PEER_CONTACT_JOIN, SENDER_CONTACT_JOIN, SENDER_NAME_SQL, SENDER_PICTURE_SQL, conversationPictureSql, senderNameSql, senderPictureSql,
 } from '@line-agent/database';
 import type { Attachment, BridgeVerificationCounts, ExternalDirectPollInput, ExternalDirectPollResult, ExternalObservation } from '@line-agent/database';
@@ -36,6 +37,7 @@ import { ProviderFailoverProbe } from './services/provider-failover-probe.js';
 import type { AgentUpgradeNotice } from './services/agent-upgrade-notice.js';
 import { AgentService, type AgentFailover, type AgentRunner, type InternalMcpLauncher } from './services/agent-service.js';
 import { AgentScheduleService } from './services/agent-schedule-service.js';
+import { AgentTaskService } from './services/agent-task-service.js';
 import { FreeModeService } from './services/free-mode-service.js';
 import { createReplyContextResolver } from './services/agent-reply-context.js';
 import { PERSONA_DESCRIPTION_SETTING, PERSONA_LIVELINESS_SETTING, readGlobalPersona, resolveEffectivePersona } from './services/agent-persona.js';
@@ -78,6 +80,7 @@ import { OfficialDownloadBridgeDownloader, randomIntervalMs } from './services/o
 import { BRIDGE_VERIFY_RESULT_CODES, bridgeGateThreshold, isBridgeGateOpen, type BridgeKind, type BridgeVerifyResult } from './services/official-download-bridge/bridge-verification.js';
 import { createBridgeAttachmentStore } from './services/official-download-bridge/bridge-attachment-store.js';
 import { FriendEnrollmentService } from './services/friend-enrollment-service.js';
+import { OwnQrService } from './services/own-qr-service.js';
 import { RoomAutomationService, type RoomAutomationTransport } from './services/room-automation.js';
 import { McpService } from './services/mcp-service.js';
 import { AgentApprovalBroker, AgentApprovalBrokerError } from './services/agent-approval-broker.js';
@@ -172,7 +175,11 @@ export interface IntegratedWorkerGateway {
   isCurrentManualSendBinding(binding: WorkerBinding): boolean;
   checkFriendRelation(command: Extract<LineWorkerCommand, { type: 'checkFriendRelation' }>): Promise<Extract<LineWorkerEvent, { type: 'friendRelationResult' }>>;
   refreshOwnProfile?(command: Extract<LineWorkerCommand, { type: 'refreshOwnProfile' }>): Promise<Extract<LineWorkerEvent, { type: 'ownProfileResult' }>>;
+  /** One `getContactsV3` read of the relation of a contact (the APK reads it before it shows the add-friend button of a group member). */
+  readContactRelation?(command: Extract<LineWorkerCommand, { type: 'readContactRelation' }>): Promise<Extract<LineWorkerEvent, { type: 'contactRelationResult' }>>;
   addFriendByMid(command: Extract<LineWorkerCommand, { type: 'addFriendByMid' }>): Promise<Extract<LineWorkerEvent, { type: 'addFriendResult' }>>;
+  addFriendByBasis?(command: Extract<LineWorkerCommand, { type: 'addFriendByBasis' }>): Promise<Extract<LineWorkerEvent, { type: 'addFriendResult' }>>;
+  generateOwnTicket?(command: Extract<LineWorkerCommand, { type: 'generateOwnTicket' }>): Promise<Extract<LineWorkerEvent, { type: 'ownTicketResult' }>>;
   download(command: Extract<LineWorkerCommand, { type: 'downloadAttachment' }>, signal?: AbortSignal): Promise<Extract<LineWorkerEvent, { type: 'attachmentResult' }>>;
   readChatResource?(command: ChatResourceRequest, signal?: AbortSignal): Promise<ChatResourceReadResult>;
   /** Effective per-operation bound of the gateway (child boot/protocol guard and in-flight sends). */
@@ -191,8 +198,8 @@ export interface IntegratedAgent extends AgentRunner {
   /** `sourceId` names the account source that the status belongs to. It is absent for a status without an account. */
   onAuthStatus?(listener: (status: { provider: AgentProvider; status: 'not_installed' | 'logged_out' | 'authenticated' | 'error';
     sourceId?: string; detail?: string }) => void): (() => void) | void;
-  /** Changes the resident settings after the bridge exists (the idle time of the reaper). */
-  configureResidents?(options: { idleMs?: number }): void;
+  /** Changes the resident limits after the bridge exists: the most live processes and the idle time of the reaper. Takes effect at once. */
+  setResidentLimits?(limits: { maxResidents?: number; idleMs?: number }): void;
   openLogin(provider: AgentProvider, account?: { id: string; kind: 'system' | 'managed' }): Promise<{ ok: boolean; detail?: string }>;
   logout(provider: AgentProvider, account?: { id: string; kind: 'system' | 'managed' }): Promise<{ ok: boolean; detail?: string }>;
   /** One tool-less, read-only fast-model turn (group free-mode judge). */
@@ -458,9 +465,9 @@ export function recordKnownServerResult(options: ConnectedFacadeOptions, event: 
   { type: 'ownProfileResult' | 'sendResult' | 'unsendResult' | 'addFriendResult' }>): void {
   if (!options.audit || typeof event.error !== 'string' || !isLineServerErrorCode(event.error)) return;
   const relation = event.type === 'addFriendResult';
-  const projection = relation
-    ? event.error.startsWith('LINE_RELATION_ADD_') && relationAddServerError(event.error.slice('LINE_RELATION_ADD_'.length))
-    : event.error.startsWith('LINE_TALK_') && talkServerError(event.error.slice('LINE_TALK_'.length));
+  // A LINE server code of either family is a real code. An add-friend call can return a Talk code or a Relation code.
+  const projection = event.error.startsWith('LINE_RELATION_ADD_') ? relationAddServerError(event.error.slice('LINE_RELATION_ADD_'.length))
+    : event.error.startsWith('LINE_TALK_') ? talkServerError(event.error.slice('LINE_TALK_'.length)) : null;
   if (!projection) return;
   const operation = event.type === 'ownProfileResult' ? 'refreshOwnProfile' : event.type === 'sendResult' ? 'sendText'
     : event.type === 'unsendResult' ? 'unsendMessage' : 'addFriendByMid';
@@ -487,7 +494,7 @@ export function recordAttachmentServerResult(options: ConnectedFacadeOptions,
 
 /** Production composition root. Every external process and OS effect is supplied explicitly. */
 export function createPermissionCommandService(
-  repository: Pick<AgentPermissionRepository, 'getExecutionPolicy' | 'setExecutionPolicy' | 'getState' | 'setPermission'>,
+  repository: Pick<AgentPermissionRepository, 'getExecutionPolicy' | 'setExecutionPolicy' | 'getState' | 'setPermission' | 'setGroupAdmin'>,
   transport: PermissionCommandTransport,
   onPolicyChanged: () => void,
   locale: Locale | string = 'en',
@@ -748,6 +755,12 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     return options.workers.send(command, signal);
   };
   const messages = new MessageRepository(options.pool);
+  /** Stores the relation of a server read in the local contact row. A failure is audited and never changes the result of the caller. */
+  const storeContactRelation = async (accountId: string, mid: string, relation: ContactRelation,
+    ipcAction: 'addFriendFromChat' | 'readChatMemberCard', requestId: string): Promise<void> => {
+    try { await messages.storeContactRelation(accountId, mid, relation); }
+    catch (error) { options.audit?.failure({ ...diagnosticFailure('database', 'persist', error), ipcAction }, { accountId, requestId }); }
+  };
   const attachmentStorage = new AttachmentStorageRepository(options.pool);
   const agents = new AgentRepository(options.pool);
   const providerQuota = new ProviderQuotaRepository(options.pool);
@@ -760,9 +773,12 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   const settings = new SettingsRepository(options.pool);
   // Toggle of the automatic bridge download for new messages. Default false. Loaded once here and updated on each set.
   let externalBridgeAutoDownload = await settings.getExternalBridgeAutoDownload().catch(() => false);
+  // Switch of the add friend from a chat. Default off (a missing row means off); a read error counts as off. Loaded once here and updated on each set; the admission reads the stored value.
+  let addFriendBasisEnabled = await settings.getLineAddFriendBasis().catch(() => false);
   // Intervals between two non-live bridge downloads, for each kind. Loaded once here and updated on each set (no restart).
   let externalBridgeDownloadIntervals = await settings.getExternalBridgeDownloadIntervals().catch(() => DEFAULT_DOWNLOAD_BRIDGE_INTERVALS);
-  const bridgeDownloadGapMs = (kind: 'image' | 'file'): number => randomIntervalMs(externalBridgeDownloadIntervals[kind]);
+  // Video and audio use the file interval.
+  const bridgeDownloadGapMs = (kind: BridgeKind): number => randomIntervalMs(externalBridgeDownloadIntervals[kind === 'image' ? 'image' : 'file']);
   // Switch that allows every Chrome extension download of the bridge. Default false. Loaded once here and updated on each set.
   let externalBridgeDownloadEnabled = await settings.getExternalBridgeDownloadEnabled().catch(() => false);
   let conversationSettingsError: string | null = null;
@@ -777,7 +793,12 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     options.audit?.failure(diagnosticFailure('database', 'read', error));
     return AGENT_RUNTIME_DEFAULTS;
   });
-  options.agent.configureResidents?.({ idleMs: agentRuntime.idleTimeoutSeconds * 1000 });
+  // Resident limits set in Settings → System: read here and applied on each save. A failed read keeps the defaults.
+  let agentResidentLimits = await settings.getAgentResidentLimits().catch((error: unknown) => {
+    options.audit?.failure(diagnosticFailure('database', 'read', error));
+    return DEFAULT_AGENT_RESIDENT_LIMITS;
+  });
+  options.agent.setResidentLimits?.({ maxResidents: agentResidentLimits.maxResidents, idleMs: agentResidentLimits.idleMinutes * 60_000 });
   let settingsTail: Promise<void> = Promise.resolve();
   const friendWhitelist = new FriendWhitelistRepository(options.pool);
   const autoresponders = new AutoResponderRepository(options.pool);
@@ -1001,6 +1022,15 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   const agentExtensions = new AgentExtensionsService(
     new AgentExtensionsRepository(options.pool, new BackendSecretCodec(options.agentExtensionSecretBackend ?? new DpapiUserSecretBackend())),
     () => ({ ...defaultImportLocations(), ...options.agentExtensionImport }));
+  // Chat work notes: the tools, the 筆記 window and the prompt block of a chat job share this one service.
+  const chatNotes = new ChatNotesService({ notes: new ChatNotesRepository(options.pool), folders: permissionRepository });
+  // Group todo list: the 待辦 page and the todo tools share this repository. A closed todo is deleted 90 days later (at startup, then daily).
+  const todoRepository = new TodoRepository(options.pool);
+  const purgeTodos = () => { void todoRepository.purgeClosed().catch(() => undefined); };
+  purgeTodos();
+  const todoPurgeTimer = setInterval(purgeTodos, 24 * 3_600_000);
+  todoPurgeTimer.unref();
+  startupCleanup.add(() => clearInterval(todoPurgeTimer));
   // Per-chat Agent rules (AGENTS.md, CLAUDE.md, rules/): /rules, the start-of-job sync and the end-of-job protection.
   // A restore is recorded as chat_rules_restored; the bounded diagnostic detail holds the counts.
   const chatRules = new ChatRulesService({ folders: chatFolders, gitExecutable: () => findGitExecutable(),
@@ -1078,14 +1108,24 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   const photoText=new PhotoTextService({store:forwardStore,ocr:createPhotoOcrEngine(),
     resolveImage:(relativePath)=>resolveManagedAttachment(options.attachmentRoot,relativePath),
     publish:()=>options.publish?.({type:'agentSchedulesChanged'}),onError:(error)=>options.audit?.failure(diagnosticFailure('agent','execute',error))});
-  stopAgentSchedules = onceCleanup(async () => { await photoText.stop(); await scheduleForward.stop(); await agentSchedules.stop(); });
+  // Agent task wakes: the service submits task jobs through agentService, which is built later; its tick starts after both exist.
+  const agentTasks = new AgentTaskService({ store: new AgentTaskRepository(options.pool),
+    submit: (request, jobId) => agentService.submitTask(request, jobId), workspacePath: () => workspace.current(),
+    // Admin notices go through the same send path and the same admin chat lookup as the schedule system messages.
+    sendSystemText: (input) => agentLineSend.sendSystemText({ runId: input.runId, target: input.target, text: input.text }),
+    primaryAdminChat: () => agentSchedules.primaryAdminChat(),
+    onError: (error) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); } });
+  stopAgentSchedules = onceCleanup(async () => { await photoText.stop(); await scheduleForward.stop(); await agentSchedules.stop(); await agentTasks.stop(); });
   startupCleanup.add(stopAgentSchedules);
-  mcpService = new McpService({ pool: options.pool, tokens: mcpTokens, messages, approvalBroker, lineSend: agentLineSend, schedules: agentSchedules, chatFolders: attachmentStorageService,
+  mcpService = new McpService({ pool: options.pool, tokens: mcpTokens, messages, approvalBroker, lineSend: agentLineSend, schedules: agentSchedules, tasks: new AgentTaskRepository(options.pool), chatFolders: attachmentStorageService,
     externalSessions: externalSessionService, externalAttachmentWorkspace: async () => workspace.current().catch(() => null),
     // attachmentService is created below; read_message_attachment reads it only when an Agent job calls the tool.
     jobFileAccess: (jobId) => agentService.runFileAccess(jobId),
     attachments: { recoverFromLocalDownloads: (attachmentId) => attachmentService.recoverFromLocalDownloads(attachmentId), resolveReadyPath: (attachmentId) => attachmentService.resolveReadyPath(attachmentId) },
     ...(summaryGuide ? { summaryGuide: { read: summaryGuide.read, write: summaryGuide.write, reset: summaryGuide.reset } } : {}),
+    chatRules: { read: (key) => chatRules.read(key), change: (key, change) => chatRules.change(key, change) },
+    chatNotes,
+    todos: todoRepository,
     onDiagnostic: (diagnostic, identity) => options.audit?.failure(diagnostic, identity),
     ...(chatResourceStore ? { chatResources: createMcpChatResourceArchiveReader(chatResources, diagnostics ? (record) => diagnostics.record(record) : undefined) } : {}),
     getLiveLoginBinding: getMcpLiveLoginBinding,
@@ -1178,7 +1218,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       if (counts) bridgeVerificationCache.set(accountId, counts);
     }
     const empty = { match: 0, mismatch: 0, notInStore: 0, nativeIncomplete: 0, storeIncomplete: 0 };
-    const own: BridgeVerificationCounts = counts ?? { image: empty, file: empty };
+    const own: BridgeVerificationCounts = counts ?? { image: empty, file: empty, video: empty, audio: empty };
     const kindSummary = (kind: BridgeKind) => ({ ...own[kind], threshold: bridgeGateThreshold(kind), open: isBridgeGateOpen(kind, own) });
     return { image: kindSummary('image'), file: kindSummary('file') };
   };
@@ -1257,7 +1297,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       : account));
     const agentAccountSources = accountSourceService ? await accountSourceService.list().catch(() => null) : null;
     const agentAutoFailoverEnabled = agentAccountSources ? await settings.getAgentAutoFailoverEnabled().catch(() => null) : null;
-    return { ...snapshot, accounts: accountsWithBridge, ...(agentAccountSources ? { agentAccountSources } : {}), ...(agentAutoFailoverEnabled !== null ? { agentAutoFailoverEnabled } : {}) };
+    return { ...snapshot, accounts: accountsWithBridge, ...(agentAccountSources ? { agentAccountSources } : {}), ...(agentAutoFailoverEnabled !== null ? { agentAutoFailoverEnabled } : {}),
+      addFriendBasisEnabled };
   }, (event) => options.publish?.(event));
   stopPublishSnapshot = onceCleanup(() => publishSnapshot.shutdown());
   startupCleanup.add(stopPublishSnapshot);
@@ -1438,11 +1479,13 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     // attachmentService is created below; the resolver reads it only when a LINE reply job runs.
     createReplyContextResolver({ database: options.pool, attachments: { resolveReadyPath: (attachmentId) => attachmentService.resolveReadyPath(attachmentId),
       downloadById: (attachmentId, signal) => attachmentService.downloadById(attachmentId, signal) } }),
-    { accountSources, failover, ...(options.agentUpgradeNotice ? { upgradeNotice: options.agentUpgradeNotice } : {}), residentTurnTimeoutMs: agentRuntime.turnTimeoutSeconds * 1000, residentStallMs: agentRuntime.turnStallSeconds * 1000,
+    { accountSources, failover, tasks: new AgentTaskRepository(options.pool), ...(options.agentUpgradeNotice ? { upgradeNotice: options.agentUpgradeNotice } : {}), residentTurnTimeoutMs: agentRuntime.turnTimeoutSeconds * 1000, residentStallMs: agentRuntime.turnStallSeconds * 1000,
       // Decision D1: a job with a committed LINE send is never replayed by the self-heal.
       committedLineSends: (jobId) => messages.countJobLineSends(jobId),
       // The waiting external sessions in the prompt of the Primary Admin's direct-chat job (forward_to_session).
       waitingSessionsSection: (accountId) => externalSessionService.waitingSessionsSection(accountId),
+      // The work note of the chat of a LINE job, as a data block after the prompt.
+      chatNotesSection: (chat) => chatNotes.promptSection({ accountId: chat.accountId, chatType: chat.chatType as 'direct' | 'group' | 'room', chatId: chat.chatId }),
       // /model: a LINE job uses its chat's model. A room job uses the model of the admin-direct chat while the claim fixed that
       // session for it (the room shares the chat); a room job on its own session has no model and follows the bridge default.
       resolveClaudeModel: async (job) => {
@@ -1729,6 +1772,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     isCurrentActiveControlBinding: (binding) => options.workers.isCurrentActiveControlBinding(binding),
     async send(command) { await assertLineWriteAllowed(command.accountId); return options.workers.send(command); },
   }, audit: options.audit, locale: options.locale ?? 'en',
+  isGroupAdmin: (accountId, chatType, chatId, memberMid) => isGroupAdmin(options.pool, accountId, chatType, chatId, memberMid),
   async displayName(accountId, chatType, chatId, mid) {
     // Same name rule as the chat list: nickname, then profile name, then the member name stored for the chat.
     const result = await options.pool.query<{ name: string }>(
@@ -1739,6 +1783,17 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
        LIMIT 1`, [accountId, chatType, chatId, mid]);
     return result.rows[0]?.name || null;
   } });
+  const ownQr = new OwnQrService({ admins, accounts, workers: {
+    binding: (accountId) => options.workers.binding(accountId),
+    isCurrentActiveControlBinding: (binding) => options.workers.isCurrentActiveControlBinding(binding),
+    async send(command) { await assertLineWriteAllowed(command.accountId); return options.workers.send(command); },
+    ...(options.workers.generateOwnTicket ? { generateOwnTicket: async (command) => {
+      await assertLineWriteAllowed(command.accountId); return options.workers.generateOwnTicket!(command); } } : {}),
+    ...(options.workers.sendMedia ? { sendMedia: async (command) => {
+      await assertLineWriteAllowed(command.accountId); return options.workers.sendMedia!(command); } } : {}),
+  }, audit: options.audit, locale: options.locale ?? 'en',
+  ticketStore: { get: (accountId) => settings.getLineOwnTicket(accountId),
+    set: (accountId, ticketId) => settings.setLineOwnTicket(accountId, ticketId) } });
   const roomIsCurrentControl = async (binding: WorkerBinding): Promise<boolean> => {
     const [control, current] = await Promise.all([accounts.getControlState(), options.workers.binding(binding.accountId)]);
     return control.activeAccountId === binding.accountId && control.controlEpoch === binding.controlEpoch
@@ -1826,10 +1881,12 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       const change = await adminPairings.consumeChange(envelope);
       if (change.kind === 'apply') runAdminChange(envelope.accountId, change.apply);
       const enrolled = await friendEnrollment.handle(envelope, secretCandidate, ownMid, capturedBinding);
-      return paired || change.kind !== 'ignored' || enrolled;
+      const ownQrHandled = await ownQr.handle(envelope, ownMid, capturedBinding);
+      return paired || change.kind !== 'ignored' || enrolled || ownQrHandled;
     }, admins, workspace, roomAutomation, friendWhitelist,
     async (envelope, candidate, ownMid) => adminPairings.classify(envelope)
-      || await friendEnrollment.classify(envelope, candidate, ownMid),
+      || await friendEnrollment.classify(envelope, candidate, ownMid)
+      || await ownQr.classify(envelope, ownMid),
     (statuses) => {
       for (const projection of statuses) {
         if (isWritableChatType(projection.chatType)) {
@@ -1853,12 +1910,14 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       fetchedAt: snapshot.fetchedAt, stale: snapshot.stale, snapshot }), providerQuotaService,
     (sourceId) => providerQuota.get(sourceId), () => accountSources.list(),
     async (routeKey) => await settings.getAgentAutoFailoverEnabled() ? agents.getRoute(routeKey) : null,
-    externalSessionService, chatRules);
+    externalSessionService, chatRules,
+    (key, senderMid) => isGroupAdmin(options.pool, key.accountId, key.chatType, key.chatId, senderMid));
   lineServiceReady = true;
   // The reply to a non-admin chat is audited after the path redaction and before the LINE send (docs/design/non-admin-reply-audit.md).
   const replyAudit = createReplyAuditService({
     judge: options.agent.judge, directory: options.replyAuditDirectory,
     resolvePolicy: (jobId) => resolveJobPolicy(options.pool, jobId),
+    freeModeAdminTrigger: (jobId) => isFreeModePrimaryAdminTrigger(options.pool, jobId),
     provider: () => resolveDefaultProvider(settings), account: (provider) => quotaAccount(provider),
     appendEvent: (jobId, event) => agents.appendEvent(jobId, event),
     record: (entry) => options.audit?.observed('agent_reply_audit', { initiator: 'system',
@@ -3192,6 +3251,15 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         await settings.setLineSquareReceive(request.enabled);
         return { type: request.type, requestId, ok: true, enabled: request.enabled };
       }
+      if (request.type === 'getAgentResidentLimits') {
+        return { type: request.type, requestId, ok: true, limits: agentResidentLimits };
+      }
+      if (request.type === 'setAgentResidentLimits') {
+        await settings.setAgentResidentLimits(request.limits);
+        agentResidentLimits = request.limits;
+        options.agent.setResidentLimits?.({ maxResidents: request.limits.maxResidents, idleMs: request.limits.idleMinutes * 60_000 });
+        return { type: request.type, requestId, ok: true, limits: request.limits };
+      }
       if (request.type === 'getAgentPersona') return { type: request.type, requestId, ok: true, persona: await readGlobalPersona(settings) };
       if (request.type === 'setAgentPersona') {
         const description = request.persona.description.trim();
@@ -3469,6 +3537,134 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         if (admissionFailure) return failure(request.requestId, admissionFailure.code, admissionFailure.message);
         return accepted(request.requestId);
       }
+      if (request.type === 'setLineAddFriendBasis') {
+        await settings.setLineAddFriendBasis(request.enabled);
+        addFriendBasisEnabled = request.enabled;
+        await publishSnapshot().catch(() => undefined);
+        return accepted(request.requestId);
+      }
+      if (request.type === 'addFriendFromChat') {
+        // The audit row holds the status and the code only. A LINE server code is kept; a local code that the audit table does not list
+        // is written as SIDE_EFFECT_DENIED and the real code stays in the diagnostic detail.
+        const auditAttempt = (status: 'added' | 'failed' | 'unknown', error: string | null, stage: 'admission' | 'response') => {
+          const errorCode: AuditErrorCode | undefined = error === null ? undefined
+            : AUDIT_ERROR_CODES.includes(error as AuditErrorCode) && error !== 'UNKNOWN' ? error as AuditErrorCode
+              : error === 'ADD_FRIEND_DISABLED' || error === 'BASIS_NOT_VERIFIED' ? 'SIDE_EFFECT_DENIED' : 'FRIEND_ADD_FAILED';
+          try {
+            options.audit?.observed('friend_add_attempt', { initiator: 'user', accountId: request.accountId, requestId: request.requestId,
+              resultCode: status === 'added' ? 'add_added' : status === 'unknown' ? 'add_unknown' : 'add_failed',
+              ...(errorCode ? { errorCode, diagnostic: { operation: 'ipc' as const, stage, ipcAction: request.type,
+                category: status === 'unknown' ? 'outcome_unknown' as const : errorCode === 'SIDE_EFFECT_DENIED' ? 'denied' as const : 'unknown' as const,
+                recovery: status === 'unknown' ? 'inspect_outcome' as const : 'none' as const,
+                ...(/^[A-Za-z0-9_.:-]{1,160}$/.test(error ?? '') ? { detail: `code:${error}` } : {}) } } : {}) });
+          } catch { /* The audit never changes the add-friend result. */ }
+        };
+        const deny = (code: string, message: string): IpcResult => {
+          auditAttempt('failed', code, 'admission');
+          return failure(request.requestId, code, message);
+        };
+        if (!await settings.getLineAddFriendBasis().catch(() => false)) return deny('ADD_FRIEND_DISABLED', '尚未開啟「由聊天室加好友」。');
+        type AddFriendRun = { value: Extract<LineWorkerEvent, { type: 'addFriendResult' }> } | { error: unknown };
+        let addRun: Promise<AddFriendRun> | undefined;
+        let addBinding: Bound | undefined;
+        const admissionFailure = await supervisor.runLifecycle(async () => {
+          const account = await accounts.getAccount(request.accountId);
+          // Only the Agent account adds friends. The Primary Admin is refused.
+          if (account?.productRole !== 'AGENT') return { code: 'SIDE_EFFECT_DENIED', message: '只有 Agent 帳號可以加好友。' };
+          if (!account.ownMid || account.mode !== 'ACTIVE_CONTROL') return { code: 'ACCOUNT_NOT_ACTIVE', message: 'LINE 帳號尚未啟用。' };
+          if (!await canWriteLine(request.accountId)) return { code: 'EXTERNAL_MONITOR_READ_ONLY', message: 'External monitoring is read-only.' };
+          const binding = await options.workers.binding(request.accountId);
+          if (!binding || binding.mode !== 'ACTIVE_CONTROL' || !options.workers.isCurrentManualSendBinding(binding)) {
+            return { code: 'ACCOUNT_NOT_ACTIVE', message: 'LINE worker 尚未就緒。' };
+          }
+          if (!lineService.isAuthenticatedReady(binding)) return { code: 'ACCOUNT_NOT_READY', message: 'LINE 帳號尚未完成登入與連線。' };
+          // Main chooses the basis from the chat. The renderer sends neither a basis nor a ticket.
+          const basis = request.chatType === 'group' || request.chatType === 'room' ? { kind: 'sharedChat' as const, chatMid: request.chatId }
+            : request.chatType === 'direct' && request.targetMid === request.chatId ? { kind: 'reciprocal' as const } : null;
+          if (!basis) return { code: 'SIDE_EFFECT_DENIED', message: '這個聊天室無法用來加好友。' };
+          if (!options.workers.addFriendByBasis) return { code: 'LINE_ADD_FRIEND_UNAVAILABLE', message: '目前無法加好友。' };
+          addBinding = binding;
+          addRun = options.workers.addFriendByBasis({ type: 'addFriendByBasis', ...pickWorkerBinding(binding), requestId: randomUUID(),
+            targetMid: request.targetMid, basis, enabled: true }).then((value): AddFriendRun => ({ value }), (error: unknown): AddFriendRun => ({ error }));
+          return null;
+        });
+        if (admissionFailure) return deny(admissionFailure.code, admissionFailure.message);
+        if (!addRun) return deny('LINE_ADD_FRIEND_UNAVAILABLE', '目前無法加好友。');
+        const run = await addRun;
+        if ('error' in run) {
+          options.audit?.failure({ ...diagnosticFailure('addFriendByMid', 'execute', run.error), ipcAction: request.type },
+            { accountId: request.accountId, requestId: request.requestId }, 'FRIEND_ADD_FAILED', 'friend_add_attempt');
+          return failure(request.requestId, 'LINE_ADD_FRIEND_FAILED', '無法送出加好友請求。', true);
+        }
+        auditAttempt(run.value.status, run.value.error, 'response');
+        // After an added result the relation is read again (APK `contact/c.java:1764`, `:1796`, `ni3/j0.java:91`) and stored.
+        // A failure of this read never changes the added result.
+        let relation: ContactRelation | undefined;
+        if (run.value.status === 'added' && addBinding && options.workers.readContactRelation) {
+          try {
+            const read = await options.workers.readContactRelation({ type: 'readContactRelation', ...pickWorkerBinding(addBinding),
+              requestId: randomUUID(), targetMid: request.targetMid });
+            if (read.ok) {
+              relation = read.relation;
+              await storeContactRelation(request.accountId, request.targetMid, read.relation, request.type, request.requestId);
+            }
+          } catch { /* The read never changes the added result. */ }
+        }
+        return { type: 'addFriendFromChat', requestId: request.requestId, ok: true, status: run.value.status, error: run.value.error,
+          ...(relation ? { relation } : {}) };
+      }
+      if (request.type === 'readChatMemberCard') {
+        // The member card of a group or room chat. The local contact row is used when it gives a relation. The server is read only when
+        // there is no local row or its native_status is NULL (APK `contact/c.java:3110-3139`). The checks are those of addFriendFromChat.
+        if (!await settings.getLineAddFriendBasis().catch(() => false)) return failure(request.requestId, 'ADD_FRIEND_DISABLED', '尚未開啟「由聊天室加好友」。');
+        type RelationRun = { value: Extract<LineWorkerEvent, { type: 'contactRelationResult' }> } | { error: unknown };
+        let localRelation: ContactRelation | null = null;
+        let readRun: Promise<RelationRun> | undefined;
+        const admissionFailure = await supervisor.runLifecycle(async () => {
+          const account = await accounts.getAccount(request.accountId);
+          // Only the Agent account has the entry. The Primary Admin is refused.
+          if (account?.productRole !== 'AGENT') return { code: 'SIDE_EFFECT_DENIED', message: '只有 Agent 帳號可以加好友。' };
+          if (!account.ownMid || account.mode !== 'ACTIVE_CONTROL') return { code: 'ACCOUNT_NOT_ACTIVE', message: 'LINE 帳號尚未啟用。' };
+          if (!await canWriteLine(request.accountId)) return { code: 'EXTERNAL_MONITOR_READ_ONLY', message: 'External monitoring is read-only.' };
+          const binding = await options.workers.binding(request.accountId);
+          if (!binding || binding.mode !== 'ACTIVE_CONTROL' || !options.workers.isCurrentManualSendBinding(binding)) {
+            return { code: 'ACCOUNT_NOT_ACTIVE', message: 'LINE worker 尚未就緒。' };
+          }
+          if (!lineService.isAuthenticatedReady(binding)) return { code: 'ACCOUNT_NOT_READY', message: 'LINE 帳號尚未完成登入與連線。' };
+          if (request.chatType !== 'group' && request.chatType !== 'room') return { code: 'SIDE_EFFECT_DENIED', message: '這個聊天室沒有成員名片。' };
+          localRelation = await messages.getContactRelation(request.accountId, request.targetMid);
+          if (localRelation) return null;
+          if (!options.workers.readContactRelation) return { code: 'LINE_ADD_FRIEND_UNAVAILABLE', message: '目前無法讀取好友關係。' };
+          readRun = options.workers.readContactRelation({ type: 'readContactRelation', ...pickWorkerBinding(binding), requestId: randomUUID(),
+            targetMid: request.targetMid }).then((value): RelationRun => ({ value }), (error: unknown): RelationRun => ({ error }));
+          return null;
+        });
+        if (admissionFailure) return failure(request.requestId, admissionFailure.code, admissionFailure.message);
+        let relation: ContactRelation | null = localRelation;
+        if (!relation) {
+          const run = await readRun;
+          if (!run) return failure(request.requestId, 'LINE_ADD_FRIEND_UNAVAILABLE', '目前無法讀取好友關係。');
+          if ('error' in run) {
+            options.audit?.failure({ ...diagnosticFailure('checkFriendRelation', 'execute', run.error), ipcAction: request.type },
+              { accountId: request.accountId, requestId: request.requestId }, 'FRIEND_RELATION_CHECK_FAILED');
+            return failure(request.requestId, 'LINE_CONTACT_RELATION_READ_FAILED', '無法讀取好友關係。', true);
+          }
+          if (!run.value.ok) {
+            const code = run.value.error;
+            options.audit?.failure({ ...diagnosticFailure('checkFriendRelation', 'response'), ipcAction: request.type,
+              ...(/^[A-Za-z0-9_.:-]{1,160}$/.test(code) ? { detail: `code:${code}` } : {}) },
+            { accountId: request.accountId, requestId: request.requestId }, 'FRIEND_RELATION_CHECK_FAILED');
+            return failure(request.requestId, 'LINE_CONTACT_RELATION_READ_FAILED', lineResultErrorMessage(code, '無法讀取好友關係。'), true,
+              isLineServerErrorCode(code) ? code : undefined);
+          }
+          relation = run.value.relation;
+          await storeContactRelation(request.accountId, request.targetMid, relation, request.type, request.requestId);
+        }
+        // A room has no group flag. A group row without the flag has none either. The APK treats both as true.
+        const canAddMemberAsFriend = request.chatType === 'group'
+          ? await messages.getChatCanAddMemberAsFriend(request.accountId, request.chatType, request.chatId).catch(() => null) : null;
+        return { type: 'readChatMemberCard', requestId: request.requestId, ok: true, relation, addable: memberCardAddable(relation, canAddMemberAsFriend) };
+      }
       if (request.type === 'sendManualMedia') {
         type ManualMediaAdmissionResult = { failure: { code: string; message: string } }
           | { binding: Bound; chatType: 'direct' | 'group' };
@@ -3583,14 +3779,21 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       }
       // The Jobs page and the schedule run history address any account-less job by id: a scheduled run lives on its own queue,
       // everything else is a room job. Only the job's stored source type decides; the room's lookups never see schedule jobs.
-      const accountLessKey = async (jobId: string) => (await agents.getJob(jobId))?.sourceType === 'schedule' ? AGENT_SCHEDULE_QUEUE_KEY : AGENT_ROOM_KEY;
+      // A task run lives on the task queue (its events are read with the key of that queue).
+      const accountLessKey = async (jobId: string) => {
+        const sourceType = (await agents.getJob(jobId))?.sourceType;
+        return sourceType === 'schedule' ? AGENT_SCHEDULE_QUEUE_KEY : sourceType === 'task' ? AGENT_TASK_QUEUE_KEY : AGENT_ROOM_KEY;
+      };
       if (request.type === 'stopAgentRoomJob') { await agentService.stopJob(await accountLessKey(request.jobId), request.jobId); await publishSnapshot(); return accepted(request.requestId); }
       if (request.type === 'retryAgentRoomJob') {
         if (!await agentService.retryJob(await accountLessKey(request.jobId), request.jobId)) return failure(request.requestId, JOB_NOT_RETRYABLE, JOB_NOT_RETRYABLE_MESSAGE);
         await publishSnapshot(); return accepted(request.requestId);
       }
       if (request.type === 'getAgentRoomJobEvents') {
-        const events = await accountLessKey(request.jobId) === AGENT_SCHEDULE_QUEUE_KEY ? await agentService.getScheduleJobEvents(request.jobId) : await agentService.getRoomJobEvents(request.jobId);
+        const eventsKey = await accountLessKey(request.jobId);
+        const events = eventsKey === AGENT_SCHEDULE_QUEUE_KEY ? await agentService.getScheduleJobEvents(request.jobId)
+          : eventsKey === AGENT_TASK_QUEUE_KEY ? await agentService.getJobEvents(AGENT_TASK_QUEUE_KEY, request.jobId)
+          : await agentService.getRoomJobEvents(request.jobId);
         return { type: request.type, requestId: request.requestId, ok: true, events };
       }
       if (request.type === 'stopJob') { await agentService.stopJob(request, request.jobId); await publishSnapshot(); return accepted(request.requestId); }
@@ -3885,7 +4088,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
           catalog: AGENT_PERMISSIONS.map((entry) => ({ ...entry })),
           defaults: state.defaults,
           subjects: state.subjects,
-          rules: state.rules, links: state.links, folders, eligibleChats: state.eligibleChats, workspaceRoot } };
+          rules: state.rules, links: state.links, folders, eligibleChats: state.eligibleChats, workspaceRoot,
+          groupAdmins: state.groupAdmins } };
       }
       if (request.type === 'revokeAgentWhitelistUser') {
         const state = await permissionRepository.getState(request.accountId);
@@ -3936,6 +4140,18 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         const { requestId: _requestId, type: _type, ...input } = request;
         return { type: request.type, requestId, ok: true, version: await permissionRepository.setPermission(input, 'operator') };
       }
+      if (request.type === 'setAgentGroupAdmin') {
+        // Local operator UI only. The write needs an active whitelist grant of the member in this chat (checked in the repository).
+        const { requestId: _requestId, type: _type, ...input } = request;
+        if (input.enabled) {
+          // Naming a group admin needs a current member of this group. Turning it off never needs the check, so a stale row can be removed.
+          const members = await messages.listConversationMembers({ accountId: input.accountId, chatType: input.chatType, chatId: input.chatId });
+          if (!members.some((member) => member.mid === input.mid)) return failure(requestId, 'GROUP_ADMIN_NOT_MEMBER', '這個使用者不是此群組的成員。');
+        }
+        const version = await permissionRepository.setGroupAdmin(input, 'operator');
+        options.publish?.({ type: 'agentPermissionsChanged' });
+        return { type: request.type, requestId, ok: true, version };
+      }
       if (request.type === 'setAgentFolderLink') {
         const { requestId: _requestId, type: _type, ...input } = request;
         return { type: request.type, requestId, ok: true, version: await permissionRepository.setFolderLink(input, 'operator') };
@@ -3952,6 +4168,56 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         const { path } = await chatFolders.resolve(row.accountId, row.chatType, row.chatId, 'operator');
         const open = options.openFolderPath ?? options.openAttachmentPath;
         return { type: request.type, requestId, ok: true, opened: open ? (await open(path)) === '' : false };
+      }
+      if (request.type === 'getChatWorkNotes') {
+        const chat = { accountId: request.accountId, chatType: request.chatType, chatId: request.chatId };
+        return { type: request.type, requestId, ok: true, view: await chatNotes.view(chat) };
+      }
+      if (request.type === 'getChatWorkNoteVersion') {
+        const found = await chatNotes.version({ accountId: request.accountId, chatType: request.chatType, chatId: request.chatId }, request.version);
+        if (!found) return failure(requestId, 'CHAT_NOTE_VERSION_NOT_FOUND', '找不到這個版本。');
+        return { type: request.type, requestId, ok: true, version: found };
+      }
+      if (request.type === 'saveChatWorkNote') {
+        const chat = { accountId: request.accountId, chatType: request.chatType, chatId: request.chatId };
+        try {
+          const written = await chatNotes.write(chat, { text: request.text, baseVersion: request.baseVersion, author: 'admin' });
+          const view = await chatNotes.view(chat);
+          return { type: request.type, requestId, ok: true, result: { status: written.status, view } };
+        } catch (error) {
+          if (error instanceof ChatNotesError) {
+            return error.code === 'TOO_LARGE' ? failure(requestId, 'CHAT_NOTE_TOO_LARGE', '筆記超過 8 KB。') : failure(requestId, 'CHAT_NOTE_NO_FOLDER', '這個聊天室不能有筆記。');
+          }
+          throw error;
+        }
+      }
+      // Group todo list (the 待辦 page). Local data only: no request reaches LINE.
+      if (request.type === 'listTodos') {
+        const { type: _type, requestId: _requestId, ...filter } = request;
+        return { type: request.type, requestId, ok: true, page: await todoRepository.page(filter) };
+      }
+      if (request.type === 'addTodo') {
+        try {
+          const added = await todoRepository.add({ chat: request.chat, text: request.text, source: 'admin' });
+          return { type: request.type, requestId, ok: true, created: added.created, todo: added.todo };
+        } catch (error) {
+          if (error instanceof TodoError) return failure(requestId, 'TODO_NO_CHAT', '找不到這個群組或聊天室。');
+          throw error;
+        }
+      }
+      if (request.type === 'updateTodo') {
+        try {
+          return { type: request.type, requestId, ok: true, todo: await todoRepository.update(request.todoId, request.status) };
+        } catch (error) {
+          if (error instanceof TodoError) return failure(requestId, 'TODO_NOT_FOUND', '找不到這筆待辦。');
+          throw error;
+        }
+      }
+      if (request.type === 'getTodoOpenCount') return { type: request.type, requestId, ok: true, count: await todoRepository.openCount() };
+      if (request.type === 'getTodoAutoCapture') return { type: request.type, requestId, ok: true, enabled: await todoRepository.getAutoCapture() };
+      if (request.type === 'setTodoAutoCapture') {
+        await todoRepository.setAutoCapture(request.enabled);
+        return { type: request.type, requestId, ok: true, enabled: request.enabled };
       }
       if (request.type === 'listChatExtraFolders' || request.type === 'addChatExtraFolder' || request.type === 'removeChatExtraFolder'
         || request.type === 'setDefaultChatExtraFolder' || request.type === 'setChatExtraFolderDescription' || request.type === 'retryChatExtraFolders'
@@ -4419,6 +4685,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     shutdown() {
       closing = true;
       clearInterval(monitorDispatchTimer);
+      clearInterval(todoPurgeTimer);
       clearMonitorRetry();
       manualMediaAdmission.shutdown();
       return shutdownPromise ??= (async () => {
@@ -4494,6 +4761,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   startupCleanup.add(() => failoverProbe?.stop());
   await freeMode.start().catch((error: unknown) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); });
   await agentSchedules.start().catch((error: unknown) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); });
+  await agentTasks.start().catch((error: unknown) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); });
   await scheduleForward.start().catch((error:unknown)=>options.audit?.failure(diagnosticFailure('agent','execute',error)));
   photoText.start();
   void resumeExternalMonitor('startup_resume');

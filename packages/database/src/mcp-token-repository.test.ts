@@ -306,7 +306,7 @@ database('MCP token & audit repository and target/time message queries', () => {
     const seen = await tokens.executeLocalClientRead({ toolName: 'list_targets',
       execute: async ({ principalId, authorizedAccountIds, toolScopes }) => ({ data: { principalId, authorizedAccountIds, toolScopes }, resultCount: 2 }) });
     expect(seen).toEqual({ principalId: 'local-client', authorizedAccountIds: ['account-admin', 'account-agent'],
-      toolScopes: [...MCP_TOOL_NAMES, 'list_send_targets', 'send_to_target', 'read_message_attachment', 'list_schedules', 'create_schedule', 'update_schedule', 'delete_schedule',
+      toolScopes: [...MCP_TOOL_NAMES, 'list_send_targets', 'send_to_target', 'read_message_attachment', 'get_chat_notes', 'todo_list', 'list_schedules', 'create_schedule', 'update_schedule', 'delete_schedule',
         'wait_for_admin_reply', 'list_admin_replies', 'close_session'] });
     const row = (await tokens.listAuditRecords(10)).find((entry) => entry.principalId === 'local-client' && entry.action === 'TOOL_CALLED');
     expect(row).toMatchObject({ tokenId: null, initiator: 'external_agent', toolName: 'list_targets',
@@ -785,6 +785,69 @@ database('MCP token & audit repository and target/time message queries', () => {
     expect((await tokens.verifyInternalAgentAccess({ context: friendCtx })).lineSend).toBe(false);
     expect((await tokens.verifyInternalAgentAccess({ context: groupCtx })).lineSend).toBe(false);
 
+    // Chat rules tools: only a LINE job of the Primary Admin in a group or room. The chat comes from the job row.
+    const rulesCall = (context: Parameters<McpTokenRepository['executeForInternalAgent']>[0]['context'], toolName: 'get_chat_rules' | 'set_chat_rules') =>
+      tokens.executeForInternalAgent({ context, toolName, execute: async ({ ownChat }) => ({ data: ownChat, resultCount: 1 }) });
+    for (const toolName of ['get_chat_rules', 'set_chat_rules'] as const) {
+      expect(await rulesCall({ sourceType: 'line', jobId: adminGroupJob }, toolName)).toEqual({ accountId: 'account-agent', chatType: 'group', chatId: 'group-alpha' });
+      await expect(rulesCall(adminDirectCtx, toolName)).rejects.toMatchObject({ code: 'SCOPE_DENIED' });
+      await expect(rulesCall({ sourceType: 'ui' }, toolName)).rejects.toMatchObject({ code: 'SCOPE_DENIED' });
+      await expect(rulesCall(groupCtx, toolName)).rejects.toMatchObject({ code: 'SCOPE_DENIED' });
+      await expect(rulesCall(friendCtx, toolName)).rejects.toMatchObject({ code: 'SCOPE_DENIED' });
+    }
+    expect((await tokens.verifyInternalAgentAccess({ context: { sourceType: 'line', jobId: adminGroupJob } })).chatRules).toBe(true);
+    expect((await tokens.verifyInternalAgentAccess({ context: adminDirectCtx })).chatRules).toBe(false);
+    expect((await tokens.verifyInternalAgentAccess({ context: { sourceType: 'ui' } })).chatRules).toBe(false);
+    expect((await tokens.verifyInternalAgentAccess({ context: groupCtx })).chatRules).toBe(false);
+
+    // Chat notes tools: a chat job reaches its own chat only (a `chat` argument is refused); the Primary Admin job and the UI name any chat.
+    const notesCall = (context: Parameters<McpTokenRepository['executeForInternalAgent']>[0]['context'], toolName: 'get_chat_notes' | 'update_chat_notes',
+      requestedNotesChat?: { accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string }) =>
+      tokens.executeForInternalAgent({ context, toolName, ...(requestedNotesChat ? { requestedNotesChat } : {}),
+        execute: async ({ notesChat }) => ({ data: notesChat, resultCount: 1 }) });
+    const otherChat = { accountId: 'account-agent', chatType: 'group' as const, chatId: 'group-alpha' };
+    for (const toolName of ['get_chat_notes', 'update_chat_notes'] as const) {
+      expect(await notesCall(adminDirectCtx, toolName)).toEqual({ accountId: 'account-agent', chatType: 'direct', chatId: 'chat-admin-direct' });
+      expect(await notesCall(adminDirectCtx, toolName, otherChat)).toEqual(otherChat);
+      expect(await notesCall(friendCtx, toolName)).toMatchObject({ chatType: 'direct', chatId: 'chat-friend-direct' });
+      await expect(notesCall(friendCtx, toolName, otherChat)).rejects.toMatchObject({ code: 'SCOPE_DENIED' });
+      expect(await notesCall({ sourceType: 'ui' }, toolName, otherChat)).toEqual(otherChat);
+      await expect(notesCall({ sourceType: 'ui' }, toolName)).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    }
+    expect((await tokens.verifyInternalAgentAccess({ context: friendCtx })).chatNotes).toBe(true);
+    expect((await tokens.verifyInternalAgentAccess({ context: { sourceType: 'ui' } })).chatNotes).toBe(true);
+    // A refusal of the tool body (a stale baseVersion) is audited as a rejection and still returns the result.
+    expect(await tokens.executeForInternalAgent({ context: friendCtx, toolName: 'update_chat_notes',
+      execute: async () => ({ data: 'conflict', refused: 'INVALID_INPUT' as const }) })).toBe('conflict');
+    expect((await tokens.listAuditRecords(10)).some((row) => row.toolName === 'update_chat_notes' && row.action === 'AUTH_REJECTED' && row.disposition === 'INVALID_INPUT')).toBe(true);
+
+    // Todo tools: the Primary Admin job and the UI may call all three. A chat job in a group may add to its own group only (no `chat`
+    // argument). A chat job in a direct chat, a task job and the update and list tools of a chat job are refused.
+    const todoCall = (context: Parameters<McpTokenRepository['executeForInternalAgent']>[0]['context'], toolName: 'todo_list' | 'todo_add' | 'todo_update',
+      requestedTodoChat?: { accountId: string; chatType: 'group' | 'room'; chatId: string }) =>
+      tokens.executeForInternalAgent({ context, toolName, ...(requestedTodoChat ? { requestedTodoChat } : {}),
+        execute: async ({ todoChat, todoScheduleId }) => ({ data: { todoChat, todoScheduleId }, resultCount: 1 }) });
+    const todoAlpha = { accountId: 'account-agent', chatType: 'group' as const, chatId: 'group-alpha' };
+    expect(await todoCall({ sourceType: 'line', jobId: adminGroupJob }, 'todo_add')).toEqual({ todoChat: todoAlpha, todoScheduleId: null });
+    expect(await todoCall(adminDirectCtx, 'todo_add', todoAlpha)).toEqual({ todoChat: todoAlpha, todoScheduleId: null });
+    await expect(todoCall(adminDirectCtx, 'todo_add')).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    expect(await todoCall({ sourceType: 'ui' }, 'todo_add', todoAlpha)).toEqual({ todoChat: todoAlpha, todoScheduleId: null });
+    await expect(todoCall({ sourceType: 'ui' }, 'todo_add')).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    for (const toolName of ['todo_list', 'todo_update'] as const) {
+      expect(await todoCall(adminDirectCtx, toolName)).toEqual({ todoScheduleId: null });
+      expect(await todoCall({ sourceType: 'ui' }, toolName)).toEqual({ todoScheduleId: null });
+      await expect(todoCall(groupCtx, toolName)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      await expect(todoCall(friendCtx, toolName)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+    }
+    expect(await todoCall(groupCtx, 'todo_add')).toMatchObject({ todoChat: { accountId: 'account-agent', chatType: 'group' } });
+    await expect(todoCall(groupCtx, 'todo_add', todoAlpha)).rejects.toMatchObject({ code: 'SCOPE_DENIED' });
+    await expect(todoCall(friendCtx, 'todo_add')).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+    expect((await tokens.verifyInternalAgentAccess({ context: adminDirectCtx })).todoTools).toEqual(['todo_list', 'todo_add', 'todo_update']);
+    expect((await tokens.verifyInternalAgentAccess({ context: { sourceType: 'ui' } })).todoTools).toEqual(['todo_list', 'todo_add', 'todo_update']);
+    expect((await tokens.verifyInternalAgentAccess({ context: groupCtx })).todoTools).toEqual(['todo_add']);
+    expect((await tokens.verifyInternalAgentAccess({ context: friendCtx })).todoTools).toEqual([]);
+    expect((await tokens.listAuditRecords(30)).some((row) => row.toolName === 'todo_update' && row.action === 'AUTH_REJECTED' && row.disposition === 'PERMISSION_DENIED')).toBe(true);
+
     // Download folder tools: full for the Primary Admin and the UI, own chat only for a whitelisted user (direct or group), none for a
     // room member (free mode). Re-derived on every call; the default folder tool is refused for the whitelisted user and audited.
     const freeMessageId = `msg-free-${randomUUID()}`;
@@ -812,6 +875,28 @@ database('MCP token & audit repository and target/time message queries', () => {
     expect((await tokens.verifyInternalAgentAccess({ context: friendCtx })).chatFolderScope).toBe('own_chat');
     expect((await tokens.verifyInternalAgentAccess({ context: groupCtx })).chatFolderScope).toBe('own_chat');
     expect((await tokens.verifyInternalAgentAccess({ context: memberCtx })).chatFolders).toBe(false);
+    expect((await tokens.verifyInternalAgentAccess({ context: memberCtx })).chatRules).toBe(false);
+    await expect(rulesCall(memberCtx, 'set_chat_rules')).rejects.toMatchObject({ code: 'SCOPE_DENIED' });
+
+    // Group admin: the chat rules tools work in the group of the admin row only, and never in a free-mode job.
+    await pool.query(`INSERT INTO conversations (account_id, chat_type, chat_id, title) VALUES ('account-agent', 'group', 'group-beta', 'Beta') ON CONFLICT DO NOTHING`);
+    await pool.query(
+      `INSERT INTO agent_group_admins (account_id, chat_type, chat_id, member_mid, state, version, actor)
+       VALUES ('account-agent', 'group', 'group-alpha', 'user-alice', 'ACTIVE', 1, 'test'),
+              ('account-agent', 'group', 'group-free', 'user-member', 'ACTIVE', 1, 'test')`);
+    await friends.activate('account-agent', 'user-member', 'test-admin', { kind: 'CHAT', chatType: 'group', chatId: 'group-free' });
+    const betaJob = await seedJob({ chatType: 'group', chatId: 'group-beta', senderId: 'user-alice', direct: aliceGrant });
+    for (const toolName of ['get_chat_rules', 'set_chat_rules'] as const) {
+      expect(await rulesCall(groupCtx, toolName)).toEqual({ accountId: 'account-agent', chatType: 'group', chatId: 'group-alpha' });
+      await expect(rulesCall({ sourceType: 'line', jobId: betaJob }, toolName)).rejects.toMatchObject({ code: 'SCOPE_DENIED' });
+      await expect(rulesCall(memberCtx, toolName)).rejects.toMatchObject({ code: 'SCOPE_DENIED' });
+    }
+    expect((await tokens.verifyInternalAgentAccess({ context: groupCtx })).chatRules).toBe(true);
+    expect((await tokens.verifyInternalAgentAccess({ context: { sourceType: 'line', jobId: betaJob } })).chatRules).toBe(false);
+    expect((await tokens.verifyInternalAgentAccess({ context: memberCtx })).chatRules).toBe(false);
+    await pool.query(`UPDATE agent_group_admins SET state = 'REVOKED', revoked_at = now(), version = 2 WHERE account_id = 'account-agent'`);
+    await friends.revoke('account-agent', 'user-member', 'test-admin', { kind: 'CHAT', chatType: 'group', chatId: 'group-free' });
+    expect((await tokens.verifyInternalAgentAccess({ context: groupCtx })).chatRules).toBe(false);
     const folderAudits = (await tokens.listAuditRecords(500)).filter((row) => row.toolName === 'set_chat_default_download_folder' || row.toolName === 'add_chat_download_folder');
     expect(folderAudits.filter((row) => row.action === 'AUTH_REJECTED' && row.disposition === 'PERMISSION_DENIED')).toHaveLength(2);
     // A tool body that refuses is audited as a rejection, not as an allowed call.

@@ -1,4 +1,4 @@
-import { AGENT_PERSONA_MAX_LENGTH, AgentLivelinessSchema, type AgentLiveliness, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX,AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN, AgentStatusIconsSchema, DEFAULT_AGENT_STATUS_ICONS, type AgentProvider, type AgentStatusIcons, type ConversationKey, DEFAULT_DOWNLOAD_BRIDGE_INTERVALS, DownloadBridgeIntervalsSchema, type DownloadBridgeIntervals } from '@line-agent/contracts';
+import { AGENT_PERSONA_MAX_LENGTH, AgentLivelinessSchema, AgentResidentLimitsSchema, DEFAULT_AGENT_RESIDENT_LIMITS, type AgentResidentLimits, type AgentLiveliness, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX,AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN, AgentStatusIconsSchema, DEFAULT_AGENT_STATUS_ICONS, type AgentProvider, type AgentStatusIcons, type ConversationKey, DEFAULT_DOWNLOAD_BRIDGE_INTERVALS, DownloadBridgeIntervalsSchema, type DownloadBridgeIntervals } from '@line-agent/contracts';
 import type { Pool } from 'pg';
 
 /** The Claude model aliases a chat may select with /model. */
@@ -66,6 +66,12 @@ export const LINE_LEGY_ENCRYPTED_KEY = 'line_legy_encrypted';
 /** Switch of community (Square) message receive for the Agent (DESKTOPWIN) worker. Value: {"enabled": boolean}. A missing row means false. */
 export const LINE_SQUARE_RECEIVE_KEY = 'line_square_receive';
 
+/** Switch of the manual add-friend from a chat (Agent account only). Value: {"enabled": boolean}. A missing row means false. */
+export const LINE_ADD_FRIEND_BASIS_KEY = 'line_add_friend_basis';
+
+/** The add-friend ticket of each Agent account, kept for reuse. Value: {"accounts": {"<accountId>": {"ticketId"}}}. An older entry may also hold an `ownMid` key; it is ignored. A missing or malformed row or entry means no ticket. */
+export const LINE_OWN_TICKET_KEY = 'line_own_ticket';
+
 export const OFFICIAL_LINE_BUILD_TRUST_KEY = 'official_line_build_trust';
 /** Toggle of the automatic download of new External Monitor attachments through the download bridge. Value: {"enabled": boolean}. */
 export const EXTERNAL_BRIDGE_AUTO_DOWNLOAD_KEY = 'external_bridge_auto_download';
@@ -76,8 +82,26 @@ export const EXTERNAL_BRIDGE_DOWNLOAD_INTERVALS_KEY = 'external_bridge_download_
 /** Switch that allows every Chrome extension download of the bridge. Value: {"enabled": boolean}. A missing row means false. */
 export const EXTERNAL_BRIDGE_DOWNLOAD_ENABLED_KEY = 'external_bridge_download_enabled';
 
+/** Limits of the resident Claude processes (most live, idle minutes). Value: {maxResidents, idleMinutes}. A missing or invalid row means the defaults. */
+export const AGENT_RESIDENT_LIMITS_KEY = 'agent_resident_limits';
+
 export class SettingsRepository {
   constructor(private readonly pool: Pool) {}
+
+  /** A missing or invalid row means the defaults. */
+  async getAgentResidentLimits(): Promise<AgentResidentLimits> {
+    const result = await this.pool.query<{ value: unknown }>('SELECT value FROM app_settings WHERE key = $1', [AGENT_RESIDENT_LIMITS_KEY]);
+    const parsed = AgentResidentLimitsSchema.safeParse(result.rows[0]?.value);
+    return parsed.success ? parsed.data : DEFAULT_AGENT_RESIDENT_LIMITS;
+  }
+
+  async setAgentResidentLimits(limits: AgentResidentLimits): Promise<void> {
+    const parsed = AgentResidentLimitsSchema.parse(limits);
+    await this.pool.query(
+      'INSERT INTO app_settings (key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()',
+      [AGENT_RESIDENT_LIMITS_KEY, JSON.stringify(parsed)],
+    );
+  }
 
   /** The single persisted official-LINE build trust document (validated by the desktop main process). */
   async getOfficialBuildTrust(): Promise<unknown | null> {
@@ -149,6 +173,47 @@ export class SettingsRepository {
     await this.pool.query(
       'INSERT INTO app_settings (key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()',
       [LINE_SQUARE_RECEIVE_KEY, JSON.stringify({ enabled })],
+    );
+  }
+
+  /** A missing row means false (default off). A stored {"enabled": true} means true. A stored false or a malformed row means false. */
+  async getLineAddFriendBasis(): Promise<boolean> {
+    const result = await this.pool.query<{ value: unknown }>('SELECT value FROM app_settings WHERE key = $1', [LINE_ADD_FRIEND_BASIS_KEY]);
+    const value = result.rows[0]?.value;
+    return typeof value === 'object' && value !== null && (value as { enabled?: unknown }).enabled === true;
+  }
+
+  async setLineAddFriendBasis(enabled: boolean): Promise<void> {
+    if (typeof enabled !== 'boolean') throw new Error('Add friend from chat must be a boolean');
+    await this.pool.query(
+      'INSERT INTO app_settings (key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()',
+      [LINE_ADD_FRIEND_BASIS_KEY, JSON.stringify({ enabled })],
+    );
+  }
+
+  /** A missing or malformed row or entry means null. */
+  async getLineOwnTicket(accountId: string): Promise<string | null> {
+    const result = await this.pool.query<{ value: unknown }>('SELECT value FROM app_settings WHERE key = $1', [LINE_OWN_TICKET_KEY]);
+    const value = result.rows[0]?.value;
+    if (typeof value !== 'object' || value === null) return null;
+    const accounts = (value as { accounts?: unknown }).accounts;
+    if (typeof accounts !== 'object' || accounts === null || !Object.prototype.hasOwnProperty.call(accounts, accountId)) return null;
+    const entry = (accounts as Record<string, unknown>)[accountId];
+    if (typeof entry !== 'object' || entry === null) return null;
+    const ticketId = (entry as { ticketId?: unknown }).ticketId;
+    return typeof ticketId === 'string' && ticketId.length > 0 ? ticketId : null;
+  }
+
+  /** One statement keeps the entries of the other accounts. A malformed row is replaced. */
+  async setLineOwnTicket(accountId: string, ticketId: string): Promise<void> {
+    if (typeof accountId !== 'string' || accountId.length === 0) throw new Error('Own ticket account id must be a non-empty string');
+    if (typeof ticketId !== 'string' || ticketId.length === 0) throw new Error('Own ticket id must be a non-empty string');
+    await this.pool.query(
+      `INSERT INTO app_settings (key, value) VALUES ($1, jsonb_build_object('accounts', jsonb_build_object($2::text, $3::jsonb)))
+       ON CONFLICT (key) DO UPDATE SET value = jsonb_set(
+         CASE WHEN jsonb_typeof(app_settings.value -> 'accounts') = 'object' THEN app_settings.value ELSE '{"accounts":{}}'::jsonb END,
+         ARRAY['accounts', $2::text], $3::jsonb), updated_at = now()`,
+      [LINE_OWN_TICKET_KEY, accountId, JSON.stringify({ ticketId })],
     );
   }
 

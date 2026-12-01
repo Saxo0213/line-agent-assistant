@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { CHAT_EXTRA_FOLDER_DESCRIPTION_MAX, ChatExtraFolderResultSchema, ChatExtraFolderStatusSchema } from './attachment-storage.js';
 import { isLineServerErrorCode } from './line-server-error.js';
+import { CONTACT_RELATIONS } from './worker-v2.js';
 import { ATTACHMENT_BLOCK_REASONS } from './attachment-block.js';
 import { AgentAttachmentSummarySchema, AgentAttachmentUploadsSchema, AgentEventSchema, AgentProviderSchema } from './agent.js';
 import { AgentStatusIconsSchema } from './agent-status-icons.js';
@@ -10,6 +11,7 @@ import { AgentExtensionToolsSchema, AgentExtensionsStateSchema, AgentMcpImportLi
 import { AgentScheduleCreateInputSchema, AgentScheduleListRunsInputSchema, AgentScheduleListTargetsInputSchema, AgentSchedulePreviewNewMessagesInputSchema, AgentSchedulePreviewNewMessagesOutputSchema, AgentScheduleRunSchema, AgentScheduleSchema, AgentScheduleTargetOptionSchema, AgentScheduleUpdatePatchSchema } from './agent-schedule.js';
 import { AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN } from './agent-status-rotation.js';
 import { DownloadBridgeIntervalsSchema } from './download-bridge-intervals.js';
+import { AgentResidentLimitsSchema } from './agent-resident-limits.js';
 import { AutoResponderRuleSchema, AutoResponderSettingsSchema, validateAutoresponderConfig } from './autoresponder.js';
 import { AccountModeSchema, ChatTypeSchema, ConversationKeySchema, LineTransportKindSchema, WritableConversationKeySchema } from './account.js';
 import { ChromeLtsmInstallResultSchema, ChromeLtsmStatusSchema, ChromeLtsmUnavailableStatusSchema } from './chrome-login.js';
@@ -20,12 +22,15 @@ import {
   ChatFolderSummarySchema,
   SetAgentFolderLinkInputSchema,
   SetAgentPermissionInputSchema,
+  SetAgentGroupAdminInputSchema,
   AgentPermissionDefaultsViewSchema,
   SetAgentPermissionDefaultInputSchema,
   SetAgentExecutionPolicyInputSchema,
   AgentExecutionPolicySchema,
   AgentToolAllowlistEntrySchema,
 } from './agent-permissions.js';
+import { ChatNotesChatSchema, ChatNotesSaveResultSchema, ChatNotesVersionTextSchema, ChatNotesViewSchema } from './chat-work-notes.js';
+import { TodoAddFromAdminInputSchema, TodoListFilterSchema, TodoPageSchema, TodoSchema, TodoStatusSchema } from './todos.js';
 import { ProjectFolderBindInputSchema, ProjectFolderBindStatusSchema, ProjectFolderChatInputSchema, ProjectFolderEntrySchema, ProjectFolderUnbindInputSchema } from './project-folders.js';
 import {
   McpServerStatusSchema,
@@ -190,12 +195,19 @@ export const IpcRequestSchema = z.discriminatedUnion('type', [
   /** A manual reaction on one message. UNDO removes the own reaction. Main applies the same checks as a manual send. */
   RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('reactMessage'), messageId: z.string().regex(/^(?:0|[1-9][0-9]*)$/),
     reaction: z.enum(['NICE', 'AMAZING', 'FUN', 'LOVE', 'SAD', 'OMG', 'UNDO']) }),
+  /** Add the sender of a chat as a LINE friend. Main chooses the basis from the chat; the renderer never sends a basis or a ticket. */
+  RequestIdSchema.merge(ConversationKeySchema).extend({ type: z.literal('addFriendFromChat'), targetMid: z.string().regex(/^u[0-9a-f]{32}$/) }),
+  /** Read what the member card of a group or room chat needs: the contact relation of the target and whether the add-friend button shows. */
+  RequestIdSchema.merge(ConversationKeySchema).extend({ type: z.literal('readChatMemberCard'), targetMid: z.string().regex(/^u[0-9a-f]{32}$/) }),
+  RequestIdSchema.extend({ type: z.literal('setLineAddFriendBasis'), enabled: z.boolean() }),
   RequestIdSchema.extend({ type: z.literal('getManualUnsendWindow') }),
   RequestIdSchema.extend({ type: z.literal('setManualUnsendWindow'), window: z.enum(['1h', '7d']) }),
   RequestIdSchema.extend({ type: z.literal('getLineLegyEncrypted') }),
   RequestIdSchema.extend({ type: z.literal('setLineLegyEncrypted'), enabled: z.boolean() }),
   RequestIdSchema.extend({ type: z.literal('getLineSquareReceive') }),
   RequestIdSchema.extend({ type: z.literal('setLineSquareReceive'), enabled: z.boolean() }),
+  RequestIdSchema.extend({ type: z.literal('getAgentResidentLimits') }),
+  RequestIdSchema.extend({ type: z.literal('setAgentResidentLimits'), limits: AgentResidentLimitsSchema }),
   /** Friends tab opened: one conversation catalog refresh from LINE. Main allows one for each account in 60 seconds. */
   RequestIdSchema.extend({ type: z.literal('refreshLineCatalog'), accountId: IdSchema }),
   RequestIdSchema.extend({ type: z.literal('getAgentPersona') }),
@@ -260,6 +272,7 @@ export const IpcRequestSchema = z.discriminatedUnion('type', [
   RequestIdSchema.merge(SetAgentPermissionDefaultInputSchema).extend({ type: z.literal('setAgentPermissionDefault') }),
   RequestIdSchema.extend({ type: z.literal('revokeAgentWhitelistUser'), accountId: IdSchema, targetMid: IdSchema.max(512) }),
   RequestIdSchema.merge(SetAgentPermissionInputSchema).extend({ type: z.literal('setAgentPermission') }),
+  RequestIdSchema.merge(SetAgentGroupAdminInputSchema).extend({ type: z.literal('setAgentGroupAdmin') }),
   RequestIdSchema.extend({ type: z.literal('getAgentExecutionPolicy') }),
   RequestIdSchema.merge(SetAgentExecutionPolicyInputSchema).extend({ type: z.literal('setAgentExecutionPolicy') }),
   RequestIdSchema.extend({ type: z.literal('listAgentToolAllowlist') }),
@@ -288,6 +301,17 @@ export const IpcRequestSchema = z.discriminatedUnion('type', [
   RequestIdSchema.extend({ type: z.literal('setAgentExtensionTools'), tools: AgentExtensionToolsSchema }),
   RequestIdSchema.extend({ type: z.literal('listAgentMcpImportCandidates') }),
   RequestIdSchema.extend({ type: z.literal('importAgentMcpServers'), items: z.array(AgentMcpImportSelectionSchema).min(1).max(64) }),
+  // Chat work notes (the 筆記 window of the chat header). A save writes a new version with the author `admin`; a restore saves an old text.
+  RequestIdSchema.merge(ChatNotesChatSchema).extend({ type: z.literal('getChatWorkNotes') }),
+  RequestIdSchema.merge(ChatNotesChatSchema).extend({ type: z.literal('getChatWorkNoteVersion'), version: z.number().int().positive() }),
+  RequestIdSchema.merge(ChatNotesChatSchema).extend({ type: z.literal('saveChatWorkNote'), text: z.string(), baseVersion: z.number().int().min(0) }),
+  // Group todo list (the 待辦 page). Local data only; none of these requests reaches LINE.
+  RequestIdSchema.merge(TodoListFilterSchema).extend({ type: z.literal('listTodos') }),
+  RequestIdSchema.merge(TodoAddFromAdminInputSchema).extend({ type: z.literal('addTodo') }),
+  RequestIdSchema.extend({ type: z.literal('updateTodo'), todoId: z.uuid(), status: TodoStatusSchema }),
+  RequestIdSchema.extend({ type: z.literal('getTodoOpenCount') }),
+  RequestIdSchema.extend({ type: z.literal('getTodoAutoCapture') }),
+  RequestIdSchema.extend({ type: z.literal('setTodoAutoCapture'), enabled: z.boolean() }),
 ]).superRefine((request, context) => {
   if (request.type === 'switchControl') context.addIssue({ code: 'custom', message: 'Account control is managed internally.' });
   if ((request.type === 'sendText' || request.type === 'replyText') && request.mentions && request.mentions.length > 0) {
@@ -404,6 +428,10 @@ export const AgentJobSummarySchema = z.strictObject({
   prompt: z.string(),
   status: z.enum(['queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted']),
   createdAt: TimestampSchema,
+  /** When the job last began running; null or absent while it waits in the queue. */
+  startedAt: TimestampSchema.nullable().optional(),
+  /** When the job reached a final status; null or absent before that. */
+  completedAt: TimestampSchema.nullable().optional(),
   /** At most 240 Unicode code points from a stored completed reply, projected by Main for the Tasks list. */
   replyPreview: z.string().max(480).refine((value) => Array.from(value).length <= 240).optional(),
   /**
@@ -444,6 +472,8 @@ export const AppSnapshotSchema = z.strictObject({
   agentAccountSources: z.array(AgentAccountSourceSchema).optional(),
   /** Automatic source failover switch (default on). Absent when the source service is not available. */
   agentAutoFailoverEnabled: z.boolean().optional(),
+  /** Switch of the add friend from a chat (default off). */
+  addFriendBasisEnabled: z.boolean().optional(),
 });
 export type AppSnapshot = z.infer<typeof AppSnapshotSchema>;
 
@@ -548,12 +578,19 @@ export const IpcResultSchema = z.union([
       attachmentAutoAttemptLimit: z.number().int().min(3).max(10), showAgentStatusMarkers: z.boolean(), agentStatusIcons: AgentStatusIconsSchema,
       agentStatusRotationIntervalSeconds: z.number().int().min(AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN).max(AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX),
     }) }),
+    /** `relation` is the contact relation read after an `added` result. It is absent when that read did not give one. */
+    z.strictObject({ type: z.literal('addFriendFromChat'), requestId: IdSchema, ok: z.literal(true),
+      status: z.enum(['added', 'failed', 'unknown']), error: z.string().nullable(), relation: z.enum(CONTACT_RELATIONS).optional() }),
+    z.strictObject({ type: z.literal('readChatMemberCard'), requestId: IdSchema, ok: z.literal(true),
+      relation: z.enum(CONTACT_RELATIONS), addable: z.boolean() }),
     z.strictObject({ type: z.literal('getManualUnsendWindow'), requestId: IdSchema, ok: z.literal(true), window: z.enum(['1h', '7d']) }),
     z.strictObject({ type: z.literal('setManualUnsendWindow'), requestId: IdSchema, ok: z.literal(true), window: z.enum(['1h', '7d']) }),
     z.strictObject({ type: z.literal('getLineLegyEncrypted'), requestId: IdSchema, ok: z.literal(true), enabled: z.boolean() }),
     z.strictObject({ type: z.literal('setLineLegyEncrypted'), requestId: IdSchema, ok: z.literal(true), enabled: z.boolean() }),
     z.strictObject({ type: z.literal('getLineSquareReceive'), requestId: IdSchema, ok: z.literal(true), enabled: z.boolean() }),
     z.strictObject({ type: z.literal('setLineSquareReceive'), requestId: IdSchema, ok: z.literal(true), enabled: z.boolean() }),
+    z.strictObject({ type: z.literal('getAgentResidentLimits'), requestId: IdSchema, ok: z.literal(true), limits: AgentResidentLimitsSchema }),
+    z.strictObject({ type: z.literal('setAgentResidentLimits'), requestId: IdSchema, ok: z.literal(true), limits: AgentResidentLimitsSchema }),
     z.strictObject({ type: z.literal('getAgentPersona'), requestId: IdSchema, ok: z.literal(true), persona: AgentPersonaSchema }),
     z.strictObject({ type: z.literal('setAgentPersona'), requestId: IdSchema, ok: z.literal(true), persona: AgentPersonaSchema }),
     z.strictObject({ type: z.literal('setAutoResponderSettings'), requestId: IdSchema, ok: z.literal(true), version: z.number().int().positive() }),
@@ -618,6 +655,7 @@ export const IpcResultSchema = z.union([
     z.strictObject({ type: z.literal('setAgentPermissionDefault'), requestId: IdSchema, ok: z.literal(true), version: z.number().int().nonnegative() }),
     z.strictObject({ type: z.literal('revokeAgentWhitelistUser'), requestId: IdSchema, ok: z.literal(true), revoked: z.number().int().nonnegative() }),
     z.strictObject({ type: z.literal('setAgentPermission'), requestId: IdSchema, ok: z.literal(true), version: z.number().int().nonnegative() }),
+    z.strictObject({ type: z.literal('setAgentGroupAdmin'), requestId: IdSchema, ok: z.literal(true), version: z.number().int().nonnegative() }),
     z.strictObject({ type: z.literal('getAgentExecutionPolicy'), requestId: IdSchema, ok: z.literal(true), policy: AgentExecutionPolicySchema }),
     z.strictObject({ type: z.literal('setAgentExecutionPolicy'), requestId: IdSchema, ok: z.literal(true), version: z.number().int().positive() }),
     z.strictObject({ type: z.literal('listAgentToolAllowlist'), requestId: IdSchema, ok: z.literal(true), entries: z.array(AgentToolAllowlistEntrySchema) }),
@@ -647,6 +685,15 @@ export const IpcResultSchema = z.union([
     z.strictObject({ type: z.literal('setAgentExtensionTools'), requestId: IdSchema, ok: z.literal(true), tools: AgentExtensionToolsSchema }),
     z.strictObject({ type: z.literal('listAgentMcpImportCandidates'), requestId: IdSchema, ok: z.literal(true), listing: AgentMcpImportListingSchema }),
     z.strictObject({ type: z.literal('importAgentMcpServers'), requestId: IdSchema, ok: z.literal(true), result: AgentMcpImportResultSchema }),
+    z.strictObject({ type: z.literal('getChatWorkNotes'), requestId: IdSchema, ok: z.literal(true), view: ChatNotesViewSchema }),
+    z.strictObject({ type: z.literal('getChatWorkNoteVersion'), requestId: IdSchema, ok: z.literal(true), version: ChatNotesVersionTextSchema }),
+    z.strictObject({ type: z.literal('saveChatWorkNote'), requestId: IdSchema, ok: z.literal(true), result: ChatNotesSaveResultSchema }),
+    z.strictObject({ type: z.literal('listTodos'), requestId: IdSchema, ok: z.literal(true), page: TodoPageSchema }),
+    z.strictObject({ type: z.literal('addTodo'), requestId: IdSchema, ok: z.literal(true), created: z.boolean(), todo: TodoSchema }),
+    z.strictObject({ type: z.literal('updateTodo'), requestId: IdSchema, ok: z.literal(true), todo: TodoSchema }),
+    z.strictObject({ type: z.literal('getTodoOpenCount'), requestId: IdSchema, ok: z.literal(true), count: z.number().int().min(0) }),
+    z.strictObject({ type: z.literal('getTodoAutoCapture'), requestId: IdSchema, ok: z.literal(true), enabled: z.boolean() }),
+    z.strictObject({ type: z.literal('setTodoAutoCapture'), requestId: IdSchema, ok: z.literal(true), enabled: z.boolean() }),
   ]),
   z.strictObject({ type: z.literal('error'), requestId: IdSchema, ok: z.literal(false), code: z.string().min(1),
     message: z.string().min(1), retryable: z.boolean(),

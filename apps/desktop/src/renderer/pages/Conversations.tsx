@@ -42,7 +42,11 @@ import { useFriends } from '../useFriends.js';
 import { MessageReadReceipt } from './MessageReadReceipt.js';
 import { ChatResources, type ChatResourceApi } from './ChatResources.js';
 import { ChatStoredFiles } from './ChatStoredFiles.js';
+import { ChatWorkNotes } from './ChatWorkNotes.js';
 import { ChatDownloadLocation } from './ChatDownloadLocation.js';
+import { PROFILE_ENTRY_ATTRIBUTE, ProfilePopup, type ProfilePopupTarget } from './ProfilePopup.js';
+
+const PERSON_MID_PATTERN = /^u[0-9a-f]{32}$/;
 
 const nameCompare = (left: string, right: string, locale: Locale) => left.localeCompare(right, locale, { sensitivity: 'base', numeric: true });
 
@@ -388,6 +392,11 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
   const route = conversation ? keyFor(conversation) : null;
   const writableRoute = route ? toWritableConversationKey(route) : null;
   const routeKey = route ? keyOf(route) : '';
+  // Only an Agent account has the profile popup and its +好友 entry. The Primary Admin account and local-only chats have none.
+  const profileEnabled = account?.productRole === 'AGENT' && conversation?.localOnly !== true;
+  const [profileTarget, setProfileTarget] = useState<ProfilePopupTarget | null>(null);
+  useEffect(() => { setProfileTarget(null); }, [routeKey, profileEnabled]);
+  const closeProfile = React.useCallback(() => setProfileTarget(null), []);
   useTimelineStickToBottom(timeline, timelineContent, routeKey, nearBottom, anchor, pinTop);
   const retryAttachmentRefreshRef = useRef<() => void>(() => undefined);
   retryAttachmentRefreshRef.current = retryVisibleAttachmentRefreshes;
@@ -1203,7 +1212,15 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
     </section>
     <section className="chat-panel" id="active-chat-panel"><button className="mobile-list-toggle" onClick={() => setListOpen(!listOpen)}>{desktopText('chatList')}</button>
       {route && account ? <>
-        <header className={`chat-header line-chat-header route-${account.mode}`} data-testid="address-plate"><div className="chat-title-wrap"><AvatarWithTypeBadge chatType={route.chatType}><LineMediaImage api={api} enabled={conversation!.avatarAvailable === true} target={{ type: 'conversation', accountId: route.accountId, chatType: route.chatType, chatId: route.chatId }} fallbackKind={route.chatType === 'direct' ? 'person' : 'group'} className="chat-conversation-avatar" /></AvatarWithTypeBadge><h2>{conversation!.title || conversationFallbackTitle(route.chatType)}</h2></div><div className="chat-header-meta"><ChatStoredFiles key={`${routeKey}:stored`} api={api} route={route} /><ChatResources key={`${routeKey}:resources:${account.mode}:${account.status}`} api={api as DesktopApi & ChatResourceApi} route={route} accountStatus={account.status} accountMode={account.mode} /><ChatDownloadLocation key={`${routeKey}:download`} api={api} route={route} accessFolders={account.productRole === 'AGENT' && conversation!.localOnly !== true} /></div></header>
+        <header className={`chat-header line-chat-header route-${account.mode}`} data-testid="address-plate"><div className="chat-title-wrap">{(() => {
+          const headerAvatar = <AvatarWithTypeBadge chatType={route.chatType}><LineMediaImage api={api} enabled={conversation!.avatarAvailable === true} target={{ type: 'conversation', accountId: route.accountId, chatType: route.chatType, chatId: route.chatId }} fallbackKind={route.chatType === 'direct' ? 'person' : 'group'} className="chat-conversation-avatar" /></AvatarWithTypeBadge>;
+          if (!(profileEnabled && route.chatType === 'direct' && PERSON_MID_PATTERN.test(route.chatId))) return headerAvatar;
+          const peerName = conversation!.title || conversationFallbackTitle(route.chatType);
+          return <button type="button" className="profile-entry profile-entry-header" {...{ [PROFILE_ENTRY_ATTRIBUTE]: '' }} aria-label={desktopText('profileOpenArg0', { arg0: peerName })}
+            onClick={() => setProfileTarget({ mid: route.chatId, name: peerName, avatarEnabled: conversation!.avatarAvailable === true, avatarTarget: { type: 'conversation', accountId: route.accountId, chatType: route.chatType, chatId: route.chatId } })}>{headerAvatar}</button>;
+        })()}<h2>{conversation!.title || conversationFallbackTitle(route.chatType)}</h2></div><div className="chat-header-meta">{typeof api.getChatWorkNotes === 'function' && conversation!.localOnly !== true && (route.chatType === 'direct' || route.chatType === 'group' || route.chatType === 'room')
+          && <ChatWorkNotes key={`${routeKey}:notes`} api={api} route={{ ...route, chatType: route.chatType }} />}<ChatStoredFiles key={`${routeKey}:stored`} api={api} route={route} /><ChatResources key={`${routeKey}:resources:${account.mode}:${account.status}`} api={api as DesktopApi & ChatResourceApi} route={route} accountStatus={account.status} accountMode={account.mode} /><ChatDownloadLocation key={`${routeKey}:download`} api={api} route={route} accessFolders={account.productRole === 'AGENT' && conversation!.localOnly !== true} /></div></header>
+        {profileEnabled && profileTarget && <ProfilePopup key={`${routeKey}:${profileTarget.mid}`} api={api} route={route} target={profileTarget} basisEnabled={snapshot.addFriendBasisEnabled === true} onClose={closeProfile} />}
         <div className="timeline-frame">
         <div className="timeline" id="timeline" tabIndex={-1} ref={timeline} onScroll={(event) => {
           const own = pinTop.current !== null && Math.abs(event.currentTarget.scrollTop - pinTop.current) < 1;
@@ -1232,6 +1249,14 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
             const isEvent = systemLike;
             const showIdentity = message.direction === 'inbound' && runStart && !isEvent;
             const showSenderName = showIdentity && route.chatType !== 'direct';
+            const senderLabel = message.senderName === message.senderId ? desktopText('otherPerson') : message.senderName;
+            const senderAvatarEnabled = route.chatType === 'direct' ? conversation!.avatarAvailable === true : message.senderAvatarAvailable === true;
+            const senderAvatarTarget = route.chatType === 'direct' ? { type: 'conversation' as const, accountId: route.accountId, chatType: route.chatType, chatId: route.chatId }
+              : { type: 'member' as const, accountId: route.accountId, chatType: route.chatType, chatId: route.chatId, memberId: message.senderId };
+            const senderAvatar = <LineMediaImage api={api} enabled={senderAvatarEnabled} target={senderAvatarTarget} fallbackKind="person" className="sender-avatar" />;
+            // The entry exists only for an Agent account, an inbound group or room message and a real person MID.
+            const profileSender = profileEnabled && route.chatType !== 'direct' && PERSON_MID_PATTERN.test(message.senderId);
+            const openSenderProfile = () => setProfileTarget({ mid: message.senderId, name: senderLabel, avatarEnabled: senderAvatarEnabled, avatarTarget: senderAvatarTarget });
             // Media, stickers, cards and system events sit on the pane without a coloured bubble.
             const sticons = message.text === null ? [] : validSticonRanges(message.text, message.sticonRanges);
             const bareSticons = (!shown.content || recalledOriginal) && message.text !== null && sticonOnly(message.text, sticons);
@@ -1260,10 +1285,9 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
                 event.preventDefault(); setUnsendMenu({ messageId: message.messageId, x: event.clientX, y: event.clientY, routeKey });
               }}>
               {message.direction === 'inbound' && !isEvent && (showIdentity
-                ? <div className="message-identity"><LineMediaImage api={api} enabled={route.chatType === 'direct' ? conversation!.avatarAvailable === true : message.senderAvatarAvailable === true}
-                  target={route.chatType === 'direct' ? { type: 'conversation', accountId: route.accountId, chatType: route.chatType, chatId: route.chatId }
-                    : { type: 'member', accountId: route.accountId, chatType: route.chatType, chatId: route.chatId, memberId: message.senderId }}
-                  fallbackKind="person" className="sender-avatar" />{route.chatType !== 'direct' && <span className="message-sender-name">{message.senderName === message.senderId ? desktopText('otherPerson') : message.senderName}</span>}</div>
+                ? <div className="message-identity">{profileSender
+                  ? <button type="button" className="profile-entry profile-entry-avatar" {...{ [PROFILE_ENTRY_ATTRIBUTE]: '' }} aria-label={desktopText('profileOpenArg0', { arg0: senderLabel })} onClick={openSenderProfile}>{senderAvatar}</button>
+                  : senderAvatar}{route.chatType !== 'direct' && <span className="message-sender-name">{senderLabel}</span>}</div>
                 : <div className="inbound-avatar-spacer" aria-hidden="true" />)}
               <article className={`message ${message.direction}${message.kind === 'sticker' ? ' sticker-message' : ''}${systemLike ? ' system-event-message' : ''}${bare ? ' bubble-bare' : ''}${bubbleTail ? ' bubble-tail' : ''}`} tabIndex={0} id={`message-${message.messageId}`}>
                 {message.replyToMessageId && <button className="reply-reference" title={generatedPreviewFor(locale, quoted?.display, quoted?.preview) || desktopText('quotedMessage')}

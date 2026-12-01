@@ -249,7 +249,7 @@ describe('administrative archive admission', () => {
 
 describe('LineService group mention authorization fast path', () => {
   function setup(options: { primary?: boolean; primaryError?: boolean; friend?: boolean; handledMessageId?: string;
-    freeMode?: never; freeActive?: boolean; chatProvider?: 'claude' | 'codex'; quotaRoute?: { provider: 'claude' | 'codex'; sourceId: string | null } | null } = {}) {
+    groupAdmin?: boolean; freeMode?: never; freeActive?: boolean; chatProvider?: 'claude' | 'codex'; quotaRoute?: { provider: 'claude' | 'codex'; sourceId: string | null } | null } = {}) {
     const providerChanges: Array<string | null> = [];
     const modelWrites: Array<{ provider: string; model: string | null }> = [];
     const personaChanges: unknown[] = [];
@@ -307,6 +307,7 @@ describe('LineService group mention authorization fast path', () => {
       async () => [{ sourceId: "claude", provider: "claude", kind: "system", label: "Claude", isDefault: true, fallbackEnabled: true, fallbackPosition: 0, createdAt: "", updatedAt: "" },
         { sourceId: "acct-0000000002", provider: "claude", kind: "managed", label: "Work", isDefault: false, fallbackEnabled: true, fallbackPosition: 1, createdAt: "", updatedAt: "" }] as never,
       async () => options.quotaRoute ?? null,
+      undefined, undefined, async () => options.groupAdmin === true,
     );
     return { service, freeCommands, folderCommands, calls, archived, kicked, replies, enrollmentInputs, friendScopes, commands, providerChanges, modelWrites, personaChanges };
   }
@@ -358,6 +359,44 @@ describe('LineService group mention authorization fast path', () => {
         mentionIds: ['agent-mid'], mentionRanges: [{ start: 0, end: 6, userId: 'agent-mid' }] }));
       expect(h.personaChanges).toEqual([]);
       expect(h.replies).toEqual(['/persona 活潑']);
+    });
+  });
+
+  describe('group admin commands', () => {
+    const sentTexts = (commands: LineWorkerCommand[]) => commands.flatMap((command) => command.type === 'sendText' ? [command.text] : []);
+    const mention = { mentionIds: ['agent-mid'], mentionRanges: [{ start: 0, end: 6, userId: 'agent-mid' }] };
+    async function run(options: Parameters<typeof setup>[0], envelope: InboundEnvelope) {
+      const harness = setup(options);
+      await harness.service.bind({ accountId: 'a', workerInstanceId: 'w1', controlEpoch: 1, mode: 'ACTIVE_CONTROL' });
+      await harness.service.handleWorkerEvent('w1', { ...batch(), envelopes: [envelope] });
+      await harness.service.idleRoomEffects();
+      return harness;
+    }
+    it('runs /persona and /free for a group admin without auto-reply', async () => {
+      const persona = await run({ groupAdmin: true }, groupMessage({ messageId: 'ga-1', text: '/persona 溫柔簡短' }));
+      expect(persona.personaChanges).toEqual([{ description: '溫柔簡短' }]);
+      expect(persona.replies).toEqual([]);
+      const free = await run({ groupAdmin: true }, groupMessage({ messageId: 'ga-2', text: '/free 10' }));
+      expect(free.freeCommands).toHaveLength(1);
+      expect(free.replies).toEqual([]);
+    });
+    it('sends the group admin help list and no auto-reply', async () => {
+      const h = await run({ groupAdmin: true }, groupMessage({ messageId: 'ga-3', text: '@Agent /help', ...mention }));
+      const [text] = sentTexts(h.commands);
+      expect(text).toContain('/persona');
+      expect(text).toContain('/rules');
+      expect(text).not.toContain('/folder');
+      expect(text).not.toContain('/adduser');
+      expect(h.replies).toEqual([]);
+    });
+    it('does not run /folder for a group admin', async () => {
+      const h = await run({ groupAdmin: true }, groupMessage({ messageId: 'ga-4', text: '/folder' }));
+      expect(h.folderCommands).toEqual([]);
+    });
+    it('gives /help no special answer to a member without the role', async () => {
+      const h = await run({}, groupMessage({ messageId: 'ga-5', text: '@Agent /help', ...mention }));
+      expect(sentTexts(h.commands)).toEqual([]);
+      expect(h.personaChanges).toEqual([]);
     });
   });
 

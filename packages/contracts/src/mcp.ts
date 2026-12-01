@@ -1,7 +1,10 @@
 import { z } from 'zod';
 import { ChatTypeSchema } from './account.js';
 import { SCHEDULE_TOOL_NAMES } from './agent-schedule.js';
+import { AGENT_TASK_TOOL_NAMES } from './agent-task-tools.js';
 import { CHAT_DOWNLOAD_FOLDER_TOOL_NAMES } from './attachment-storage.js';
+import { CHAT_NOTES_TOOL_NAMES } from './chat-work-notes.js';
+import { TODO_TOOL_NAMES } from './todos.js';
 import { SendDetailSchema } from './diagnostics.js';
 import { EXTERNAL_SESSION_TOOL_NAMES, ExternalSessionInputSchema, FORWARD_TO_SESSION_TOOL_NAME } from './external-session.js';
 
@@ -395,9 +398,13 @@ export const READ_MESSAGE_ATTACHMENT_TOOL_NAME = 'read_message_attachment' as co
 export const GET_SUMMARY_GUIDE_TOOL_NAME = 'get_summary_guide' as const;
 /** Internal-only tool: replaces the editable summary rules or restores the default. Only a job of the Primary Admin (1:1 chat or Agent room). */
 export const SET_SUMMARY_GUIDE_TOOL_NAME = 'set_summary_guide' as const;
+/** Internal-only tool: reads the Agent rules of the chat of the job. Only a LINE job of the Primary Admin in a group or room. */
+export const GET_CHAT_RULES_TOOL_NAME = 'get_chat_rules' as const;
+/** Internal-only tool: changes the Agent rules of the chat of the job. Same principal as get_chat_rules. */
+export const SET_CHAT_RULES_TOOL_NAME = 'set_chat_rules' as const;
 export const McpInternalToolNameSchema = z.enum([
   ...McpToolNameSchema.options, AGENT_ROOM_HISTORY_TOOL_NAME, LIST_SEND_TARGETS_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME,
-  GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, ...SCHEDULE_TOOL_NAMES, ...CHAT_DOWNLOAD_FOLDER_TOOL_NAMES, ...EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME,
+  GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, GET_CHAT_RULES_TOOL_NAME, SET_CHAT_RULES_TOOL_NAME, ...CHAT_NOTES_TOOL_NAMES, ...TODO_TOOL_NAMES, ...SCHEDULE_TOOL_NAMES, ...AGENT_TASK_TOOL_NAMES, ...CHAT_DOWNLOAD_FOLDER_TOOL_NAMES, ...EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME,
 ]);
 export type McpInternalToolName = z.infer<typeof McpInternalToolNameSchema>;
 /** The principal of an Agent room job or the local console UI; an admin-direct LINE job is also allowed while the room shares that chat. */

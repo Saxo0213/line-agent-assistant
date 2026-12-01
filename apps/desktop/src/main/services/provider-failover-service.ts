@@ -20,7 +20,7 @@ export interface FailoverSourceRow {
 /** The job fields that the router reads. */
 export interface FailoverJobView {
   jobId: string;
-  sourceType: 'line' | 'ui' | 'schedule';
+  sourceType: 'line' | 'ui' | 'schedule' | 'task';
   accountId: string | null;
   chatType: string | null;
   chatId: string | null;

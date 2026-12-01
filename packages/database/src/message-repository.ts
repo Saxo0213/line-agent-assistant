@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { captureScheduleForward } from './schedule-forward-repository.js';
+import { captureTaskTriggersSafely } from './agent-task-repository.js';
+import { captureTodoSafely } from './todo-repository.js';
 import { ArchiveInboundEnvelopeSchema, SQUARE_BATCH_MAX_ENVELOPES, type ArchiveInboundEnvelope, InboundEnvelopeSchema, normalizeMentionRanges, ReadReceiptSchema, type ReadReceiptDto, UnsendSchema, type UnsendDto, TalkCursorV1Schema, type MessageContent, type AgentProvider, type ConversationKey, type InboundEnvelope, type JsonValue, type LineWorkerEvent, type McpActiveChat, type McpMessageRecord, type McpTargetSummary, type MessageSearchScope, type MentionRange, type TalkCursorV1Dto } from '@line-agent/contracts';
 import type { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
 import { parseLineStickerDescriptor, type StickerDescriptor } from './sticker-descriptor.js';
 import { CONVERSATION_TITLE_SQL, MEMBER_NAME_SQL, NAME_RESOLUTION_GROUP_COLUMNS, nameFragments, ownMessageSql, PEER_CONTACT_JOIN, SENDER_CONTACT_JOIN, SENDER_NAME_SQL, upsertLineContacts, type LineContactInput } from './name-resolution.js';
-import { NativeSourceEnvelopeSchema, type NativeSourceEnvelope } from '@line-agent/contracts';
+import { NativeSourceEnvelopeSchema, type NativeSourceEnvelope, type ContactRelation } from '@line-agent/contracts';
+import { contactRelationOfNativeStatus, nativeStatusOfContactRelation } from './contact-relation.js';
 import { ATTACHMENT_BLOCK_REASONS, isAttachmentBlockReason, type AttachmentBlockReason } from '@line-agent/contracts';
 import { bridgeLiveMessage, liveChatEventMids, messageEditMarkerFromRaw, postNotificationSubtypeFromRaw } from './content-bridge/index.js';
 import { loadChatEventNames } from './content-bridge/chat-event-names.js';
@@ -207,7 +210,7 @@ export const OFFICIAL_BRIDGE_OWNER_ID = '5f0e9a52-8c1d-4b6e-9a47-0d1b7c3a2f10';
 export const OFFICIAL_BRIDGE_WORKER_ID = 'official-download-bridge';
 /** Count of attachments of one kind by the latest bridge verification result. */
 export interface BridgeVerificationKindCounts { match: number; mismatch: number; notInStore: number; nativeIncomplete: number; storeIncomplete: number }
-export interface BridgeVerificationCounts { image: BridgeVerificationKindCounts; file: BridgeVerificationKindCounts }
+export interface BridgeVerificationCounts { image: BridgeVerificationKindCounts; file: BridgeVerificationKindCounts; video: BridgeVerificationKindCounts; audio: BridgeVerificationKindCounts }
 /** Lease of a bridge claim. A large file read over the debugging pipe can last several minutes. */
 const OFFICIAL_BRIDGE_LEASE_INTERVAL = '15 minutes';
 export type ExternalBridgeAttempt = { attachmentId: string; accountId: string; attemptToken: string };
@@ -229,6 +232,8 @@ export type ConversationCatalogEntry = Readonly<{
   chatId: string;
   title: string;
   picturePath?: string | null;
+  /** Group only: false when GroupExtra.addFriendDisabled is true. Absent changes nothing. */
+  canAddMemberAsFriend?: boolean;
   /** `friend`: true is on the friend list (native_status 1); false is a blocked friend (2, FRIEND_BLOCKED); absent changes nothing. */
   members: readonly Readonly<{ memberId: string; displayName: string | null; nickname?: string | null; picturePath?: string | null;
     friend?: boolean }>[];
@@ -478,12 +483,13 @@ export class MessageRepository {
       const contacts = new Map<string, LineContactInput>();
       for (const conversation of conversations) {
         await client.query(
-          `INSERT INTO conversations(account_id,chat_type,chat_id,title,picture_path) VALUES($1,$2,$3,$4,$6)
+          `INSERT INTO conversations(account_id,chat_type,chat_id,title,picture_path,can_add_member_as_friend) VALUES($1,$2,$3,$4,$6,$7)
            ON CONFLICT (account_id,chat_type,chat_id) DO UPDATE SET
              title=CASE WHEN EXCLUDED.title <> '' THEN EXCLUDED.title ELSE conversations.title END,
-             picture_path=CASE WHEN $5::boolean THEN EXCLUDED.picture_path ELSE conversations.picture_path END, updated_at=now()`,
+             picture_path=CASE WHEN $5::boolean THEN EXCLUDED.picture_path ELSE conversations.picture_path END,
+             can_add_member_as_friend=COALESCE(EXCLUDED.can_add_member_as_friend, conversations.can_add_member_as_friend), updated_at=now()`,
           [accountId, conversation.chatType, conversation.chatId, conversation.title,
-            conversation.picturePath !== undefined, conversation.picturePath ?? null],
+            conversation.picturePath !== undefined, conversation.picturePath ?? null, conversation.canAddMemberAsFriend ?? null],
         );
         for (const member of conversation.members) contacts.set(member.memberId, {
           mid: member.memberId, displayName: member.displayName, ...(member.nickname === undefined ? {} : { nickname: member.nickname }),
@@ -647,6 +653,10 @@ export class MessageRepository {
         insertedMessageIds.push(envelope.messageId);
         if (freshForForwarding && receiptMode !== 'PAUSED' && envelope.ingestion.source === 'live' && !sensitiveMessageIds.has(envelope.messageId)) {
           await captureScheduleForward(client,{ accountId:envelope.accountId,chatType:envelope.chatType,chatId:envelope.chatId,messageId:envelope.messageId,attachmentOrder:envelope.attachments.map((item)=>item.id) },forwardingText.has(envelope.messageId)?forwardingText.get(envelope.messageId):envelope.text);
+          // Message watch of the Agent tasks: under a SAVEPOINT, so a capture failure never aborts this ingress transaction.
+          await captureTaskTriggersSafely(client,{ accountId:envelope.accountId,chatType:envelope.chatType,chatId:envelope.chatId,messageId:envelope.messageId });
+          // Group todo list: a mention of the Primary Admin or a reply to the Primary Admin. Under a SAVEPOINT, like the task watch.
+          await captureTodoSafely(client,{ accountId:envelope.accountId,chatType:envelope.chatType,chatId:envelope.chatId,messageId:envelope.messageId });
         }
         if (staged.changed) changedMessageIds.push(envelope.messageId);
         if (envelope.ingestion.source === 'live' && envelope.kind !== 'event') await client.query(
@@ -1936,14 +1946,16 @@ export class MessageRepository {
               count(*)::int AS total
          FROM newest n
          LEFT JOIN sticky s ON s.request_id = n.request_id
-         JOIN attachments a ON a.attachment_id::text = n.request_id AND a.account_id = $1 AND a.kind IN ('image', 'file')
+         JOIN attachments a ON a.attachment_id::text = n.request_id AND a.account_id = $1 AND a.kind IN ('image', 'file', 'video', 'audio')
         GROUP BY 1, 2`, [accountId]);
     const counts: BridgeVerificationCounts = {
       image: { match: 0, mismatch: 0, notInStore: 0, nativeIncomplete: 0, storeIncomplete: 0 },
       file: { match: 0, mismatch: 0, notInStore: 0, nativeIncomplete: 0, storeIncomplete: 0 },
+      video: { match: 0, mismatch: 0, notInStore: 0, nativeIncomplete: 0, storeIncomplete: 0 },
+      audio: { match: 0, mismatch: 0, notInStore: 0, nativeIncomplete: 0, storeIncomplete: 0 },
     };
     for (const row of result.rows) {
-      const kind = row.kind === 'image' || row.kind === 'file' ? row.kind : undefined;
+      const kind = row.kind === 'image' || row.kind === 'file' || row.kind === 'video' || row.kind === 'audio' ? row.kind : undefined;
       const field = row.state === 'BRIDGE_VERIFY_MATCH' ? 'match' : row.state === 'BRIDGE_VERIFY_MISMATCH' ? 'mismatch'
         : row.state === 'BRIDGE_VERIFY_NOT_IN_STORE' ? 'notInStore' : row.state === 'BRIDGE_VERIFY_NATIVE_INCOMPLETE' ? 'nativeIncomplete'
         : row.state === 'BRIDGE_VERIFY_STORE_INCOMPLETE' ? 'storeIncomplete' : undefined;
@@ -2421,6 +2433,28 @@ export class MessageRepository {
     const row = known.rows[0];
     if (!row || row.refused || !(row.friend || row.shared)) return null;
     return { accountId, chatType: 'direct', chatId, newDirect: true };
+  }
+
+  /**
+   * The relation that the local contact row gives for one MID (see `contactRelationOfNativeStatus`). Null when the row is missing, its
+   * `native_status` is NULL or the stored number has no APK mapping: the caller reads the server then (APK `contact/c.java:3110-3139`).
+   */
+  async getContactRelation(accountId: string, mid: string): Promise<ContactRelation | null> {
+    const result = await this.pool.query<{ native_status: number | null }>(
+      'SELECT native_status FROM line_contacts WHERE account_id = $1 AND mid = $2', [accountId, mid]);
+    return contactRelationOfNativeStatus(result.rows[0]?.native_status);
+  }
+
+  /** Stores the relation of a server read in `line_contacts.native_status` (the `ContactStatus` number). Names and picture stay as they are. */
+  async storeContactRelation(accountId: string, mid: string, relation: ContactRelation): Promise<void> {
+    await upsertLineContacts(this.pool, accountId, [{ mid, displayName: null, nativeStatus: nativeStatusOfContactRelation(relation) }]);
+  }
+
+  /** `conversations.can_add_member_as_friend` of one chat: null when the chat row is missing or the flag was never stored. */
+  async getChatCanAddMemberAsFriend(accountId: string, chatType: string, chatId: string): Promise<boolean | null> {
+    const result = await this.pool.query<{ can_add_member_as_friend: boolean | null }>(
+      'SELECT can_add_member_as_friend FROM conversations WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3', [accountId, chatType, chatId]);
+    return result.rows[0]?.can_add_member_as_friend ?? null;
   }
 
   /** Creates the direct conversation row of a first successful Agent send; an existing row is kept. Throws when no row exists afterwards. */

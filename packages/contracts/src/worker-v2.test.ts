@@ -184,6 +184,10 @@ it('binds relation commands and results to the exact LINE user MID and current w
   expect(LineWorkerCommandSchema.safeParse(add).success).toBe(true);
   expect(LineWorkerCommandSchema.safeParse({ ...add, sourceChatMid: `c${'d'.repeat(32)}` }).success).toBe(true);
   expect(LineWorkerCommandSchema.safeParse({ ...add, sourceChatMid: 'invalid-chat' }).success).toBe(false);
+  const basisAdd = { type: 'addFriendByBasis', ...owner, requestId: 'basis-1', targetMid: `u${'b'.repeat(32)}`, enabled: true,
+    basis: { kind: 'qrTicket', ticket: 'tk-1_A' } };
+  expect(LineWorkerCommandSchema.safeParse(basisAdd).success).toBe(true);
+  expect(LineWorkerCommandSchema.safeParse({ ...basisAdd, basis: { kind: 'qrTicket', ticket: 'a b' } }).success).toBe(false);
   for (const targetMid of ['u-peer', `c${'a'.repeat(32)}`, `u${'g'.repeat(32)}`, `u${'a'.repeat(31)}`]) {
     expect(LineWorkerCommandSchema.safeParse({ ...check, targetMid }).success).toBe(false);
   }
@@ -195,6 +199,35 @@ it('binds relation commands and results to the exact LINE user MID and current w
     targetMid: add.targetMid, status: 'added', error: null }).success).toBe(true);
   expect(LineWorkerEventSchema.safeParse({ type: 'friendRelationResult', ...binding, requestId: 'check-1',
     targetMid: 'u-peer', status: 'friend', error: null }).success).toBe(false);
+});
+
+it('parses readContactRelation and contactRelationResult as strict objects', () => {
+  const targetMid = `u${'a'.repeat(32)}`;
+  const command = { type: 'readContactRelation', ...binding, requestId: 'rel-1', targetMid };
+  expect(LineWorkerCommandSchema.safeParse(command).success).toBe(true);
+  expect(LineWorkerCommandSchema.safeParse({ ...command, extra: 1 }).success).toBe(false);
+  expect(LineWorkerCommandSchema.safeParse({ ...command, targetMid: 'u-peer' }).success).toBe(false);
+  const ok = { type: 'contactRelationResult', ...binding, requestId: 'rel-1', targetMid, ok: true, relation: 'FRIEND' };
+  expect(LineWorkerEventSchema.safeParse(ok).success).toBe(true);
+  expect(LineWorkerEventSchema.safeParse({ ...ok, extra: 1 }).success).toBe(false);
+  expect(LineWorkerEventSchema.safeParse({ ...ok, relation: 'UNREGISTERED' }).success).toBe(false);
+  const failed = { type: 'contactRelationResult', ...binding, requestId: 'rel-1', targetMid, ok: false, error: 'LINE_TALK_NOT_FOUND' };
+  expect(LineWorkerEventSchema.safeParse(failed).success).toBe(true);
+  expect(LineWorkerEventSchema.safeParse({ ...failed, extra: 1 }).success).toBe(false);
+  expect(LineWorkerEventSchema.safeParse({ ...failed, relation: 'FRIEND' }).success).toBe(false);
+});
+
+it('parses generateOwnTicket and allows a ticket id only on an ok ownTicketResult', () => {
+  const command = { type: 'generateOwnTicket', ...binding, requestId: 'ticket-1' };
+  expect(LineWorkerCommandSchema.safeParse(command).success).toBe(true);
+  expect(LineWorkerCommandSchema.safeParse({ ...command, requestId: undefined }).success).toBe(false);
+  const ok = { type: 'ownTicketResult', ...binding, requestId: 'ticket-1', status: 'ok', ticketId: 'tk-1_A', error: null };
+  expect(LineWorkerEventSchema.safeParse(ok).success).toBe(true);
+  expect(LineWorkerEventSchema.safeParse({ ...ok, ticketId: 'a b/é' }).success).toBe(true);
+  expect(LineWorkerEventSchema.safeParse({ ...ok, ticketId: '' }).success).toBe(false);
+  expect(LineWorkerEventSchema.safeParse({ ...ok, ticketId: undefined }).success).toBe(false);
+  expect(LineWorkerEventSchema.safeParse({ ...ok, status: 'failed', error: 'TICKET_INVALID' }).success).toBe(false);
+  expect(LineWorkerEventSchema.safeParse({ type: 'ownTicketResult', ...binding, requestId: 'ticket-1', status: 'failed', error: 'TICKET_INVALID' }).success).toBe(true);
 });
 
 it('requires batch and cursor-after identities on durable acknowledgement', () => {
@@ -242,6 +275,12 @@ it('validates a strict conversation catalog without coercing identifiers or expo
   expect(LineWorkerEventSchema.safeParse(event).success).toBe(true);
   expect(LineWorkerEventSchema.safeParse({ ...event,
     conversations: [{ ...event.conversations[0], chatId: 123 }],
+  }).success).toBe(false);
+  expect(LineWorkerEventSchema.safeParse({ ...event,
+    conversations: [{ ...event.conversations[0], canAddMemberAsFriend: false }],
+  }).success).toBe(true);
+  expect(LineWorkerEventSchema.safeParse({ ...event,
+    conversations: [{ ...event.conversations[0], canAddMemberAsFriend: 'no' }],
   }).success).toBe(false);
   expect(LineWorkerEventSchema.safeParse({ ...event, token: 'must-not-cross-worker-boundary' }).success).toBe(false);
   expect(LineWorkerEventSchema.safeParse({ ...event,

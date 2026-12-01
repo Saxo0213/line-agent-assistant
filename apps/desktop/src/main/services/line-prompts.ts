@@ -15,15 +15,16 @@ const keys = [
   'permissionPersonHeader', 'permissionCapHeader', 'permissionCapReply', 'permissionCapYes', 'permissionCapNo', 'permissionCapScopeDirect',
   'permissionCapConfirm', 'permissionCapChanged', 'permissionCapDone',
   'permissionCapCurrentChat', 'permissionCapAllChats', 'permissionCapFolderRead', 'permissionCapFolderWrite', 'permissionCapLocalOnly',
-  'permissionCapProjectFolderRead', 'permissionCapProjectFolderWrite',
+  'permissionCapProjectFolderRead', 'permissionCapProjectFolderWrite', 'permissionCapGroupAdmin',
   'agentStopped', 'agentNothingToStop', 'agentNewStarted', 'agentSwitched', 'agentSwitchedDefault', 'agentSwitchUsage',
   'personaDescriptionSet', 'personaTooLong', 'personaLivelinessSet', 'personaCleared', 'personaStatus', 'personaNone', 'personaSourceGroup', 'personaSourceGlobal',
   'personaLivelinessQuiet', 'personaLivelinessNormal', 'personaLivelinessLively', 'personaFailed',
   'rulesStatus', 'rulesNone', 'rulesBaseEmpty', 'rulesFileItem', 'rulesSet', 'rulesCleared', 'rulesAdded', 'rulesRemoved', 'rulesRemoveMissing',
   'rulesBadName', 'rulesUsage', 'rulesTooLarge', 'rulesMarker', 'rulesUnsafe', 'rulesFailed', 'helpCmdRules', 'replyAuditBlocked',
-  'helpTitle', 'helpMentionNote', 'helpSectionChat', 'helpCmdNew', 'helpCmdStop', 'helpCmdStatus', 'helpCmdQuota',
+  'helpTitle', 'helpMentionNote', 'helpMentionNoteGroupAdmin', 'helpSectionChat', 'helpCmdNew', 'helpCmdStop', 'helpCmdStatus', 'helpCmdQuota',
   'helpCmdAgentOnce', 'helpCmdHelp', 'helpSectionAgent', 'helpCmdAgentSwitch', 'helpCmdModel', 'helpSectionGroup', 'helpCmdFree', 'helpCmdPersona',
   'helpSectionFolder', 'helpCmdFolder', 'helpSectionUsers', 'helpCmdAdduser', 'helpCmdPermissions',
+  'ownQrSuccess', 'ownQrSuccessNoImage', 'ownQrCurrent', 'ownQrCurrentNoImage', 'ownQrFailed',
 ] as const;
 export type LinePromptKey = typeof keys[number];
 type PromptCatalog = Record<Locale, Record<LinePromptKey, (params: PromptParams) => string>>;
@@ -54,6 +55,7 @@ export const LINE_PROMPT_CATALOG = {
     permissionCapFolderRead: () => 'Read this chat’s folder', permissionCapFolderWrite: () => 'Write to this chat’s folder',
     permissionCapLocalOnly: () => 'Change the local workspace permission (files and commands) in the desktop Settings.',
     permissionCapProjectFolderRead: () => 'Read project folders', permissionCapProjectFolderWrite: () => 'Write to project folders',
+    permissionCapGroupAdmin: () => 'Group admin',
     enrollmentExpired: () => 'The add-user flow expired. Send /adduser again.',
     enrollmentDirectRequest: () => 'Share the LINE contact you want to add.',
     enrollmentGroupRequest: () => 'Mention the users to add in this group (@AGENT @user1 @user2, up to 10).',
@@ -105,6 +107,7 @@ export const LINE_PROMPT_CATALOG = {
     replyAuditBlocked: () => 'The administrator manages this item.',
     helpTitle: () => 'Available commands',
     helpMentionNote: () => 'In a group, mention @Agent first, then type the command (/free, /persona and /folder work without the mention).',
+    helpMentionNoteGroupAdmin: () => 'Mention @Agent first, then type the command (/free and /persona work without the mention).',
     helpSectionChat: () => '[Conversation]',
     helpCmdNew: () => '/new: start a new conversation',
     helpCmdStop: () => '/stop: stop the running work',
@@ -124,6 +127,11 @@ export const LINE_PROMPT_CATALOG = {
     helpSectionUsers: () => '[Users and permissions]',
     helpCmdAdduser: () => '/adduser: add a whitelisted user (in a group: @Agent /adduser @person)',
     helpCmdPermissions: () => '/permissions: set the execution level and user permissions (one-to-one chat only)',
+    ownQrSuccess: ({ text }) => `The add-friend QR code was renewed. Link: ${text}\nThe earlier QR code and link no longer work.`,
+    ownQrSuccessNoImage: ({ text }) => `The add-friend QR code was renewed. Link: ${text}\nThe earlier QR code and link no longer work.\n(The image was not sent.)`,
+    ownQrCurrent: ({ text }) => `Add-friend QR code and link: ${text}\nSend "/qr 更新" to make a new one. The earlier one will stop working.`,
+    ownQrCurrentNoImage: ({ text }) => `Add-friend QR code and link: ${text}\nSend "/qr 更新" to make a new one. The earlier one will stop working.\n(The image was not sent.)`,
+    ownQrFailed: ({ code }) => `Unable to create the QR code (${code})`,
   },
   'zh-TW': {
     permissionReadOnly: () => '唯讀', permissionWorkspaceWrite: () => '工作區可寫',
@@ -148,6 +156,7 @@ export const LINE_PROMPT_CATALOG = {
     permissionCapFolderRead: () => '讀取本聊天室資料夾', permissionCapFolderWrite: () => '寫入本聊天室資料夾',
     permissionCapLocalOnly: () => '請在桌面版設定中變更「使用本機工作區（讀檔／執行指令）」。',
     permissionCapProjectFolderRead: () => '讀取專案資料夾', permissionCapProjectFolderWrite: () => '寫入專案資料夾',
+    permissionCapGroupAdmin: () => '群組管理者',
     enrollmentExpired: () => '新增使用者流程已過期，請重新輸入 /adduser。',
     enrollmentDirectRequest: () => '請分享要新增的 LINE 聯絡人。',
     enrollmentGroupRequest: () => '請在此群組標記要新增的使用者（@AGENT @使用者1 @使用者2，最多 10 位）。',
@@ -196,6 +205,7 @@ export const LINE_PROMPT_CATALOG = {
     replyAuditBlocked: () => '此項由管理者管理。',
     helpTitle: () => '可用指令',
     helpMentionNote: () => '群組內請先標註 @Agent，再輸入指令（/free、/persona、/folder 可不標註）。',
+    helpMentionNoteGroupAdmin: () => '請先標註 @Agent，再輸入指令（/free、/persona 可不標註）。',
     helpSectionChat: () => '【對話】',
     helpCmdNew: () => '/new：開始新對話',
     helpCmdStop: () => '/stop：停止進行中的工作',
@@ -215,6 +225,11 @@ export const LINE_PROMPT_CATALOG = {
     helpSectionUsers: () => '【使用者與權限】',
     helpCmdAdduser: () => '/adduser（/新增使用者）：新增白名單使用者（群組：@Agent /adduser @對象）',
     helpCmdPermissions: () => '/權限（/permissions）：設定執行層級與使用者權限（僅一對一）',
+    ownQrSuccess: ({ text }) => `加好友 QR 碼已更新。連結：${text}\n先前的 QR 碼與連結已失效。`,
+    ownQrSuccessNoImage: ({ text }) => `加好友 QR 碼已更新。連結：${text}\n先前的 QR 碼與連結已失效。\n（圖片傳送失敗）`,
+    ownQrCurrent: ({ text }) => `加好友 QR 碼與連結：${text}\n傳送「/qr 更新」可產生新的，舊的會失效。`,
+    ownQrCurrentNoImage: ({ text }) => `加好友 QR 碼與連結：${text}\n傳送「/qr 更新」可產生新的，舊的會失效。\n（圖片傳送失敗）`,
+    ownQrFailed: ({ code }) => `無法產生 QR 碼（${code}）`,
   },
   ja: {
     permissionReadOnly: () => '読み取り専用', permissionWorkspaceWrite: () => 'ワークスペース書き込み',
@@ -240,6 +255,7 @@ export const LINE_PROMPT_CATALOG = {
     permissionCapFolderRead: () => 'このチャットのフォルダーを読み取る', permissionCapFolderWrite: () => 'このチャットのフォルダーに書き込む',
     permissionCapLocalOnly: () => '「ローカルワークスペースを使用（ファイルとコマンド）」はデスクトップ版の設定で変更してください。',
     permissionCapProjectFolderRead: () => 'プロジェクトフォルダーを読み取る', permissionCapProjectFolderWrite: () => 'プロジェクトフォルダーに書き込む',
+    permissionCapGroupAdmin: () => 'グループ管理者',
     enrollmentExpired: () => 'ユーザー追加の手順が期限切れです。/adduser をもう一度送信してください。',
     enrollmentDirectRequest: () => '追加するLINE連絡先を共有してください。',
     enrollmentGroupRequest: () => 'このグループで追加するユーザーをメンションしてください（@AGENT @ユーザー1 @ユーザー2、最大10人）。',
@@ -290,6 +306,7 @@ export const LINE_PROMPT_CATALOG = {
     replyAuditBlocked: () => 'この項目は管理者が管理しています。',
     helpTitle: () => '使えるコマンド',
     helpMentionNote: () => 'グループでは、先に @Agent をメンションしてからコマンドを入力してください（/free、/persona、/folder はメンション不要）。',
+    helpMentionNoteGroupAdmin: () => '先に @Agent をメンションしてからコマンドを入力してください（/free、/persona はメンション不要）。',
     helpSectionChat: () => '【会話】',
     helpCmdNew: () => '/new：新しい会話を開始',
     helpCmdStop: () => '/stop：実行中の作業を停止',
@@ -309,6 +326,11 @@ export const LINE_PROMPT_CATALOG = {
     helpSectionUsers: () => '【ユーザーと権限】',
     helpCmdAdduser: () => '/adduser（/新增使用者）：許可リストにユーザーを追加（グループ：@Agent /adduser @相手）',
     helpCmdPermissions: () => '/permissions（/權限）：実行レベルとユーザー権限を設定（1対1のみ）',
+    ownQrSuccess: ({ text }) => `友だち追加QRコードを更新しました。リンク：${text}\n以前のQRコードとリンクは無効になりました。`,
+    ownQrSuccessNoImage: ({ text }) => `友だち追加QRコードを更新しました。リンク：${text}\n以前のQRコードとリンクは無効になりました。\n（画像の送信に失敗しました）`,
+    ownQrCurrent: ({ text }) => `友だち追加QRコードとリンク：${text}\n「/qr 更新」を送ると新しいものを作成します。以前のものは無効になります。`,
+    ownQrCurrentNoImage: ({ text }) => `友だち追加QRコードとリンク：${text}\n「/qr 更新」を送ると新しいものを作成します。以前のものは無効になります。\n（画像の送信に失敗しました）`,
+    ownQrFailed: ({ code }) => `QRコードを作成できません（${code}）`,
   },
   ko: {
     permissionReadOnly: () => '읽기 전용', permissionWorkspaceWrite: () => '작업 공간 쓰기',
@@ -334,6 +356,7 @@ export const LINE_PROMPT_CATALOG = {
     permissionCapFolderRead: () => '이 채팅 폴더 읽기', permissionCapFolderWrite: () => '이 채팅 폴더에 쓰기',
     permissionCapLocalOnly: () => '"로컬 작업 공간 사용(파일 및 명령)"은 데스크톱 설정에서 변경하세요.',
     permissionCapProjectFolderRead: () => '프로젝트 폴더 읽기', permissionCapProjectFolderWrite: () => '프로젝트 폴더에 쓰기',
+    permissionCapGroupAdmin: () => '그룹 관리자',
     enrollmentExpired: () => '사용자 추가 절차가 만료되었습니다. /adduser를 다시 보내세요.',
     enrollmentDirectRequest: () => '추가할 LINE 연락처를 공유하세요.',
     enrollmentGroupRequest: () => '이 그룹에서 추가할 사용자를 멘션하세요(@AGENT @사용자1 @사용자2, 최대 10명).',
@@ -384,6 +407,7 @@ export const LINE_PROMPT_CATALOG = {
     replyAuditBlocked: () => '이 항목은 관리자가 관리합니다.',
     helpTitle: () => '사용 가능한 명령',
     helpMentionNote: () => '그룹에서는 먼저 @Agent를 멘션한 뒤 명령을 입력하세요(/free, /persona, /folder는 멘션 없이 사용 가능).',
+    helpMentionNoteGroupAdmin: () => '먼저 @Agent를 멘션한 뒤 명령을 입력하세요(/free, /persona는 멘션 없이 사용 가능).',
     helpSectionChat: () => '[대화]',
     helpCmdNew: () => '/new: 새 대화 시작',
     helpCmdStop: () => '/stop: 진행 중인 작업 중지',
@@ -403,6 +427,11 @@ export const LINE_PROMPT_CATALOG = {
     helpSectionUsers: () => '[사용자 및 권한]',
     helpCmdAdduser: () => '/adduser(/新增使用者): 허용 목록에 사용자 추가(그룹: @Agent /adduser @상대)',
     helpCmdPermissions: () => '/permissions(/權限): 실행 수준과 사용자 권한 설정(1:1 전용)',
+    ownQrSuccess: ({ text }) => `친구 추가 QR 코드를 새로 만들었습니다. 링크: ${text}\n이전 QR 코드와 링크는 더 이상 사용할 수 없습니다.`,
+    ownQrSuccessNoImage: ({ text }) => `친구 추가 QR 코드를 새로 만들었습니다. 링크: ${text}\n이전 QR 코드와 링크는 더 이상 사용할 수 없습니다.\n(이미지 전송에 실패했습니다)`,
+    ownQrCurrent: ({ text }) => `친구 추가 QR 코드와 링크: ${text}\n"/qr 更新"를 보내면 새로 만듭니다. 이전 것은 사용할 수 없게 됩니다.`,
+    ownQrCurrentNoImage: ({ text }) => `친구 추가 QR 코드와 링크: ${text}\n"/qr 更新"를 보내면 새로 만듭니다. 이전 것은 사용할 수 없게 됩니다.\n(이미지 전송에 실패했습니다)`,
+    ownQrFailed: ({ code }) => `QR 코드를 만들 수 없습니다(${code})`,
   },
 } satisfies PromptCatalog;
 
@@ -410,9 +439,16 @@ export const LINE_PROMPT_CATALOG = {
  * The `/help` reply. `/help` works only for the Primary Administrator in the one-to-one chat, so the list shows every command
  * and marks the ones that work only in a group/room or only in the one-to-one chat.
  */
-export function lineHelpText(locale: Locale | string): string {
+export function lineHelpText(locale: Locale | string, variant: 'primary_admin' | 'group_admin' = 'primary_admin'): string {
   const p = (key: LinePromptKey) => linePrompt(locale, key);
-  const blocks: LinePromptKey[][] = [
+  // A group admin sees only the commands that work in its own group or room.
+  const groupAdminBlocks: LinePromptKey[][] = [
+    ['helpTitle', 'helpMentionNoteGroupAdmin'],
+    ['helpSectionChat', 'helpCmdNew', 'helpCmdStop', 'helpCmdStatus', 'helpCmdQuota', 'helpCmdAgentOnce', 'helpCmdHelp'],
+    ['helpSectionAgent', 'helpCmdAgentSwitch', 'helpCmdModel'],
+    ['helpSectionGroup', 'helpCmdFree', 'helpCmdPersona', 'helpCmdRules'],
+  ];
+  const blocks: LinePromptKey[][] = variant === 'group_admin' ? groupAdminBlocks : [
     ['helpTitle', 'helpMentionNote'],
     ['helpSectionChat', 'helpCmdNew', 'helpCmdStop', 'helpCmdStatus', 'helpCmdQuota', 'helpCmdAgentOnce', 'helpCmdHelp'],
     ['helpSectionAgent', 'helpCmdAgentSwitch', 'helpCmdModel'],

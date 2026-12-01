@@ -687,6 +687,42 @@ database('MessageRepository with PostgreSQL (set TEST_DATABASE_URL to run)', () 
     expect(rows.rows.find((row) => row.mid === 'u-friend')?.picture_path).toBeTruthy();
   });
 
+  it('stores canAddMemberAsFriend and keeps it when a later catalog item has no value', async () => {
+    const read = async () => (await pool.query('SELECT can_add_member_as_friend AS flag FROM conversations WHERE account_id=$1 AND chat_id=$2',
+      ['account-A', 'chat-add-friend'])).rows[0].flag;
+    const item = { chatType: 'group' as const, chatId: 'chat-add-friend', title: 'G', members: [] };
+    await repository.upsertConversationCatalog('account-A', [item]);
+    expect(await read()).toBeNull();
+    await repository.upsertConversationCatalog('account-A', [{ ...item, canAddMemberAsFriend: false }]);
+    expect(await read()).toBe(false);
+    await repository.upsertConversationCatalog('account-A', [item]);
+    expect(await read()).toBe(false);
+    await repository.upsertConversationCatalog('account-A', [{ ...item, canAddMemberAsFriend: true }]);
+    expect(await read()).toBe(true);
+  });
+
+  it('reads the local contact relation from native_status, stores a server relation, and reads the group flag', async () => {
+    await repository.upsertConversationCatalog('account-A', [{ chatType: 'group', chatId: 'chat-relation', title: 'G',
+      members: [{ memberId: 'u-rel-friend', displayName: 'F', friend: true }, { memberId: 'u-rel-blocked', displayName: 'B', friend: false },
+        { memberId: 'u-rel-null', displayName: 'N' }] }]);
+    expect(await repository.getContactRelation('account-A', 'u-rel-friend')).toBe('FRIEND');
+    expect(await repository.getContactRelation('account-A', 'u-rel-blocked')).toBe('BLOCKED');
+    expect(await repository.getContactRelation('account-A', 'u-rel-null')).toBeNull();
+    expect(await repository.getContactRelation('account-A', 'u-rel-missing')).toBeNull();
+
+    await repository.storeContactRelation('account-A', 'u-rel-null', 'RECOMMENDED');
+    await repository.storeContactRelation('account-A', 'u-rel-new', 'DELETED_BLOCKED');
+    expect(await repository.getContactRelation('account-A', 'u-rel-null')).toBe('RECOMMENDED');
+    expect(await repository.getContactRelation('account-A', 'u-rel-new')).toBe('DELETED_BLOCKED');
+    const stored = await pool.query('SELECT display_name FROM line_contacts WHERE account_id=$1 AND mid=$2', ['account-A', 'u-rel-null']);
+    expect(stored.rows[0]?.display_name).toBe('N');
+
+    expect(await repository.getChatCanAddMemberAsFriend('account-A', 'group', 'chat-relation')).toBeNull();
+    await repository.upsertConversationCatalog('account-A', [{ chatType: 'group', chatId: 'chat-relation', title: 'G', members: [], canAddMemberAsFriend: false }]);
+    expect(await repository.getChatCanAddMemberAsFriend('account-A', 'group', 'chat-relation')).toBe(false);
+    expect(await repository.getChatCanAddMemberAsFriend('account-A', 'group', 'chat-without-row')).toBeNull();
+  });
+
   it('fills a missing MIME type when an attachment becomes ready and keeps a known one', async () => {
     const input = envelope({ attachments: [
       { id: 'mime-unknown', kind: 'image', name: null, mimeType: null, sizeBytes: null },

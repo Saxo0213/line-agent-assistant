@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { InboundEnvelope } from '@line-agent/contracts';
 import { modelReply, normalizeModelArgument, normalizeModelForProvider, parseModelCommand } from './model-command.js';
-import { composeMentionOnlyPrompt, hasOwnMention, isFolderCommandText, MENTION_ONLY_INSTRUCTION, parseAgentSwitch, parseFolderCommand, routeTrigger } from './trigger-router.js';
+import { composeMentionOnlyPrompt, hasOwnMention, isFolderCommandText, MENTION_ONLY_INSTRUCTION, parseAgentSwitch, parseFolderCommand, routeTrigger, type TriggerContext } from './trigger-router.js';
 
 const envelope = (overrides: Partial<InboundEnvelope> = {}): InboundEnvelope => ({
   eventId: 'e1', accountId: 'a', chatType: 'group', chatId: 'g', senderId: 'user', messageId: 'm1',
@@ -313,5 +313,32 @@ describe('/model command', () => {
       expect(routeTrigger(envelope({ text: `@Agent ${word}`, ...mention }), adminContext).type).not.toBe('help');
       expect(routeTrigger(envelope({ text: `@Agent ${word}`, ...mention }), context).type).not.toBe('help');
     }
+  });
+});
+
+describe('group admin routing', () => {
+  const mention = { mentionIds: ['agent-mid'], mentionRanges: [{ start: 0, end: 6, userId: 'agent-mid' }] };
+  const groupAdmin: TriggerContext = { ...context, senderIsPrimaryAdmin: true, primaryAdmin: true, senderIsFolderAdmin: false, groupAdmin: true };
+  const route = (text: string, ctx: TriggerContext = groupAdmin, chatType: 'group' | 'room' = 'group') =>
+    routeTrigger(envelope({ text, chatType, ...(text.startsWith('@Agent') ? mention : { mentionIds: [], mentionRanges: [] }) }), ctx);
+  it('gets the commands of its own group', () => {
+    expect(route('@Agent /quota').type).toBe('agent_quota');
+    expect(route('/persona quiet').type).toBe('persona');
+    expect(route('/rules clear').type).toBe('rules');
+    expect(route('/free 10').type).toBe('free');
+    expect(route('@Agent /agent claude').type).toBe('agent_provider');
+    expect(route('@Agent /model opus').type).toBe('agent_model');
+    expect(route('@Agent /stop').type).toBe('stop');
+    expect(route('@Agent /new').type).toBe('new');
+    expect(route('@Agent /status').type).toBe('status');
+    expect(route('@Agent /help').type).toBe('help');
+    expect(route('@Agent /指令', groupAdmin, 'room').type).toBe('help');
+    expect(route('/agent default', { ...groupAdmin, freeModeActive: true }).type).toBe('agent_provider');
+  });
+  it('does not get /folder or /權限; a member without the role does not get /help', () => {
+    expect(route('/folder').type).not.toBe('folder');
+    expect(route('@Agent /權限').type).toBe('permission_hint');
+    expect(route('@Agent /help', { ...context, senderIsPrimaryAdmin: false }).type).not.toBe('help');
+    expect(route('/help').type).not.toBe('help');
   });
 });

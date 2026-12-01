@@ -205,6 +205,25 @@ export const SetAgentFolderLinkInputSchema = z.strictObject({
 });
 export type SetAgentFolderLinkInput = z.infer<typeof SetAgentFolderLinkInputSchema>;
 
+export const AgentGroupAdminSchema = z.strictObject({
+  mid: z.string().min(1).max(512),
+  chatType: z.enum(['group', 'room']),
+  chatId: IdSchema,
+  version: z.number().int().positive(),
+});
+export type AgentGroupAdmin = z.infer<typeof AgentGroupAdminSchema>;
+
+export const SetAgentGroupAdminInputSchema = z.strictObject({
+  accountId: IdSchema,
+  mid: z.string().min(1).max(512),
+  chatType: z.enum(['group', 'room']),
+  chatId: IdSchema,
+  enabled: z.boolean(),
+  /** Current group admin row version, or 0 when no row exists. */
+  expectedVersion: z.number().int().nonnegative(),
+});
+export type SetAgentGroupAdminInput = z.infer<typeof SetAgentGroupAdminInputSchema>;
+
 export const AgentPermissionsViewSchema = z.strictObject({
   catalog: z.array(AgentPermissionDefinitionSchema),
   defaults: z.array(AgentPermissionDefaultSchema),
@@ -213,6 +232,8 @@ export const AgentPermissionsViewSchema = z.strictObject({
   links: z.array(AgentFolderLinkSchema),
   folders: z.array(ChatFolderSummarySchema),
   eligibleChats: z.array(EligibleChatSchema),
+  /** ACTIVE group admins of the account. */
+  groupAdmins: z.array(AgentGroupAdminSchema),
   /** The configured workspace (top layer) that groups\ and chats\ live under; null when it is unavailable. */
   workspaceRoot: z.string().nullable(),
 });

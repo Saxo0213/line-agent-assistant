@@ -34,7 +34,10 @@ const operationErrors: Partial<Record<LineWorkerCommand['type'], Readonly<{ code
   unsendMessage: { code: 'MESSAGE_UNSEND_FAILED', message: 'The LINE message could not be unsent.' },
   reactMessage: { code: 'MESSAGE_REACTION_FAILED', message: 'The LINE reaction could not be applied.' },
   checkFriendRelation: { code: 'FRIEND_RELATION_CHECK_FAILED', message: 'The LINE friend relationship could not be checked.' },
+  readContactRelation: { code: 'FRIEND_RELATION_CHECK_FAILED', message: 'The LINE contact relation could not be read.' },
   addFriendByMid: { code: 'FRIEND_ADD_FAILED', message: 'The LINE friend could not be added.' },
+  addFriendByBasis: { code: 'FRIEND_ADD_FAILED', message: 'The LINE friend could not be added.' },
+  generateOwnTicket: { code: 'WORKER_OPERATION_FAILED', message: 'The LINE add-friend ticket could not be generated.' },
   downloadAttachment: { code: 'ATTACHMENT_DOWNLOAD_OPERATION_FAILED', message: 'The LINE attachment could not be downloaded.' },
   setSecretState: { code: 'CREDENTIAL_RESTORE_FAILED', message: 'LINE credentials could not be restored.' },
   poll: { code: 'LINE_SYNC_FAILED', message: 'LINE updates could not be synchronized.' },
@@ -212,7 +215,7 @@ export function runWorkerLoopOnPort(port: WorkerPort, factory: (init: Init) => P
           : { code: 'INVALID_COMMAND' as const, message: 'Worker command rejected' };
         const serverRejection = isLineServerRejection(error) ? error : null;
         if (serverRejection) flushTrafficLogSync(); // The response of the rejected call must be on disk before Main reacts.
-        const base = diagnosticFailure(command?.type === 'refreshCatalog' ? 'catalog_refresh' : command?.type ?? rejectedOperation(input), commandExecutionStarted ? 'execute'
+        const base = diagnosticFailure(command?.type === 'refreshCatalog' ? 'catalog_refresh' : command?.type === 'addFriendByBasis' || command?.type === 'generateOwnTicket' ? 'addFriendByMid' : command?.type === 'readContactRelation' ? 'checkFriendRelation' : command?.type ?? rejectedOperation(input), commandExecutionStarted ? 'execute'
             : command?.type === 'init' && initializing ? 'bootstrap' : 'admission', error);
         // The event code is the fixed operation code. The real error class, method and code stay in the diagnostic detail and status.
         const fallbackDetail = base.detail === undefined && !serverRejection ? buildLoginFailureDetail(error) : undefined;
@@ -318,9 +321,14 @@ export function runWorkerLoopOnPort(port: WorkerPort, factory: (init: Init) => P
       if (command.type === 'checkFriendRelation') {
         void emit({ type: 'friendRelationResult', ...requestBinding, requestId: command.requestId,
           targetMid: command.targetMid, status: 'unknown', error: 'QUEUE_FULL' });
-      } else if (command.type === 'addFriendByMid') {
+      } else if (command.type === 'readContactRelation') {
+        void emit({ type: 'contactRelationResult', ...requestBinding, requestId: command.requestId,
+          targetMid: command.targetMid, ok: false, error: 'QUEUE_FULL' });
+      } else if (command.type === 'addFriendByMid' || command.type === 'addFriendByBasis') {
         void emit({ type: 'addFriendResult', ...requestBinding, requestId: command.requestId,
           targetMid: command.targetMid, status: 'failed', error: 'QUEUE_FULL' });
+      } else if (command.type === 'generateOwnTicket') {
+        void emit({ type: 'ownTicketResult', ...requestBinding, requestId: command.requestId, status: 'failed', error: 'QUEUE_FULL' });
       } else {
         void emit({ type: 'error', ...requestBinding,
           code: 'QUEUE_FULL', message: 'Worker capability is busy', retryable: true });

@@ -29,10 +29,11 @@ export type ScheduleFormState = {
   mentionAdmin:boolean;
   mentionMembers:MentionMember[];
   mentionAll:boolean;
-  /** Actions after a match: forward to a chat, desktop notification, hand to an Agent job. */
+  /** Actions after a match: forward to a chat, desktop notification, hand to an Agent job, add a todo. */
   actForward:boolean;
   actNotify:boolean;
   actAgent:boolean;
+  actTodo:boolean;
   agentPrompt:string;
   agentTarget:AgentScheduleSendTarget | null;
   keywords: string[];
@@ -106,7 +107,7 @@ export function defaultFormState(provider: 'codex' | 'claude', now = new Date())
   const nextHour = new Date(Math.ceil((now.getTime() + 60_000) / 3_600_000) * 3_600_000);
   return {
     title: '', taskType: 'custom', focus: '', messageText: '', forwardMode:'contains',forwardText:'',imageVerify:true,senderAccount:'',senderMid:'',senderLabel:'',
-    mentionAdmin: false, mentionMembers: [], mentionAll: false, actForward: true, actNotify: false, actAgent: false, agentPrompt: '', agentTarget: null,
+    mentionAdmin: false, mentionMembers: [], mentionAll: false, actForward: true, actNotify: false, actAgent: false, actTodo: false, agentPrompt: '', agentTarget: null,
     keywords: [], newMessages: defaultNewMessagesDraft(), targets: [], prompt: '',
     kind: 'daily', onceAt: isoToWall(nextHour, timezone), time: '09:00', days: [1, 2, 3, 4, 5], everyMinutes: '60',
     anchorAt: isoToWall(now, timezone), cron: '0 9 * * 1-5', windowMode: 'since_last_run', lookbackMinutes: '1440',
@@ -136,7 +137,7 @@ export function formStateFromSchedule(schedule: AgentSchedule): ScheduleFormStat
     }
     // A rule without `actions` only forwards.
     const actions=scheduleForwardActions(schedule.task);
-    next.actForward=actions.forward;next.actNotify=actions.notify;next.actAgent=actions.agent!==null;
+    next.actForward=actions.forward;next.actNotify=actions.notify;next.actAgent=actions.agent!==null;next.actTodo=actions.todo;
     next.agentPrompt=actions.agent?.prompt??'';next.agentTarget=actions.agent ? {...actions.agent.target} : null;
   }
   if (schedule.task.type === 'keyword_digest') next.keywords = [...schedule.task.keywords];
@@ -243,19 +244,21 @@ export function buildScheduleInput(form: ScheduleFormState): { input: AgentSched
     // An empty list of source chats means all readable chats. A rule that does not forward is record-only.
     const forwardDelivery:AgentScheduleCreateInput['delivery']=forwardOn&&form.deliveryTarget ? {mode:'line_target',target:form.deliveryTarget} : {mode:'record_only'};
     if(form.forwardMode==='mention'&&!form.mentionAdmin&&!form.mentionAll&&form.mentionMembers.length===0) errors.mention={key:'mentionNone'};
-    if(!forwardOn&&!form.actNotify&&!agentOn) errors.actions={key:'errActionNone'};
+    // A photo text rule decides its match later by OCR, so it cannot add todos.
+    const todoOn=!isImage&&form.actTodo;
+    if(!forwardOn&&!form.actNotify&&!agentOn&&!todoOn) errors.actions={key:'errActionNone'};
     if(agentOn&&agentPrompt.length>AGENT_SCHEDULE_PROMPT_MAX) errors.agentPrompt={key:'errPromptTooLong'};
     if(agentOn&&!agentTarget&&!isImage) errors.agentTarget={key:'errDeliveryTarget'};
     if(forwardOn&&(!form.deliveryTarget||form.deliveryTarget.chatType==='room')) errors.delivery={key:'forwardInvalid'};
     if(!errors.mention&&!errors.actions&&!errors.agentPrompt&&!errors.agentTarget) {
       // Mention and photo text rules always store their actions; the other modes store them only when they differ from the old forward-only default.
-      const storeActions=form.forwardMode==='mention'||isImage||form.actNotify||form.actAgent||!form.actForward;
+      const storeActions=form.forwardMode==='mention'||isImage||form.actNotify||form.actAgent||todoOn||!form.actForward;
       const parsed=AgentScheduleForwardTaskSchema.safeParse({type:'message_forward',match:form.forwardMode==='contains'
         ?{mode:'contains',keywords:form.forwardText.split('\n').filter((s)=>s.trim().length>0)}:form.forwardMode==='exact'?{mode:'exact',text:form.forwardText}
         :isImage?{mode:'image_text',keywords:form.forwardText.split('\n').filter((s)=>s.trim().length>0),verifyUnclear:form.imageVerify}
         :form.forwardMode==='mention'?{mode:'mention',admin:form.mentionAdmin,members:form.mentionMembers.map(({accountId,mid,label})=>({accountId,mid,label})),all:form.mentionAll}:{mode:'sender'},
         ...(form.senderMid.trim()||form.senderAccount.trim()?{sender:{accountId:form.senderAccount.trim(),mid:form.senderMid.trim(),label:form.senderLabel}}:{}),
-        ...(storeActions?{actions:{forward:forwardOn,notify:form.actNotify,agent:agentOn&&agentTarget?{prompt:agentPrompt,target:{accountId:agentTarget.accountId,chatType:agentTarget.chatType,chatId:agentTarget.chatId,title:agentTarget.title}}:null}}:{})});
+        ...(storeActions?{actions:{forward:forwardOn,notify:form.actNotify,agent:agentOn&&agentTarget?{prompt:agentPrompt,target:{accountId:agentTarget.accountId,chatType:agentTarget.chatType,chatId:agentTarget.chatId,title:agentTarget.title}}:null,todo:todoOn}}:{})});
       if(parsed.success) forwardTask=parsed.data; else errors.rules={key:'forwardInvalid'};
       if(forwardTask&&!errors.delivery&&agentScheduleShapeError({prompt:'',targets:form.targets,task:forwardTask,recurrence:{kind:'message'},delivery:forwardDelivery})) errors.rules={key:'forwardInvalid'};
     }

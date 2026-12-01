@@ -20,10 +20,10 @@ import { describeExternalImportMessage } from './pages/LineLogin.js';
 
 beforeEach(() => { localStorage.clear(); });
 
-it('provides fixed en, zh-TW, ja, and ko copy for all 121 Talk and 8 Relation codes', () => {
+it('provides fixed en, zh-TW, ja, and ko copy for all 121 Talk and 12 Relation codes', () => {
   const codes = [...Object.keys(TALK_SERVER_ERRORS).map((name) => `LINE_TALK_${name}`),
     ...Object.keys(RELATION_ADD_SERVER_ERRORS).map((name) => `LINE_RELATION_ADD_${name}`)];
-  expect(codes).toHaveLength(129);
+  expect(codes).toHaveLength(133);
   for (const code of codes) {
     for (const locale of ['en', 'zh-TW', 'ja', 'ko'] as const) {
       const copy = lineServerErrorText(locale, code);

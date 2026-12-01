@@ -50,6 +50,16 @@ describe('AttachmentService live download of a new External Monitor message', ()
     } finally { await h.service.shutdown(); }
   });
 
+  it('passes a video attachment to the bridge download with the file gap', async () => {
+    const h = build({ kind: 'video', name: 'clip.mp4' });
+    try {
+      await h.service.verifyNewExternalAttachment('att-1');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.requests).toHaveLength(1);
+      expect(h.requests[0]).toMatchObject({ kind: 'video', source: 'store', live: true });
+    } finally { await h.service.shutdown(); }
+  });
+
   it('downloads with the store message after identity_match and gives the identity of an incomplete row to verify', async () => {
     const verifyRequests: Array<{ identity?: unknown }> = [];
     const attachment = row({ senderId: 'sender-1', nativeEnvelope: { format: 2, encoding: 'plain', table: '_message',

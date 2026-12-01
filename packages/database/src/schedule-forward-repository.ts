@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { SENDER_NAME_SQL, PEER_CONTACT_JOIN, SENDER_CONTACT_JOIN } from './name-resolution.js';
+import { captureRuleTodoSafely } from './todo-repository.js';
 import { matchesScheduleForward, redactSensitiveString, scheduleForwardActions, type AgentScheduleForwardTask, type AgentScheduleSendTarget } from '@line-agent/contracts';
 
 type Queryable = Pick<PoolClient, 'query'>;
@@ -111,7 +112,8 @@ export async function captureScheduleForward(client: Queryable, source: ForwardS
   let captured=0;
   for (const rule of rules.rows) {
     const actions=scheduleForwardActions(rule.task);
-    if(!actions.forward && !actions.notify && !actions.agent) continue;
+    const otherActions=actions.forward || actions.notify || actions.agent!==null;
+    if(!otherActions && !actions.todo) continue;
     // Empty targets: every readable chat of the AGENT and PRIMARY_ADMIN accounts; the source chat itself is the selected source.
     const matches=(accountId:string)=>(accountId!==source.accountId || message.sender!==message.own_mid)
       && matchesScheduleForward(rule.task,{accountId,senderId:message.sender,text:message.text,kind:message.kind,mentionIds,adminMid:message.admin_mid});
@@ -120,6 +122,10 @@ export async function captureScheduleForward(client: Queryable, source: ForwardS
       : rule.targets.find((target)=>candidates.some((candidate)=>candidate.accountId===target.accountId && candidate.chatType===target.chatType && candidate.chatId===target.chatId)
         && matches(target.accountId));
     if(!selected) continue;
+    // Group todo list: one todo for the message. Under a SAVEPOINT; the messages of the Primary Admin never become todos.
+    if(actions.todo && (!message.admin_mid || message.sender!==message.admin_mid)) await captureRuleTodoSafely(client,{ accountId:source.accountId,chatType:source.chatType,
+      chatId:source.chatId,messageId:source.messageId,senderId:message.sender,text:message.text,kind:message.kind,scheduleId:rule.schedule_id });
+    if(!otherActions) continue;
     const target=rule.delivery.target;
     if (actions.forward && target && target.chatType===source.chatType && ((source.chatType!=='direct' && target.chatId===source.chatId) || (source.chatType==='direct'
       && [message.own_mid,source.chatId].includes(message.agent_mid) && [message.own_mid,source.chatId].includes(target.chatId)))) continue;

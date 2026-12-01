@@ -17,10 +17,14 @@ class FakeSessions {
   async closeSession() { this.session = { ...this.session, closedAt: new Date().toISOString() }; return true; }
   async listReplies() { return this.replies; }
   async describeAttachments() { return []; }
-  async insertReply(input: { sessionKey: string; source: 'quote' | 'agent'; inboundMessageId: string; text: string; attachmentIds: readonly string[] }) {
+  async describeContacts(_accountId: string, chatIds: readonly string[]) {
+    return new Map(chatIds.map((chatId) => [chatId, { title: 'Contact title', name: 'Contact name' }]));
+  }
+  async insertReply(input: { sessionKey: string; source: 'quote' | 'agent' | 'contact'; inboundMessageId: string; text: string; attachmentIds: readonly string[];
+    chatId?: string | null; senderId?: string | null }) {
     const reply: ExternalSessionReplyRecord = { replyId: `r-${this.replies.length + 1}`, sessionKey: input.sessionKey, source: input.source,
       inboundMessageId: input.inboundMessageId, text: input.text, attachmentIds: [...input.attachmentIds], note: null,
-      createdAt: new Date().toISOString(), deliveredAt: null };
+      chatId: input.chatId ?? null, senderId: input.senderId ?? null, createdAt: new Date().toISOString(), deliveredAt: null };
     this.replies.push(reply);
     return { reply, inserted: true };
   }
@@ -44,6 +48,21 @@ function makeService() {
   };
   return { sessions, service, plan };
 }
+
+describe('reply output fields', () => {
+  it('marks a quote reply as from the Primary Admin and a contact reply as from the contact with chat and senderName', async () => {
+    const { service, plan } = makeService();
+    await service.addQuoteReply({ sessionKey: KEY, inboundMessageId: 'in-1', text: 'from admin', attachmentIds: [] });
+    await service.addContactReply({ sessionKey: KEY, inboundMessageId: 'in-2', text: 'from contact', attachmentIds: [], chatId: 'u-contact', senderId: 'u-contact' });
+    const output = await service.run(await plan(30), { signal: new AbortController().signal });
+    const replies = 'replies' in output ? output.replies : [];
+    expect(replies[0]).toMatchObject({ source: 'quote', from: 'primary_admin' });
+    expect(replies[0]).not.toHaveProperty('chat');
+    expect(replies[0]).not.toHaveProperty('senderName');
+    expect(replies[1]).toMatchObject({ source: 'contact', from: 'contact', text: 'from contact',
+      chat: { chatType: 'direct', chatId: 'u-contact', title: 'Contact title' }, senderName: 'Contact name' });
+  });
+});
 
 describe('wait_for_admin_reply', () => {
   it('returns at once with the pending replies and marks them delivered', async () => {

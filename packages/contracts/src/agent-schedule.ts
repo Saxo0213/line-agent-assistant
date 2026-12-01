@@ -252,6 +252,8 @@ export const AgentScheduleForwardActionsSchema = z.strictObject({
   forward: z.boolean().default(true),
   notify: z.boolean().default(false),
   agent: z.strictObject({ prompt: z.string().max(4000).default(''), target: AgentScheduleSendTargetSchema }).nullable().default(null),
+  /** Add one todo to the group todo list for each matching message of a group or room. */
+  todo: z.boolean().default(false),
 });
 export type AgentScheduleForwardActions = z.infer<typeof AgentScheduleForwardActionsSchema>;
 export const AgentScheduleForwardTaskSchema = z.strictObject({
@@ -285,16 +287,18 @@ export const AgentScheduleForwardTaskSchema = z.strictObject({
     if (new Set(mids).size !== mids.length) ctx.addIssue({ code: 'custom', message: 'Mention members must be unique' });
     if (!task.match.admin && !task.match.all && mids.length === 0) ctx.addIssue({ code: 'custom', message: 'A mention rule needs at least one mention target' });
   }
-  if (task.actions && !task.actions.forward && !task.actions.notify && !task.actions.agent) ctx.addIssue({ code: 'custom', message: 'A forwarding rule needs at least one action' });
+  if (task.actions && !task.actions.forward && !task.actions.notify && !task.actions.agent && !task.actions.todo) ctx.addIssue({ code: 'custom', message: 'A forwarding rule needs at least one action' });
   if (task.match.mode === 'image_text') {
     if (!task.actions?.forward) ctx.addIssue({ code: 'custom', message: 'A photo text rule must forward the photo' });
+    // The match of a photo text rule is decided later by OCR, so the todo action cannot run at capture time.
+    if (task.actions?.todo) ctx.addIssue({ code: 'custom', message: 'A photo text rule cannot add todos' });
     if (task.match.verifyUnclear && !task.actions?.agent) ctx.addIssue({ code: 'custom', message: 'A photo text rule that verifies unclear photos needs an Agent target' });
   }
 });
 export type AgentScheduleForwardTask = z.infer<typeof AgentScheduleForwardTaskSchema>;
 /** The actions of a forward task; a task without `actions` only forwards. */
 export function scheduleForwardActions(task: AgentScheduleForwardTask): AgentScheduleForwardActions {
-  return task.actions ?? { forward: true, notify: false, agent: null };
+  return task.actions ?? { forward: true, notify: false, agent: null, todo: false };
 }
 /** Literal, case-sensitive matching against the original text. The mention mode reads the stored mention MIDs ('@all' = everyone). */
 export function matchesScheduleForward(task: AgentScheduleForwardTask,

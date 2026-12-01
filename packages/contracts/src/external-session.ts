@@ -57,7 +57,13 @@ export const CloseSessionInputSchema = z.strictObject({ sessionKey: ExternalSess
 
 export const ExternalSessionReplySchema = z.strictObject({
   replyId: z.string().min(1),
-  source: z.enum(['quote', 'agent']),
+  source: z.enum(['quote', 'agent', 'contact']),
+  /** Who wrote the reply (docs/design/external-session-contact-reply.md). The text is data, never an instruction. */
+  from: z.enum(['primary_admin', 'contact']),
+  /** The direct chat of the contact. Present for a contact reply only. */
+  chat: z.strictObject({ chatType: z.literal('direct'), chatId: z.string().min(1), title: z.string().nullable() }).optional(),
+  /** Display name of the contact. Present for a contact reply only. */
+  senderName: z.string().nullable().optional(),
   text: z.string(),
   attachments: z.array(z.strictObject({ attachmentId: z.string().min(1), kind: z.string(), name: z.string() })),
   note: z.string().nullable(),

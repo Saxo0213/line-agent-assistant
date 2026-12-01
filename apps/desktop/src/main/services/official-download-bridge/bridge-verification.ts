@@ -16,7 +16,7 @@ export const BRIDGE_VERIFY_WAIT_MS = 60_000;
 export const BRIDGE_GATE_IMAGE_MATCH_THRESHOLD = 50;
 export const BRIDGE_GATE_FILE_MATCH_THRESHOLD = 20;
 
-export type BridgeKind = 'image' | 'file';
+export type BridgeKind = 'image' | 'file' | 'video' | 'audio';
 /**
  * `identity_match`: the official row cannot build a full message, but the store message has the same id, content type,
  * created time and chat type, and it has all three keys. It is not counted as `match` by the old-message gate.
@@ -46,6 +46,7 @@ export const BRIDGE_VERIFY_RESULT_CODES = {
 } as const satisfies Record<BridgeVerifyResult, string>;
 
 export function bridgeGateThreshold(kind: BridgeKind): number {
+  // Video and audio use the file threshold.
   return kind === 'image' ? BRIDGE_GATE_IMAGE_MATCH_THRESHOLD : BRIDGE_GATE_FILE_MATCH_THRESHOLD;
 }
 
@@ -112,9 +113,9 @@ export function classifyBridgeComparison(raw: unknown): BridgeVerification | nul
   return { result, detail: segments.join('.').slice(0, 160) };
 }
 
-/** Content type of the extension for each kind: IMAGE=1, FILE=14. */
+/** Content type of the extension for each kind: IMAGE=1, VIDEO=2, AUDIO=3, FILE=14. */
 export function bridgeKindContentType(kind: BridgeKind): number {
-  return kind === 'image' ? 1 : 14;
+  return kind === 'image' ? 1 : kind === 'video' ? 2 : kind === 'audio' ? 3 : 14;
 }
 
 /**

@@ -90,7 +90,9 @@ export class ResidentHost {
   private readonly closedListeners=new Set<(event:{key:string;reason:ResidentCloseReason})=>void>();
   private readonly reapedListeners=new Set<(event:ResidentReaped)=>void>();
   private idleMs:number;
-  private readonly maxResidents:number;
+  private maxResidents:number;
+  /** The limit from the constructor. setMaxResidents never goes above it. */
+  private readonly hardMaxResidents:number;
   private readonly capacityListeners=new Set<(event:ResidentCapacityExceeded)=>void>();
   private readonly now:()=>number;
   private readonly timers:ResidentTimers;
@@ -108,6 +110,23 @@ export class ResidentHost {
     this.timers=options.timers??defaultTimers;
     this.sink=options.onLine;
     this.maxResidents=options.maxResidents!==undefined&&options.maxResidents>=1?Math.floor(options.maxResidents):Number.POSITIVE_INFINITY;
+    this.hardMaxResidents=this.maxResidents;
+  }
+
+  /**
+   * Change the most live entries (an integer from 1 to the constructor limit; other values are clamped).
+   * When the new limit is below the live count, close idle entries, oldest lastActivity first, until the count fits.
+   * A busy entry (turn lock, pending turn, key lock) stays and closes later by the normal rules.
+   * The close reason is 'idle' and the reaped listeners run, the same as a spawn at the limit.
+   */
+  setMaxResidents(maxResidents:number):void {
+    const wanted=Number.isFinite(maxResidents)?Math.floor(maxResidents):this.hardMaxResidents;
+    this.maxResidents=Math.min(this.hardMaxResidents,Math.max(1,wanted));
+    while(this.entries.size>this.maxResidents) {
+      const victim=this.oldestIdle(undefined);
+      if(victim===undefined) return;
+      this.close(victim,'idle',true);
+    }
   }
 
   /** Scan interval: idle / 4, from 30 s to 300 s (stream_json_host.rs:1322-1329). */
@@ -216,12 +235,7 @@ export class ResidentHost {
    */
   private makeRoom(spawnKey:string):void {
     while(this.entries.size>=this.maxResidents) {
-      let victim:Entry|undefined;
-      for(const entry of this.entries.values()) {
-        if(entry.key===spawnKey) continue;
-        if(entry.turnLocked||entry.pending>0||this.isKeyLocked(entry.key)) continue;
-        if(victim===undefined||entry.lastActivity<victim.lastActivity) victim=entry;
-      }
+      const victim=this.oldestIdle(spawnKey);
       if(victim===undefined) {
         const event:ResidentCapacityExceeded={key:spawnKey,live:this.entries.size,max:this.maxResidents};
         for(const listener of [...this.capacityListeners]) {try {listener(event);} catch {/* Ignore. */}}
@@ -229,6 +243,17 @@ export class ResidentHost {
       }
       this.close(victim,'idle',true);
     }
+  }
+
+  /** The entry with the oldest lastActivity that is not busy. Skips the entry of skipKey. */
+  private oldestIdle(skipKey:string|undefined):Entry|undefined {
+    let victim:Entry|undefined;
+    for(const entry of this.entries.values()) {
+      if(entry.key===skipKey) continue;
+      if(entry.turnLocked||entry.pending>0||this.isKeyLocked(entry.key)) continue;
+      if(victim===undefined||entry.lastActivity<victim.lastActivity) victim=entry;
+    }
+    return victim;
   }
 
   /** Change the tool call counter of the entry that runs this job. A counter above 0 keeps the turn alive. */

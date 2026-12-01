@@ -61,6 +61,8 @@ export interface ResidentPromptInput {
   attachmentSection: string;
   /** The waiting external sessions of the Primary Admin's direct chat (one turn); empty adds nothing. */
   waitingSessionsSection?: string;
+  /** The work note of the chat of a LINE job (one turn); empty adds nothing. */
+  chatNotesSection?: string;
   /** The 發問者 line of a LINE job (Primary Admin or member). Null or absent: none. */
   requesterLine?: string | null;
 }
@@ -86,5 +88,5 @@ export function buildResidentPrompt(input: ResidentPromptInput): { systemPrompt:
   const askerLine = input.identity ? formatAskerLine(input.identity) : null;
   const turnLines = [input.requesterLine, askerLine].filter((line): line is string => !!line).join('\n');
   const visible = turnLines ? withIdentityBlock(input.visiblePrompt, turnLines) : input.visiblePrompt;
-  return { systemPrompt, message: `${visible}${input.replySection}${input.attachmentSection}${input.waitingSessionsSection ?? ''}` };
+  return { systemPrompt, message: `${visible}${input.replySection}${input.attachmentSection}${input.waitingSessionsSection ?? ''}${input.chatNotesSection ?? ''}` };
 }

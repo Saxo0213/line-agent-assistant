@@ -46,6 +46,7 @@ function makeFixture() {
     upsertSession: vi.fn(async (_client: unknown, input: { accountId: string; sessionKey: string; label: string }) =>
       ({ sessionKey: input.sessionKey, accountId: input.accountId, seq: 3, label: input.label, createdAt: '', lastSeenAt: '', closedAt: null })),
     recordMessage: vi.fn(async (input: { accountId: string; lineMessageId: string; sessionKey: string }) => { stored.push(input); }),
+    openOrExtendWatch: vi.fn(async (_input: { sessionKey: string; accountId: string; chatId: string }) => undefined),
   };
   const service = new AgentLineSendService({ messages: repo as unknown as AgentLineSendRepository, worker, canWriteLine: async () => true,
     attachmentRoot: 'unused', sessions: sessions as never });
@@ -83,11 +84,33 @@ describe('send_to_target with an external session', () => {
     expect(stored.map((row) => row.lineMessageId)).toEqual(['m-1', 'm-2']);
   });
 
-  it('refuses a session for a target that is not the direct chat of the Primary Admin with INVALID_INPUT', async () => {
+  it('sends to a contact direct chat as written with no tag, then opens the watch', async () => {
+    const { send, sentTexts, stored, sessions } = makeFixture();
+    const results = await send({ chatType: 'direct', chatId: 'u-friend', session: SESSION, items: [{ type: 'text', text: 'Please send your ID' }] });
+    expect(results).toEqual([{ index: 0, status: 'sent' }]);
+    expect(sentTexts).toEqual(['Please send your ID']);
+    expect(stored).toEqual([{ accountId: ACCOUNT, lineMessageId: 'm-1', sessionKey: SESSION.key }]);
+    expect(sessions.openOrExtendWatch).toHaveBeenCalledWith({ sessionKey: SESSION.key, accountId: ACCOUNT, chatId: 'u-friend' });
+  });
+
+  it('sends no tag-only text to a contact when no item is text', async () => {
+    const { send, sentTexts, sources } = makeFixture();
+    sources.set('src-1', { kind: 'text', text: 'archived text', masked: false, attachments: [] } as unknown as SendSourceMessage);
+    await send({ chatType: 'direct', chatId: 'u-friend', session: SESSION,
+      items: [{ type: 'message', accountId: ACCOUNT, chatType: 'direct', chatId: 'u-friend', messageId: 'src-1' }] });
+    expect(sentTexts).toEqual(['archived text']);
+  });
+
+  it('does not open a watch for the Primary Admin direct chat', async () => {
+    const { send, sessions } = makeFixture();
+    await send({ chatType: 'direct', chatId: ADMIN_MID, session: SESSION, items: [{ type: 'text', text: 'x' }] });
+    expect(sessions.openOrExtendWatch).not.toHaveBeenCalled();
+  });
+
+  it('refuses a session for a group target, or an internal principal, with INVALID_INPUT', async () => {
     const { send, sentTexts, sessions } = makeFixture();
     const call = (chatType: string, chatId: string, principal?: string) =>
       send({ chatType, chatId, session: SESSION, items: [{ type: 'text', text: 'x' }] }, principal);
-    await expect(call('direct', 'u-friend')).rejects.toMatchObject({ code: 'INVALID_INPUT' });
     await expect(call('group', 'g-team')).rejects.toMatchObject({ code: 'INVALID_INPUT' });
     // An internal Agent job never uses sessions, even for the admin chat.
     await expect(call('direct', ADMIN_MID, 'internal:primary_admin:u-admin')).rejects.toMatchObject({ code: 'INVALID_INPUT' });

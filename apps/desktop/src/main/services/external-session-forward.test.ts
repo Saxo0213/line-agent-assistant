@@ -44,7 +44,7 @@ class FakeSessions {
     if (existing) return { reply: existing, inserted: false };
     const reply: ExternalSessionReplyRecord = { replyId: `reply-${this.replies.length + 1}`, sessionKey: input.sessionKey, source: input.source,
       inboundMessageId: input.inboundMessageId, text: input.text, attachmentIds: [...input.attachmentIds], note: input.note ?? null,
-      createdAt: new Date().toISOString(), deliveredAt: null };
+      chatId: null, senderId: null, createdAt: new Date().toISOString(), deliveredAt: null };
     this.replies.push(reply);
     return { reply, inserted: true };
   }

@@ -127,6 +127,25 @@ database('friend whitelist authorization grants', () => {
     } finally { gate.resume(); await outcome; await pool.query("UPDATE line_accounts SET mode='PAUSED',product_role=NULL WHERE account_id=$1", [input.accountId]); }
   });
 
+  it('lets a group admin activate CHAT scope of its own chat only', async () => {
+    const input = await enrollmentFixture();
+    const { accountId } = input;
+    const adminMid = 'u' + 'c'.repeat(32);
+    const own = { kind: 'CHAT' as const, chatType: 'group' as const, chatId: 'original-group' };
+    // adminChatId and adminVersion are ignored for a group admin; the Primary Admin row is not needed.
+    const asGroupAdmin = { ...input, actorKind: 'GROUP_ADMIN' as const, adminUserId: adminMid, adminChatId: 'x', adminVersion: -1, scope: own };
+    await expect(repository.activateForEnrollment(asGroupAdmin)).rejects.toThrow('ENROLLMENT_AUTHORITY_CHANGED');
+    await repository.activate(accountId, adminMid, 'manager', own);
+    await pool.query(`INSERT INTO agent_group_admins (account_id, chat_type, chat_id, member_mid, state, version, actor)
+      VALUES ($1,'group','original-group',$2,'ACTIVE',1,'test')`, [accountId, adminMid]);
+    const created = await repository.activateForEnrollment(asGroupAdmin);
+    expect(created).toMatchObject({ targetMid: input.targetMid, scopeKind: 'CHAT', chatId: 'original-group', state: 'ACTIVE' });
+    await expect(repository.activateForEnrollment({ ...asGroupAdmin, scope: { kind: 'ACCOUNT' } })).rejects.toThrow('ENROLLMENT_AUTHORITY_CHANGED');
+    await expect(repository.activateForEnrollment({ ...asGroupAdmin, scope: { ...own, chatId: 'other-group' } })).rejects.toThrow('ENROLLMENT_AUTHORITY_CHANGED');
+    expect(await repository.getActiveAuthorization(accountId, input.targetMid, { kind: 'ACCOUNT' })).toBeNull();
+    await pool.query("UPDATE line_accounts SET mode='PAUSED' WHERE account_id=$1", [accountId]);
+  });
+
   it('rejects enrollment when the captured administrator version is stale', async () => {
     const input = await enrollmentFixture();
     const { accountId } = input;

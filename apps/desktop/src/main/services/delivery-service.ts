@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { LineWorkerCommand, LineWorkerEvent, OutgoingMention, WorkerBinding } from '@line-agent/contracts';
-import { diagnosticFailure, type SafeDiagnostic } from '@line-agent/contracts';
+import { diagnosticFailure, OUTGOING_MENTIONS_MAX, type SafeDiagnostic } from '@line-agent/contracts';
 import type { AgentJob, ChatMentionCandidates, ClaimedLineDelivery, DeliverySegment } from '@line-agent/database';
 import { resolveAgentMentions } from './agent-mentions.js';
 import type { ReplyAuditDecision } from './reply-audit-service.js';
@@ -11,6 +11,8 @@ const MAX_RECOVERY_SCOPES = 4;
 const MAX_QUEUED_RECOVERY_SCOPES = 64;
 const MAX_SEND_SCOPES = 4;
 const SHUTDOWN_DRAIN_MS = 5000;
+const MAX_TEXT_UNITS = 5000;
+const USER_MID = /^u[0-9a-fA-F]{32}$/;
 
 export function splitDeliveryText(text: string, limit = DEFAULT_LIMIT): string[] {
   if (limit < 24) throw new Error('Delivery limit is too small');
@@ -58,6 +60,8 @@ interface DeliveryRepository {
   markDeliveryUnknown(jobId: string, partIndex: number): Promise<boolean>;
   /** Group members the Agent may mention (names as shown in the chat history) and the Agent's own MID. */
   listMentionCandidates?(accountId: string, chatType: string, chatId: string): Promise<ChatMentionCandidates>;
+  /** The MID of the person who sent the message that started the job. */
+  getJobSender?(jobId: string): Promise<string | null>;
   listPendingLineDeliveryJobs?(accountId: string | undefined, afterJobId: string | undefined, limit: number): Promise<string[]>;
 }
 
@@ -256,7 +260,9 @@ export class DeliveryService {
         if (this.redactText && verdict.kind === 'pass') {
           try { text = await this.redactText(claimed.text, job.workspacePath); } catch (error) { this.reportFailure('execute', error, 'failed', { accountId: claimed.accountId }); }
         }
-        const mentions = await this.mentionsFor(claimed.accountId, claimed.chatType, claimed.chatId, text);
+        const planned = await this.mentionsFor(claimed.accountId, claimed.chatType, claimed.chatId, text, segment.partIndex === 0 ? jobId : null);
+        text = planned.text;
+        const mentions = planned.mentions;
         try {
           const result = await this.worker.send({ type: 'sendText', accountId: claimed.accountId,
             chatType: claimed.chatType, chatId: claimed.chatId, workerInstanceId: fresh.workerInstanceId,
@@ -288,14 +294,29 @@ export class DeliveryService {
    * it never blocks or fails the delivery. One-to-one chats never mention. The mentions are derived from the segment text at
    * send time, so a segment is claimed and sent at most once and needs no stored copy.
    */
-  private async mentionsFor(accountId: string, chatType: string, chatId: string, text: string): Promise<OutgoingMention[]> {
-    if ((chatType !== 'group' && chatType !== 'room') || !text.includes('@') || !this.repository.listMentionCandidates) return [];
+  private async mentionsFor(accountId: string, chatType: string, chatId: string, text: string, replyJobId: string | null): Promise<{ text: string; mentions: OutgoingMention[] }> {
+    const plain = { text, mentions: [] as OutgoingMention[] };
+    if ((chatType !== 'group' && chatType !== 'room') || !this.repository.listMentionCandidates) return plain;
+    const wantsSender = replyJobId !== null && !!this.repository.getJobSender;
+    if (!wantsSender && !text.includes('@')) return plain;
     try {
       const { members, selfMid } = await this.repository.listMentionCandidates(accountId, chatType, chatId);
-      return resolveAgentMentions(text, members, selfMid);
+      const resolved = resolveAgentMentions(text, members, selfMid);
+      if (!wantsSender) return { text, mentions: resolved };
+      // The first part of a reply starts with a real mention of the person who sent the trigger message.
+      let senderMid: string | null = null;
+      try { senderMid = await this.repository.getJobSender!(replyJobId!); } catch (error) { this.reportFailure('execute', error, 'failed', { accountId }); }
+      const name = members.find((member) => member.mid === senderMid)?.name.trim();
+      if (!senderMid || !name || senderMid === selfMid || !USER_MID.test(senderMid) || resolved.some((mention) => mention.userId === senderMid)) {
+        return { text, mentions: resolved };
+      }
+      const prefix = `@${name} `;
+      if (prefix.length + text.length > MAX_TEXT_UNITS) return { text, mentions: resolved };
+      const shifted = resolved.map((mention) => ({ ...mention, start: mention.start + prefix.length, end: mention.end + prefix.length }));
+      return { text: prefix + text, mentions: [{ start: 0, end: 1 + name.length, userId: senderMid }, ...shifted].slice(0, OUTGOING_MENTIONS_MAX) };
     } catch (error) {
       this.reportFailure('execute', error, 'failed', { accountId });
-      return [];
+      return plain;
     }
   }
 

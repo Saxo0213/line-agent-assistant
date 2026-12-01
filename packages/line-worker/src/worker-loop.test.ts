@@ -1248,6 +1248,38 @@ describe('one-account worker loop', () => {
     expect(events.at(-1)).toMatchObject({ status: 'unknown' });
   });
 
+  it('answers readContactRelation on the relation queue and keeps a real LINE code', async () => {
+    const { worker, transport, events, init } = setup('ACTIVE_CONTROL');
+    await init;
+    await authenticate(worker);
+    const targetMid = `u${'a'.repeat(32)}`;
+    const read = vi.fn(async (mid: string) => mid === targetMid
+      ? { ok: true as const, relation: 'FRIEND' as const } : { ok: false as const, error: 'LINE_TALK_NOT_FOUND' });
+    Object.defineProperty(transport, 'readContactRelation', { value: read });
+    await worker.handle({ type: 'readContactRelation', ...binding, requestId: 'rel-1', targetMid });
+    expect(events.at(-1)).toMatchObject({ type: 'contactRelationResult', ...binding, requestId: 'rel-1', targetMid, ok: true, relation: 'FRIEND' });
+    await worker.handle({ type: 'readContactRelation', ...binding, requestId: 'rel-2', targetMid: `u${'b'.repeat(32)}` });
+    expect(events.at(-1)).toMatchObject({ requestId: 'rel-2', ok: false, error: 'LINE_TALK_NOT_FOUND' });
+  });
+
+  it('gives RELATION_RESPONSE_TIMEOUT when readContactRelation passes the relation deadline', async () => {
+    vi.useFakeTimers();
+    const { worker, transport, events, init } = setup('ACTIVE_CONTROL');
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    Object.defineProperty(transport, 'readContactRelation', { value: vi.fn(async () => { entered(); await held; return { ok: true as const, relation: 'FRIEND' as const }; }) });
+    try {
+      await init; await authenticate(worker);
+      const pending = worker.handle({ type: 'readContactRelation', ...binding, requestId: 'rel-slow', targetMid: `u${'a'.repeat(32)}` });
+      await started;
+      await vi.advanceTimersByTimeAsync(30_000);
+      await pending;
+      expect(events.at(-1)).toMatchObject({ type: 'contactRelationResult', requestId: 'rel-slow', ok: false, error: 'RELATION_RESPONSE_TIMEOUT' });
+    } finally { release?.(); vi.useRealTimers(); }
+  });
+
   it('checks the requested MID through the active relation transport and echoes the full binding', async () => {
     const { worker, transport, events, init } = setup('ACTIVE_CONTROL');
     await init;
@@ -1310,6 +1342,122 @@ describe('one-account worker loop', () => {
     await active.worker.handle({ type: 'addFriendByMid', ...binding, requestId: 'stale-lease', targetMid });
     expect(active.events.at(-1)).toMatchObject({ type: 'addFriendResult', requestId: 'stale-lease', status: 'failed', error: 'SIDE_EFFECT_DENIED' });
     expect(active.transport.friendAddCalls).toHaveLength(0);
+  });
+
+  it('passes addFriendByBasis to the transport method and reports its result', async () => {
+    const { worker, transport, events, init } = setup('ACTIVE_CONTROL');
+    await init;
+    await authenticate(worker);
+    const targetMid = `u${'a'.repeat(32)}`;
+    const basis = { kind: 'reciprocal' } as const;
+    const add = vi.fn(async () => ({ status: 'added', error: null }) as const);
+    Object.defineProperty(transport, 'addFriendByBasis', { value: add });
+    await worker.handle({ type: 'addFriendByBasis', ...binding, requestId: 'basis-1', targetMid, basis, enabled: true });
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(add).toHaveBeenCalledWith(targetMid, basis, expect.objectContaining({ accountId: binding.accountId }), { enabled: true });
+    expect(events.at(-1)).toMatchObject({ type: 'addFriendResult', ...binding, requestId: 'basis-1', targetMid, status: 'added', error: null });
+    expect(transport.friendAddCalls).toHaveLength(0);
+  });
+
+  it('keeps BASIS_NOT_VERIFIED and a LINE server rejection code of addFriendByBasis', async () => {
+    const { worker, transport, events, init } = setup('ACTIVE_CONTROL');
+    await init;
+    await authenticate(worker);
+    const targetMid = `u${'a'.repeat(32)}`;
+    const add = vi.fn();
+    Object.defineProperty(transport, 'addFriendByBasis', { value: add });
+    add.mockResolvedValueOnce({ status: 'failed', error: 'BASIS_NOT_VERIFIED' });
+    await worker.handle({ type: 'addFriendByBasis', ...binding, requestId: 'basis-nv', targetMid, basis: { kind: 'reciprocal' }, enabled: true });
+    expect(events.at(-1)).toMatchObject({ type: 'addFriendResult', requestId: 'basis-nv', status: 'failed', error: 'BASIS_NOT_VERIFIED' });
+    add.mockResolvedValueOnce({ status: 'failed', error: 'LINE_TALK_NOT_AUTHORIZED_DEVICE' });
+    await worker.handle({ type: 'addFriendByBasis', ...binding, requestId: 'basis-dev', targetMid, basis: { kind: 'reciprocal' }, enabled: true });
+    expect(events.at(-1)).toMatchObject({ type: 'addFriendResult', requestId: 'basis-dev', status: 'failed', error: 'LINE_TALK_NOT_AUTHORIZED_DEVICE' });
+  });
+
+  it('denies addFriendByBasis when the transport has no such method', async () => {
+    const { worker, transport, events, init } = setup('ACTIVE_CONTROL');
+    await init;
+    await authenticate(worker);
+    const targetMid = `u${'a'.repeat(32)}`;
+    await worker.handle({ type: 'addFriendByBasis', ...binding, requestId: 'basis-none', targetMid, basis: { kind: 'reciprocal' }, enabled: true });
+    expect(events.at(-1)).toMatchObject({ type: 'addFriendResult', requestId: 'basis-none', status: 'failed', error: 'SIDE_EFFECT_DENIED' });
+    expect(transport.friendAddCalls).toHaveLength(0);
+  });
+
+  it('sends nothing for addFriendByBasis without active control or a current lease', async () => {
+    const targetMid = `u${'a'.repeat(32)}`;
+    const basis = { kind: 'reciprocal' } as const;
+    const monitor = setup('MONITOR_ONLY');
+    await monitor.init;
+    const monitorAdd = vi.fn(async () => ({ status: 'added', error: null }) as const);
+    Object.defineProperty(monitor.transport, 'addFriendByBasis', { value: monitorAdd });
+    await monitor.worker.handle({ type: 'addFriendByBasis', ...binding, requestId: 'basis-monitor', targetMid, basis, enabled: true });
+    expect(monitor.events.at(-1)).toMatchObject({ type: 'addFriendResult', requestId: 'basis-monitor', status: 'failed', error: 'SIDE_EFFECT_DENIED' });
+    expect(monitorAdd).not.toHaveBeenCalled();
+
+    const active = setup('ACTIVE_CONTROL');
+    await active.init;
+    await authenticate(active.worker);
+    const activeAdd = vi.fn(async () => ({ status: 'added', error: null }) as const);
+    Object.defineProperty(active.transport, 'addFriendByBasis', { value: activeAdd });
+    active.revokeLease();
+    await active.worker.handle({ type: 'addFriendByBasis', ...binding, requestId: 'basis-stale', targetMid, basis, enabled: true });
+    expect(active.events.at(-1)).toMatchObject({ type: 'addFriendResult', requestId: 'basis-stale', status: 'failed', error: 'SIDE_EFFECT_DENIED' });
+    expect(activeAdd).not.toHaveBeenCalled();
+  });
+
+  it('passes generateOwnTicket to the transport and reports the ticket id', async () => {
+    const { worker, transport, events, init } = setup('ACTIVE_CONTROL');
+    await init;
+    await authenticate(worker);
+    const generate = vi.fn(async () => ({ status: 'ok', ticketId: 'tk-1_A' }) as const);
+    Object.defineProperty(transport, 'generateOwnTicket', { value: generate });
+    await worker.handle({ type: 'generateOwnTicket', ...binding, requestId: 'ticket-1' });
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(generate).toHaveBeenCalledWith(expect.objectContaining({ accountId: binding.accountId }));
+    expect(events.at(-1)).toMatchObject({ type: 'ownTicketResult', ...binding, requestId: 'ticket-1', status: 'ok', ticketId: 'tk-1_A', error: null });
+  });
+
+  it('denies generateOwnTicket when the transport has no such method', async () => {
+    const { worker, events, init } = setup('ACTIVE_CONTROL');
+    await init;
+    await authenticate(worker);
+    await worker.handle({ type: 'generateOwnTicket', ...binding, requestId: 'ticket-none' });
+    expect(events.at(-1)).toMatchObject({ type: 'ownTicketResult', requestId: 'ticket-none', status: 'failed', error: 'SIDE_EFFECT_DENIED' });
+    expect(events.at(-1)).not.toHaveProperty('ticketId');
+  });
+
+  it('sends nothing for generateOwnTicket in MONITOR_ONLY', async () => {
+    const monitor = setup('MONITOR_ONLY');
+    await monitor.init;
+    const generate = vi.fn(async () => ({ status: 'ok', ticketId: 'tk-1_A' }) as const);
+    Object.defineProperty(monitor.transport, 'generateOwnTicket', { value: generate });
+    await monitor.worker.handle({ type: 'generateOwnTicket', ...binding, requestId: 'ticket-monitor' });
+    expect(monitor.events.at(-1)).toMatchObject({ type: 'ownTicketResult', requestId: 'ticket-monitor', status: 'failed', error: 'SIDE_EFFECT_DENIED' });
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it('keeps a LINE server code of generateOwnTicket and maps other errors to unknown', async () => {
+    const { worker, transport, events, init } = setup('ACTIVE_CONTROL');
+    await init;
+    await authenticate(worker);
+    const generate = vi.fn();
+    Object.defineProperty(transport, 'generateOwnTicket', { value: generate });
+    generate.mockResolvedValueOnce({ status: 'failed', error: 'LINE_TALK_NOT_AUTHORIZED_DEVICE' });
+    await worker.handle({ type: 'generateOwnTicket', ...binding, requestId: 'ticket-dev' });
+    expect(events.at(-1)).toMatchObject({ type: 'ownTicketResult', requestId: 'ticket-dev', status: 'failed', error: 'LINE_TALK_NOT_AUTHORIZED_DEVICE' });
+    generate.mockResolvedValueOnce({ status: 'failed', error: 'TICKET_INVALID' });
+    await worker.handle({ type: 'generateOwnTicket', ...binding, requestId: 'ticket-bad' });
+    expect(events.at(-1)).toMatchObject({ requestId: 'ticket-bad', status: 'failed', error: 'TICKET_INVALID' });
+    generate.mockResolvedValueOnce({ status: 'ok', ticketId: '' });
+    await worker.handle({ type: 'generateOwnTicket', ...binding, requestId: 'ticket-empty' });
+    expect(events.at(-1)).toMatchObject({ requestId: 'ticket-empty', status: 'failed', error: 'TICKET_INVALID' });
+    generate.mockResolvedValueOnce({ status: 'ok', ticketId: 'a b/odd' });
+    await worker.handle({ type: 'generateOwnTicket', ...binding, requestId: 'ticket-odd' });
+    expect(events.at(-1)).toMatchObject({ requestId: 'ticket-odd', status: 'ok', ticketId: 'a b/odd', error: null });
+    generate.mockResolvedValueOnce({ status: 'failed', error: 'SOMETHING_ELSE' });
+    await worker.handle({ type: 'generateOwnTicket', ...binding, requestId: 'ticket-other' });
+    expect(events.at(-1)).toMatchObject({ requestId: 'ticket-other', status: 'unknown', error: 'TRANSPORT_OUTCOME_UNKNOWN' });
   });
 
   it('runs an allowed friend add once, reports post-start failure unknown, and coalesces request IDs', async () => {

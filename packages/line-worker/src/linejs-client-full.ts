@@ -157,6 +157,89 @@ export class LinejsFullClient {
 
   /** linejs `base.relation.addFriendByMid(args)` (cli/src/commands/contacts.ts:147; the group member form: base/service/relation/mod.test.ts:47-52). */
   addFriendByMid(args: AddFriendArgs) { return this.#base.relation.addFriendByMid(args); }
+  /** linejs `base.getReqseq()`, the sequence number that `relation.addFriendByMid` (base/service/relation/mod.ts:116) uses. */
+  getReqSeq(): Promise<number> { return this.#base.getReqseq(); }
+  /**
+   * linejs `base.talk.getRecentFriendRequests()` (no argument), a read. `FriendRequestsInfo.recentIncomings` (field 3) lists the
+   * `FriendRequest` entries of users who added this account; `FriendRequest.mid` (field 2) is that user's MID.
+   * Returns the valid, unique user MIDs. A missing or malformed list gives an empty array.
+   */
+  async incomingFriendRequestMids(): Promise<string[]> {
+    const result = await this.#base.talk.getRecentFriendRequests() as unknown as { recentIncomings?: unknown } | null | undefined;
+    const list = result?.recentIncomings;
+    if (!Array.isArray(list)) return [];
+    const mids = new Set<string>();
+    for (const entry of list) {
+      const mid = (entry as { mid?: unknown } | null | undefined)?.mid;
+      if (typeof mid === 'string' && /^u[0-9a-f]{32}$/.test(mid)) mids.add(mid);
+    }
+    return [...mids];
+  }
+  /**
+   * linejs `base.talk.findContactByUserTicket({ ticketIdWithTag })` (base/service/talk/mod.ts:1092; the argument field is
+   * `findContactByUserTicket_args` field 2 in base/thrift/readwrite/struct.ts:6991), a read. The result is the `Contact` of the ticket owner.
+   * Returns its `mid` only when it is a valid user MID. Any other result gives null.
+   */
+  async contactMidByUserTicket(ticket: string): Promise<string | null> {
+    const result = await this.#base.talk.findContactByUserTicket({ ticketIdWithTag: ticket }) as unknown as { mid?: unknown } | null | undefined;
+    const mid = result?.mid;
+    return typeof mid === 'string' && /^u[0-9a-f]{32}$/.test(mid) ? mid : null;
+  }
+  /**
+   * linejs `base.talk.generateUserTicket({ expirationTime, maxUseCount })` (base/service/talk/mod.ts:1164; field 3 is i64, field 4 is i32),
+   * the same call as the official client: `expirationTime` is Long.MAX_VALUE and `maxUseCount` is Integer.MAX_VALUE.
+   * The linejs writer sends a bigint as the full 64-bit value (write.ts:144-153). A number would lose the low bits above 2^53.
+   * Returns `Ticket.id` when it is a non-empty string, without any format check (the official client appends it to the link as is). Any other result gives null.
+   */
+  async generateOwnTicketId(): Promise<string | null> {
+    const result = await this.#base.talk.generateUserTicket({ expirationTime: 9223372036854775807n, maxUseCount: 2147483647 }) as unknown as { id?: unknown } | null | undefined;
+    const id = result?.id;
+    return typeof id === 'string' && id.length > 0 ? id : null;
+  }
+  /**
+   * The request of linejs `relation.addFriendByMid` (base/service/relation/mod.ts:100-134), same method name, protocol and path (`/RE4`),
+   * but field 3 of `tracking` carries the V2 union `trackingMetaV2` (union ids: userTicket 3, chat 4, usersWhoAddedYou 12)
+   * and V1 `trackingMeta` (field 2) stays unset. `args` is the output of `buildAddFriendV2Args`.
+   */
+  addFriendByBasisV2(args: Record<string, unknown>) {
+    const tracking = args.tracking as { reference: string; trackingMetaV2: Record<string, Record<string, string>> };
+    const meta = tracking.trackingMetaV2;
+    const variant = meta.chat ? [4, [[11, 1, meta.chat.chatMid]]]
+      : meta.userTicket ? [3, [[11, 1, meta.userTicket.ticket]]]
+        : [12, []];
+    const relation = this.#base.relation;
+    return this.#base.request.request(
+      [[12, 1, [
+        [8, 1, args.reqSeq],
+        [11, 2, args.userMid],
+        [12, 3, [
+          [11, 1, tracking.reference],
+          [12, 3, [[12, variant[0], variant[1]]]],
+        ]],
+      ]]] as never,
+      'addFriendByMid',
+      relation.protocolType,
+      true,
+      relation.requestPath,
+    ) as Promise<unknown>;
+  }
+
+  /**
+   * linejs `base.relation.getContactsV3({ mids })` (base/service/relation/mod.ts:52-71), the call that `Client.getUser` and
+   * `Client.fetchUsers` make (client/client.ts). linejs adds `syncReason` AUTO_REPAIR itself. The reply is `{ responses }`
+   * (list of `GetContactV3Response`).
+   */
+  getContactsV3(mids: readonly string[]) {
+    return this.#base.relation.getContactsV3({ mids: [...mids] }) as unknown as Promise<{ responses?: unknown } | null | undefined>;
+  }
+  /**
+   * linejs `base.talk.getContactsV2({ mids })` (base/service/talk/mod.ts:612-632), the fallback of `Client.fetchUsers`
+   * (client/client.js:239-259) when `getContactsV3` is not capable. The reply is `GetContactsV2Response`:
+   * `contacts` (field 1, map of MID to `ContactEntry`).
+   */
+  getContactsV2(mids: readonly string[]) {
+    return this.#base.talk.getContactsV2({ mids: [...mids] }) as unknown as Promise<{ contacts?: unknown } | null | undefined>;
+  }
 
   // ---- notes ----
 

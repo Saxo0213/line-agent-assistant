@@ -78,8 +78,9 @@ describe('connected facade permission policy publisher', () => {
         policy = { ...policy, level: input.level, approvalTimeoutSeconds: input.approvalTimeoutSeconds, timeoutAction: input.timeoutAction, version: policy.version + 1 };
         return policy.version;
       },
-      async getState() { return { subjects: [], rules: [], defaults: [], links: [], folders: [], eligibleChats: [] }; },
+      async getState() { return { subjects: [], rules: [], defaults: [], links: [], folders: [], eligibleChats: [], groupAdmins: [] }; },
       async setPermission(): Promise<never> { throw new Error('not used'); },
+      async setGroupAdmin(): Promise<never> { throw new Error('not used'); },
     };
     const binding = { accountId: 'a', workerInstanceId: 'w1', controlEpoch: 1 };
     const transport: PermissionCommandTransport = {
@@ -212,6 +213,10 @@ database('connected facade account login semantics', () => {
   let friendRemoteCalls: number;
   let friendRelationCommands: Extract<LineWorkerCommand, { type: 'checkFriendRelation' }>[];
   let friendAddCommands: Extract<LineWorkerCommand, { type: 'addFriendByMid' }>[];
+  let basisAddCommands: Extract<LineWorkerCommand, { type: 'addFriendByBasis' }>[];
+  let basisAddError: string | null;
+  let relationReadCommands: Extract<LineWorkerCommand, { type: 'readContactRelation' }>[];
+  let relationReadResult: { ok: true; relation: 'DELETED_BLOCKED' | 'BLOCKED' | 'BLOCKED_RECOMMENDED' | 'FRIEND' | 'RECOMMENDED' | 'UNSPECIFIED' } | { ok: false; error: string };
   let friendAddStatus: Extract<LineWorkerEvent, { type: 'addFriendResult' }>['status'];
   let pendingFriendRelation: { started(): void; wait: Promise<Extract<LineWorkerEvent, { type: 'friendRelationResult' }>> } | null;
   let starts: Array<{ accountId: string; mode: string; controlEpoch: number }>;
@@ -296,6 +301,10 @@ database('connected facade account login semantics', () => {
     friendRemoteCalls = 0;
     friendRelationCommands = [];
     friendAddCommands = [];
+    basisAddCommands = [];
+    basisAddError = null;
+    relationReadCommands = [];
+    relationReadResult = { ok: true, relation: 'FRIEND' };
     friendAddStatus = 'unknown';
     pendingFriendRelation = null;
     activeControlAckFailures = new Set();
@@ -439,6 +448,14 @@ database('connected facade account login semantics', () => {
         return { ...command, type: 'addFriendResult', status: friendAddStatus,
           error: friendAddStatus === 'added' ? null : 'TRANSPORT_OUTCOME_UNKNOWN' };
       },
+      async readContactRelation(command) {
+        relationReadCommands.push(command);
+        return { ...command, type: 'contactRelationResult', ...relationReadResult };
+      },
+      async addFriendByBasis(command) {
+        basisAddCommands.push(command);
+        return { ...command, type: 'addFriendResult', status: basisAddError === null ? 'added' : 'failed', error: basisAddError };
+      },
       async download() { throw new Error('No attachment download expected'); },
       async readChatResource(command: ChatResourceRequest): Promise<ChatResourceReadResult> {
         archiveReads++;
@@ -523,6 +540,21 @@ database('connected facade account login semantics', () => {
       .toMatchObject({ type: 'getManualUnsendWindow', ok: true, window: '7d' });
     await expect(new SettingsRepository(pool).getAppSetting('not_a_supported_setting'))
       .rejects.toThrow('App setting not allowed');
+  });
+
+  it('applies the resident limits to the bridge at startup and on each save', async () => {
+    await facade.shutdown();
+    const applied: Array<{ maxResidents?: number; idleMs?: number }> = [];
+    const limitAgent: IntegratedAgent = { ...agent, setResidentLimits: (limits) => { applied.push(limits); } };
+    facade = await createConnectedFacade({ pool, workers, agent: limitAgent, attachmentRoot: 'C:\\attachments', secretStore, audit,
+      runMigrations: false, closePoolOnShutdown: false, mcpHttpPort: 0, skillsDirectory: join(import.meta.dirname, '..', '..', '..', '..', 'skills') });
+    expect(applied).toEqual([{ maxResidents: 5, idleMs: 600_000 }]);
+    expect(await facade.dispatch({ type: 'setAgentResidentLimits', requestId: 'resident-set', limits: { maxResidents: 2, idleMinutes: 30 } }))
+      .toMatchObject({ type: 'setAgentResidentLimits', ok: true, limits: { maxResidents: 2, idleMinutes: 30 } });
+    expect(applied.at(-1)).toEqual({ maxResidents: 2, idleMs: 1_800_000 });
+    expect(await facade.dispatch({ type: 'getAgentResidentLimits', requestId: 'resident-get' }))
+      .toMatchObject({ type: 'getAgentResidentLimits', ok: true, limits: { maxResidents: 2, idleMinutes: 30 } });
+    await new SettingsRepository(pool).setAgentResidentLimits({ maxResidents: 5, idleMinutes: 10 });
   });
 
   it('mints the MCP capability for queued jobs recovered at startup because the listener is bound first', async () => {
@@ -2853,6 +2885,132 @@ database('connected facade account login semantics', () => {
       expect.objectContaining({ type: 'reactMessage', accountId: binding.accountId, chatType: 'group', chatId: 'react-chat', messageId: '4242', reaction: 'NICE' }),
       expect.objectContaining({ type: 'reactMessage', messageId: '4242', reaction: 'UNDO' }),
     ]);
+  });
+
+  it('adds a friend from a chat only for the Agent with the setting on, and main chooses the basis', async () => {
+    await addStoredAccounts('basis-agent', 'basis-admin');
+    const binding = await loginReady('basis-agent');
+    const target = `u${'a'.repeat(32)}`;
+    const groupChat = `c${'b'.repeat(32)}`;
+    const add = (requestId: string, key: { accountId: string; chatType: 'direct' | 'group' | 'room' | 'community'; chatId: string }, targetMid = target) =>
+      facade.dispatch({ type: 'addFriendFromChat', requestId, ...key, targetMid });
+
+    await facade.dispatch({ type: 'setLineAddFriendBasis', requestId: 'basis-off', enabled: false });
+    expect(await add('basis-disabled', { accountId: binding.accountId, chatType: 'group', chatId: groupChat }))
+      .toMatchObject({ ok: false, code: 'ADD_FRIEND_DISABLED' });
+    expect(basisAddCommands).toHaveLength(0);
+
+    expect(await facade.dispatch({ type: 'setLineAddFriendBasis', requestId: 'basis-on', enabled: true })).toMatchObject({ ok: true });
+    expect(await add('basis-admin', { accountId: 'basis-admin', chatType: 'group', chatId: groupChat }))
+      .toMatchObject({ ok: false, code: 'SIDE_EFFECT_DENIED' });
+    expect(basisAddCommands).toHaveLength(0);
+
+    expect(await add('basis-group', { accountId: binding.accountId, chatType: 'group', chatId: groupChat }))
+      .toMatchObject({ ok: true, type: 'addFriendFromChat', status: 'added', error: null });
+    expect(basisAddCommands).toEqual([expect.objectContaining({ type: 'addFriendByBasis', accountId: binding.accountId, targetMid: target,
+      basis: { kind: 'sharedChat', chatMid: groupChat }, enabled: true })]);
+    // The worker schema is strict: the command must not carry runtime binding extras such as mode.
+    expect(() => LineWorkerCommandSchema.parse(basisAddCommands[0])).not.toThrow();
+
+    expect(await add('basis-direct', { accountId: binding.accountId, chatType: 'direct', chatId: target })).toMatchObject({ ok: true, status: 'added' });
+    expect(basisAddCommands.at(-1)).toMatchObject({ targetMid: target, basis: { kind: 'reciprocal' } });
+
+    const calls = basisAddCommands.length;
+    expect(await add('basis-direct-other', { accountId: binding.accountId, chatType: 'direct', chatId: `u${'c'.repeat(32)}` }))
+      .toMatchObject({ ok: false, code: 'SIDE_EFFECT_DENIED' });
+    expect(await add('basis-community', { accountId: binding.accountId, chatType: 'community', chatId: groupChat }))
+      .toMatchObject({ ok: false, code: 'SIDE_EFFECT_DENIED' });
+    expect(basisAddCommands).toHaveLength(calls);
+
+    basisAddError = 'LINE_TALK_NOT_AUTHORIZED_DEVICE';
+    expect(await add('basis-server-error', { accountId: binding.accountId, chatType: 'group', chatId: groupChat }))
+      .toMatchObject({ ok: true, status: 'failed', error: 'LINE_TALK_NOT_AUTHORIZED_DEVICE' });
+  });
+
+  it('reads the member card relation from the local contact first, reads the server only for a missing or NULL status, and applies the APK button rule', async () => {
+    await addStoredAccounts('card-agent', 'card-admin');
+    const mid = (letter: string) => `u${letter.repeat(32)}`;
+    await pool.query('UPDATE line_accounts SET own_mid=$2 WHERE account_id=$1', ['card-agent', mid('9')]);
+    const binding = await loginReady('card-agent', mid('9'));
+    const group = `c${'1'.repeat(32)}`;
+    const closedGroup = `c${'2'.repeat(32)}`;
+    const room = `r${'3'.repeat(32)}`;
+    for (const [chatId, flag] of [[group, true], [closedGroup, false]] as const) await pool.query(
+      `INSERT INTO conversations(account_id,chat_type,chat_id,title,agent_enabled,unread_count,native_metadata,can_add_member_as_friend)
+       VALUES ($1,'group',$2,'',false,0,'{"midType":null,"parentChatId":null,"communityId":null}'::jsonb,$3)`, [binding.accountId, chatId, flag]);
+    await pool.query('INSERT INTO line_contacts(account_id,mid,native_status) VALUES ($1,$2,1),($1,$3,NULL),($1,$4,2)',
+      [binding.accountId, mid('a'), mid('b'), mid('c')]);
+    const card = (requestId: string, chatType: 'direct' | 'group' | 'room' | 'community', chatId: string, targetMid: string, accountId = binding.accountId) =>
+      facade.dispatch({ type: 'readChatMemberCard', requestId, accountId, chatType, chatId, targetMid });
+    const status = async (target: string) => (await pool.query('SELECT native_status FROM line_contacts WHERE account_id=$1 AND mid=$2',
+      [binding.accountId, target])).rows[0]?.native_status;
+
+    await facade.dispatch({ type: 'setLineAddFriendBasis', requestId: 'card-off', enabled: false });
+    expect(await card('card-disabled', 'group', group, mid('a'))).toMatchObject({ ok: false, code: 'ADD_FRIEND_DISABLED' });
+    expect(await facade.dispatch({ type: 'setLineAddFriendBasis', requestId: 'card-on', enabled: true })).toMatchObject({ ok: true });
+
+    // A local FRIEND and a local blocked row make no server call.
+    const firstCard = await card('card-friend', 'group', group, mid('a'));
+    expect(firstCard, JSON.stringify(firstCard)).toMatchObject({ ok: true, type: 'readChatMemberCard', relation: 'FRIEND', addable: false });
+    expect(await card('card-blocked', 'group', group, mid('c'))).toMatchObject({ ok: true, relation: 'BLOCKED', addable: false });
+    expect(relationReadCommands).toHaveLength(0);
+
+    // A NULL native_status reads the server once and stores the result. The next read is local.
+    relationReadResult = { ok: true, relation: 'RECOMMENDED' };
+    expect(await card('card-null', 'group', group, mid('b'))).toMatchObject({ ok: true, relation: 'RECOMMENDED', addable: true });
+    expect(relationReadCommands).toEqual([expect.objectContaining({ type: 'readContactRelation', accountId: binding.accountId, targetMid: mid('b') })]);
+    expect(() => LineWorkerCommandSchema.parse(relationReadCommands[0])).not.toThrow();
+    expect(await status(mid('b'))).toBe(3);
+    expect(await card('card-null-again', 'group', group, mid('b'))).toMatchObject({ ok: true, relation: 'RECOMMENDED' });
+    expect(relationReadCommands).toHaveLength(1);
+
+    // A missing row reads the server and stores a row. The group flag false hides the button; a room has no flag.
+    relationReadResult = { ok: true, relation: 'UNSPECIFIED' };
+    expect(await card('card-missing', 'group', group, mid('d'))).toMatchObject({ ok: true, relation: 'UNSPECIFIED', addable: true });
+    expect(await status(mid('d'))).toBe(0);
+    relationReadResult = { ok: true, relation: 'RECOMMENDED' };
+    expect(await card('card-closed', 'group', closedGroup, mid('e'))).toMatchObject({ ok: true, relation: 'RECOMMENDED', addable: false });
+    expect(await card('card-room', 'room', room, mid('f'))).toMatchObject({ ok: true, relation: 'RECOMMENDED', addable: true });
+    relationReadResult = { ok: true, relation: 'DELETED_BLOCKED' };
+    expect(await card('card-deleted-blocked', 'group', group, mid('g'))).toMatchObject({ ok: true, relation: 'DELETED_BLOCKED', addable: false });
+
+    // A server rejection keeps its real code and stores nothing.
+    relationReadResult = { ok: false, error: 'LINE_TALK_NOT_AUTHORIZED_DEVICE' };
+    expect(await card('card-rejected', 'group', group, mid('h'))).toMatchObject({ ok: false, code: 'LINE_CONTACT_RELATION_READ_FAILED',
+      serverErrorCode: 'LINE_TALK_NOT_AUTHORIZED_DEVICE' });
+    expect(await status(mid('h'))).toBeUndefined();
+
+    // The Primary Admin, direct chats, and community chats are refused before any read.
+    const calls = relationReadCommands.length;
+    expect(await card('card-admin', 'group', group, mid('i'), 'card-admin')).toMatchObject({ ok: false, code: 'SIDE_EFFECT_DENIED' });
+    expect(await card('card-direct', 'direct', mid('i'), mid('i'))).toMatchObject({ ok: false, code: 'SIDE_EFFECT_DENIED' });
+    expect(await card('card-community', 'community', group, mid('i'))).toMatchObject({ ok: false, code: 'SIDE_EFFECT_DENIED' });
+    expect(relationReadCommands).toHaveLength(calls);
+  });
+
+  it('reads and stores the relation after an added result and keeps the added result when that read fails', async () => {
+    await addStoredAccounts('after-add-agent', 'after-add-admin');
+    const binding = await loginReady('after-add-agent');
+    const target = `u${'a'.repeat(32)}`;
+    const groupChat = `c${'b'.repeat(32)}`;
+    const add = (requestId: string) => facade.dispatch({ type: 'addFriendFromChat', requestId, accountId: binding.accountId, chatType: 'group', chatId: groupChat, targetMid: target });
+    expect(await facade.dispatch({ type: 'setLineAddFriendBasis', requestId: 'after-add-on', enabled: true })).toMatchObject({ ok: true });
+
+    relationReadResult = { ok: true, relation: 'FRIEND' };
+    expect(await add('after-add-ok')).toMatchObject({ ok: true, status: 'added', error: null, relation: 'FRIEND' });
+    expect(relationReadCommands).toEqual([expect.objectContaining({ type: 'readContactRelation', accountId: binding.accountId, targetMid: target })]);
+    expect(() => LineWorkerCommandSchema.parse(relationReadCommands[0])).not.toThrow();
+    expect((await pool.query('SELECT native_status FROM line_contacts WHERE account_id=$1 AND mid=$2', [binding.accountId, target])).rows[0]?.native_status).toBe(1);
+
+    relationReadResult = { ok: false, error: 'LINE_TALK_NOT_AUTHORIZED_DEVICE' };
+    const failedRead = await add('after-add-read-failed');
+    expect(failedRead).toMatchObject({ ok: true, status: 'added', error: null });
+    expect(failedRead).not.toHaveProperty('relation');
+
+    const reads = relationReadCommands.length;
+    basisAddError = 'LINE_TALK_NOT_AUTHORIZED_DEVICE';
+    expect(await add('after-add-failed')).toMatchObject({ ok: true, status: 'failed' });
+    expect(relationReadCommands).toHaveLength(reads);
   });
 
   it('reconciles a confirmed unsend into the exact older timeline row and refuses other senders', async () => {

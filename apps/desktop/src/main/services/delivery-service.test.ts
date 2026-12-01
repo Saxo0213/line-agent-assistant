@@ -513,8 +513,8 @@ describe('delivery mentions', () => {
   const memberMid = `u${'1'.repeat(32)}`;
   const selfMid = `u${'f'.repeat(32)}`;
   async function run(chatType: 'direct' | 'group' | 'room', text: string, options: {
-    members?: Array<{ mid: string; name: string }>; lookupFails?: boolean; withLookup?: boolean } = {}) {
-    const claimed: ClaimedLineDelivery = { deliveryId: 'd', jobId: 'j', partIndex: 0, text, idempotencyKey: 'j:0',
+    members?: Array<{ mid: string; name: string }>; lookupFails?: boolean; withLookup?: boolean; sender?: string; partIndex?: number } = {}) {
+    const claimed: ClaimedLineDelivery = { deliveryId: 'd', jobId: 'j', partIndex: options.partIndex ?? 0, text, idempotencyKey: 'j:0',
       status: 'sending', lineMessageId: null, accountId: 'account', chatType, chatId: 'real-chat', controlEpoch: 4 };
     const lookups: unknown[][] = [];
     const repository = {
@@ -524,6 +524,7 @@ describe('delivery mentions', () => {
       async listDeliveries() { return [{ ...claimed, status: 'pending' as const }]; },
       async claimLineDelivery() { return claimed; },
       async markDeliveryUnknown() { return true; }, async markDeliverySent() { return true; },
+      ...(options.sender ? { async getJobSender() { return options.sender!; } } : {}),
       ...(options.withLookup === false ? {} : {
         async listMentionCandidates(...args: unknown[]) {
           lookups.push(args);
@@ -581,5 +582,33 @@ describe('delivery mentions', () => {
     const first = await run('group', '@小明 hi');
     const second = await run('group', '@小明 hi');
     expect(second.commands[0].mentions).toEqual(first.commands[0].mentions);
+  });
+
+  describe('sender mention at the start of a reply', () => {
+    it('adds the prefix to part 0 of a group reply and shifts the other mentions', async () => {
+      const other = `u${'2'.repeat(32)}`;
+      const members = [{ mid: memberMid, name: '小明' }, { mid: other, name: '小華' }, { mid: selfMid, name: 'Agent' }];
+      const { commands } = await run('group', '請 @小華 看', { sender: memberMid, members });
+      expect(commands[0].text).toBe('@小明 請 @小華 看');
+      expect(commands[0].mentions).toEqual([{ start: 0, end: 3, userId: memberMid }, { start: 6, end: 9, userId: other }]);
+    });
+    it('adds no prefix to a later part', async () => {
+      const { commands } = await run('group', 'part two', { sender: memberMid, partIndex: 1 });
+      expect(commands[0].text).toBe('part two');
+      expect(commands[0]).not.toHaveProperty('mentions');
+    });
+    it('adds no prefix in a direct chat', async () => {
+      const { commands } = await run('direct', 'hi', { sender: memberMid });
+      expect(commands[0].text).toBe('hi');
+    });
+    it('adds no prefix when the text already mentions the sender', async () => {
+      const { commands } = await run('group', 'hi @小明', { sender: memberMid });
+      expect(commands[0].text).toBe('hi @小明');
+      expect(commands[0].mentions).toEqual([{ start: 3, end: 6, userId: memberMid }]);
+    });
+    it('adds no prefix when the sender is the Agent or has no name', async () => {
+      expect((await run('group', 'hi', { sender: selfMid })).commands[0].text).toBe('hi');
+      expect((await run('group', 'hi', { sender: `u${'3'.repeat(32)}` })).commands[0].text).toBe('hi');
+    });
   });
 });

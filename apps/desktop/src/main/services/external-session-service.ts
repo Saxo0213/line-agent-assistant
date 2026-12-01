@@ -68,6 +68,13 @@ export interface ExternalSessionRouting {
   findQuoted(accountId: string, lineMessageId: string): Promise<{ sessionKey: string; seq: number; label: string; closed: boolean } | null>;
   /** Writes a quote reply of the Primary Admin and wakes a waiting client. A message that was written before is ignored. */
   addQuoteReply(input: { sessionKey: string; inboundMessageId: string; text: string; attachmentIds: readonly string[] }): Promise<void>;
+  /**
+   * The session that waits for a contact reply in this direct chat (docs/design/external-session-contact-reply.md): the session of the
+   * quoted message when its watch is open, else the open watch with the newest last send. Null when no watch is open.
+   */
+  findContactSession(input: { accountId: string; chatId: string; quotedMessageId: string | null }): Promise<{ sessionKey: string } | null>;
+  /** Writes a contact reply and wakes a waiting client. A message that was written before is ignored. */
+  addContactReply(input: { sessionKey: string; inboundMessageId: string; text: string; attachmentIds: readonly string[]; chatId: string; senderId: string }): Promise<void>;
 }
 
 export interface ExternalSessionServiceOptions {
@@ -122,6 +129,16 @@ export class ExternalSessionService implements ExternalSessionRouting {
     this.notifyReply(input.sessionKey);
   }
 
+  async findContactSession(input: { accountId: string; chatId: string; quotedMessageId: string | null }): Promise<{ sessionKey: string } | null> {
+    const session = await this.options.sessions.findSessionForContactMessage(input);
+    return session ? { sessionKey: session.sessionKey } : null;
+  }
+
+  async addContactReply(input: { sessionKey: string; inboundMessageId: string; text: string; attachmentIds: readonly string[]; chatId: string; senderId: string }): Promise<void> {
+    await this.options.sessions.insertReply({ ...input, source: 'contact' });
+    this.notifyReply(input.sessionKey);
+  }
+
   /** The waiting-session section of the Agent prompt for the Agent account; an empty string when no session waits. */
   async waitingSessionsSection(accountId: string): Promise<string> {
     return formatWaitingSessionsSection(await this.options.sessions.listWaitingSessions(accountId, WAITING_SESSION_WINDOW_HOURS));
@@ -155,14 +172,19 @@ export class ExternalSessionService implements ExternalSessionRouting {
     return accountId;
   }
 
-  private async toReplies(records: readonly ExternalSessionReplyRecord[], client?: Queryable): Promise<ExternalSessionReply[]> {
+  private async toReplies(accountId: string, records: readonly ExternalSessionReplyRecord[], client?: Queryable): Promise<ExternalSessionReply[]> {
     const described = await this.options.sessions.describeAttachments([...new Set(records.flatMap((record) => record.attachmentIds))], client);
     const byId = new Map(described.map((item) => [item.attachmentId, item]));
-    return records.map((record) => ({
-      replyId: record.replyId, source: record.source, text: record.text,
-      attachments: record.attachmentIds.flatMap((id) => byId.get(id) ?? []),
-      note: record.note, receivedAt: record.createdAt,
-    }));
+    const contactChats = [...new Set(records.flatMap((record) => record.source === 'contact' && record.chatId ? [record.chatId] : []))];
+    const contacts = contactChats.length > 0 ? await this.options.sessions.describeContacts(accountId, contactChats, client) : new Map();
+    return records.map((record) => {
+      const base = { replyId: record.replyId, source: record.source, text: record.text,
+        attachments: record.attachmentIds.flatMap((id) => byId.get(id) ?? []), note: record.note, receivedAt: record.createdAt };
+      if (record.source !== 'contact' || !record.chatId) return { ...base, from: 'primary_admin' as const };
+      const contact = contacts.get(record.chatId);
+      return { ...base, from: 'contact' as const, chat: { chatType: 'direct' as const, chatId: record.chatId, title: contact?.title ?? null },
+        senderName: contact?.name ?? null };
+    });
   }
 
   /** Principal and account scope are already verified. Parses the input, closes idle sessions and runs the short tools. */
@@ -187,7 +209,7 @@ export class ExternalSessionService implements ExternalSessionRouting {
     await sessions.touchSession(sessionKey, client);
     if (input.toolName === LIST_ADMIN_REPLIES_TOOL_NAME) {
       const since = (parsed.data as { since?: string }).since;
-      const replies = await this.toReplies(await sessions.listReplies(sessionKey, since ? new Date(since) : undefined, client), client);
+      const replies = await this.toReplies(accountId, await sessions.listReplies(sessionKey, since ? new Date(since) : undefined, client), client);
       return { kind: 'done', resultCount: replies.length,
         output: { toolName: LIST_ADMIN_REPLIES_TOOL_NAME, sessionKey, replies, sessionClosed: session.closedAt !== null } };
     }
@@ -214,7 +236,7 @@ export class ExternalSessionService implements ExternalSessionRouting {
         const taken = await sessions.takeUndeliveredReplies(sessionKey);
         if (taken.length > 0) {
           await sessions.touchSession(sessionKey);
-          return output(await this.toReplies(taken), false);
+          return output(await this.toReplies(accountId, taken), false);
         }
         const session = await sessions.getSession(accountId, sessionKey);
         if (!session || session.closedAt !== null) return output([], true);

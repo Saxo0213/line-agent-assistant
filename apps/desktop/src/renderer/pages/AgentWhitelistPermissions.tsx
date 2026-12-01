@@ -63,6 +63,7 @@ export function AgentWhitelistPermissions({ api, accountId, fixedChat, notWhitel
   const [subjectMid, setSubjectMid] = useState('');
   const [scopeMode, setScopeMode] = useState<'group' | 'direct'>('group');
   const [groupKey, setGroupKey] = useState('');
+  const [groupMembers, setGroupMembers] = useState<{ key: string; mids: ReadonlySet<string> } | null>(null);
   const [saving, setSaving] = useState<ReadonlySet<string>>(new Set());
   const [revoking, setRevoking] = useState(false);
   const requestSeq = useRef(0);
@@ -170,6 +171,22 @@ export function AgentWhitelistPermissions({ api, accountId, fixedChat, notWhitel
     } finally { markSaving(key, false); }
   }
 
+  async function saveGroupAdmin(enabled: boolean, expectedVersion: number) {
+    if (!selectedUser || !accountId || !scope || scope.chatType === 'direct') return;
+    const key = 'group-admin';
+    const id = accountId;
+    markSaving(key, true); setMessage(null);
+    try {
+      await api.setAgentGroupAdmin({ accountId: id, mid: selectedUser.mid, chatType: scope.chatType, chatId: scope.chatId, enabled, expectedVersion });
+      if (id === accountRef.current) await load(id);
+    } catch (error) {
+      if (id !== accountRef.current) return;
+      if (error instanceof Error && error.name === 'PERMISSION_VERSION_CONFLICT') {
+        if (await load(id)) setMessage({ kind: 'notice', text: conflictMessage() });
+      } else setMessage({ kind: 'error', text: safeErrorText(error, desktopText('unableToSave')) });
+    } finally { markSaving(key, false); }
+  }
+
   async function revokeSelectedUser() {
     if (!selectedUser || !accountId || revokePendingRef.current) return;
     const targetMid = selectedUser.mid;
@@ -217,17 +234,33 @@ export function AgentWhitelistPermissions({ api, accountId, fixedChat, notWhitel
   const scope = effectiveScopeMode === 'direct' && activeMid
     ? { chatType: 'direct' as const, chatId: activeMid }
     : selectedGroup ? { chatType: selectedGroup.chatType, chatId: selectedGroup.chatId } : null;
+  // Group scope starts from the members of the group. Until the member list is read, the list is empty (fail closed).
+  const memberScopeKey = effectiveScopeMode === 'group' && accountId && selectedGroup ? `${accountId}\n${selectedGroup.chatType}\n${selectedGroup.chatId}` : '';
+  useEffect(() => {
+    setGroupMembers(null);
+    if (!memberScopeKey || typeof api.listConversationMembers !== 'function') return;
+    let stale = false;
+    const [memberAccountId, chatType, chatId] = memberScopeKey.split('\n') as [string, 'group' | 'room', string];
+    void api.listConversationMembers({ accountId: memberAccountId, chatType, chatId })
+      .then((result) => { if (!stale) setGroupMembers({ key: memberScopeKey, mids: new Set(result.members.map((member) => member.mid)) }); })
+      .catch(() => { /* The list stays empty. */ });
+    return () => { stale = true; };
+  }, [api, memberScopeKey]);
+  const memberMids = groupMembers && groupMembers.key === memberScopeKey ? groupMembers.mids : null;
   const eligibleUsers = effectiveScopeMode === 'direct'
     ? users.filter((user) => user.grantScope === 'ACCOUNT')
-    : users.filter((user) => user.grantScope === 'ACCOUNT' || user.chatScopes.some((chat) => chat.chatType === selectedGroup?.chatType && chat.chatId === selectedGroup?.chatId));
+    : users.filter((user) => !!memberMids?.has(user.mid)
+      && (user.grantScope === 'ACCOUNT' || user.chatScopes.some((chat) => chat.chatType === selectedGroup?.chatType && chat.chatId === selectedGroup?.chatId)));
   const selectedUser = eligibleUsers.find((user) => user.mid === activeMid) ?? null;
   const catalog = view?.catalog ?? AGENT_PERMISSIONS;
   useEffect(() => {
     if (selectedGroup && !fixedChat && groupKey !== `${selectedGroup.chatType}:${selectedGroup.chatId}`) setGroupKey(`${selectedGroup.chatType}:${selectedGroup.chatId}`);
   }, [selectedGroup, groupKey, fixedChat]);
   useEffect(() => {
+    // In group scope the list is not known until the member read ends; keep the selection until then.
+    if (effectiveScopeMode === 'group' && !!accountId && !memberMids) return;
     if (subjectMid && !eligibleUsers.some((user) => user.mid === subjectMid)) setSubjectMid('');
-  }, [eligibleUsers, subjectMid]);
+  }, [eligibleUsers, subjectMid, effectiveScopeMode, accountId, memberMids]);
   const ruleOf = (permission: string, mid: string, chatType: string | null, chatId: string | null): AgentPermissionRule | undefined =>
     rules.find((rule) => rule.permission === permission && rule.subject.kind === 'USER' && rule.subject.mid === mid && rule.chatType === chatType && rule.chatId === chatId);
   const globalDefaultOf = (permission: string) => globalDefaults.find((item) => item.permission === permission);
@@ -246,7 +279,15 @@ export function AgentWhitelistPermissions({ api, accountId, fixedChat, notWhitel
   // A fixed direct chat whose person is not on the whitelist has no rows to show.
   const notWhitelisted = !!fixedChat && fixedDirect && !!view && !loading && !selectedUser;
 
+  const groupAdmin = selectedUser && scope ? view?.groupAdmins?.find((item) => item.mid === selectedUser.mid && item.chatType === scope.chatType && item.chatId === scope.chatId) : undefined;
+  const groupAdminLabel = desktopText('groupAdminRole');
   const rows = <ul className="perm-list" aria-label={selectedUser ? desktopText('permissionsForArg0', { arg0: selectedUser.displayName }) : desktopText('allowlistPermissions126')}>
+    {effectiveScopeMode === 'group' && !!accountId && <li className="perm-row" key="group-admin">
+      <div className="perm-row-copy"><strong>{groupAdminLabel}</strong><small>{desktopText('groupAdminRoleHelp')}</small></div>
+      <Segmented label={groupAdminLabel} value={groupAdmin ? 'ALLOW' : 'DENY'} disabled={!selectedUser || !scope || saving.has('group-admin')}
+        onSelect={(next) => void saveGroupAdmin(next === 'ALLOW', groupAdmin?.version ?? 0)}
+        options={[{ value: 'DENY', text: desktopText('deny129'), tone: 'deny' }, { value: 'ALLOW', text: desktopText('allow130'), tone: 'allow' }]} />
+    </li>}
     {catalog.map((entry) => {
       const copyKey = PERMISSION_COPY[entry.id];
       const label = desktopText(copyKey);

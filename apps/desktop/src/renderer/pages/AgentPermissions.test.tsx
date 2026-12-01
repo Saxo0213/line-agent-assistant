@@ -35,6 +35,7 @@ function makeView(overrides: Partial<AgentPermissionsView> = {}): AgentPermissio
       { chatType: 'group', chatId: 'g2', title: '新群組' },
       { chatType: 'direct', chatId: 'f1', title: '小明' },
     ],
+    groupAdmins: [],
     workspaceRoot: 'D:\\ws',
     ...overrides,
   };
@@ -58,6 +59,7 @@ function makeApi(view = makeView(), extra: Record<string, unknown> = {}) {
     setAgentFolderLink: vi.fn(async () => ({ type: 'setAgentFolderLink', version: 1 })),
     createChatFolder: vi.fn(async () => ({ type: 'createChatFolder' })),
     openChatFolder: vi.fn(async () => ({ type: 'openChatFolder', opened: true })),
+    listConversationMembers: vi.fn(async () => ({ members: ['u1', 'u2', 'u3'].map((mid) => ({ mid, name: mid })) })),
     ...extra,
   } as unknown as DesktopApi & Record<'getAgentPermissions' | 'setAgentPermission' | 'revokeAgentWhitelistUser', ReturnType<typeof vi.fn>>;
 }
@@ -65,6 +67,8 @@ function makeApi(view = makeView(), extra: Record<string, unknown> = {}) {
 async function renderTab(api: DesktopApi) {
   renderWithAgentLocale(<AgentPermissions api={api} accounts={[account]} />);
   await screen.findByRole('combobox', { name: '帳號' });
+  // The group scope lists only group members, so let the permission read and the member read settle first.
+  for (let i = 0; i < 3; i += 1) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 }
 
 const group = (name: string) => screen.getByRole('radiogroup', { name });
@@ -434,7 +438,7 @@ describe('AgentPermissions tab', () => {
   it('shows the empty whitelist state', async () => {
     await renderTab(makeApi(makeView({ subjects: [], eligibleChats: [] })));
     expect(screen.getByRole('option', { name: '沒有群組' })).toBeTruthy();
-    expect(screen.getByRole('list', { name: '白名單權限' }).querySelectorAll('.perm-row')).toHaveLength(7);
+    expect(screen.getByRole('list', { name: '白名單權限' }).querySelectorAll('.perm-row')).toHaveLength(8);
     expect(screen.queryByText('此範圍沒有可設定的白名單使用者。')).toBeNull();
     expect(screen.queryByText('尚無已啟用的 Agent 群組。')).toBeNull();
   });
@@ -481,6 +485,22 @@ describe('AgentPermissions tab', () => {
     fireEvent.click(screen.getByRole('radio', { name: '個人' }));
     fireEvent.click(within(group('查詢本聊天室紀錄')).getByRole('radio', { name: '✕ 拒絕' }));
     await waitFor(() => expect(directApi.setAgentPermission).toHaveBeenCalledWith({ accountId: 'agent-1', subject: { kind: 'USER', mid: 'u1' }, chatType: 'direct', chatId: 'u1', permission: 'records.query_current_chat', effect: 'DENY', expectedVersion: 0 }));
+  });
+
+  it('shows 群組管理者 above the catalog rows in group mode only and saves it with the row version', async () => {
+    const api = makeApi(makeView({
+      subjects: [{ kind: 'USER', mid: 'u1', displayName: '小明', grantScope: 'ACCOUNT', chatScopes: [] }],
+      groupAdmins: [{ mid: 'u1', chatType: 'group', chatId: 'g1', version: 3 }],
+    }), { setAgentGroupAdmin: vi.fn(async () => 4) });
+    await renderTab(api);
+    await screen.findByRole('radiogroup', { name: '群組管理者' });
+    expect(group('群組管理者').closest('ul')?.querySelector('.perm-row strong')?.textContent).toBe('群組管理者');
+    expect(within(group('群組管理者')).getByRole('radio', { name: '✓ 允許' }).getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(within(group('群組管理者')).getByRole('radio', { name: '✕ 拒絕' }));
+    await waitFor(() => expect((api as unknown as { setAgentGroupAdmin: ReturnType<typeof vi.fn> }).setAgentGroupAdmin)
+      .toHaveBeenCalledWith({ accountId: 'agent-1', mid: 'u1', chatType: 'group', chatId: 'g1', enabled: false, expectedVersion: 3 }));
+    fireEvent.click(screen.getByRole('radio', { name: '個人' }));
+    expect(screen.queryByText('群組管理者')).toBeNull();
   });
 
   it('cancels revoke without changing grants', async () => {

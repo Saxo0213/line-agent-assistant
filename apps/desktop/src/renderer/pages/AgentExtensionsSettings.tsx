@@ -18,7 +18,7 @@ const SOURCE_LABEL = { manual: 'sourceManual', 'claude-code': 'sourceClaudeCode'
 const PROVIDER_LABEL: Record<Provider, string> = { claude: 'Claude', codex: 'Codex' };
 
 /** Same dialog conventions as the other Settings dialogs: focus on open, Tab trapped, Esc closes, focus returns to the opener. */
-function useDialog(onClose: () => void, busy: boolean) {
+export function useDialog(onClose: () => void, busy: boolean) {
   const ref = useRef<HTMLElement>(null);
   const opener = useRef<Element | null>(typeof document === 'undefined' ? null : document.activeElement);
   const closeRef = useRef(onClose); closeRef.current = onClose;

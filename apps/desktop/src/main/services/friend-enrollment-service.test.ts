@@ -120,10 +120,13 @@ function setup(locale: Locale | string = 'zh-TW') {
     failure: vi.fn((diagnostic: unknown, fields: unknown, errorCode: string, action: string) => { auditFailures.push({ diagnostic, fields, errorCode, action }); return 'corr'; }),
     outcome: vi.fn((action: string, phase: string, fields: unknown) => auditOutcomes.push({ action, phase, ...fields as object })),
   };
-  const service = new FriendEnrollmentService({ admins, whitelist, accounts, workers,
+  const groupAdmins = new Set<string>();
+  const isGroupAdmin = vi.fn(async (_accountId: string, chatType: string, chatId: string, mid: string) =>
+    groupAdmins.has(`${chatType}:${chatId}:${mid}`));
+  const service = new FriendEnrollmentService({ admins, whitelist, accounts, workers, isGroupAdmin,
     audit: audit as never,
     now: () => now, digestKey: randomBytes(32), makeCode: () => generatedCode, locale });
-  return { service, admins, whitelist, accounts, workers, adminCurrent, controlCurrent, friendConfirmation,
+  return { service, admins, whitelist, accounts, workers, adminCurrent, controlCurrent, friendConfirmation, groupAdmins,
     setAdminVersion(value: number) { adminVersion = value; },
     audit, auditEvents, auditFailures, auditOutcomes,
     setNow(value: number) { now = value; }, setBinding(value: typeof currentBinding) { currentBinding = value; },
@@ -924,5 +927,71 @@ describe('FriendEnrollmentService', () => {
     });
     await ctx.service.handle(codeMessage('LW-ABCDEFG2'), { code: 'LW-ABCDEFG2', exact: true });
     expect(ctx.whitelist.activate).not.toHaveBeenCalled();
+  });
+
+  describe('group admin', () => {
+    const gaMid = 'ga-mid';
+    const sentTexts = (ctx: ReturnType<typeof setup>) => ctx.workers.send.mock.calls.map(([command]) => command)
+      .filter((command): command is Extract<LineWorkerCommand, { type: 'sendText' }> => command.type === 'sendText');
+    const primaryCode = (code: string) => codeMessage(code, { chatId: primary.chatId, senderId: primary.senderId });
+    // The group admin starts the flow in its group and selects one target; returns once the code went out.
+    async function gaChallenge(ctx: ReturnType<typeof setup>) {
+      ctx.groupAdmins.add(`group:origin-room:${gaMid}`);
+      await ctx.service.handle(groupCommand({ senderId: gaMid }), null, ownMid);
+      await ctx.service.handle(groupSelection({ senderId: gaMid }), null, ownMid);
+    }
+
+    it('gives CHAT scope of the own group only and activates as GROUP_ADMIN', async () => {
+      const ctx = setup();
+      await gaChallenge(ctx);
+      await ctx.service.handle(primaryCode('LW-ABCDEFG2'), { code: 'LW-ABCDEFG2', exact: true });
+      expect(ctx.whitelist.activateForEnrollment).toHaveBeenCalledTimes(1);
+      expect(ctx.whitelist.activateForEnrollment).toHaveBeenCalledWith(expect.objectContaining({
+        actorKind: 'GROUP_ADMIN', adminUserId: gaMid, targetMid, scope: { kind: 'CHAT', chatType: 'group', chatId: 'origin-room' },
+      }));
+      expect(ctx.workers.addFriendByMid).not.toHaveBeenCalled();
+      expect(ctx.workers.checkFriendRelation).not.toHaveBeenCalled();
+    });
+
+    it('refuses a group where the sender is not group admin', async () => {
+      const ctx = setup();
+      ctx.groupAdmins.add(`group:origin-room:${gaMid}`);
+      await ctx.service.handle(groupCommand({ senderId: gaMid, chatId: 'other-room' }), null, ownMid);
+      expect(ctx.workers.send).not.toHaveBeenCalled();
+      await ctx.service.handle(groupSelection({ senderId: gaMid, chatId: 'other-room' }), null, ownMid);
+      expect(ctx.workers.send).not.toHaveBeenCalled();
+      expect(ctx.whitelist.activateForEnrollment).not.toHaveBeenCalled();
+    });
+
+    it('refuses the ACCOUNT scope in a direct chat', async () => {
+      const ctx = setup();
+      ctx.groupAdmins.add(`group:origin-room:${gaMid}`);
+      const identity = { chatId: 'ga-chat', senderId: gaMid };
+      await ctx.service.handle(directCommand(identity), null, ownMid);
+      await ctx.service.handle(contact(identity), null, ownMid);
+      expect(ctx.workers.send).not.toHaveBeenCalled();
+      expect(ctx.whitelist.activateForEnrollment).not.toHaveBeenCalled();
+    });
+
+    it('stops the flow with the failure text when the role ends before approval', async () => {
+      const ctx = setup();
+      await gaChallenge(ctx);
+      ctx.groupAdmins.clear();
+      await ctx.service.handle(primaryCode('LW-ABCDEFG2'), { code: 'LW-ABCDEFG2', exact: true });
+      expect(ctx.whitelist.activateForEnrollment).not.toHaveBeenCalled();
+      const last = sentTexts(ctx).at(-1);
+      expect(last).toMatchObject({ chatType: 'group', chatId: 'origin-room', text: linePrompt('zh-TW', 'enrollmentGroupFailed') });
+    });
+
+    it('sends the code only to the Primary Admin 1:1 and a neutral notice to the group', async () => {
+      const ctx = setup();
+      await gaChallenge(ctx);
+      const withCode = sentTexts(ctx).filter((command) => command.text.includes('LW-ABCDEFG2'));
+      expect(withCode).toHaveLength(1);
+      expect(withCode[0]).toMatchObject({ chatType: 'direct', chatId: primary.chatId });
+      const groupTexts = sentTexts(ctx).filter((command) => command.chatType === 'group');
+      expect(groupTexts.length).toBeGreaterThan(0);
+      expect(sentTexts(ctx).every((command) => command.chatId === primary.chatId || command.chatId === 'origin-room')).toBe(true);
+    });
   });
 });

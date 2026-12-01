@@ -11,7 +11,7 @@ import { MessageRepository } from './message-repository.js';
 import { FriendWhitelistRepository } from './friend-whitelist-repository.js';
 import { McpTokenRepository } from './mcp-token-repository.js';
 import {
-  AgentPermissionError, AgentPermissionRepository, allPermissions, deriveToolPolicy, resolveJobPolicy,
+  AgentPermissionError, AgentPermissionRepository, FREE_MODE_MEMBER_ID, allPermissions, deriveToolPolicy, isFreeModePrimaryAdminTrigger, isGroupAdmin, resolveJobPolicy,
   resolveLinkedChats, resolvePrincipalPermissions, resolveUserPermissions,
 } from './agent-permissions.js';
 
@@ -293,6 +293,82 @@ database('Agent permissions, chat folders and folder links', () => {
     expect(deriveToolPolicy({ principal: { kind: 'unresolved' }, permissions: policy.permissions }).webTools).toBe(false);
     expect(await resolveJobPolicy(pool, randomUUID())).toBeNull();
     await clearRules();
+  });
+
+  it('group admin: ALLOW only in its own chat and only with a covering grant; conflicts, state list and JobPolicy.groupAdmin', async () => {
+    await clearRules();
+    const admin = (mid: string, chatId: string, enabled: boolean, expectedVersion: number) =>
+      repo.setGroupAdmin({ accountId: ACCOUNT, mid, chatType: 'group', chatId, enabled, expectedVersion }, 'tester');
+    const g1 = { chatType: 'group', chatId: 'g1' } as const;
+    const names = ['records.query_current_chat', 'chat_folder.read', 'chat_folder.write', 'project_folder.read', 'project_folder.write'] as const;
+    expect((await resolveUserPermissions(pool, ACCOUNT, 'user-a', g1))['project_folder.write']).toBe('DENY');
+    expect(await admin('user-a', 'g1', true, 0)).toBe(1);
+    expect(await isGroupAdmin(pool, ACCOUNT, 'group', 'g1', 'user-a')).toBe(true);
+    expect(await isGroupAdmin(pool, ACCOUNT, 'group', 'g2', 'user-a')).toBe(false);
+    expect(await isGroupAdmin(pool, ACCOUNT, 'group', 'g1', 'user-b')).toBe(false);
+    expect(await isGroupAdmin(pool, ACCOUNT, 'direct', 'user-a', 'user-a')).toBe(false);
+    const inG1 = await resolveUserPermissions(pool, ACCOUNT, 'user-a', g1);
+    for (const name of names) expect(inG1[name]).toBe('ALLOW');
+    expect(inG1['agent.local_tools']).toBe('DENY');
+    expect(inG1['records.query_all_chats']).toBe('DENY');
+    expect((await resolveUserPermissions(pool, ACCOUNT, 'user-a', { chatType: 'group', chatId: 'g2' }))['project_folder.write']).toBe('DENY');
+    expect((await resolveUserPermissions(pool, ACCOUNT, FREE_MODE_MEMBER_ID, g1))['project_folder.write']).toBe('DENY');
+    expect((await repo.getState(ACCOUNT)).groupAdmins).toEqual([{ mid: 'user-a', chatType: 'group', chatId: 'g1', version: 1 }]);
+    await expect(admin('user-a', 'g1', false, 0)).rejects.toMatchObject({ code: 'PERMISSION_VERSION_CONFLICT' });
+    await expect(admin('user-a', 'g1', false, 5)).rejects.toMatchObject({ code: 'PERMISSION_VERSION_CONFLICT' });
+
+    // JobPolicy.groupAdmin: true only for the group admin in its own chat; false for others, admin, operator and free mode.
+    const adminJob = await seedJob('group', 'g1', 'user-a');
+    expect((await resolveJobPolicy(pool, adminJob))!.groupAdmin).toBe(true);
+    expect((await resolveJobPolicy(pool, await seedJob('group', 'g1', 'user-b')))!.groupAdmin).toBe(false);
+    expect((await resolveJobPolicy(pool, await seedJob('group', 'g2', 'user-a')))!.groupAdmin).toBe(false);
+    expect((await resolveJobPolicy(pool, await seedJob('group', 'g1', 'mid-admin')))!.groupAdmin).toBe(false);
+    expect((await resolveJobPolicy(pool, await seedJob('direct', 'admin-direct', 'x', 'ui')))!.groupAdmin).toBe(false);
+    const freeJob = await seedJob('group', 'g1', 'user-a');
+    expect(await isFreeModePrimaryAdminTrigger(pool, freeJob)).toBe(false);
+    await pool.query('UPDATE agent_jobs SET free_mode = true WHERE job_id = $1', [freeJob]);
+    expect(await isFreeModePrimaryAdminTrigger(pool, freeJob)).toBe(true);
+    expect((await resolveJobPolicy(pool, freeJob))!.groupAdmin).toBe(false);
+    const otherFree = await seedJob('group', 'g1', 'user-b');
+    await pool.query('UPDATE agent_jobs SET free_mode = true WHERE job_id = $1', [otherFree]);
+    expect(await isFreeModePrimaryAdminTrigger(pool, otherFree)).toBe(false);
+
+    // A revoked grant ends the role at once, without any change of the group admin row.
+    await friends.revoke(ACCOUNT, 'user-a', 'test');
+    expect(await isGroupAdmin(pool, ACCOUNT, 'group', 'g1', 'user-a')).toBe(false);
+    expect((await resolveUserPermissions(pool, ACCOUNT, 'user-a', g1))['project_folder.write']).toBe('DENY');
+    const restored = await friends.activate(ACCOUNT, 'user-a', 'test');
+    grants.set('user-a', { grantId: restored.grantId, version: restored.version });
+    expect(await isGroupAdmin(pool, ACCOUNT, 'group', 'g1', 'user-a')).toBe(true);
+    expect(await admin('user-a', 'g1', false, 1)).toBe(2);
+    expect(await isGroupAdmin(pool, ACCOUNT, 'group', 'g1', 'user-a')).toBe(false);
+    expect((await repo.getState(ACCOUNT)).groupAdmins).toEqual([]);
+    const audit = await pool.query<{ old_state: string | null; new_state: string; version: string }>(
+      `SELECT old_state, new_state, version FROM agent_group_admin_audit WHERE account_id=$1 AND member_mid='user-a' ORDER BY audit_id`, [ACCOUNT]);
+    expect(audit.rows).toEqual([{ old_state: null, new_state: 'ACTIVE', version: '1' }, { old_state: 'ACTIVE', new_state: 'REVOKED', version: '2' }]);
+    await expect(pool.query('DELETE FROM agent_group_admin_audit')).rejects.toThrow(/append-only/);
+
+    // The caller compares the ACTIVE row version, or 0 when no ACTIVE row exists (a REVOKED row counts as none); the row counter keeps growing.
+    expect(await admin('user-a', 'g1', true, 0)).toBe(3);
+    expect((await repo.getState(ACCOUNT)).groupAdmins).toEqual([{ mid: 'user-a', chatType: 'group', chatId: 'g1', version: 3 }]);
+    await expect(admin('user-a', 'g1', true, 0)).rejects.toMatchObject({ code: 'PERMISSION_VERSION_CONFLICT' });
+    expect(await admin('user-a', 'g1', false, 3)).toBe(4);
+    await expect(admin('user-a', 'g1', true, 2)).rejects.toMatchObject({ code: 'PERMISSION_VERSION_CONFLICT' });
+  });
+
+  it('group admin needs no friend relation: a member with only a CHAT grant becomes group admin of that chat', async () => {
+    const g1 = { chatType: 'group', chatId: 'g1' } as const;
+    const grant = await friends.activate(ACCOUNT, 'user-c', 'test', { kind: 'CHAT', ...g1 });
+    expect((await pool.query('SELECT 1 FROM line_contacts WHERE account_id=$1 AND mid=$2', [ACCOUNT, 'user-c'])).rowCount).toBe(0);
+    await expect(repo.setGroupAdmin({ accountId: ACCOUNT, mid: 'user-c', chatType: 'group', chatId: 'g2', enabled: true, expectedVersion: 0 }, 'tester'))
+      .rejects.toMatchObject({ code: 'INVALID_CHAT' });
+    expect(await repo.setGroupAdmin({ accountId: ACCOUNT, mid: 'user-c', ...g1, enabled: true, expectedVersion: 0 }, 'tester')).toBe(1);
+    const inG1 = await resolveUserPermissions(pool, ACCOUNT, 'user-c', g1);
+    for (const name of ['records.query_current_chat', 'chat_folder.read', 'chat_folder.write', 'project_folder.read', 'project_folder.write'] as const) expect(inG1[name]).toBe('ALLOW');
+    expect((await resolveUserPermissions(pool, ACCOUNT, 'user-c', { chatType: 'group', chatId: 'g2' }))['project_folder.write']).toBe('DENY');
+    expect(grant.scopeKind).toBe('CHAT');
+    await repo.setGroupAdmin({ accountId: ACCOUNT, mid: 'user-c', ...g1, enabled: false, expectedVersion: 1 }, 'tester');
+    await friends.revoke(ACCOUNT, 'user-c', 'test', { kind: 'CHAT', ...g1 });
   });
 
   it('resolves login job permissions from the captured sender before the source message exists', async () => {

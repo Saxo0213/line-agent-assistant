@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { captureScheduleForward } from './schedule-forward-repository.js';
+import { captureTaskTriggersSafely } from './agent-task-repository.js';
+import { captureTodoSafely } from './todo-repository.js';
 import { ContactDescriptorSchema, InboundEnvelopeSchema, JsonValueSchema, normalizeNativePicturePath, type ContactDescriptor, type InboundEnvelope, type JsonValue } from '@line-agent/contracts';
 import { Buffer } from 'node:buffer';
 import type { Pool, PoolClient } from 'pg';
@@ -1483,6 +1485,10 @@ export class ExternalMonitorRepository {
           if (await upsertCanonicalLineMessage(client, input.accountId, input.sourceId, observation)) rememberChanged(observation);
           if (staged.rowCount === 1 && input.dispatchEligible === true) {
             await captureScheduleForward(client,{ accountId:input.accountId,chatType:observation.chatType,chatId:observation.chatId,messageId:observation.canonicalMessageId!,attachmentOrder:observation.attachments?.map((item)=>item.id)??[],externalMonitor:true },forwardingText.get(observation.observationId));
+            // Message watch of the Agent tasks: under a SAVEPOINT, so a capture failure never aborts this ingress transaction.
+            await captureTaskTriggersSafely(client,{ accountId:input.accountId,chatType:observation.chatType,chatId:observation.chatId,messageId:observation.canonicalMessageId! });
+            // Group todo list: a mention of the Primary Admin or a reply to the Primary Admin. Under a SAVEPOINT, like the task watch.
+            await captureTodoSafely(client,{ accountId:input.accountId,chatType:observation.chatType,chatId:observation.chatId,messageId:observation.canonicalMessageId! });
           }
           await client.query(`INSERT INTO message_source_provenance(account_id,message_id,source_id,generation,observation_id,origin,redacted)
             VALUES ($1,$2,$3,$4,$5,'EXTERNAL_MONITOR',true) ON CONFLICT DO NOTHING`,

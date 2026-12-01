@@ -71,7 +71,7 @@ describe('permission IPC validation', () => {
       rules: [{ subject: { kind: 'USER', mid: 'U1' }, chatType: 'group', chatId: 'C1', permission: 'chat_folder.write', effect: 'ALLOW', version: 2 }],
       links: [{ subjectMid: 'U1', folderId, access: 'READ', version: 1 }],
       folders: [{ folderId, chatType: 'group', chatId: 'C1', title: 'Group', fileCount: 3, bytes: 10 }],
-      eligibleChats: [{ chatType: 'direct', chatId: 'U1', title: 'Alice' }], workspaceRoot: 'C:\\workspace' };
+      eligibleChats: [{ chatType: 'direct', chatId: 'U1', title: 'Alice' }], groupAdmins: [], workspaceRoot: 'C:\\workspace' };
     expect(AgentPermissionsViewSchema.safeParse(view).success).toBe(true);
     expect(IpcResultSchema.safeParse({ type: 'getAgentPermissions', requestId, ok: true, view }).success).toBe(true);
     expect(IpcResultSchema.safeParse({ type: 'setAgentPermission', requestId, ok: true, version: 3 }).success).toBe(true);

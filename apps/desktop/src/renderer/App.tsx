@@ -9,6 +9,7 @@ import { Conversations } from './pages/Conversations.js';
 import { AgentRoom } from './pages/AgentRoom.js';
 import { Search } from './pages/Search.js';
 import { Jobs } from './pages/Jobs.js';
+import { Todos } from './pages/Todos.js';
 import { Schedules } from './pages/Schedules.js';
 import { Settings } from './pages/Settings.js';
 import { SetupWizard } from './pages/SetupWizard.js';
@@ -22,7 +23,7 @@ import { UpdatePrompt } from './UpdatePrompt.js';
 import { ConnectionAlert } from './ConnectionAlert.js';
 import { LocalePreferenceSchema, type LocalePreference, type LocaleSnapshot } from '../locale.js';
 
-export type Page = 'conversations' | 'assistant' | 'schedules' | 'search' | 'jobs' | 'settings';
+export type Page = 'conversations' | 'assistant' | 'schedules' | 'search' | 'todos' | 'jobs' | 'settings';
 const LAST_PAGE_KEY = 'linejs.lastPage';
 const readStoredPage = (): string | null => {
   try { return window.localStorage.getItem(LAST_PAGE_KEY); } catch { return null; }
@@ -39,9 +40,9 @@ const readInitialSettingsTab = (): SettingsTabId => {
 };
 // An explicit open of a specific tab (a redirect, not a user click inside Settings) also becomes the remembered tab.
 const openedTab = (tab: SettingsTabId): SettingsTabId => { storeSettingsTab(tab); return tab; };
-const links: { id: Page; key: 'chats' | 'assistant' | 'agentNavigation' | 'schedules' | 'search' | 'jobs' | 'settings' }[] = [
+const links: { id: Page; key: 'chats' | 'assistant' | 'agentNavigation' | 'schedules' | 'search' | 'todos' | 'jobs' | 'settings' }[] = [
   { id: 'conversations', key: 'chats' }, { id: 'assistant', key: 'agentNavigation' }, { id: 'schedules', key: 'schedules' }, { id: 'search', key: 'search' },
-  { id: 'jobs', key: 'jobs' }, { id: 'settings', key: 'settings' },
+  { id: 'todos', key: 'todos' }, { id: 'jobs', key: 'jobs' }, { id: 'settings', key: 'settings' },
 ];
 const empty: AppSnapshot = { control: { epoch: 0, activeAccountId: null, phase: 'idle', targetAccountId: null }, defaultProvider: 'claude', components: [], queueDepth: 0, accounts: [], conversations: [], jobs: [], providers: [] };
 export const keyOf = (key: ConversationKey): string => JSON.stringify([key.accountId, key.chatType, key.chatId]);
@@ -139,6 +140,20 @@ export function App({ api = window.lineAgent }: { api?: DesktopApi }) {
   const sendFeedbackRef = useRef<ManualSendFeedback[]>([]);
   const pendingSubmitRoutes = useRef(new Set<string>());
   const [lineLogin, setLineLogin] = useState<LineLoginView | null>(null);
+  // The open todos (sidebar count). `todoRevision` makes the 待辦 page reload when a message arrives.
+  const [todoCount, setTodoCount] = useState(0);
+  const [todoRevision, setTodoRevision] = useState(0);
+  const [jumpMessageId, setJumpMessageId] = useState<string | null>(null);
+  const todoRefreshTimer = useRef<number | null>(null);
+  const refreshTodoCount = useCallback(() => {
+    if (typeof api.getTodoOpenCount !== 'function') return;
+    void api.getTodoOpenCount().then(setTodoCount).catch(() => undefined);
+  }, [api]);
+  // A burst of messages gives one refresh: the new message may have added a todo.
+  const scheduleTodoRefresh = useCallback(() => {
+    if (todoRefreshTimer.current !== null) return;
+    todoRefreshTimer.current = window.setTimeout(() => { todoRefreshTimer.current = null; refreshTodoCount(); setTodoRevision((value) => value + 1); }, 1500);
+  }, [refreshTodoCount]);
   const [setupStatus, setSetupStatus] = useState<DatabaseSetupStatus | null>(null);
   const heading = useRef<HTMLHeadingElement | null>(null);
   const openConversationRef = useRef<ConversationKey | null>(null);
@@ -218,6 +233,7 @@ export function App({ api = window.lineAgent }: { api?: DesktopApi }) {
       if (event.type === 'lineAvatarRefreshed') accountAvatarRefreshed(event.accountId, event.ownMid);
       if (event.type === 'controlChanged') setSnapshot((current) => ({ ...current, control: event.control }));
       if (event.type === 'messageStored') {
+        scheduleTodoRefresh();
         setSnapshot((current) => {
           const key = keyOf(event.key);
           const index = current.conversations.findIndex((item) => keyOf(item) === key);
@@ -262,7 +278,26 @@ export function App({ api = window.lineAgent }: { api?: DesktopApi }) {
         ? { ...current, pin: event.pin } : current);
     });
     return remove;
-  }, [api]);
+  }, [api, scheduleTodoRefresh]);
+
+  useEffect(() => {
+    if (!setupStatus?.configured) return;
+    refreshTodoCount();
+    const timer = window.setInterval(refreshTodoCount, 60_000);
+    return () => { window.clearInterval(timer); if (todoRefreshTimer.current !== null) { window.clearTimeout(todoRefreshTimer.current); todoRefreshTimer.current = null; } };
+  }, [setupStatus?.configured, refreshTodoCount]);
+
+  // A todo opens its chat. The message is scrolled into view when it is in the loaded window of the timeline.
+  useEffect(() => {
+    if (!jumpMessageId || page !== 'conversations') return;
+    let tries = 0;
+    const timer = window.setInterval(() => {
+      const element = document.getElementById(`message-${jumpMessageId}`);
+      if (element) { element.scrollIntoView({ block: 'center' }); window.clearInterval(timer); setJumpMessageId(null); }
+      else if (++tries >= 20) { window.clearInterval(timer); setJumpMessageId(null); }
+    }, 150);
+    return () => window.clearInterval(timer);
+  }, [jumpMessageId, page]);
 
   useEffect(() => { if (page !== 'conversations') heading.current?.focus(); }, [page]);
 
@@ -295,7 +330,7 @@ export function App({ api = window.lineAgent }: { api?: DesktopApi }) {
         <div className="accounts">{railAccounts.map((account) => <div className={`account-item route-${account.mode}${viewedAccountId === account.accountId ? ' selected' : ''}`} key={account.accountId}>
           <button className="account-view" data-account-id={account.accountId} aria-label={t('viewArg0Arg1', { arg0: account.displayName, arg1: account.hasPrimaryAdmin === true ? t('administratorLinked') : '' })} aria-pressed={viewedAccountId === account.accountId} onClick={() => { const first = firstDisplayedConversation(snapshot.conversations, account.accountId); setAllAccountsSearchScope(false); setSearchAccountId(account.accountId); setConversationAccountOverrideId(null); setViewAccountId(account.accountId); setSelected(first ? keyOf(first) : null); setPage(page === 'assistant' ? 'assistant' : 'conversations'); }}><span className="account-avatar-wrap" aria-hidden="true"><LineMediaImage api={api} enabled={account.avatarAvailable === true} target={{ type: 'account', accountId: account.accountId }} fallbackKind="person" className="account-avatar" />{account.hasPrimaryAdmin === true && <span className="admin-crown">♛</span>}</span></button>
         </div>)}</div>
-      <nav aria-label={t('mainNavigation')}>{links.map((link) => { const label = t(link.key) + (link.id === 'settings' && updateAvailable ? updateTextFor(locale, 'navUpdateSuffix') : ''); return <React.Fragment key={link.id}>{link.id === 'schedules' && <div className="nav-divider" aria-hidden="true" />}<button className={page === link.id ? 'nav-item selected' : 'nav-item'} onClick={() => { if (link.id === 'settings' && page !== 'settings') setSettingsInitialTab(readStoredSettingsTab() ?? settingsInitialTab); if (link.id === 'search' && !allAccountsSearchScope && searchAccountId === null) setSearchAccountId(viewedAccountId); if (link.id === 'conversations') setConversationAccountOverrideId(null); setPage(link.id); }} title={label} aria-label={label} aria-current={page === link.id ? 'page' : undefined}>{link.id === 'settings' && updateAvailable && <span className="nav-update-badge" aria-hidden="true">!</span>}<span className="nav-short" aria-hidden="true">{t(link.key)}</span></button></React.Fragment>; })}</nav>
+      <nav aria-label={t('mainNavigation')}>{links.map((link) => { const label = t(link.key) + (link.id === 'settings' && updateAvailable ? updateTextFor(locale, 'navUpdateSuffix') : '') + (link.id === 'todos' && todoCount > 0 ? ` (${todoCount})` : ''); return <React.Fragment key={link.id}>{link.id === 'schedules' && <div className="nav-divider" aria-hidden="true" />}<button className={page === link.id ? 'nav-item selected' : 'nav-item'} onClick={() => { if (link.id === 'settings' && page !== 'settings') setSettingsInitialTab(readStoredSettingsTab() ?? settingsInitialTab); if (link.id === 'search' && !allAccountsSearchScope && searchAccountId === null) setSearchAccountId(viewedAccountId); if (link.id === 'conversations') setConversationAccountOverrideId(null); setPage(link.id); }} title={label} aria-label={label} aria-current={page === link.id ? 'page' : undefined}>{link.id === 'settings' && updateAvailable && <span className="nav-update-badge" aria-hidden="true">!</span>}{link.id === 'todos' && todoCount > 0 && <span className="nav-count" aria-hidden="true">{todoCount > 99 ? '99+' : todoCount}</span>}<span className="nav-short" aria-hidden="true">{t(link.key)}</span></button></React.Fragment>; })}</nav>
       </aside>
       <main className="main-region">
         {error && <div className="error-banner" role="alert">{generatedMessageText(error)}<button onClick={() => setError('')}>{t('close')}</button></div>}
@@ -303,8 +338,12 @@ export function App({ api = window.lineAgent }: { api?: DesktopApi }) {
         {page === 'assistant' && <section className="chat-panel assistant-page" id="active-chat-panel" aria-label={t('assistant')}><AgentRoom api={api} conversation={agentRoom} jobs={snapshot.jobs} providers={snapshot.providers} /></section>}
         {page === 'search' && <Search api={api} accounts={snapshot.accounts} conversations={snapshot.conversations} accountScopeId={searchScopeAccountId} onAccountScopeChange={(accountId) => { setAllAccountsSearchScope(accountId === null); setSearchAccountId(accountId); if (accountId !== null && railAccounts.some((account) => account.accountId === accountId)) setViewAccountId(accountId); }} onOpen={(key) => { setAllAccountsSearchScope(false); setConversationAccountOverrideId(key.accountId); setSelected(keyOf(key)); setPage('conversations'); }} headingRef={heading} />}
         {page === 'schedules' && <Schedules api={api} defaultProvider={snapshot.defaultProvider} providers={snapshot.providers} headingRef={heading} onNotice={setToast} />}
+        {page === 'todos' && <Todos api={api} accounts={snapshot.accounts} conversations={snapshot.conversations} headingRef={heading} revision={todoRevision} onCountChange={setTodoCount}
+          onOpenChat={(todo) => { const key = keyOf({ accountId: todo.accountId, chatType: todo.chatType, chatId: todo.chatId });
+            if (!conversationsRef.current.some((item) => !item.localOnly && keyOf(item) === key)) return;
+            setAllAccountsSearchScope(false); setConversationAccountOverrideId(todo.accountId); setSelected(key); setJumpMessageId(todo.sourceMessageId); setPage('conversations'); }} />}
         {page === 'jobs' && <Jobs api={api} jobs={snapshot.jobs} headingRef={heading} onNotice={setToast} />}
-        {page === 'settings' && <Settings api={api} defaultProvider={snapshot.defaultProvider} providers={snapshot.providers} agentAccountSources={snapshot.agentAccountSources} agentAutoFailoverEnabled={snapshot.agentAutoFailoverEnabled} accounts={snapshot.accounts} components={snapshot.components} initialTab={settingsInitialTab} live={lineLogin} conversations={snapshot.conversations} headingRef={heading} onNotice={setToast} onOpenWorkConversation={(key) => { setAllAccountsSearchScope(false); setConversationAccountOverrideId(null); setViewAccountId(key.accountId); setSelected(keyOf(key)); setPage('conversations'); }} />}
+        {page === 'settings' && <Settings api={api} defaultProvider={snapshot.defaultProvider} providers={snapshot.providers} agentAccountSources={snapshot.agentAccountSources} agentAutoFailoverEnabled={snapshot.agentAutoFailoverEnabled} addFriendBasisEnabled={snapshot.addFriendBasisEnabled === true} accounts={snapshot.accounts} components={snapshot.components} initialTab={settingsInitialTab} live={lineLogin} conversations={snapshot.conversations} headingRef={heading} onNotice={setToast} onOpenWorkConversation={(key) => { setAllAccountsSearchScope(false); setConversationAccountOverrideId(null); setViewAccountId(key.accountId); setSelected(keyOf(key)); setPage('conversations'); }} />}
       </main>
     </div>
     {toast && <div role="status" className="system-toast">{generatedMessageText(toast)}</div>}

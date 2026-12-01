@@ -91,15 +91,16 @@ const OUTPUT_CHANNEL_LINES = {
   ui: '輸出位置：Agent 聊天室（可使用 Markdown）',
   line: `輸出位置：LINE（只能用純文字，不要使用 Markdown）\n${NO_LOCAL_PATH_RULE}`,
   schedule: `輸出位置：排程紀錄與 LINE（只能用純文字，不要使用 Markdown）\n${NO_LOCAL_PATH_RULE}`,
+  task: '輸出位置：任務紀錄（不會送到任何聊天室；要通知對方請用發送工具，要問管理者或回報請用任務的提問與回報工具）',
 } as const;
 
 /** Adds the single 「輸出位置」 line that the Skill's output-format rule refers to. */
-export function withOutputChannel(prompt: string, sourceType: 'ui' | 'line' | 'schedule'): string {
+export function withOutputChannel(prompt: string, sourceType: 'ui' | 'line' | 'schedule' | 'task'): string {
   return `${outputChannelLine(sourceType)}\n\n${prompt}`;
 }
 
 /** The single 「輸出位置」 line alone (resident system prompt). */
-export function outputChannelLine(sourceType: 'ui' | 'line' | 'schedule'): string {
+export function outputChannelLine(sourceType: 'ui' | 'line' | 'schedule' | 'task'): string {
   return OUTPUT_CHANNEL_LINES[sourceType];
 }
 

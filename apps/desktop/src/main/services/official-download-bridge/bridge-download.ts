@@ -27,8 +27,8 @@ const DOWNLOAD_TIMEOUT_MS = 180_000;
 const SLICE_TIMEOUT_MS = 60_000;
 /** Bytes read from the start of a photo for the format check. */
 const IMAGE_HEAD_BYTES = 12;
-/** Content types of the extension: IMAGE=1, FILE=14 (main.js@2071833). */
-const SUPPORTED_CONTENT_TYPES: readonly number[] = [1, 14];
+/** Content types of the extension: IMAGE=1, VIDEO=2, AUDIO=3, FILE=14 (main.js@2071833). */
+export const SUPPORTED_CONTENT_TYPES: readonly number[] = [1, 2, 3, 14];
 /** Length of the HMAC-SHA256 tag at the end of an E2EE v2 media object. */
 const BRIDGE_E2EE_V2_TAG_BYTES = 32;
 
@@ -336,7 +336,7 @@ export class OfficialDownloadBridgeDownloader {
           ids.push(storeId);
           const info = await this.#readStoreInfo(live, storeId);
           if (!SUPPORTED_CONTENT_TYPES.includes(info.contentType)) {
-            throw new BridgeDownloadError('BRIDGE_CONTENT_TYPE_UNSUPPORTED', 'precheck', 'content type is not image or file');
+            throw new BridgeDownloadError('BRIDGE_CONTENT_TYPE_UNSUPPORTED', 'precheck', 'content type is not a supported media kind');
           }
           expectedSize = info.fileSize;
           e2eeV2 = info.e2eeVersion === '2';

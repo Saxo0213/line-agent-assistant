@@ -1,4 +1,5 @@
-import { realpath } from 'node:fs/promises';
+import { mkdir, realpath } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { AgentRunExtensions, AgentToolPolicy } from '@line-agent/contracts';
 import { deriveToolPolicy, type JobPolicy } from '@line-agent/database';
 import type { AgentExecutionLevel } from '@line-agent/contracts';
@@ -37,7 +38,7 @@ export interface AgentJobEnvironmentDependencies {
  * Primary Admin. The principal comes from the durable job row; group/room members and free-mode jobs resolve to `user`.
  */
 export const extensionsEligible = (policy: Pick<JobPolicy, 'principal'> | null): boolean =>
-  policy?.principal.kind === 'operator' || policy?.principal.kind === 'admin';
+  policy?.principal.kind === 'operator' || policy?.principal.kind === 'task' || policy?.principal.kind === 'admin';
 
 /** Adds the project folders: reading them needs the file read tools, writing a writable one needs the file write tools. */
 function withProjectDirs(tools: AgentToolPolicy, projectDirs: AgentToolPolicy['projectDirs']): AgentToolPolicy {
@@ -66,7 +67,7 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
   async prepare(jobId: string, topLayer?: string): Promise<AgentJobPlan> {
     const resolved: { policy: JobPolicy | null } = { policy: null };
     const prepared = await this.prepareWorkspace(jobId, topLayer, resolved);
-    const plan: AgentJobPlan = prepared.ok ? { ...prepared, requester: extensionsEligible(resolved.policy) ? 'admin' : 'member' } : prepared;
+    const plan: AgentJobPlan = prepared.ok ? { ...prepared, requester: extensionsEligible(resolved.policy) || resolved.policy?.groupAdmin === true ? 'admin' : 'member' } : prepared;
     if (!plan.ok || !this.dependencies.resolveExtensions || !extensionsEligible(resolved.policy)) return plan;
     // Extras are an addition: if they cannot be read the job still runs with exactly the tools it had before.
     let extensions: AgentRunExtensions | null = null;
@@ -115,6 +116,13 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
     try {
       if (policy.principal.kind === 'operator') {
         return { ok: true, workspacePath: topLayer ?? await realpath(await this.dependencies.workspace.current()), tools };
+      }
+      if (policy.principal.kind === 'task') {
+        // One folder per task, named by the task id, inside the workspace. The folder is the stable working directory of the task session.
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(policy.principal.taskId)) throw new Error('Invalid task id');
+        const taskDirectory = join(await realpath(topLayer ?? await this.dependencies.workspace.current()), 'tasks', policy.principal.taskId);
+        await mkdir(taskDirectory, { recursive: true });
+        return { ok: true, workspacePath: await realpath(taskDirectory), tools };
       }
       if (policy.principal.kind === 'admin' && policy.chatType === 'direct') {
         return { ok: true, workspacePath: topLayer ?? await realpath(await this.dependencies.workspace.current()),

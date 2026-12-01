@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BridgeDownloadError, OfficialDownloadBridgeDownloader } from './bridge-download.js';
+import { BridgeDownloadError, OfficialDownloadBridgeDownloader, SUPPORTED_CONTENT_TYPES } from './bridge-download.js';
 import { attachmentRawFields } from '../../../../../../packages/database/src/message-repository.js';
 import { BRIDGE_IDENTITY_FUNCTION, classifyBridgeComparison, classifyBridgeIdentity } from './bridge-verification.js';
 import { buildMessageFromNativeRow, buildPlainMessageFromNativeRow, nativeRowFromEnvelope, type NativeRowInput } from './native-message.js';
@@ -32,7 +32,9 @@ describe('buildMessageFromNativeRow', () => {
     expect(buildMessageFromNativeRow(row({ info: { keyMaterial: undefined } }))).toBeNull();
     expect(buildMessageFromNativeRow(row({ metadata: { SID: undefined } }))).toBeNull();
     expect(buildMessageFromNativeRow(row({ metadata: { e2eeMark: undefined } }))).toBeNull();
-    expect(buildMessageFromNativeRow(row({ contentType: 2 }))).toBeNull();
+    expect(buildMessageFromNativeRow(row({ contentType: 2 }))?.contentType).toBe(2);
+    expect(buildMessageFromNativeRow(row({ contentType: 3 }))?.contentType).toBe(3);
+    expect(buildMessageFromNativeRow(row({ contentType: 7 }))).toBeNull();
     expect(buildMessageFromNativeRow(null)).toBeNull();
   });
 });
@@ -50,6 +52,12 @@ describe('buildPlainMessageFromNativeRow', () => {
       id: '123456789012345678', contentType: 1,
       contentMetadata: { OID: 'oid-1', OBS_POP: 'pop-1', MEDIA_CONTENT_INFO: '{"category":"original"}', FILE_SIZE: '3' },
     });
+  });
+
+  it('accepts a video row', () => {
+    const base = plainRow();
+    const video = { ...base, cells: base.cells.map((cell, index) => (index === 1 ? 2 : cell)) };
+    expect(buildPlainMessageFromNativeRow(video)?.contentType).toBe(2);
   });
 
   it('returns null for an encrypted row and for an UNSENT row', () => {
@@ -154,6 +162,10 @@ describe('classifyBridgeComparison', () => {
 });
 
 describe('bridge download', () => {
+  it('supports the content types of image, video, audio and file', () => {
+    expect(SUPPORTED_CONTENT_TYPES).toEqual([1, 2, 3, 14]);
+  });
+
   it('calls eB one time with the built message and does not touch the store', async () => {
     const { result, calls, attemptsSeen } = await runWith([{ ok: true }], 'native', row());
     expect(result).toEqual({ name: 'photo.jpg', bytes: [1, 2, 3] });

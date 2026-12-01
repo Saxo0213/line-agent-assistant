@@ -136,6 +136,10 @@ const RELATION_ADD_COPY = {
   MALFORMED_REQUEST: ['The LINE friend request format is invalid.', 'LINE 新增好友請求格式無效。', 'LINE の友だち追加リクエストの形式が無効です。', 'LINE 친구 추가 요청 형식이 올바르지 않습니다.'],
   TRACKING_META_QRCODE_FAVORED: ['LINE asks you to add this friend by QR code.', 'LINE 要求改用 QR 碼新增好友。', 'LINE は QR コードでの友だち追加を求めています。', 'LINE에서 QR 코드로 이 친구를 추가하도록 요청했습니다.'],
   TRACKING_META_UPGRADE_FAVORED: ['LINE asks you to update before adding this friend.', 'LINE 要求更新後再新增好友。', 'LINE は更新後の友だち追加を求めています。', 'LINE에서 업데이트한 뒤 이 친구를 추가하도록 요청했습니다.'],
+  NOT_FOUND: ['LINE could not find this user.', 'LINE 找不到此使用者。', 'LINE でこのユーザーが見つかりません。', 'LINE에서 이 사용자를 찾을 수 없습니다.'],
+  FEATURE_RESTRICTED: ['LINE has restricted this feature.', 'LINE 限制了此功能。', 'LINE がこの機能を制限しています。', 'LINE에서 이 기능을 제한했습니다.'],
+  SELF_CONTACT: ['LINE does not allow this action on your own account.', 'LINE 不允許對自己的帳號執行此操作。', 'LINE では自分のアカウントに対してこの操作はできません。', 'LINE에서는 본인 계정에 이 작업을 허용하지 않습니다.'],
+  NOT_PREMIUM: ['This LINE account is not eligible for premium features.', '此 LINE 帳號沒有進階功能資格。', 'この LINE アカウントはプレミアム機能を利用できません。', '이 LINE 계정은 프리미엄 기능을 이용할 수 없습니다.'],
 } as const satisfies Record<RelationAddServerErrorName, readonly [string, string, string, string]>;
 
 const LOCALE_INDEX: Record<Locale, number> = { en: 0, 'zh-TW': 1, ja: 2, ko: 3 };

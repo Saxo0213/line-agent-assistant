@@ -790,7 +790,7 @@ describe('database settings', () => {
     const api = {
       getDatabaseSetupStatus: vi.fn(async () => ({ configured: true, attachmentRoot: null, agentWorkspace: null, connection: null })),
       getAgentPermissions: vi.fn(async () => ({
-        catalog: AGENT_PERMISSIONS.map((entry) => ({ ...entry })), defaults: [], subjects: [], rules: [], links: [], folders: [], eligibleChats: [], workspaceRoot: 'D:\\workspace',
+        catalog: AGENT_PERMISSIONS.map((entry) => ({ ...entry })), defaults: [], subjects: [], rules: [], links: [], folders: [], eligibleChats: [], groupAdmins: [], workspaceRoot: 'D:\\workspace',
       })),
       getAgentExecutionPolicy: vi.fn(async () => ({ level: 'workspace_write' as const, approvalTimeoutSeconds: 180, timeoutAction: 'DENY' as const, version: 1, updatedAt: new Date(0).toISOString() })),
       setAgentExecutionPolicy: vi.fn(async () => ({ type: 'setAgentExecutionPolicy', version: 2 })),
@@ -1416,6 +1416,21 @@ describe('database settings', () => {
     fireEvent.click(within(card).getByRole('button', { name: '中斷連接' }));
     expect(await within(panelTop).findByText('執行中')).toBeTruthy();
     expect(mcpGetStatus).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('Settings add-friend switch', () => {
+  it('does not show the switch', async () => {
+    const api = {
+      getDatabaseSetupStatus: vi.fn(async () => ({ configured: false, attachmentRoot: null, agentWorkspace: null, connection: null })),
+      getAgentPersona: vi.fn(async () => ({ description: '', liveliness: 'normal' as const })),
+      setLineAddFriendBasis: vi.fn(async () => ({ type: 'accepted', requestId: 'x', ok: true })),
+      onEvent: vi.fn(() => () => undefined),
+    } as unknown as DesktopApi;
+    render(<Settings api={api} headingRef={React.createRef()} addFriendBasisEnabled={false} />);
+    fireEvent.click(screen.getByRole('tab', { name: '助理' }));
+    await screen.findByRole('tab', { name: '助理', selected: true });
+    expect(screen.queryByRole('switch', { name: '允許 Agent 帳號從聊天室加好友' })).toBeNull();
   });
 });
 
