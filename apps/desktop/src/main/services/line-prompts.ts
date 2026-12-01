@@ -1,6 +1,8 @@
 import { LocaleSchema, type Locale } from '../../locale.js';
 
-type PromptParams = { level?: string; code?: string; name?: string; token?: string; text?: string; scope?: string };
+type PromptParams = { level?: string; code?: string; name?: string; token?: string; text?: string; scope?: string;
+  /** `/更新` replies: the target version, the running version, the download percent and the failed stage. */
+  version?: string; current?: string; percent?: string; stage?: string };
 const keys = [
   'permissionReadOnly', 'permissionWorkspaceWrite', 'permissionTrust', 'permissionFull', 'permissionList', 'permissionReplyInstruction', 'permissionCurrentMarker',
   'permissionConflict', 'permissionFailure', 'permissionStale', 'permissionCancelled', 'permissionAlready',
@@ -20,11 +22,13 @@ const keys = [
   'personaDescriptionSet', 'personaTooLong', 'personaLivelinessSet', 'personaCleared', 'personaStatus', 'personaNone', 'personaSourceGroup', 'personaSourceGlobal',
   'personaLivelinessQuiet', 'personaLivelinessNormal', 'personaLivelinessLively', 'personaFailed',
   'rulesStatus', 'rulesNone', 'rulesBaseEmpty', 'rulesFileItem', 'rulesSet', 'rulesCleared', 'rulesAdded', 'rulesRemoved', 'rulesRemoveMissing',
-  'rulesBadName', 'rulesUsage', 'rulesTooLarge', 'rulesMarker', 'rulesUnsafe', 'rulesFailed', 'helpCmdRules', 'replyAuditBlocked',
+  'rulesBadName', 'rulesUsage', 'rulesTooLarge', 'rulesMarker', 'rulesUnsafe', 'rulesFailed', 'helpCmdRules', 'replyAuditBlocked', 'startupMissed',
   'helpTitle', 'helpMentionNote', 'helpMentionNoteGroupAdmin', 'helpSectionChat', 'helpCmdNew', 'helpCmdStop', 'helpCmdStatus', 'helpCmdQuota',
   'helpCmdAgentOnce', 'helpCmdHelp', 'helpSectionAgent', 'helpCmdAgentSwitch', 'helpCmdModel', 'helpSectionGroup', 'helpCmdFree', 'helpCmdPersona',
   'helpSectionFolder', 'helpCmdFolder', 'helpSectionUsers', 'helpCmdAdduser', 'helpCmdPermissions',
   'ownQrSuccess', 'ownQrSuccessNoImage', 'ownQrCurrent', 'ownQrCurrentNoImage', 'ownQrFailed',
+  'updateDev', 'updateUpToDate', 'updateFound', 'updateInstalling', 'updateWaitingIdle', 'updateChecking',
+  'updateDownloading', 'updateWaitingInstall', 'updateInstallRunning', 'updateFailed', 'updateDone',
 ] as const;
 export type LinePromptKey = typeof keys[number];
 type PromptCatalog = Record<Locale, Record<LinePromptKey, (params: PromptParams) => string>>;
@@ -105,6 +109,7 @@ export const LINE_PROMPT_CATALOG = {
     rulesUnsafe: () => 'The rule files of this chat are not plain files. Check the chat folder first',
     rulesFailed: () => 'Could not save the rules. Please try again later',
     replyAuditBlocked: () => 'The administrator manages this item.',
+    startupMissed: () => 'Commands or calls received while the system restarted were not run. Please send them again if needed.',
     helpTitle: () => 'Available commands',
     helpMentionNote: () => 'In a group, mention @Agent first, then type the command (/free, /persona and /folder work without the mention).',
     helpMentionNoteGroupAdmin: () => 'Mention @Agent first, then type the command (/free and /persona work without the mention).',
@@ -132,6 +137,17 @@ export const LINE_PROMPT_CATALOG = {
     ownQrCurrent: ({ text }) => `Add-friend QR code and link: ${text}\nSend "/qr 更新" to make a new one. The earlier one will stop working.`,
     ownQrCurrentNoImage: ({ text }) => `Add-friend QR code and link: ${text}\nSend "/qr 更新" to make a new one. The earlier one will stop working.\n(The image was not sent.)`,
     ownQrFailed: ({ code }) => `Unable to create the QR code (${code})`,
+    updateDev: () => 'Automatic update is not available in a development build.',
+    updateUpToDate: ({ current }) => `v${current} is already the latest version.`,
+    updateFound: ({ version, current }) => `Found v${version} (now v${current}). Starting the download.`,
+    updateInstalling: ({ version }) => `Download finished. Installing v${version}. The app will restart.`,
+    updateWaitingIdle: () => 'Download finished. The install starts when the current work is done.',
+    updateChecking: () => 'An update check is already running.',
+    updateDownloading: ({ version, percent }) => `An update is already downloading${version ? ` (v${version})` : ''}: ${percent}%.`,
+    updateWaitingInstall: ({ version }) => `v${version} is downloaded. The install starts when the current work is done.`,
+    updateInstallRunning: ({ version }) => `The install of v${version} is already running.`,
+    updateFailed: ({ stage, code }) => `Update failed at stage ${stage} (${code}). The app stays on the current version.`,
+    updateDone: ({ version }) => `Updated to v${version}.`,
   },
   'zh-TW': {
     permissionReadOnly: () => '唯讀', permissionWorkspaceWrite: () => '工作區可寫',
@@ -203,6 +219,7 @@ export const LINE_PROMPT_CATALOG = {
     rulesUnsafe: () => '此聊天室的規則檔不是一般檔案，請先檢查聊天室資料夾',
     rulesFailed: () => '規則儲存失敗，請稍後再試',
     replyAuditBlocked: () => '此項由管理者管理。',
+    startupMissed: () => '系統重新啟動期間收到的指令或呼叫未執行，需要的話請再送一次。',
     helpTitle: () => '可用指令',
     helpMentionNote: () => '群組內請先標註 @Agent，再輸入指令（/free、/persona、/folder 可不標註）。',
     helpMentionNoteGroupAdmin: () => '請先標註 @Agent，再輸入指令（/free、/persona 可不標註）。',
@@ -230,6 +247,17 @@ export const LINE_PROMPT_CATALOG = {
     ownQrCurrent: ({ text }) => `加好友 QR 碼與連結：${text}\n傳送「/qr 更新」可產生新的，舊的會失效。`,
     ownQrCurrentNoImage: ({ text }) => `加好友 QR 碼與連結：${text}\n傳送「/qr 更新」可產生新的，舊的會失效。\n（圖片傳送失敗）`,
     ownQrFailed: ({ code }) => `無法產生 QR 碼（${code}）`,
+    updateDev: () => '開發版不支援自動更新',
+    updateUpToDate: ({ current }) => `目前 v${current} 已是最新版本`,
+    updateFound: ({ version, current }) => `發現 v${version}（目前 v${current}），開始下載`,
+    updateInstalling: ({ version }) => `下載完成，開始安裝 v${version}，App 將重新啟動`,
+    updateWaitingIdle: () => '下載完成，等目前工作結束後安裝',
+    updateChecking: () => '正在檢查更新，請稍候',
+    updateDownloading: ({ version, percent }) => `正在下載更新${version ? `（v${version}）` : ''}：${percent}%`,
+    updateWaitingInstall: ({ version }) => `v${version} 已下載完成，等目前工作結束後安裝`,
+    updateInstallRunning: ({ version }) => `v${version} 正在安裝中`,
+    updateFailed: ({ stage, code }) => `更新失敗（階段 ${stage}，${code}），保留目前版本`,
+    updateDone: ({ version }) => `已更新到 v${version}`,
   },
   ja: {
     permissionReadOnly: () => '読み取り専用', permissionWorkspaceWrite: () => 'ワークスペース書き込み',
@@ -304,6 +332,7 @@ export const LINE_PROMPT_CATALOG = {
     rulesUnsafe: () => 'このチャットのルールファイルが通常のファイルではありません。先にチャットフォルダーを確認してください',
     rulesFailed: () => 'ルールを保存できませんでした。しばらくしてからもう一度お試しください',
     replyAuditBlocked: () => 'この項目は管理者が管理しています。',
+    startupMissed: () => 'システムの再起動中に受信したコマンドまたは呼び出しは実行されませんでした。必要でしたらもう一度送信してください。',
     helpTitle: () => '使えるコマンド',
     helpMentionNote: () => 'グループでは、先に @Agent をメンションしてからコマンドを入力してください（/free、/persona、/folder はメンション不要）。',
     helpMentionNoteGroupAdmin: () => '先に @Agent をメンションしてからコマンドを入力してください（/free、/persona はメンション不要）。',
@@ -331,6 +360,17 @@ export const LINE_PROMPT_CATALOG = {
     ownQrCurrent: ({ text }) => `友だち追加QRコードとリンク：${text}\n「/qr 更新」を送ると新しいものを作成します。以前のものは無効になります。`,
     ownQrCurrentNoImage: ({ text }) => `友だち追加QRコードとリンク：${text}\n「/qr 更新」を送ると新しいものを作成します。以前のものは無効になります。\n（画像の送信に失敗しました）`,
     ownQrFailed: ({ code }) => `QRコードを作成できません（${code}）`,
+    updateDev: () => '開発版は自動更新に対応していません',
+    updateUpToDate: ({ current }) => `現在の v${current} は最新バージョンです`,
+    updateFound: ({ version, current }) => `v${version} が見つかりました（現在 v${current}）。ダウンロードを開始します`,
+    updateInstalling: ({ version }) => `ダウンロード完了。v${version} をインストールします。アプリが再起動します`,
+    updateWaitingIdle: () => 'ダウンロード完了。現在の作業が終わってからインストールします',
+    updateChecking: () => '更新を確認中です。しばらくお待ちください',
+    updateDownloading: ({ version, percent }) => `更新をダウンロード中です${version ? `（v${version}）` : ''}：${percent}%`,
+    updateWaitingInstall: ({ version }) => `v${version} のダウンロードは完了しています。現在の作業が終わってからインストールします`,
+    updateInstallRunning: ({ version }) => `v${version} をインストール中です`,
+    updateFailed: ({ stage, code }) => `更新に失敗しました（段階 ${stage}、${code}）。現在のバージョンを維持します`,
+    updateDone: ({ version }) => `v${version} に更新しました`,
   },
   ko: {
     permissionReadOnly: () => '읽기 전용', permissionWorkspaceWrite: () => '작업 공간 쓰기',
@@ -405,6 +445,7 @@ export const LINE_PROMPT_CATALOG = {
     rulesUnsafe: () => '이 채팅의 규칙 파일이 일반 파일이 아닙니다. 먼저 채팅 폴더를 확인하세요',
     rulesFailed: () => '규칙을 저장하지 못했습니다. 잠시 후 다시 시도하세요',
     replyAuditBlocked: () => '이 항목은 관리자가 관리합니다.',
+    startupMissed: () => '시스템을 다시 시작하는 동안 받은 명령이나 호출은 실행되지 않았습니다. 필요하면 다시 보내 주세요.',
     helpTitle: () => '사용 가능한 명령',
     helpMentionNote: () => '그룹에서는 먼저 @Agent를 멘션한 뒤 명령을 입력하세요(/free, /persona, /folder는 멘션 없이 사용 가능).',
     helpMentionNoteGroupAdmin: () => '먼저 @Agent를 멘션한 뒤 명령을 입력하세요(/free, /persona는 멘션 없이 사용 가능).',
@@ -432,6 +473,17 @@ export const LINE_PROMPT_CATALOG = {
     ownQrCurrent: ({ text }) => `친구 추가 QR 코드와 링크: ${text}\n"/qr 更新"를 보내면 새로 만듭니다. 이전 것은 사용할 수 없게 됩니다.`,
     ownQrCurrentNoImage: ({ text }) => `친구 추가 QR 코드와 링크: ${text}\n"/qr 更新"를 보내면 새로 만듭니다. 이전 것은 사용할 수 없게 됩니다.\n(이미지 전송에 실패했습니다)`,
     ownQrFailed: ({ code }) => `QR 코드를 만들 수 없습니다(${code})`,
+    updateDev: () => '개발 버전은 자동 업데이트를 지원하지 않습니다',
+    updateUpToDate: ({ current }) => `현재 v${current}이(가) 최신 버전입니다`,
+    updateFound: ({ version, current }) => `v${version}을(를) 찾았습니다(현재 v${current}). 다운로드를 시작합니다`,
+    updateInstalling: ({ version }) => `다운로드 완료. v${version}을(를) 설치합니다. 앱이 다시 시작됩니다`,
+    updateWaitingIdle: () => '다운로드 완료. 현재 작업이 끝나면 설치합니다',
+    updateChecking: () => '업데이트를 확인하는 중입니다. 잠시 기다려 주세요',
+    updateDownloading: ({ version, percent }) => `업데이트를 다운로드하는 중입니다${version ? `(v${version})` : ''}: ${percent}%`,
+    updateWaitingInstall: ({ version }) => `v${version} 다운로드가 완료되었습니다. 현재 작업이 끝나면 설치합니다`,
+    updateInstallRunning: ({ version }) => `v${version}을(를) 설치하는 중입니다`,
+    updateFailed: ({ stage, code }) => `업데이트에 실패했습니다(단계 ${stage}, ${code}). 현재 버전을 유지합니다`,
+    updateDone: ({ version }) => `v${version}(으)로 업데이트했습니다`,
   },
 } satisfies PromptCatalog;
 

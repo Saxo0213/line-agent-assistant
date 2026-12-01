@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { AccountMode, ConversationKey, InboundEnvelope, WritableConversationKey, LineWorkerCommand, LineWorkerEvent, WorkerBinding } from '@line-agent/contracts';
 import { isWritableChatType, diagnosticFailure, InboundEnvelopeSchema, normalizeMentionRanges, type SafeDiagnostic } from '@line-agent/contracts';
 import type { AccountRepository, AdminRepository, AgentJobStatusProjection, FriendWhitelistRepository, MessageRepository, RoutingDecision, SettingsRepository } from '@line-agent/database';
-import type { ExternalMonitorAgentReceipt } from '@line-agent/database';
+import type { ExternalMonitorAgentReceipt, TaskTriggerProbe } from '@line-agent/database';
 import { bridgeNativeEnvelope, normalizedFallbackOrder, routeKeyFor, type AccountSource } from '@line-agent/database';
 import { hasOwnMention, isAgentSwitchText, isFolderCommandText, isFreeCommandText, isPermissionCommandText, isPersonaCommandText, isRulesCommandText, routeTrigger, composeMentionOnlyPrompt, MENTION_CONTEXT_MAX_MESSAGES, type MentionContextMessage, type FolderCommand, type FreeCommand, type PersonaCommand, type RulesCommand, type TriggerDecision } from './trigger-router.js';
 import { executePersonaCommand } from './agent-persona.js';
@@ -22,6 +22,14 @@ import { sessionTag, type ExternalSessionRouting } from './external-session-serv
 
 import { pickWorkerBinding } from '../worker-binding-fields.js';
 export type BoundWorker = WorkerBinding & { mode: AccountMode };
+
+/** A stored live message that an Agent task may watch, as the post-commit callback reads it. */
+export interface TaskStoredMessage {
+  accountId: string; chatType: string; chatId: string; messageId: string; senderId: string;
+  text: string; kind: string; replyToMessageId: string | null; occurredAt: Date;
+  /** True for a message that the startup sync stored (it came while the app was closed). */
+  startup?: true;
+}
 
 /** True when a failed login carries a permanent HTTP 4xx status from LINE (not 408 or 429, which are temporary). The caller checks that the attempt used a stored token. */
 export function isTokenLoginRejection(event: { upstreamStatus?: number | undefined }): boolean {
@@ -117,7 +125,7 @@ export class LineService {
     private readonly freeMode?: FreeModeControl,
     private readonly projectFolders?: ProjectFolderControl,
     private readonly sendSystemText?: (input: { runId: string; target: WritableConversationKey; text: string;
-      principalId: 'system:provider_quota' | 'system:external_session' }) => Promise<SystemTextResult>,
+      principalId: 'system:provider_quota' | 'system:external_session' | 'system:startup_notice' }) => Promise<SystemTextResult>,
     private readonly persistQuotaSnapshot?: (snapshot: import('./provider-quota-service.js').ProviderQuotaSnapshot) => Promise<void>,
     quotaService?: ProviderQuotaService,
     /** The stored quota state of one account source (the system source id equals the provider name). */
@@ -132,6 +140,10 @@ export class LineService {
     private readonly chatRules?: ChatRulesControl,
     /** True when the member is the active group admin of the group or room. Without it no sender is a group admin. */
     private readonly isGroupAdmin?: (key: WritableConversationKey, senderMid: string) => Promise<boolean>,
+    /** True when a message that is not stored yet matches the message trigger of an open Agent task. That message gets no chat Agent job and no auto-reply. */
+    private readonly matchesTaskTrigger?: (probe: TaskTriggerProbe) => Promise<boolean>,
+    /** Called after the ingress commit for each stored live message that an Agent task may watch (Jev mode wakes the task there). Fire and forget: it never blocks or fails ingest. */
+    private readonly onTaskMessageStored?: (message: TaskStoredMessage) => Promise<void> | void,
   ) { this.quotaService = quotaService ?? new ProviderQuotaService((provider, account) => this.agents.queryQuota!(provider, account)); }
 
   private reportFailure(stage: SafeDiagnostic['stage'], error?: unknown): void {
@@ -975,6 +987,11 @@ export class LineService {
           }
         }
       }
+      if (!recovered && account?.mode !== 'PAUSED') {
+        const inserted = new Set(result.insertedMessageIds);
+        this.notifyStartupTaskMessages(prepared.filter(({ envelope }) => inserted.has(envelope.messageId)));
+        this.notifyStartupMissedTriggers(prepared.filter(({ envelope }) => inserted.has(envelope.messageId)), account?.ownMid ?? null);
+      }
       await this.worker.send({ type: 'ackBatch', accountId: binding.accountId, workerInstanceId: binding.workerInstanceId,
         controlEpoch: binding.controlEpoch, batchId: event.batchId, cursorAfter: event.cursorAfter,
         ...(event.startupFinal === true ? { startupComplete: true } : {}) });
@@ -1009,6 +1026,7 @@ export class LineService {
     const groupAdminHelpIds = new Set<string>();
     const primaryAdminMessageIds = new Set<string>();
     const noAutoReplyIds = new Set<string>();
+    const taskJudgeIds = new Set<string>();
     const folderDispatches = new Map<string, FolderCommand>();
     const folderAdminCommandIds = new Set<string>();
     const personaAdminCommandIds = new Set<string>();
@@ -1027,39 +1045,31 @@ export class LineService {
       const permissionTicket = this.permissionCommands?.classify(envelope, directAdmin === true) ?? null;
       if (permissionTicket) permissionTickets.set(envelope, permissionTicket);
       const permissionClaimed = permissionTicketClaimed(permissionTicket);
-      const shouldCheckGroupAuthorization = envelope.chatType !== 'direct' && control.type === 'none'
-        && envelope.ingestion.source === 'live' && envelope.kind === 'text' && envelope.senderId !== ownMid
-        && !administrative.has(envelope.messageId) && (hasOwnMention(envelope, ownMid) || isFreeCommandText(envelope, ownMid) || isFolderCommandText(envelope, ownMid) || isPersonaCommandText(envelope, ownMid) || isRulesCommandText(envelope, ownMid)
-          || isPermissionCommandText(envelope, ownMid) || (this.freeMode?.isActive(key) === true && isAgentSwitchText(envelope, ownMid)));
-      let primaryAdminLookupFailed = false;
-      const primaryAdmin = envelope.chatType === 'direct'
-        ? directAdmin
-        : shouldCheckGroupAuthorization
-          ? await this.admins?.isPrimaryUser(envelope.accountId, envelope.senderId).catch(() => {
-            primaryAdminLookupFailed = true;
-            primaryAdminLookupFailedIds.add(envelope.messageId);
-            return false;
-          }) === true : false;
-      const friendAuthorization = primaryAdmin || primaryAdminLookupFailed ? null
-        : envelope.chatType === 'direct' || shouldCheckGroupAuthorization
-          ? await this.friendWhitelist?.getActiveAuthorization(envelope.accountId, envelope.senderId,
-            envelope.chatType === 'direct' ? { kind: 'ACCOUNT' } : { kind: 'CHAT', chatType: envelope.chatType, chatId: envelope.chatId }) ?? null : null;
-      // A group admin is a member with a friend authorization for this chat plus an active group-admin row. It gets the Primary Admin
-      // routing in its own group or room only; `/folder` stays with the Primary Admin.
-      const groupAdmin = envelope.chatType !== 'direct' && shouldCheckGroupAuthorization && !primaryAdmin && friendAuthorization !== null
-        && await this.isGroupAdmin?.(key, envelope.senderId).catch(() => false) === true;
-      const roomAgentEnabled = envelope.chatType === 'direct'
-        ? conversation?.enabled ?? false
-        : primaryAdmin || (shouldCheckGroupAuthorization && friendAuthorization !== null);
-      const senderIsPrimaryAdmin = envelope.chatType === 'direct'
-        ? primaryAdmin || friendAuthorization !== null
-        : primaryAdmin || groupAdmin;
-      const routedBase = permissionClaimed || primaryAdminLookupFailed ? { type: 'ignore' as const } : routeTrigger(envelope, { ownMid,
-        agentEnabled: roomAgentEnabled, defaultProvider: await resolveChatProvider(this.settings, conversation?.provider),
-        senderIsPrimaryAdmin, primaryAdmin: primaryAdmin === true || groupAdmin, senderIsFolderAdmin: primaryAdmin, groupAdmin,
-        workspaceConfigured: true, freeModeActive: this.freeMode?.isActive(key) ?? false });
+      const routeCtx = await this.routeContext(envelope, ownMid, key, conversation, directAdmin,
+        control.type === 'none' && envelope.ingestion.source === 'live' && envelope.senderId !== ownMid && !administrative.has(envelope.messageId));
+      const { primaryAdmin, friendAuthorization, groupAdmin } = routeCtx;
+      const primaryAdminLookupFailed = routeCtx.lookupFailed;
+      if (primaryAdminLookupFailed) primaryAdminLookupFailedIds.add(envelope.messageId);
+      const routedBase = permissionClaimed || primaryAdminLookupFailed ? { type: 'ignore' as const }
+        : routeTrigger(envelope, await routeCtx.triggerContext());
+      // A live message that matches the message trigger of an open Agent task belongs to that task: no chat Agent job, no auto-reply.
+      // The Primary Admin in the direct chat, command routes and a failed check keep the current route. A free-mode message is checked too.
+      let taskOwned = false;
+      if (this.matchesTaskTrigger && envelope.ingestion.source === 'live' && envelope.senderId !== ownMid && directAdmin !== true
+        && control.type === 'none' && !sensitive && !administrative.has(envelope.messageId) && !permissionClaimed
+        && (routedBase.type === 'prompt' || routedBase.type === 'free_message' || (routedBase.type === 'ignore' && ownMentionBody(envelope, ownMid) !== null))) {
+        try {
+          taskOwned = await this.matchesTaskTrigger({ accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId, senderId: envelope.senderId,
+            mentionIds: envelope.mentionIds, replyToMessageId: envelope.replyToMessageId, text: envelope.text ?? '',
+            messageId: envelope.messageId, kind: envelope.kind });
+        } catch { /* Keep the current route; the check never blocks ingest. */ }
+      }
+      // The messages that the post-commit task callback may judge: the same exclusions as the probe, without the routing condition.
+      if (envelope.ingestion.source === 'live' && envelope.senderId !== ownMid && directAdmin !== true && control.type === 'none' && !sensitive
+        && !administrative.has(envelope.messageId) && !permissionClaimed) taskJudgeIds.add(envelope.messageId);
       // A lone Agent mention calls the Agent with the recent messages of the chat; the batch messages before it are not stored yet.
-      const routed: TriggerDecision = routedBase.type === 'prompt' && routedBase.mentionOnly
+      const routed: TriggerDecision = taskOwned ? { type: 'ignore' }
+        : routedBase.type === 'prompt' && routedBase.mentionOnly
         && !existingRoutes.has(envelope.messageId) && control.type === 'none' && !administrative.has(envelope.messageId) && !sensitive
         ? { ...routedBase, prompt: await composeMentionOnlyPrompt(() => this.loadMentionContext(envelope,
           prepared.slice(0, preparedIndex).filter((item) => item.control.type === 'none' && !item.sensitive && !administrative.has(item.envelope.messageId)))) }
@@ -1071,7 +1081,7 @@ export class LineService {
       if (primaryAdmin === true || groupAdmin) primaryAdminMessageIds.add(envelope.messageId);
       if (groupAdmin && routed.type === 'help') groupAdminHelpIds.add(envelope.messageId);
       // The auto-reply answers only a sender that the Agent does not serve in any other way.
-      if (primaryAdmin === true || friendAuthorization !== null || routed.type !== 'ignore') noAutoReplyIds.add(envelope.messageId);
+      if (taskOwned || primaryAdmin === true || friendAuthorization !== null || routed.type !== 'ignore') noAutoReplyIds.add(envelope.messageId);
       const agentDispatch = routed.type === 'agent_provider' || routed.type === 'agent_usage' || routed.type === 'agent_model' ? routed : null;
       if (routed.type === 'agent_quota') quotaDispatches.add(envelope.messageId);
       if (routed.type === 'permission_hint' && !permissionClaimed && control.type === 'none' && !sensitive) permissionHintDispatches.add(envelope.messageId);
@@ -1233,6 +1243,11 @@ export class LineService {
       if (primaryAdminLookupFailedIds.has(envelope.messageId)) continue;
       if (await this.onInboundEnvelope?.(envelope, secretCandidate, ownMid, binding)) administrative.add(envelope.messageId);
     }
+    if (!recovered && account?.mode !== 'PAUSED') {
+      for (const { envelope } of admitted) {
+        if (taskJudgeIds.has(envelope.messageId) && !administrative.has(envelope.messageId) && !primaryAdminLookupFailedIds.has(envelope.messageId)) this.notifyTaskMessageStored(envelope);
+      }
+    }
     const queued = new Set(result.jobMessageIds);
     const attachmentIds: string[] = [];
     // An attachment of a message that this worker ingested as live downloads at once. Any other source keeps the normal pacing.
@@ -1344,6 +1359,132 @@ export class LineService {
       }
     }
     return [...new Set([...result.insertedMessageIds, ...(result.changedMessageIds ?? [])])];
+  }
+
+  /** Fire and forget: the task callback never blocks or fails ingest, and its error is dropped (it can name message data). */
+  private notifyTaskMessageStored(envelope: InboundEnvelope): void {
+    const callback = this.onTaskMessageStored;
+    if (!callback) return;
+    const message: TaskStoredMessage = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId, messageId: envelope.messageId,
+      senderId: envelope.senderId, text: envelope.text ?? '', kind: envelope.kind, replyToMessageId: envelope.replyToMessageId, occurredAt: new Date(envelope.occurredAt) };
+    void Promise.resolve().then(() => callback(message)).catch(() => undefined);
+  }
+
+  private startupTaskChain: Promise<void> = Promise.resolve();
+
+  /**
+   * Fire and forget, in message order, one at a time: the stored messages of a startup sync wake the tasks like live messages do.
+   * Skipped: a message that is not live, sensitive, a control message, sent by the Agent, a Primary Admin message in the direct chat, or a permission command.
+   * The ack never waits for this. Every error is dropped.
+   */
+  private notifyStartupTaskMessages(items: ReadonlyArray<{ envelope: InboundEnvelope; ownMid: string | null; control: { type: string }; sensitive?: boolean }>): void {
+    const callback = this.onTaskMessageStored;
+    if (!callback || items.length === 0) return;
+    const work = async (): Promise<void> => {
+      for (const { envelope, ownMid, control, sensitive } of items) {
+        try {
+          if (envelope.ingestion.source !== 'live' || sensitive === true || control.type !== 'none' || envelope.senderId === ownMid) continue;
+          const directAdmin = envelope.chatType === 'direct'
+            ? await this.admins?.isPrimaryAdministrator(envelope.accountId, envelope.chatId, envelope.senderId) === true : false;
+          if (directAdmin || permissionTicketClaimed(this.permissionCommands?.classify(envelope, directAdmin) ?? null)) continue;
+          await callback({ accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId, messageId: envelope.messageId,
+            senderId: envelope.senderId, text: envelope.text ?? '', kind: envelope.kind, replyToMessageId: envelope.replyToMessageId,
+            occurredAt: new Date(envelope.occurredAt), startup: true });
+        } catch { /* The task callback never fails ingest; its error can name message data. */ }
+      }
+    };
+    this.startupTaskChain = this.startupTaskChain.then(work, work);
+  }
+
+  /**
+   * The authorization values and the `routeTrigger` context of one inbound message; the live path and the startup notice share it.
+   * `groupCheckBase` is the caller part of the group check (a plain live message of another sender). A lookup failure of the
+   * Primary User check is returned as `lookupFailed`; the caller decides what it means. No effect runs here.
+   */
+  private async routeContext(envelope: InboundEnvelope, ownMid: string | null, key: WritableConversationKey,
+    conversation: Awaited<ReturnType<SettingsRepository['getConversationAgent']>>, directAdmin: boolean, groupCheckBase: boolean): Promise<{
+    lookupFailed: boolean; primaryAdmin: boolean; friendAuthorization: Awaited<ReturnType<NonNullable<LineService['friendWhitelist']>['getActiveAuthorization']>> | null;
+    groupAdmin: boolean; triggerContext: () => Promise<Parameters<typeof routeTrigger>[1]>;
+  }> {
+    const shouldCheckGroupAuthorization = envelope.chatType !== 'direct' && groupCheckBase && envelope.kind === 'text'
+      && (hasOwnMention(envelope, ownMid) || isFreeCommandText(envelope, ownMid) || isFolderCommandText(envelope, ownMid) || isPersonaCommandText(envelope, ownMid) || isRulesCommandText(envelope, ownMid)
+        || isPermissionCommandText(envelope, ownMid) || (this.freeMode?.isActive(key) === true && isAgentSwitchText(envelope, ownMid)));
+    let lookupFailed = false;
+    const primaryAdmin = envelope.chatType === 'direct'
+      ? directAdmin
+      : shouldCheckGroupAuthorization
+        ? await this.admins?.isPrimaryUser(envelope.accountId, envelope.senderId).catch(() => {
+          lookupFailed = true;
+          return false;
+        }) === true : false;
+    const friendAuthorization = primaryAdmin || lookupFailed ? null
+      : envelope.chatType === 'direct' || shouldCheckGroupAuthorization
+        ? await this.friendWhitelist?.getActiveAuthorization(envelope.accountId, envelope.senderId,
+          envelope.chatType === 'direct' ? { kind: 'ACCOUNT' } : { kind: 'CHAT', chatType: envelope.chatType, chatId: envelope.chatId }) ?? null : null;
+    // A group admin is a member with a friend authorization for this chat plus an active group-admin row. It gets the Primary Admin
+    // routing in its own group or room only; `/folder` stays with the Primary Admin.
+    const groupAdmin = envelope.chatType !== 'direct' && shouldCheckGroupAuthorization && !primaryAdmin && friendAuthorization !== null
+      && await this.isGroupAdmin?.(key, envelope.senderId).catch(() => false) === true;
+    const roomAgentEnabled = envelope.chatType === 'direct'
+      ? conversation?.enabled ?? false
+      : primaryAdmin || (shouldCheckGroupAuthorization && friendAuthorization !== null);
+    const senderIsPrimaryAdmin = envelope.chatType === 'direct'
+      ? primaryAdmin || friendAuthorization !== null
+      : primaryAdmin || groupAdmin;
+    return { lookupFailed, primaryAdmin, friendAuthorization, groupAdmin, triggerContext: async () => ({ ownMid,
+      agentEnabled: roomAgentEnabled, defaultProvider: await resolveChatProvider(this.settings, conversation?.provider),
+      senderIsPrimaryAdmin, primaryAdmin: primaryAdmin === true || groupAdmin, senderIsFolderAdmin: primaryAdmin, groupAdmin,
+      workspaceConfigured: true, freeModeActive: this.freeMode?.isActive(key) ?? false }) };
+  }
+
+  private readonly startupMissedNotified = new Set<string>();
+
+  /**
+   * Fire and forget: a message stored by the startup sync that would have called the Agent or run a command is not replayed.
+   * The chat gets one notice per app start. The route comes from `routeTrigger` with the live-path context; no effect runs.
+   * Skipped: not live, sensitive, a control message, sent by the Agent, older than 60 minutes, a message that an open task owns,
+   * a permission command, and the routes `ignore` and `free_message`. Every error is dropped; the ack never waits for this.
+   */
+  private notifyStartupMissedTriggers(items: ReadonlyArray<{ envelope: InboundEnvelope; ownMid: string | null; control: { type: string }; sensitive?: boolean }>,
+    accountOwnMid: string | null): void {
+    if (!this.sendSystemText || items.length === 0) return;
+    const send = this.sendSystemText;
+    const work = async (): Promise<void> => {
+      const chats = new Map<string, WritableConversationKey>();
+      for (const { envelope, ownMid, control, sensitive } of items) {
+        try {
+          if (envelope.ingestion.source !== 'live' || sensitive === true || control.type !== 'none' || envelope.senderId === ownMid
+            || (accountOwnMid !== null && envelope.senderId === accountOwnMid)) continue;
+          if (Date.now() - new Date(envelope.occurredAt).getTime() > 60 * 60 * 1000) continue;
+          const key: WritableConversationKey = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
+          const chatKey = `${key.accountId}\u0000${key.chatType}\u0000${key.chatId}`;
+          if (chats.has(chatKey) || this.startupMissedNotified.has(chatKey)) continue;
+          const conversation = await this.settings.getConversationAgent(key);
+          const directAdmin = envelope.chatType === 'direct'
+            ? await this.admins?.isPrimaryAdministrator(envelope.accountId, envelope.chatId, envelope.senderId) === true : false;
+          const permissionClaimed = permissionTicketClaimed(this.permissionCommands?.classify(envelope, directAdmin) ?? null);
+          if (permissionClaimed) continue;
+          const routeCtx = await this.routeContext(envelope, ownMid, key, conversation, directAdmin, true);
+          if (routeCtx.lookupFailed) continue;
+          const routed = routeTrigger(envelope, await routeCtx.triggerContext());
+          if (routed.type === 'ignore' || routed.type === 'free_message') continue;
+          if (this.matchesTaskTrigger && directAdmin !== true && routed.type === 'prompt') {
+            const owned = await this.matchesTaskTrigger({ accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId,
+              senderId: envelope.senderId, mentionIds: envelope.mentionIds, replyToMessageId: envelope.replyToMessageId, text: envelope.text ?? '',
+              messageId: envelope.messageId, kind: envelope.kind }).catch(() => false);
+            if (owned) continue;
+          }
+          chats.set(chatKey, key);
+        } catch { /* The notice never fails ingest. */ }
+      }
+      for (const [chatKey, key] of chats) {
+        if (this.startupMissedNotified.has(chatKey)) continue;
+        this.startupMissedNotified.add(chatKey);
+        try { await send({ runId: randomUUID(), target: key, text: linePrompt(this.locale, 'startupMissed'), principalId: 'system:startup_notice' }); }
+        catch { /* Dropped: the text holds no message data, but a failed notice never blocks the sync. */ }
+      }
+    };
+    void work().catch(() => undefined);
   }
 
   async idleRoomEffects(): Promise<void> {

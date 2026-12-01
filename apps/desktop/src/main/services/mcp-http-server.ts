@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { randomUUID } from 'node:crypto';
 import type { Socket } from 'node:net';
 import { INTERNAL_MCP_TOKEN_PREFIX } from './internal-mcp-capabilities.js';
-import { SEND_TO_TARGET_TOOL_NAME, WAIT_FOR_ADMIN_REPLY_TOOL_NAME } from '@line-agent/contracts';
+import { CODEX_ASSIST_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, WAIT_FOR_ADMIN_REPLY_TOOL_NAME } from '@line-agent/contracts';
 import { REQUEST_PERMISSION_TOOL_NAME, type McpService } from './mcp-service.js';
 
 export const MCP_HTTP_HOST = '127.0.0.1' as const;
@@ -26,6 +26,8 @@ export interface McpHttpServerOptions {
 
 /** Backstop for a send_to_target call, which waits for the shared paced queue (budget 600 s) plus margin. */
 export const MCP_SEND_REQUEST_TIMEOUT_MS = 605_000;
+/** Backstop for a codex_assist call: the longest Codex run (30 minutes) plus margin. */
+export const MCP_CODEX_ASSIST_REQUEST_TIMEOUT_MS = 1_850_000;
 
 function isInternalToolCall(body: unknown, toolName: string): boolean {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
@@ -39,6 +41,8 @@ const isPermissionPromptCall = (body: unknown): boolean => isInternalToolCall(bo
  * (605 s, above the 600 s limit of both calls).
  */
 const isSendToTargetCall = (body: unknown): boolean => isInternalToolCall(body, SEND_TO_TARGET_TOOL_NAME) || isInternalToolCall(body, WAIT_FOR_ADMIN_REPLY_TOOL_NAME);
+
+const isCodexAssistCall = (body: unknown): boolean => isInternalToolCall(body, CODEX_ASSIST_TOOL_NAME);
 
 export class McpHttpServer {
   private server: Server | null = null;
@@ -261,6 +265,9 @@ export class McpHttpServer {
       if (internalToken && isPermissionPromptCall(parsedBody) && timer) {
         clearTimeout(timer);
         timer = setTimeout(onTimeout, this.approvalRequestTimeoutMs);
+      } else if (internalToken && isCodexAssistCall(parsedBody) && timer) {
+        clearTimeout(timer);
+        timer = setTimeout(onTimeout, MCP_CODEX_ASSIST_REQUEST_TIMEOUT_MS);
       } else if (isSendToTargetCall(parsedBody) && timer) {
         clearTimeout(timer);
         timer = setTimeout(onTimeout, this.sendRequestTimeoutMs);

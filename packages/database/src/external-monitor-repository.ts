@@ -1486,7 +1486,7 @@ export class ExternalMonitorRepository {
           if (staged.rowCount === 1 && input.dispatchEligible === true) {
             await captureScheduleForward(client,{ accountId:input.accountId,chatType:observation.chatType,chatId:observation.chatId,messageId:observation.canonicalMessageId!,attachmentOrder:observation.attachments?.map((item)=>item.id)??[],externalMonitor:true },forwardingText.get(observation.observationId));
             // Message watch of the Agent tasks: under a SAVEPOINT, so a capture failure never aborts this ingress transaction.
-            await captureTaskTriggersSafely(client,{ accountId:input.accountId,chatType:observation.chatType,chatId:observation.chatId,messageId:observation.canonicalMessageId! });
+            await captureTaskTriggersSafely(client,{ accountId:input.accountId,chatType:observation.chatType,chatId:observation.chatId,messageId:observation.canonicalMessageId! },{ forceRules:true });
             // Group todo list: a mention of the Primary Admin or a reply to the Primary Admin. Under a SAVEPOINT, like the task watch.
             await captureTodoSafely(client,{ accountId:input.accountId,chatType:observation.chatType,chatId:observation.chatId,messageId:observation.canonicalMessageId! });
           }

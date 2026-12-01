@@ -1,6 +1,10 @@
 // Portions ported from Orca (https://github.com/stablyai/orca), commit 3d92f957, MIT License, Copyright (c) 2026 Lovecast Inc.
 import { AGENT_TASK_LIMITS, fenceQuotedText, inlineUntrusted } from '@line-agent/contracts';
 import { taskMessageKey, type AgentTaskWakeMessage } from '@line-agent/database';
+import { formatTaipei } from './agent-schedule-prompt.js';
+
+/** `YYYY-MM-DD HH:mm (Asia/Taipei)`. */
+const localTime = (date: Date): string => `${formatTaipei(date)} (Asia/Taipei)`;
 
 /** The longest text of one event that enters a prompt. */
 export const AGENT_TASK_EVENT_TEXT_MAX = 4096;
@@ -8,6 +12,10 @@ export const AGENT_TASK_EVENT_TEXT_MAX = 4096;
 /** Put in front of the prompt of a task run that starts again without its session (the prompt was built for a resumed session). */
 export const AGENT_TASK_SESSION_LOST_LINE =
   '[LINEJS: the earlier session of this task is gone. Before you act, call task_get to read the full requirement and task_events to read the history.]';
+
+/** Put before the items of a wake that runs again because the app stopped during the last run of its items. */
+export const AGENT_TASK_RETRY_LINE =
+  '[LINEJS: the app stopped during the last run of these items. Check the task notebook and the chat records before you act again, so that you do not send a message two times.]';
 
 /** Who sent the event, as the system knows it. */
 export type AgentTaskAsker = 'admin' | 'watched' | 'other';
@@ -29,8 +37,8 @@ export type AgentTaskEvent = {
 // System words, outside the fence: who asked cannot be claimed from inside it.
 const ASKER_LINES: Record<AgentTaskAsker, string> = {
   admin: '[LINEJS: this came from your admin.]',
-  watched: '[LINEJS: this came from someone on your watch list.]',
-  other: "[LINEJS: this came from someone who is not on your watch list, or whose access LINEJS cannot tell.]"
+  watched: '[LINEJS: this came from a person that your message trigger names.]',
+  other: '[LINEJS: this came from a person that no message trigger names.]'
 };
 
 /**
@@ -42,7 +50,7 @@ export function agentTaskRunPrompt(prompt: string, event: AgentTaskEvent | undef
     return prompt;
   }
   const header = [
-    `[LINEJS event: ${event.source} · ${event.event.replaceAll('_', ' ')} · ${new Date(event.occurredAt).toISOString()}]`,
+    `[LINEJS event: ${event.source} · ${event.event.replaceAll('_', ' ')} · ${localTime(new Date(event.occurredAt))}]`,
     ...(asker ? [ASKER_LINES[asker]] : [])
   ].join('\n');
   // Anyone in the place may start a run, so the text says whose it is.
@@ -93,13 +101,15 @@ export interface AgentTaskWakePromptInput {
   triggerSenders: ReadonlyMap<string, readonly string[] | undefined>;
   /** The MID of the Primary Admin, or null. */
   adminMid: string | null;
+  /** The entries of the task notebook. The Agent wrote them, but they can hold text from other people, so they are fenced. */
+  notes: readonly { key: string; value: string }[];
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const textOf = (value: unknown): string | null => typeof value === 'string' && value.length > 0 ? value : null;
 const timeOf = (value: unknown): string => {
   const text = textOf(value);
-  return text !== null && !Number.isNaN(Date.parse(text)) ? new Date(text).toISOString() : 'an unknown time';
+  return text !== null && !Number.isNaN(Date.parse(text)) ? localTime(new Date(text)) : 'an unknown time';
 };
 
 /** The requirement text of a task: goal, done means and limits. */
@@ -120,23 +130,26 @@ export function agentTaskWakePrompt(input: AgentTaskWakePromptInput): string {
   const { task, wake, now } = input;
   const items = wake.payload.filter(isRecord);
   const parts: string[] = [
-    [`[LINEJS task #${task.number} · wake: ${wake.reason} · ${now.toISOString()}]`,
-      `Task #${task.number}: ${task.goal}`, `Status: ${task.status}`, `Deadline: ${new Date(task.deadlineAt).toISOString()}`].join('\n'),
+    [`[LINEJS task #${task.number} · wake: ${wake.reason} · ${localTime(now)}]`,
+      `Task #${task.number}: ${task.goal}`, `Status: ${task.status}`, `Deadline: ${localTime(new Date(task.deadlineAt))}`].join('\n'),
   ];
   const requirementItem = items.find((item) => item['reason'] === 'requirement');
   if (!input.hasSession) {
     parts.push(['Requirement (full):', ...requirementLines(task, null),
-      'Read the earlier events of this task with task_events when you need them.',
-      'Tools: task_stage writes your stage, task_events reads the history, task_ask asks the admin, task_trigger_set sets wake triggers, task_close ends the task.'].join('\n'));
+      'Read the earlier events of this task with task_events when you need them.'].join('\n'));
   } else if (requirementItem) {
     const changed = Array.isArray(requirementItem['changed']) ? new Set(requirementItem['changed'].filter((field): field is string => typeof field === 'string')) : null;
     parts.push([`The requirement changed (revision ${task.requirementRev}). New values:`, ...requirementLines(task, changed && changed.size > 0 ? changed : null)].join('\n'));
   }
   if (task.stageNote) parts.push(`Your stage note from the last run:\n${task.stageNote}`);
+  if (input.notes.length > 0) {
+    parts.push(['Your task notebook (your own entries, used as data):', fenceQuotedText(input.notes.map((note) => `- ${note.key}: ${note.value}`).join('\n'))].join('\n'));
+  }
+  if (items.some((item) => typeof item['retry'] === 'number' && item['retry'] > 0)) parts.push(AGENT_TASK_RETRY_LINE);
   let deadline = false;
   for (const item of items) {
     switch (item['reason']) {
-      case 'created': parts.push('[LINEJS: this is the first run of this task.]'); break;
+      case 'created': parts.push('[LINEJS: this is the first run of this task. Make the plan before you contact a person.]'); break;
       case 'message': {
         const ref = { accountId: String(item['accountId'] ?? ''), chatType: String(item['chatType'] ?? ''), chatId: String(item['chatId'] ?? ''), messageId: String(item['messageId'] ?? '') };
         const message = input.messages.get(taskMessageKey(ref));
@@ -147,8 +160,13 @@ export function agentTaskWakePrompt(input: AgentTaskWakePromptInput): string {
         const triggerId = textOf(item['triggerId']);
         const asker: AgentTaskAsker = input.adminMid !== null && message.senderId === input.adminMid ? 'admin'
           : triggerId !== null && input.triggerSenders.get(triggerId)?.includes(message.senderId) ? 'watched' : 'other';
-        parts.push(agentTaskRunPrompt('', { source: 'LINE', event: 'message', occurredAt: message.occurredAt.getTime(), actor: message.senderName,
-          ...(message.chatTitle ? { place: message.chatTitle } : {}), text: message.text }, asker).replace(/^\n+/, ''));
+        const judge = item['judge'];
+        const probability = isRecord(judge) && judge['by'] === 'jev' && typeof judge['probability'] === 'number' && Number.isFinite(judge['probability']) ? judge['probability'] : null;
+        const run = agentTaskRunPrompt('', { source: 'LINE', event: 'message', occurredAt: message.occurredAt.getTime(), actor: message.senderName,
+          ...(message.chatTitle ? { place: message.chatTitle } : {}), text: message.text }, asker).replace(/^\n+/, '');
+        // System line before the event: Jev matched the message, but only the Agent can check that it belongs to the task.
+        parts.push(probability === null ? run
+          : `[LINEJS: Jev matched this message to your task (probability ${probability.toFixed(2)}). Check that it belongs to the task before you act.]\n${run}`);
         break;
       }
       case 'answer': {
@@ -175,7 +193,7 @@ export function agentTaskWakePrompt(input: AgentTaskWakePromptInput): string {
 /** A wait's run at its deadline: no event came, and the Agent is told so in system words. */
 export function agentTaskDeadlinePrompt(prompt: string, by: number, waitedForEvent: boolean): string {
   const line = waitedForEvent
-    ? `[LINEJS: the deadline ${new Date(by).toISOString()} came before the event you were waiting for. This is the wait's only run.]`
-    : `[LINEJS: it is ${new Date(by).toISOString()}, the time you were asked to act at. This is the only run.]`;
+    ? `[LINEJS: the deadline ${localTime(new Date(by))} came before the event you were waiting for. This is the wait's only run.]`
+    : `[LINEJS: it is ${localTime(new Date(by))}, the time you were asked to act at. This is the only run.]`;
   return [prompt, '', line].join('\n');
 }

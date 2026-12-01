@@ -11,6 +11,7 @@ import { Search } from './pages/Search.js';
 import { Jobs } from './pages/Jobs.js';
 import { Todos } from './pages/Todos.js';
 import { Schedules } from './pages/Schedules.js';
+import { Tasks } from './pages/Tasks.js';
 import { Settings } from './pages/Settings.js';
 import { SetupWizard } from './pages/SetupWizard.js';
 import { accountAvatarRefreshed, LineMediaImage } from './LineMediaImage.js';
@@ -23,7 +24,7 @@ import { UpdatePrompt } from './UpdatePrompt.js';
 import { ConnectionAlert } from './ConnectionAlert.js';
 import { LocalePreferenceSchema, type LocalePreference, type LocaleSnapshot } from '../locale.js';
 
-export type Page = 'conversations' | 'assistant' | 'schedules' | 'search' | 'todos' | 'jobs' | 'settings';
+export type Page = 'conversations' | 'assistant' | 'schedules' | 'tasks' | 'search' | 'todos' | 'jobs' | 'settings';
 const LAST_PAGE_KEY = 'linejs.lastPage';
 const readStoredPage = (): string | null => {
   try { return window.localStorage.getItem(LAST_PAGE_KEY); } catch { return null; }
@@ -40,10 +41,12 @@ const readInitialSettingsTab = (): SettingsTabId => {
 };
 // An explicit open of a specific tab (a redirect, not a user click inside Settings) also becomes the remembered tab.
 const openedTab = (tab: SettingsTabId): SettingsTabId => { storeSettingsTab(tab); return tab; };
-const links: { id: Page; key: 'chats' | 'assistant' | 'agentNavigation' | 'schedules' | 'search' | 'todos' | 'jobs' | 'settings' }[] = [
-  { id: 'conversations', key: 'chats' }, { id: 'assistant', key: 'agentNavigation' }, { id: 'schedules', key: 'schedules' }, { id: 'search', key: 'search' },
+const links: { id: Page; key: 'chats' | 'assistant' | 'agentNavigation' | 'schedules' | 'tasks' | 'search' | 'todos' | 'jobs' | 'settings' }[] = [
+  { id: 'conversations', key: 'chats' }, { id: 'assistant', key: 'agentNavigation' }, { id: 'schedules', key: 'schedules' }, { id: 'tasks', key: 'tasks' }, { id: 'search', key: 'search' },
   { id: 'todos', key: 'todos' }, { id: 'jobs', key: 'jobs' }, { id: 'settings', key: 'settings' },
 ];
+/** Alt+1..4 keep their pages when a link is added to the sidebar. */
+const ALT_SHORTCUT_PAGES: readonly Page[] = ['conversations', 'assistant', 'schedules', 'search'];
 const empty: AppSnapshot = { control: { epoch: 0, activeAccountId: null, phase: 'idle', targetAccountId: null }, defaultProvider: 'claude', components: [], queueDepth: 0, accounts: [], conversations: [], jobs: [], providers: [] };
 export const keyOf = (key: ConversationKey): string => JSON.stringify([key.accountId, key.chatType, key.chatId]);
 export const conversationKey = (conversation: ConversationSummary): ConversationKey => ({ accountId: conversation.accountId, chatType: conversation.chatType, chatId: conversation.chatId });
@@ -231,6 +234,7 @@ export function App({ api = window.lineAgent }: { api?: DesktopApi }) {
         }
       }
       if (event.type === 'lineAvatarRefreshed') accountAvatarRefreshed(event.accountId, event.ownMid);
+      if (event.type === 'todosChanged') scheduleTodoRefresh();
       if (event.type === 'controlChanged') setSnapshot((current) => ({ ...current, control: event.control }));
       if (event.type === 'messageStored') {
         scheduleTodoRefresh();
@@ -311,7 +315,7 @@ export function App({ api = window.lineAgent }: { api?: DesktopApi }) {
     const handler = (event: KeyboardEvent) => {
       if (event.ctrlKey && event.key.toLowerCase() === 'k') { event.preventDefault(); setPage('search'); }
       if (event.key === 'F6' && page === 'conversations') { event.preventDefault(); const ids = ['account-rail', 'conversation-list', 'timeline', 'composer']; const current = ids.findIndex((id) => id === document.activeElement?.id); document.getElementById(ids[(current + 1) % ids.length]!)?.focus(); }
-      if (event.altKey && /^[1-4]$/.test(event.key)) { event.preventDefault(); setPage(links[Number(event.key) - 1]!.id); }
+      if (event.altKey && /^[1-4]$/.test(event.key)) { event.preventDefault(); setPage(ALT_SHORTCUT_PAGES[Number(event.key) - 1]!); }
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
@@ -338,6 +342,7 @@ export function App({ api = window.lineAgent }: { api?: DesktopApi }) {
         {page === 'assistant' && <section className="chat-panel assistant-page" id="active-chat-panel" aria-label={t('assistant')}><AgentRoom api={api} conversation={agentRoom} jobs={snapshot.jobs} providers={snapshot.providers} /></section>}
         {page === 'search' && <Search api={api} accounts={snapshot.accounts} conversations={snapshot.conversations} accountScopeId={searchScopeAccountId} onAccountScopeChange={(accountId) => { setAllAccountsSearchScope(accountId === null); setSearchAccountId(accountId); if (accountId !== null && railAccounts.some((account) => account.accountId === accountId)) setViewAccountId(accountId); }} onOpen={(key) => { setAllAccountsSearchScope(false); setConversationAccountOverrideId(key.accountId); setSelected(keyOf(key)); setPage('conversations'); }} headingRef={heading} />}
         {page === 'schedules' && <Schedules api={api} defaultProvider={snapshot.defaultProvider} providers={snapshot.providers} headingRef={heading} onNotice={setToast} />}
+        {page === 'tasks' && <Tasks api={api} headingRef={heading} />}
         {page === 'todos' && <Todos api={api} accounts={snapshot.accounts} conversations={snapshot.conversations} headingRef={heading} revision={todoRevision} onCountChange={setTodoCount}
           onOpenChat={(todo) => { const key = keyOf({ accountId: todo.accountId, chatType: todo.chatType, chatId: todo.chatId });
             if (!conversationsRef.current.some((item) => !item.localOnly && keyOf(item) === key)) return;

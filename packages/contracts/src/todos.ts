@@ -22,9 +22,18 @@ export const TODO_LIST_MAX = 200;
 /** A todo belongs to a group or a room. A direct chat never has todos. */
 export const TodoChatTypeSchema = z.enum(['group', 'room']);
 export type TodoChatType = z.infer<typeof TodoChatTypeSchema>;
-export const TodoStatusSchema = z.enum(['open', 'done', 'dismissed']);
+/**
+ * pending: an automatic capture that the judge has not decided yet (never listed, never counted).
+ * skipped: the judge said that the message is not a todo.
+ */
+export const TodoStatusSchema = z.enum(['pending', 'open', 'skipped', 'done', 'dismissed']);
 export type TodoStatus = z.infer<typeof TodoStatusSchema>;
-/** mention: the message mentions the Primary Admin or everyone. reply: the message replies to a message of the Primary Admin. */
+/** The statuses that a list call can ask for. `pending` is never listed. */
+export const TodoListStatusSchema = z.enum(['open', 'skipped', 'done', 'dismissed']);
+/** The statuses that a caller can set. Only the judge sets `pending` and `skipped`; a `skipped` todo can only move to `open`. */
+export const TodoSettableStatusSchema = z.enum(['open', 'done', 'dismissed']);
+export type TodoSettableStatus = z.infer<typeof TodoSettableStatusSchema>;
+/** mention: the message mentions the Primary Admin. reply: the message replies to a message of the Primary Admin. */
 export const TodoSourceSchema = z.enum(['mention', 'reply', 'rule', 'agent', 'admin']);
 export type TodoSource = z.infer<typeof TodoSourceSchema>;
 
@@ -56,6 +65,8 @@ export const TodoSchema = z.strictObject({
   jobId: z.string().nullable(),
   text: z.string().max(TODO_TEXT_MAX),
   status: TodoStatusSchema,
+  /** The reason of the judge (at most 300 characters); null when the todo did not pass the judge. */
+  judgeReason: z.string().max(300).nullable(),
   createdAt: z.iso.datetime({ offset: true }),
   updatedAt: z.iso.datetime({ offset: true }),
   closedAt: z.iso.datetime({ offset: true }).nullable(),
@@ -64,7 +75,7 @@ export type Todo = z.infer<typeof TodoSchema>;
 
 /** Filter of a list call. `since` keeps the todos that were created at or after that time. */
 export const TodoListFilterSchema = z.strictObject({
-  status: TodoStatusSchema.optional(),
+  status: TodoListStatusSchema.optional(),
   since: z.iso.datetime({ offset: true }).optional(),
   chat: TodoChatRefSchema.optional(),
 });
@@ -81,7 +92,7 @@ export const TodoAddInputSchema = z.strictObject({
   sourceMessageId: MessageIdSchema.optional(),
 });
 export type TodoAddInput = z.infer<typeof TodoAddInputSchema>;
-export const TodoUpdateInputSchema = z.strictObject({ todoId: z.uuid(), status: TodoStatusSchema });
+export const TodoUpdateInputSchema = z.strictObject({ todoId: z.uuid(), status: TodoSettableStatusSchema });
 export type TodoUpdateInput = z.infer<typeof TodoUpdateInputSchema>;
 
 export const TodoListOutputSchema = z.strictObject({

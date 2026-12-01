@@ -39,6 +39,8 @@ import { AgentService, type AgentFailover, type AgentRunner, type InternalMcpLau
 import { AgentScheduleService } from './services/agent-schedule-service.js';
 import { AgentTaskService } from './services/agent-task-service.js';
 import { FreeModeService } from './services/free-mode-service.js';
+import { TodoJudgeService } from './services/todo-judge-service.js';
+import { CodexAssistService } from './services/codex-assist-service.js';
 import { createReplyContextResolver } from './services/agent-reply-context.js';
 import { PERSONA_DESCRIPTION_SETTING, PERSONA_LIVELINESS_SETTING, readGlobalPersona, resolveEffectivePersona } from './services/agent-persona.js';
 import { defaultProjectPathPolicy } from './services/project-folder-path.js';
@@ -81,6 +83,7 @@ import { BRIDGE_VERIFY_RESULT_CODES, bridgeGateThreshold, isBridgeGateOpen, type
 import { createBridgeAttachmentStore } from './services/official-download-bridge/bridge-attachment-store.js';
 import { FriendEnrollmentService } from './services/friend-enrollment-service.js';
 import { OwnQrService } from './services/own-qr-service.js';
+import { UpdateCommandService, type UpdateControl } from './services/update-command-service.js';
 import { RoomAutomationService, type RoomAutomationTransport } from './services/room-automation.js';
 import { McpService } from './services/mcp-service.js';
 import { AgentApprovalBroker, AgentApprovalBrokerError } from './services/agent-approval-broker.js';
@@ -88,6 +91,9 @@ import { resolveWritePathEvidence } from './services/write-path-evidence.js';
 import { McpHttpServer } from './services/mcp-http-server.js';
 import { LocalMcpConfigError, McpLocalClients, type LocalClientKind } from './services/mcp-local-clients.js';
 import { DpapiUserSecretBackend, type SecretBackend, type SecretStore } from './services/secret-store.js';
+import { JevSettings } from './services/jev-settings.js';
+import { JevUsageTracker } from './services/jev-usage.js';
+import { JevTaskJudge, type JevJudgeResult } from './services/jev-task-judge.js';
 import { AttachmentPreviewService, createRepositoryPreviewAuthority, type PreviewPresenter } from './attachment-preview.js';
 import { createAttachmentIntegrity } from './attachment-integrity.js';
 import { AttachmentOpenService, resolveStoredAttachmentFolder } from './attachment-open.js';
@@ -205,6 +211,9 @@ export interface IntegratedAgent extends AgentRunner {
   /** One tool-less, read-only fast-model turn (group free-mode judge). */
   judge?(request: { provider: AgentProvider; prompt: string; systemPrompt: string; workspacePath: string; resumeSessionId?: string;
     timeoutMs?: number; account?: { id: string; kind: 'system' | 'managed' }; imagePaths?: string[] }): Promise<{ text: string; sessionId: string }>;
+  /** One Codex turn with a workspace-write sandbox and its own tools (codex_assist). Absent: the tool is not offered. */
+  assist?(request: { prompt: string; workspacePath: string; timeoutMs: number; account?: { id: string; kind: 'system' | 'managed' } }):
+    Promise<{ text: string; threadId: string; generatedImages: string[] }>;
   shutdown(): Promise<void>;
 }
 
@@ -236,6 +245,8 @@ export interface ConnectedFacadeOptions {
   chatResourceDiagnosticsDirectory?: string;
   /** App-owned locations (data, installation) that a /folder project folder may never be, contain or sit inside. */
   projectFolderProtectedPaths?: readonly string[];
+  /** The app update service for the LINE `/更新` command. Absent (tests, development): the command answers "development build". */
+  updateControl?: UpdateControl;
   openAttachmentPath?: (file: string) => Promise<string>;
   /** Opens a chat folder in Explorer (shell.openPath); falls back to openAttachmentPath. Resolves to '' on success. */
   openFolderPath?: (folder: string) => Promise<string>;
@@ -771,6 +782,14 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     return { id: row.sourceId, kind: row.kind };
   };
   const settings = new SettingsRepository(options.pool);
+  const jevUsage = new JevUsageTracker(settings);
+  const jevSettings = options.secretStore ? new JevSettings(settings, options.secretStore, jevUsage) : undefined;
+  const taskRepository = new AgentTaskRepository(options.pool);
+  // The Jev judge of the Agent task message watch. Its unavailable codes are audited without any text (at most once per code in 10 minutes).
+  const jevJudge = jevSettings ? new JevTaskJudge({ settings: jevSettings, usage: jevUsage, store: taskRepository,
+    onUnavailable: (code) => { options.audit?.failure({ operation: 'agent', stage: 'response', category: code === 'jev_timeout' ? 'timeout' : 'unavailable', recovery: 'retry', detail: code }); } }) : undefined;
+  const judgeTaskMessage = async (message: Parameters<JevTaskJudge['judge']>[0]): Promise<JevJudgeResult> =>
+    jevJudge ? jevJudge.judge(message) : { kind: 'unavailable', code: 'jev_not_configured' };
   // Toggle of the automatic bridge download for new messages. Default false. Loaded once here and updated on each set.
   let externalBridgeAutoDownload = await settings.getExternalBridgeAutoDownload().catch(() => false);
   // Switch of the add friend from a chat. Default off (a missing row means off); a read error counts as off. Loaded once here and updated on each set; the admission reads the stored value.
@@ -846,9 +865,9 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     ...(options.attachmentClassifierDirectory ? { classifierDirectory: options.attachmentClassifierDirectory } : {}),
     classifier: {
       run: async (request) => {
-        const judge = options.agent.judge;
+        const agent = options.agent;
         const directory = options.attachmentClassifierDirectory;
-        if (!judge || !directory) throw classifierFailure(new Error('Agent support is disabled'));
+        if (!agent.judge || !directory) throw classifierFailure(new Error('Agent support is disabled'));
         let image: Awaited<ReturnType<typeof attachmentStorageService.prepareClassifierImage>> = null;
         try {
           const provider = await resolveChatProvider(settings, (await settings.getConversationAgent(request.key))?.provider);
@@ -856,7 +875,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
           await mkdir(directory, { recursive: true });
           // Only Codex reads an image in the tool-less judge turn. Claude gets the file name and the text only.
           if (provider === 'codex' && request.imageRelativePath) image = await attachmentStorageService.prepareClassifierImage(request.imageRelativePath).catch(() => null);
-          const result = await judge({ provider, prompt: buildClassifierPrompt(request.input, image !== null), systemPrompt: CLASSIFIER_SYSTEM_PROMPT,
+          const result = await agent.judge({ provider, prompt: buildClassifierPrompt(request.input, image !== null), systemPrompt: CLASSIFIER_SYSTEM_PROMPT,
             workspacePath: directory, timeoutMs: CLASSIFIER_TIMEOUT_MS, account, ...(image ? { imagePaths: [image.path] } : {}) });
           return result.text;
         } catch (error) { throw classifierFailure(error); }
@@ -1026,11 +1045,26 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   const chatNotes = new ChatNotesService({ notes: new ChatNotesRepository(options.pool), folders: permissionRepository });
   // Group todo list: the 待辦 page and the todo tools share this repository. A closed todo is deleted 90 days later (at startup, then daily).
   const todoRepository = new TodoRepository(options.pool);
+  // Read-only Agent task view (the 任務 page).
+  const agentTaskView = new AgentTaskRepository(options.pool);
   const purgeTodos = () => { void todoRepository.purgeClosed().catch(() => undefined); };
   purgeTodos();
   const todoPurgeTimer = setInterval(purgeTodos, 24 * 3_600_000);
   todoPurgeTimer.unref();
   startupCleanup.add(() => clearInterval(todoPurgeTimer));
+  // Todo judge: decides the pending candidates of the automatic capture one at a time (a fast, tool-less judge turn in the empty judge folder,
+  // on the default provider and its default account). It runs once at startup and after each stored message. A failure leaves the todo open.
+  const todoJudge = new TodoJudgeService({ store: todoRepository,
+    ...(options.agent.judge && options.freeModeJudgeDirectory ? { judge: async ({ prompt, systemPrompt, timeoutMs }) => {
+      const provider = await resolveDefaultProvider(settings);
+      const account = await quotaAccount(provider);
+      await mkdir(options.freeModeJudgeDirectory!, { recursive: true });
+      return (await options.agent.judge!({ provider, prompt, systemPrompt, workspacePath: options.freeModeJudgeDirectory!, timeoutMs, account })).text;
+    } } : {}),
+    onSettled: () => { if (!closing) options.publish?.({ type: 'todosChanged' }); },
+    onError: (error) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); } });
+  startupCleanup.add(() => todoJudge.stop());
+  todoJudge.kick();
   // Per-chat Agent rules (AGENTS.md, CLAUDE.md, rules/): /rules, the start-of-job sync and the end-of-job protection.
   // A restore is recorded as chat_rules_restored; the bounded diagnostic detail holds the counts.
   const chatRules = new ChatRulesService({ folders: chatFolders, gitExecutable: () => findGitExecutable(),
@@ -1117,7 +1151,12 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     onError: (error) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); } });
   stopAgentSchedules = onceCleanup(async () => { await photoText.stop(); await scheduleForward.stop(); await agentSchedules.stop(); await agentTasks.stop(); });
   startupCleanup.add(stopAgentSchedules);
+  // codex_assist: the Codex CLI does work that the Agent tools cannot do. Offered only when the bridge has `assist`; the account is the effective default Codex source.
+  const codexAssist = options.agent.assist
+    ? new CodexAssistService({ assist: (request) => options.agent.assist!(request), account: () => quotaAccount('codex'), workspacePath: () => workspace.current().catch(() => null) })
+    : undefined;
   mcpService = new McpService({ pool: options.pool, tokens: mcpTokens, messages, approvalBroker, lineSend: agentLineSend, schedules: agentSchedules, tasks: new AgentTaskRepository(options.pool), chatFolders: attachmentStorageService,
+    ...(codexAssist ? { codexAssist } : {}),
     externalSessions: externalSessionService, externalAttachmentWorkspace: async () => workspace.current().catch(() => null),
     // attachmentService is created below; read_message_attachment reads it only when an Agent job calls the tool.
     jobFileAccess: (jobId) => agentService.runFileAccess(jobId),
@@ -1794,6 +1833,11 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   }, audit: options.audit, locale: options.locale ?? 'en',
   ticketStore: { get: (accountId) => settings.getLineOwnTicket(accountId),
     set: (accountId, ticketId) => settings.setLineOwnTicket(accountId, ticketId) } });
+  const updateCommand = new UpdateCommandService({ admins, accounts, workers: {
+    binding: (accountId) => options.workers.binding(accountId),
+    isCurrentActiveControlBinding: (binding) => options.workers.isCurrentActiveControlBinding(binding),
+    async send(command) { await assertLineWriteAllowed(command.accountId); return options.workers.send(command); },
+  }, update: options.updateControl, locale: options.locale ?? 'en' });
   const roomIsCurrentControl = async (binding: WorkerBinding): Promise<boolean> => {
     const [control, current] = await Promise.all([accounts.getControlState(), options.workers.binding(binding.accountId)]);
     return control.activeAccountId === binding.accountId && control.controlEpoch === binding.controlEpoch
@@ -1882,11 +1926,13 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       if (change.kind === 'apply') runAdminChange(envelope.accountId, change.apply);
       const enrolled = await friendEnrollment.handle(envelope, secretCandidate, ownMid, capturedBinding);
       const ownQrHandled = await ownQr.handle(envelope, ownMid, capturedBinding);
-      return paired || change.kind !== 'ignored' || enrolled || ownQrHandled;
+      const updateHandled = await updateCommand.handle(envelope, ownMid, capturedBinding);
+      return paired || change.kind !== 'ignored' || enrolled || ownQrHandled || updateHandled;
     }, admins, workspace, roomAutomation, friendWhitelist,
     async (envelope, candidate, ownMid) => adminPairings.classify(envelope)
       || await friendEnrollment.classify(envelope, candidate, ownMid)
-      || await ownQr.classify(envelope, ownMid),
+      || await ownQr.classify(envelope, ownMid)
+      || await updateCommand.classify(envelope, ownMid),
     (statuses) => {
       for (const projection of statuses) {
         if (isWritableChatType(projection.chatType)) {
@@ -1903,6 +1949,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
           const conversation = await health.conversation(change.key);
           if (conversation) options.publish?.({ type: 'messageStored', key: change.key, messageId: change.messageId, conversation });
         }
+        todoJudge.kick();
       }, { operation: 'line_ingest', identity: { ...(changes[0] ? { accountId: changes[0].key.accountId } : {}), background: true } }).catch(() => undefined);
     }, options.locale ?? 'en', (diagnostic) => options.audit?.failure(diagnostic), freeMode, projectFolders,
     (input) => agentLineSend.sendSystemText(input),
@@ -1911,13 +1958,40 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     (sourceId) => providerQuota.get(sourceId), () => accountSources.list(),
     async (routeKey) => await settings.getAgentAutoFailoverEnabled() ? agents.getRoute(routeKey) : null,
     externalSessionService, chatRules,
-    (key, senderMid) => isGroupAdmin(options.pool, key.accountId, key.chatType, key.chatId, senderMid));
+    (key, senderMid) => isGroupAdmin(options.pool, key.accountId, key.chatType, key.chatId, senderMid),
+    async (probe) => {
+      // Jev mode (the flag of jev_settings): the judge decides. Unavailable (or no judge) keeps the rules result. Rules mode: the rules result.
+      if (!await settings.getJevEnabled().catch(() => false)) return taskRepository.matchesOpenTaskTrigger(probe);
+      if (!await taskRepository.isAgentAccount(probe.accountId)) return false;
+      const judged = await judgeTaskMessage({ accountId: probe.accountId, chatType: probe.chatType, chatId: probe.chatId,
+        ...(probe.messageId ? { messageId: probe.messageId } : {}), senderId: probe.senderId, text: probe.text, ...(probe.kind ? { kind: probe.kind } : {}),
+        replyToMessageId: probe.replyToMessageId, occurredAt: new Date() });
+      return judged.kind === 'task' ? true : judged.kind === 'none' ? false : taskRepository.matchesOpenTaskTrigger(probe);
+    },
+    async (message) => {
+      // After the ingress commit. Rules mode wakes inside the ingress, so nothing is left to do here (a startup message is the exception: the ingress does not wake for it).
+      const source = { accountId: message.accountId, chatType: message.chatType, chatId: message.chatId, messageId: message.messageId };
+      if (!await settings.getJevEnabled().catch(() => false)) {
+        if (message.startup !== true || !await taskRepository.isAgentAccount(message.accountId)) return;
+        for (const match of await taskRepository.matchStoredMessage(source, { triggerNotAfterMessage: true })) await taskRepository.addMessageWake(match.taskId, source, { triggerId: match.triggerId, judge: { by: 'rules' }, triggerNotAfterMessage: true });
+        return;
+      }
+      if (!await taskRepository.isAgentAccount(message.accountId)) return;
+      const judged = await judgeTaskMessage(message);
+      if (judged.kind === 'task') { await taskRepository.addMessageWake(judged.taskId, source, { judge: { by: 'jev', probability: judged.probability }, triggerNotAfterMessage: message.startup === true }); return; }
+      if (judged.kind === 'none') return;
+      // Jev is unavailable: the rules match of the stored message wakes the tasks (fallback).
+      for (const match of await taskRepository.matchStoredMessage(source, { triggerNotAfterMessage: message.startup === true })) {
+        await taskRepository.addMessageWake(match.taskId, source, { triggerId: match.triggerId, judge: { by: 'rules', fallback: judged.code }, triggerNotAfterMessage: message.startup === true });
+      }
+    });
   lineServiceReady = true;
   // The reply to a non-admin chat is audited after the path redaction and before the LINE send (docs/design/non-admin-reply-audit.md).
   const replyAudit = createReplyAuditService({
-    judge: options.agent.judge, directory: options.replyAuditDirectory,
+    judge: options.agent.judge ? (input) => options.agent.judge!(input) : undefined, directory: options.replyAuditDirectory,
     resolvePolicy: (jobId) => resolveJobPolicy(options.pool, jobId),
     freeModeAdminTrigger: (jobId) => isFreeModePrimaryAdminTrigger(options.pool, jobId),
+    hasProjectFolders: async (jobId) => (await agentJobEnvironment.readableProjectFolders(jobId)).length > 0,
     provider: () => resolveDefaultProvider(settings), account: (provider) => quotaAccount(provider),
     appendEvent: (jobId, event) => agents.appendEvent(jobId, event),
     record: (entry) => options.audit?.observed('agent_reply_audit', { initiator: 'system',
@@ -2216,6 +2290,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         const conversation = await health.conversation(key);
         if (conversation) options.publish?.({ type: 'messageStored', key, messageId: envelope.messageId, conversation });
       }
+      todoJudge.kick();
     }
   }, { operation: 'line_ingest', identity: { accountId: event.accountId, workerInstanceId: instance,
     ...('requestId' in event && typeof event.requestId === 'string' ? { requestId: event.requestId } : {}),
@@ -2307,8 +2382,28 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     if ((await accounts.getAccount(binding.accountId))?.productRole !== 'AGENT') return;
     if (signal?.aborted || closing || !lineService.isAuthenticatedReady(current)
       || !options.workers.isCurrentActiveControlBinding(current)) return;
+    await sendUpdatedNotice(current);
     const archiveBinding = asChatResourceBinding(current);
     if (archiveBinding) albumDispatcher.recover(binding.accountId, archiveBinding);
+  }
+
+  /**
+   * After a restart that the LINE `/更新` command started: one "updated" reply to the Primary Admin direct chat.
+   * The flag is cleared before the send, so a failed send is never retried and two ready events never send twice.
+   */
+  async function sendUpdatedNotice(binding: Bound): Promise<void> {
+    const control = options.updateControl;
+    const notice = control?.pendingNotice();
+    if (!control || !notice || notice.accountId !== binding.accountId || closing) return;
+    try { await control.clearNotice(); } catch { return; }
+    try {
+      if (!await admins.isPrimaryAdministrator(notice.accountId, notice.chatId, notice.chatId)) return;
+      await assertLineWriteAllowed(notice.accountId);
+      if (closing || !options.workers.isCurrentActiveControlBinding(binding)) return;
+      await sendLineCommand({ type: 'sendText', ...binding, accountId: notice.accountId, requestId: randomUUID(),
+        chatType: 'direct', chatId: notice.chatId,
+        text: linePrompt(options.locale ?? 'en', 'updateDone', { version: notice.version }), replyToMessageId: null });
+    } catch { console.warn('[update-command] updated notice send failed'); }
   }
 
   async function startStoredAccount(account: Awaited<ReturnType<AccountRepository['getAccount']>> & {}): Promise<Bound> {
@@ -2720,6 +2815,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         if (!committed.replayed && committed.unreadChanged > 0) pendingMonitorRefresh!.pending = true;
         if (!page.hasMore && pendingMonitorRefresh!.pending) {
           options.publish?.({ type: 'externalMonitorRoundComplete', accountId: input.accountId });
+          todoJudge.kick();
           pendingMonitorRefresh!.pending = false;
         }
         return importCursor(checkpoint);
@@ -3259,6 +3355,13 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         agentResidentLimits = request.limits;
         options.agent.setResidentLimits?.({ maxResidents: request.limits.maxResidents, idleMs: request.limits.idleMinutes * 60_000 });
         return { type: request.type, requestId, ok: true, limits: request.limits };
+      }
+      if (request.type === 'getJevSettings' || request.type === 'setJevApiKey' || request.type === 'disableJev' || request.type === 'setJevDailyLimit') {
+        if (!jevSettings) return failure(requestId, 'JEV_SETTINGS_UNAVAILABLE', 'The secret store is not available.');
+        const status = request.type === 'getJevSettings' ? await jevSettings.status()
+          : request.type === 'setJevApiKey' ? await jevSettings.setApiKey(request.apiKey)
+            : request.type === 'setJevDailyLimit' ? await jevSettings.setDailyLimit(request.dailyLimit) : await jevSettings.disable();
+        return { type: request.type, requestId, ok: true, enabled: status.enabled, hasKey: status.hasKey, dailyLimit: status.dailyLimit, usage: status.usage };
       }
       if (request.type === 'getAgentPersona') return { type: request.type, requestId, ok: true, persona: await readGlobalPersona(settings) };
       if (request.type === 'setAgentPersona') {
@@ -4190,6 +4293,19 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
           }
           throw error;
         }
+      }
+      // Agent tasks (the 任務 page). Read only; local data only: no request reaches LINE.
+      if (request.type === 'listAgentTasks') {
+        const result = await agentTaskView.listTasks({ status: request.status, ...(request.cursor !== undefined ? { cursor: request.cursor } : {}) });
+        return { type: request.type, requestId, ok: true, result };
+      }
+      if (request.type === 'getAgentTask') {
+        const task = await agentTaskView.getTaskByNumber(request.taskNumber);
+        if (!task) return { type: request.type, requestId, ok: true, detail: null };
+        const [notes, openAsks, triggers, events] = await Promise.all([
+          agentTaskView.listNotes(task.taskId), agentTaskView.openAsks(task.taskId), agentTaskView.listTriggers(task.taskId), agentTaskView.listRecentEvents(task.taskId, 100),
+        ]);
+        return { type: request.type, requestId, ok: true, detail: { task, notes, openAsks, triggers, events } };
       }
       // Group todo list (the 待辦 page). Local data only: no request reaches LINE.
       if (request.type === 'listTodos') {

@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { AppSnapshot, Todo, TodoListFilter, TodoPage, TodoSource, TodoStatus } from '@line-agent/contracts';
+import type { AppSnapshot, Todo, TodoListFilter, TodoPage, TodoSettableStatus, TodoSource, TodoStatus } from '@line-agent/contracts';
 import { TODO_TEXT_MAX } from '@line-agent/contracts';
 import type { DesktopApi } from '../../preload/api.js';
 import { useDesktopLocale, useDesktopText, useSafeErrorText } from '../desktop-i18n.js';
 
 type Range = '24h' | '72h' | '7d' | 'custom';
-type StatusFilter = TodoStatus | 'all';
+type StatusFilter = NonNullable<TodoListFilter['status']> | 'all';
 const RANGE_HOURS: Record<Exclude<Range, 'custom'>, number> = { '24h': 24, '72h': 72, '7d': 168 };
 const chatKey = (chatType: string, chatId: string): string => JSON.stringify([chatType, chatId]);
 
@@ -73,7 +73,7 @@ export function Todos({ api, accounts, conversations, headingRef, revision, onCo
   }, [api, filter, onCountChange, safeErrorText, text]);
   useEffect(() => { void load(); }, [load]);
 
-  async function change(todo: Todo, next: TodoStatus) {
+  async function change(todo: Todo, next: TodoSettableStatus) {
     if (busyId) return;
     setBusyId(todo.todoId);
     try { await api.updateTodo(todo.todoId, next); await load(); }
@@ -97,7 +97,8 @@ export function Todos({ api, accounts, conversations, headingRef, revision, onCo
   }
 
   const sourceLabel = (source: TodoSource) => ({ mention: text('todoSourceMention'), reply: text('todoSourceReply'), rule: text('todoSourceRule'), agent: text('todoSourceAgent'), admin: text('todoSourceAdmin') })[source];
-  const statusLabel = (value: StatusFilter) => ({ open: text('todoStatusOpen'), done: text('todoStatusDone'), dismissed: text('todoStatusDismissed'), all: text('todoStatusAll') })[value];
+  const statusLabel = (value: TodoStatus | 'all') => ({ pending: text('todoStatusOpen'), open: text('todoStatusOpen'), skipped: text('todoStatusSkipped'),
+    done: text('todoStatusDone'), dismissed: text('todoStatusDismissed'), all: text('todoStatusAll') })[value];
   const formatTime = (iso: string) => new Date(iso).toLocaleString(locale);
 
   return <div className="page todos-page">
@@ -110,7 +111,7 @@ export function Todos({ api, accounts, conversations, headingRef, revision, onCo
         <option value="7d">{text('todoRange7d')}</option><option value="custom">{text('todoRangeCustom')}</option></select></label>
       {range === 'custom' && <label>{text('todoRangeSince')}<input type="datetime-local" value={customSince} onChange={(event) => setCustomSince(event.target.value)} /></label>}
       <label>{text('todoFilterStatus')}<select value={status} onChange={(event) => setStatus(event.target.value as StatusFilter)}>
-        {(['open', 'done', 'dismissed', 'all'] as const).map((value) => <option key={value} value={value}>{statusLabel(value)}</option>)}</select></label>
+        {(['open', 'done', 'dismissed', 'skipped', 'all'] as const).map((value) => <option key={value} value={value}>{statusLabel(value)}</option>)}</select></label>
       <label>{text('todoFilterChat')}<select value={chat} onChange={(event) => setChat(event.target.value)}>
         <option value="">{text('todoChatAll')}</option>
         {(page?.chats ?? []).map((item) => <option key={chatKey(item.chatType, item.chatId)} value={chatKey(item.chatType, item.chatId)}>{item.chatTitle || text('todoUnknownChat')}</option>)}</select></label>
@@ -125,11 +126,14 @@ export function Todos({ api, accounts, conversations, headingRef, revision, onCo
         <time className="muted" dateTime={todo.createdAt}>{formatTime(todo.createdAt)}</time>
       </div>
       <p className="todo-text">{todo.text}</p>
+      {todo.status === 'skipped' && todo.judgeReason && <p className="muted todo-judge-reason">{text('todoJudgeReason', { arg0: todo.judgeReason })}</p>}
       <div className="button-row">
         {todo.status === 'open'
           ? <><button type="button" disabled={busyId !== null} onClick={() => void change(todo, 'done')}>{text('todoActionDone')}</button>
             <button type="button" disabled={busyId !== null} onClick={() => void change(todo, 'dismissed')}>{text('todoActionDismiss')}</button></>
-          : <button type="button" disabled={busyId !== null} onClick={() => void change(todo, 'open')}>{text('todoActionReopen')}</button>}
+          : todo.status === 'skipped'
+            ? <button type="button" disabled={busyId !== null} onClick={() => void change(todo, 'open')}>{text('todoActionAddTodo')}</button>
+            : <button type="button" disabled={busyId !== null} onClick={() => void change(todo, 'open')}>{text('todoActionReopen')}</button>}
         <button type="button" onClick={() => onOpenChat(todo)}>{text('todoActionOpenChat')}</button>
       </div>
     </li>)}</ul>

@@ -426,6 +426,8 @@ export const AgentScheduleSchema = z.strictObject({
   lastOutcome: AgentScheduleRunOutcomeSchema.nullable(),
   createdAt: TimestampSchema,
   updatedAt: TimestampSchema,
+  /** Set by the external list_schedules only: `external` when the external client created the schedule, `app` otherwise. */
+  managedBy: z.enum(['external', 'app']).optional(),
 });
 export type AgentSchedule = z.infer<typeof AgentScheduleSchema>;
 

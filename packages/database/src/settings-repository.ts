@@ -85,8 +85,60 @@ export const EXTERNAL_BRIDGE_DOWNLOAD_ENABLED_KEY = 'external_bridge_download_en
 /** Limits of the resident Claude processes (most live, idle minutes). Value: {maxResidents, idleMinutes}. A missing or invalid row means the defaults. */
 export const AGENT_RESIDENT_LIMITS_KEY = 'agent_resident_limits';
 
+/** Settings of the Jev task-message judge. Value: {"enabled": boolean, "dailyLimit": integer 1..1000000 | null}. A missing or malformed row means off, no limit. The API key is not here; it is in the secret store. */
+export const JEV_SETTINGS_KEY = 'jev_settings';
+
+/** Usage record of the Jev judge (Asia/Taipei day and month counters, last failure code). It never holds message text or the key. */
+export const JEV_USAGE_KEY = 'jev_usage';
+
 export class SettingsRepository {
   constructor(private readonly pool: Pool) {}
+
+  async getJevEnabled(): Promise<boolean> {
+    const result = await this.pool.query<{ value: unknown }>('SELECT value FROM app_settings WHERE key = $1', [JEV_SETTINGS_KEY]);
+    const value = result.rows[0]?.value;
+    return typeof value === 'object' && value !== null && (value as { enabled?: unknown }).enabled === true;
+  }
+
+  /** Merges the fields into the jev_settings object, so the other fields (enabled, dailyLimit) stay. */
+  private async mergeJevSettings(fields: Record<string, unknown>): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO app_settings (key, value) VALUES ($1, $2::jsonb)
+       ON CONFLICT (key) DO UPDATE SET value = CASE WHEN jsonb_typeof(app_settings.value) = 'object' THEN app_settings.value ELSE '{}'::jsonb END || EXCLUDED.value, updated_at = now()`,
+      [JEV_SETTINGS_KEY, JSON.stringify(fields)],
+    );
+  }
+
+  async setJevEnabled(enabled: boolean): Promise<void> {
+    if (typeof enabled !== 'boolean') throw new Error('Jev enabled must be a boolean');
+    await this.mergeJevSettings({ enabled });
+  }
+
+  /** A whole number from 1 to 1,000,000, or null for no limit. A missing or malformed field means null. */
+  async getJevDailyLimit(): Promise<number | null> {
+    const result = await this.pool.query<{ value: unknown }>('SELECT value FROM app_settings WHERE key = $1', [JEV_SETTINGS_KEY]);
+    const value = result.rows[0]?.value;
+    const limit = typeof value === 'object' && value !== null ? (value as { dailyLimit?: unknown }).dailyLimit : undefined;
+    return typeof limit === 'number' && Number.isInteger(limit) && limit >= 1 && limit <= 1_000_000 ? limit : null;
+  }
+
+  async setJevDailyLimit(dailyLimit: number | null): Promise<void> {
+    if (dailyLimit !== null && (!Number.isInteger(dailyLimit) || dailyLimit < 1 || dailyLimit > 1_000_000)) throw new Error('Jev daily limit must be a whole number from 1 to 1000000, or null');
+    await this.mergeJevSettings({ dailyLimit });
+  }
+
+  /** The raw usage record (see jev-usage.ts). Null when there is no row. The caller validates it. */
+  async getJevUsage(): Promise<unknown> {
+    const result = await this.pool.query<{ value: unknown }>('SELECT value FROM app_settings WHERE key = $1', [JEV_USAGE_KEY]);
+    return result.rows[0]?.value ?? null;
+  }
+
+  async setJevUsage(record: unknown): Promise<void> {
+    await this.pool.query(
+      'INSERT INTO app_settings (key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()',
+      [JEV_USAGE_KEY, JSON.stringify(record)],
+    );
+  }
 
   /** A missing or invalid row means the defaults. */
   async getAgentResidentLimits(): Promise<AgentResidentLimits> {

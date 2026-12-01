@@ -30,7 +30,8 @@ import {
   AgentToolAllowlistEntrySchema,
 } from './agent-permissions.js';
 import { ChatNotesChatSchema, ChatNotesSaveResultSchema, ChatNotesVersionTextSchema, ChatNotesViewSchema } from './chat-work-notes.js';
-import { TodoAddFromAdminInputSchema, TodoListFilterSchema, TodoPageSchema, TodoSchema, TodoStatusSchema } from './todos.js';
+import { AgentTaskDetailSchema, AgentTaskGetInputSchema, AgentTaskListFilterSchema, AgentTaskListResultSchema } from './agent-task-view.js';
+import { TodoAddFromAdminInputSchema, TodoListFilterSchema, TodoPageSchema, TodoSchema, TodoSettableStatusSchema } from './todos.js';
 import { ProjectFolderBindInputSchema, ProjectFolderBindStatusSchema, ProjectFolderChatInputSchema, ProjectFolderEntrySchema, ProjectFolderUnbindInputSchema } from './project-folders.js';
 import {
   McpServerStatusSchema,
@@ -51,6 +52,20 @@ export type MessageSearchScope = z.infer<typeof MessageSearchScopeSchema>;
 
 const TimestampSchema = z.iso.datetime({ offset: true });
 const RequestIdSchema = z.strictObject({ requestId: IdSchema });
+/** Daily call limit of the Jev judge: a whole number from 1 to 1,000,000, or null for no limit. */
+const JevDailyLimitSchema = z.number().int().min(1).max(1_000_000).nullable();
+/** The status of the Jev settings card. The API key is never in it. */
+const JevStatusFields = {
+  enabled: z.boolean(),
+  hasKey: z.boolean(),
+  dailyLimit: JevDailyLimitSchema,
+  usage: z.strictObject({
+    dayCalls: z.number().int().min(0), dayInputTokens: z.number().int().min(0),
+    monthCalls: z.number().int().min(0), monthInputTokens: z.number().int().min(0),
+    lastCode: z.string().min(1).max(128).nullable(), lastAt: z.string().min(1).max(64).nullable(),
+  }),
+};
+export type JevSettingsStatus = z.infer<z.ZodObject<typeof JevStatusFields>>;
 const PageSchema = z.strictObject({ before: IdSchema.nullable(), limit: z.number().int().min(1).max(100) });
 const ChatResourceCursorSchema = z.string().max(2048).nullable();
 export const ChatResourceNoteSchema = z.strictObject({ postId: IdSchema.max(256), createdTime: z.number().nullable(), text: z.string().max(262144).nullable(),
@@ -305,13 +320,21 @@ export const IpcRequestSchema = z.discriminatedUnion('type', [
   RequestIdSchema.merge(ChatNotesChatSchema).extend({ type: z.literal('getChatWorkNotes') }),
   RequestIdSchema.merge(ChatNotesChatSchema).extend({ type: z.literal('getChatWorkNoteVersion'), version: z.number().int().positive() }),
   RequestIdSchema.merge(ChatNotesChatSchema).extend({ type: z.literal('saveChatWorkNote'), text: z.string(), baseVersion: z.number().int().min(0) }),
+  // Agent tasks (the 委派任務 page). Read only; local data; none of these requests reaches LINE.
+  RequestIdSchema.merge(AgentTaskListFilterSchema).extend({ type: z.literal('listAgentTasks') }),
+  RequestIdSchema.merge(AgentTaskGetInputSchema).extend({ type: z.literal('getAgentTask') }),
   // Group todo list (the 待辦 page). Local data only; none of these requests reaches LINE.
   RequestIdSchema.merge(TodoListFilterSchema).extend({ type: z.literal('listTodos') }),
   RequestIdSchema.merge(TodoAddFromAdminInputSchema).extend({ type: z.literal('addTodo') }),
-  RequestIdSchema.extend({ type: z.literal('updateTodo'), todoId: z.uuid(), status: TodoStatusSchema }),
+  RequestIdSchema.extend({ type: z.literal('updateTodo'), todoId: z.uuid(), status: TodoSettableStatusSchema }),
   RequestIdSchema.extend({ type: z.literal('getTodoOpenCount') }),
   RequestIdSchema.extend({ type: z.literal('getTodoAutoCapture') }),
   RequestIdSchema.extend({ type: z.literal('setTodoAutoCapture'), enabled: z.boolean() }),
+  // Jev task-message judge (Settings > 助理). The API key is stored in the main process only and is never returned.
+  RequestIdSchema.extend({ type: z.literal('getJevSettings') }),
+  RequestIdSchema.extend({ type: z.literal('setJevApiKey'), apiKey: z.string().trim().min(1).max(512) }),
+  RequestIdSchema.extend({ type: z.literal('disableJev') }),
+  RequestIdSchema.extend({ type: z.literal('setJevDailyLimit'), dailyLimit: JevDailyLimitSchema }),
 ]).superRefine((request, context) => {
   if (request.type === 'switchControl') context.addIssue({ code: 'custom', message: 'Account control is managed internally.' });
   if ((request.type === 'sendText' || request.type === 'replyText') && request.mentions && request.mentions.length > 0) {
@@ -484,6 +507,8 @@ export const IpcEventSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('messageStored'), key: ConversationKeySchema, messageId: IdSchema,
     conversation: ConversationSummarySchema }),
   z.strictObject({ type: z.literal('externalMonitorRoundComplete'), accountId: IdSchema }),
+  /** The todo judge decided a todo: the todo count and the 待辦 page reload. */
+  z.strictObject({ type: z.literal('todosChanged') }),
   z.strictObject({ type: z.literal('lineAvatarRefreshed'), accountId: IdSchema, ownMid: IdSchema }),
   /** Reading phase of the official-LINE identity read behind the external-monitor dialog. */
   z.strictObject({ type: z.literal('externalAdminBindingProgress'), phase: z.enum(['locating', 'reading_identity']) }),
@@ -688,12 +713,18 @@ export const IpcResultSchema = z.union([
     z.strictObject({ type: z.literal('getChatWorkNotes'), requestId: IdSchema, ok: z.literal(true), view: ChatNotesViewSchema }),
     z.strictObject({ type: z.literal('getChatWorkNoteVersion'), requestId: IdSchema, ok: z.literal(true), version: ChatNotesVersionTextSchema }),
     z.strictObject({ type: z.literal('saveChatWorkNote'), requestId: IdSchema, ok: z.literal(true), result: ChatNotesSaveResultSchema }),
+    z.strictObject({ type: z.literal('listAgentTasks'), requestId: IdSchema, ok: z.literal(true), result: AgentTaskListResultSchema }),
+    z.strictObject({ type: z.literal('getAgentTask'), requestId: IdSchema, ok: z.literal(true), detail: AgentTaskDetailSchema.nullable() }),
     z.strictObject({ type: z.literal('listTodos'), requestId: IdSchema, ok: z.literal(true), page: TodoPageSchema }),
     z.strictObject({ type: z.literal('addTodo'), requestId: IdSchema, ok: z.literal(true), created: z.boolean(), todo: TodoSchema }),
     z.strictObject({ type: z.literal('updateTodo'), requestId: IdSchema, ok: z.literal(true), todo: TodoSchema }),
     z.strictObject({ type: z.literal('getTodoOpenCount'), requestId: IdSchema, ok: z.literal(true), count: z.number().int().min(0) }),
     z.strictObject({ type: z.literal('getTodoAutoCapture'), requestId: IdSchema, ok: z.literal(true), enabled: z.boolean() }),
     z.strictObject({ type: z.literal('setTodoAutoCapture'), requestId: IdSchema, ok: z.literal(true), enabled: z.boolean() }),
+    z.strictObject({ type: z.literal('getJevSettings'), requestId: IdSchema, ok: z.literal(true), ...JevStatusFields }),
+    z.strictObject({ type: z.literal('setJevApiKey'), requestId: IdSchema, ok: z.literal(true), ...JevStatusFields }),
+    z.strictObject({ type: z.literal('disableJev'), requestId: IdSchema, ok: z.literal(true), ...JevStatusFields }),
+    z.strictObject({ type: z.literal('setJevDailyLimit'), requestId: IdSchema, ok: z.literal(true), ...JevStatusFields }),
   ]),
   z.strictObject({ type: z.literal('error'), requestId: IdSchema, ok: z.literal(false), code: z.string().min(1),
     message: z.string().min(1), retryable: z.boolean(),

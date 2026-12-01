@@ -53,14 +53,21 @@ database('Agent schedule repository (real database)', () => {
     const accountA = await repo.create({ ...daily('external A'), targets: [{ accountId: 'account-A', chatType: 'group', chatId: 'g-a', title: 'A' }] }, NINE, ['account-A']);
     const accountB = await repo.create({ ...daily('external B'), targets: [{ accountId: 'account-B', chatType: 'group', chatId: 'g-b', title: 'B' }] }, NINE, ['account-B']);
     const internal = await repo.create(daily('internal'), NINE);
+    const appB = await repo.create({ ...daily('app B'), targets: [{ accountId: 'account-B', chatType: 'group', chatId: 'g-b', title: 'B' }] }, NINE);
+    const appDelivery = await repo.create({ ...daily('app delivery B'), delivery: { mode: 'line_target', target: { accountId: 'account-B', chatType: 'group', chatId: 'g-b', title: 'B' } } }, NINE);
 
-    expect((await repo.listExternalScoped(['account-A'])).map((schedule) => schedule.scheduleId)).toEqual([accountA.scheduleId]);
-    expect((await repo.listExternalScoped(['account-A', 'account-B'])).map((schedule) => schedule.scheduleId)).toEqual([accountA.scheduleId, accountB.scheduleId]);
-    await expect(repo.updateExternalScoped(internal.scheduleId, { enabled: false }, ['account-A'], [], NINE)).rejects.toMatchObject({ code: 'SCHEDULE_NOT_FOUND' });
+    // App schedules (scope NULL) are listed when all their accounts are allowed; managedBy tells the two kinds apart.
+    const listed = async (accounts: string[]) => (await repo.listExternalScoped(accounts)).map((schedule) => [schedule.scheduleId, schedule.managedBy]);
+    expect(await listed(['account-A'])).toEqual([[accountA.scheduleId, 'external'], [internal.scheduleId, 'app']]);
+    expect(await listed(['account-A', 'account-B'])).toEqual([[accountA.scheduleId, 'external'], [accountB.scheduleId, 'external'], [internal.scheduleId, 'app'],
+      [appB.scheduleId, 'app'], [appDelivery.scheduleId, 'app']]);
+    await expect(repo.updateExternalScoped(internal.scheduleId, { enabled: false }, ['account-A'], [], NINE))
+      .rejects.toMatchObject({ code: 'SCHEDULE_NOT_FOUND', message: expect.stringContaining('created in the app') });
+    await expect(repo.deleteExternalScoped(internal.scheduleId, ['account-A', 'account-B']))
+      .rejects.toMatchObject({ code: 'SCHEDULE_NOT_FOUND', message: expect.stringContaining('created in the app') });
     await expect(repo.updateExternalScoped(accountA.scheduleId, { targets: [{ accountId: 'account-B', chatType: 'group', chatId: 'g-b', title: 'B' }] },
       ['account-A', 'account-B'], ['account-B'], NINE)).rejects.toMatchObject({ code: 'SCHEDULE_INVALID_TARGET' });
     expect(await repo.deleteExternalScoped(accountB.scheduleId, ['account-A'])).toBe(false);
-    expect(await repo.deleteExternalScoped(internal.scheduleId, ['account-A', 'account-B'])).toBe(false);
     expect(await repo.deleteExternalScoped(accountA.scheduleId, ['account-A'])).toBe(true);
   });
 

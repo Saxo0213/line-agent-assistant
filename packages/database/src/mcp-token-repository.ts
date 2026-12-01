@@ -1,4 +1,4 @@
-import { type ChatNotesChat, type TodoChat, type TodoToolName, TODO_ADD_TOOL_NAME, TODO_LIST_TOOL_NAME, TODO_UPDATE_TOOL_NAME, isTodoToolName, GET_CHAT_NOTES_TOOL_NAME, UPDATE_CHAT_NOTES_TOOL_NAME, AGENT_TASK_ADMIN_TOOL_NAMES,AGENT_TASK_JOB_TOOL_NAMES, isAgentTaskToolName, EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME, GET_CHAT_RULES_TOOL_NAME, SET_CHAT_RULES_TOOL_NAME, GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, isExternalSessionToolName, AGENT_ROOM_HISTORY_TOOL_NAME, isChatDownloadFolderToolName, SET_CHAT_DEFAULT_DOWNLOAD_FOLDER_TOOL_NAME,LIST_SEND_TARGETS_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, SCHEDULE_TOOL_NAMES, isScheduleToolName, MCP_TOOL_EFFECTS, MCP_TOOL_PERMISSIONS, MCP_TOOL_NAMES, McpToolNameSchema, type McpInternalToolName, type EffectivePermissions, type ConversationKey, type McpToolName } from '@line-agent/contracts';
+import { CODEX_ASSIST_TOOL_NAME, type ChatNotesChat, type TodoChat, type TodoToolName, TODO_ADD_TOOL_NAME, TODO_LIST_TOOL_NAME, TODO_UPDATE_TOOL_NAME, isTodoToolName, GET_CHAT_NOTES_TOOL_NAME, UPDATE_CHAT_NOTES_TOOL_NAME, AGENT_TASK_ADMIN_TOOL_NAMES,AGENT_TASK_JOB_TOOL_NAMES, isAgentTaskToolName, EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME, GET_CHAT_RULES_TOOL_NAME, SET_CHAT_RULES_TOOL_NAME, GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, isExternalSessionToolName, AGENT_ROOM_HISTORY_TOOL_NAME, isChatDownloadFolderToolName, SET_CHAT_DEFAULT_DOWNLOAD_FOLDER_TOOL_NAME,LIST_SEND_TARGETS_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, SCHEDULE_TOOL_NAMES, isScheduleToolName, MCP_TOOL_EFFECTS, MCP_TOOL_PERMISSIONS, MCP_TOOL_NAMES, McpToolNameSchema, type McpInternalToolName, type EffectivePermissions, type ConversationKey, type McpToolName } from '@line-agent/contracts';
 import type { Pool, PoolClient } from 'pg';
 import { lockAndCheckAgentAuthorization, lockAndCheckFreeMode } from './agent-authorization.js';
 import { findSharedAdminChat, type SharedAdminChat } from './agent-repository.js';
@@ -41,6 +41,10 @@ export const mayLineSend = (principalId: string): boolean =>
 
 /** Principal of a task run: `internal:task:<taskId>`. Same data scope and permissions as the room operator, one audit identity per task. */
 export const TASK_PRINCIPAL_PREFIX = 'internal:task:';
+
+/** codex_assist (the Codex CLI does the work): the desktop operator, the Primary Admin's LINE jobs and task runs. Never a member job, a schedule or an external client. */
+export const mayCodexAssist = (principalId: string): boolean =>
+  principalId === 'internal:ui' || principalId.startsWith('internal:primary_admin:') || principalId.startsWith(TASK_PRINCIPAL_PREFIX);
 
 /** The Primary Admin's LINE jobs and the desktop operator list, add and update todos. Every other principal may only add (see todoSourceChat). */
 export const mayManageTodos = (principalId: string): boolean => principalId === 'internal:ui' || principalId.startsWith('internal:primary_admin:');
@@ -493,11 +497,13 @@ export class McpTokenRepository {
     /** The todo tools the principal may call (a hint for tools/list; tools/call re-checks). */
     todoTools: TodoToolName[];
     /** The task tools the principal may call (admin tools, job tools, or none); a hint for tools/list, tools/call re-checks. */
-    taskCaller: AgentTaskCaller | null }> {
+    taskCaller: AgentTaskCaller | null;
+    /** True only for the desktop operator, the Primary Admin and a task run (codex_assist); a hint for tools/list, tools/call re-checks. */
+    codexAssist: boolean }> {
     return this.withMcpTransaction(input.signal, async (client) => {
       const resolved = await this.resolveInternalPrincipal(client, input.context, null, true);
       const adminDirect = (await this.primaryAdminDirectJobAccount(client, input.context, resolved.principalId)) !== null;
-      return { taskCaller: agentTaskCallerOf(resolved.principalId),
+      return { taskCaller: agentTaskCallerOf(resolved.principalId), codexAssist: mayCodexAssist(resolved.principalId),
         permissions: resolved.permissions, roomHistory: resolved.history.allowed, lineSend: mayLineSend(resolved.principalId),
         chatFolders: resolved.chatFolderScope !== null, chatFolderScope: resolved.chatFolderScope,
         forwardToSession: adminDirect, summaryGuideWrite: adminDirect || resolved.principalId === 'internal:ui',
@@ -735,6 +741,25 @@ export class McpTokenRepository {
       // The tool body works on the task of the principal only; it runs after this transaction (the caller reads the job row inside execute).
       if (isAgentTaskToolName(input.toolName)) {
         if (!mayCallTaskTool(agentTaskCallerOf(principalId), input.toolName)) {
+          await this.insertAudit(client, {
+            tokenId: null, principalId, initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
+            accountScopes: [], grantVersion: null, disposition: 'PERMISSION_DENIED', resultCount: null,
+          });
+          await client.query('COMMIT');
+          throw new McpDomainError('PERMISSION_DENIED', 'This Agent job does not have permission to use this tool.');
+        }
+        const { data, resultCount } = await input.execute({ client, principalId, authorizedAccountIds: [], ownLineNamesOnly: false });
+        await this.insertAudit(client, {
+          tokenId: null, principalId, initiator: 'internal_agent', action: 'TOOL_CALLED', toolName: input.toolName,
+          accountScopes: [], grantVersion: null, disposition: 'ALLOWED', resultCount: resultCount ?? null,
+        });
+        return data;
+      }
+
+      // codex_assist: the desktop operator, the Primary Admin and a task run, re-derived on every call from the job row.
+      // The tool body only reads the job row; the Codex work runs after this transaction commits.
+      if (input.toolName === CODEX_ASSIST_TOOL_NAME) {
+        if (!mayCodexAssist(principalId)) {
           await this.insertAudit(client, {
             tokenId: null, principalId, initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
             accountScopes: [], grantVersion: null, disposition: 'PERMISSION_DENIED', resultCount: null,

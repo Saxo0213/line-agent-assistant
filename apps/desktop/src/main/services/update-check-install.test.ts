@@ -319,3 +319,84 @@ describe('automatic install', () => {
     service.stop();
   });
 });
+
+describe('LINE update command', () => {
+  const origin = { accountId: 'agent-1', chatId: 'admin-chat' };
+  const run = async (service: Awaited<ReturnType<typeof build>>['service']) => {
+    const steps: any[] = [];
+    await service.runCommand(origin, async (step) => { steps.push(step); });
+    return steps;
+  };
+
+  it('checks and installs at once when idle, with both automatic switches off', async () => {
+    const { updater, calls } = fakeUpdater();
+    const { service, memory } = await build({ updater, calls, initial: { enabled: false }, isIdle: async () => ({ idle: true, reason: null }) });
+    const steps = await run(service);
+    expect(steps.map((step) => step.kind)).toEqual(['found', 'installing']);
+    expect(calls).toEqual(['check', 'download', 'shutdown', 'quitAndInstall']);
+    expect(memory.saved).toMatchObject({ lineCommand: { accountId: 'agent-1', chatId: 'admin-chat', version: '1.0.280' } });
+    service.stop();
+  });
+
+  it('waits for idle when busy and lets the idle tick install later', async () => {
+    const { updater, calls } = fakeUpdater();
+    let idle = false;
+    const { service } = await build({ updater, calls, initial: { enabled: false }, isIdle: async () => ({ idle, reason: idle ? null : 'agent_jobs' }) });
+    const steps = await run(service);
+    expect(steps.map((step) => step.kind)).toEqual(['found', 'waitingIdle']);
+    expect(updater.quitAndInstall).not.toHaveBeenCalled();
+    // A second command while the build waits reports the wait and starts nothing.
+    expect((await run(service)).map((step) => step.kind)).toEqual(['waitingInstall']);
+    idle = true;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(calls).toEqual(['check', 'download', 'shutdown', 'quitAndInstall']);
+    service.stop();
+  });
+
+  it('reports up to date, a failed check with its real error, and the development build', async () => {
+    const upToDate = await build({ updater: fakeUpdater().updater, fetch: async () => new Response(JSON.stringify({ tag_name: 'v1.0.279', html_url: RELEASE_URL, assets: [{ name: 'x-Setup-x64.exe' }] }), { status: 200 }) });
+    expect(await run(upToDate.service)).toEqual([{ kind: 'upToDate', current: '1.0.279' }]);
+    upToDate.service.stop();
+
+    const failing = await build({ updater: fakeUpdater().updater, fetch: async () => new Response('', { status: 503 }) });
+    const failed = await run(failing.service);
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({ kind: 'failed', stage: 'check' });
+    expect(String(failed[0].error.message)).toBe('status 503');
+    failing.service.stop();
+
+    const dev = await build({ canAutoInstall: false });
+    expect(await run(dev.service)).toEqual([{ kind: 'dev' }]);
+    dev.service.stop();
+  });
+
+  it('reports a failed download and keeps the version', async () => {
+    const { updater } = fakeUpdater({ downloadUpdate: vi.fn(async () => { throw Object.assign(new Error('bad hash'), { code: 'ERR_CHECKSUM' }); }) });
+    const { service } = await build({ updater });
+    const steps = await run(service);
+    expect(steps.map((step) => step.kind)).toEqual(['found', 'failed']);
+    expect(steps[1]).toMatchObject({ stage: 'download', error: { code: 'ERR_CHECKSUM' } });
+    expect(updater.quitAndInstall).not.toHaveBeenCalled();
+    service.stop();
+  });
+
+  it('owes the updated notice only when the running version is the commanded target', async () => {
+    const stored = { lineCommand: { accountId: 'agent-1', chatId: 'admin-chat', version: '1.0.280' } };
+    const make = (currentVersion: string, store: UpdateCheckStore) => createUpdateCheckService({ currentVersion, fetch: async () => new Response('{}'), store, openExternal: vi.fn() });
+    // The old build never reached the target: the start clears the flag.
+    const stale = memoryStore(stored);
+    const old = make('1.0.279', stale.store);
+    await old.start();
+    expect(old.pendingLineNotice()).toBeNull();
+    expect(stale.saved).toMatchObject({ lineCommand: null });
+    old.stop();
+    const memory = memoryStore(stored);
+    const updated = make('1.0.280', memory.store);
+    await updated.start();
+    expect(updated.pendingLineNotice()).toEqual({ accountId: 'agent-1', chatId: 'admin-chat', version: '1.0.280' });
+    await updated.clearLineNotice();
+    expect(updated.pendingLineNotice()).toBeNull();
+    expect(memory.saved).toMatchObject({ lineCommand: null });
+    updated.stop();
+  });
+});

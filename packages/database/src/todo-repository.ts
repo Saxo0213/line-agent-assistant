@@ -1,4 +1,4 @@
-import { TODO_LIST_MAX, TODO_RETENTION_DAYS, TODO_TEXT_MAX, type Todo, type TodoChat, type TodoChatType, type TodoListFilter, type TodoPage, type TodoSource, type TodoStatus } from '@line-agent/contracts';
+import { TODO_LIST_MAX, TODO_RETENTION_DAYS, TODO_TEXT_MAX, type Todo, type TodoChat, type TodoChatType, type TodoListFilter, type TodoPage, type TodoSettableStatus, type TodoSource, type TodoStatus } from '@line-agent/contracts';
 import type { Pool, PoolClient } from 'pg';
 import { CONVERSATION_TITLE_SQL, PEER_CONTACT_JOIN, SENDER_CONTACT_JOIN, SENDER_NAME_SQL } from './name-resolution.js';
 
@@ -17,7 +17,7 @@ export class TodoError extends Error {
 
 interface TodoRow {
   todo_id: string; account_id: string; chat_type: TodoChatType; chat_id: string; source_message_id: string | null; sender_id: string | null;
-  source: TodoSource; schedule_id: string | null; job_id: string | null; text: string; status: TodoStatus;
+  source: TodoSource; schedule_id: string | null; job_id: string | null; text: string; status: TodoStatus; judge_reason: string | null;
   created_at: Date; updated_at: Date; closed_at: Date | null; chat_title: string | null; sender_name: string | null;
 }
 
@@ -26,7 +26,7 @@ interface TodoRow {
  * columns that they read from a message row (the sender and the chat of the todo).
  */
 const TODO_SELECT = `SELECT t.todo_id, t.account_id, t.chat_type, t.chat_id, t.source_message_id, t.sender_id, t.source, t.schedule_id, t.job_id,
-    t.text, t.status, t.created_at, t.updated_at, t.closed_at, ${CONVERSATION_TITLE_SQL} AS chat_title, ${SENDER_NAME_SQL} AS sender_name
+    t.text, t.status, t.judge_reason, t.created_at, t.updated_at, t.closed_at, ${CONVERSATION_TITLE_SQL} AS chat_title, ${SENDER_NAME_SQL} AS sender_name
   FROM todos t
   JOIN line_accounts la ON la.account_id = t.account_id
   CROSS JOIN LATERAL (SELECT t.account_id AS account_id, t.chat_type AS chat_type, t.chat_id AS chat_id, t.sender_id AS sender_id) m
@@ -39,7 +39,7 @@ function toTodo(row: TodoRow): Todo {
   return {
     todoId: row.todo_id, accountId: row.account_id, chatType: row.chat_type, chatId: row.chat_id, chatTitle: row.chat_title,
     sourceMessageId: row.source_message_id, senderId: row.sender_id, senderName: row.sender_name, source: row.source,
-    scheduleId: row.schedule_id, jobId: row.job_id, text: row.text, status: row.status,
+    scheduleId: row.schedule_id, jobId: row.job_id, text: row.text, status: row.status, judgeReason: row.judge_reason,
     createdAt: row.created_at.toISOString(), updatedAt: row.updated_at.toISOString(), closedAt: row.closed_at ? row.closed_at.toISOString() : null,
   };
 }
@@ -54,16 +54,18 @@ export function todoText(text: string | null | undefined, kind?: string | null):
 export interface InsertTodoInput {
   accountId: string; chatType: TodoChatType; chatId: string; sourceMessageId: string | null; senderId: string | null;
   source: TodoSource; text: string; scheduleId?: string | null; jobId?: string | null;
+  /** The status of the new todo. Default `open`. The automatic capture uses `pending` (the judge decides later). */
+  status?: 'open' | 'pending';
 }
 
 /** Inserts one todo. A todo for the same message exists already: nothing is written. Returns the id of the new todo, or null. */
 export async function insertTodo(client: Queryable, input: InsertTodoInput): Promise<string | null> {
   const result = await client.query<{ todo_id: string }>(
-    `INSERT INTO todos (account_id, chat_type, chat_id, source_message_id, sender_id, source, schedule_id, job_id, text)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    `INSERT INTO todos (account_id, chat_type, chat_id, source_message_id, sender_id, source, schedule_id, job_id, text, status)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
      ON CONFLICT (chat_type, chat_id, source_message_id) WHERE source_message_id IS NOT NULL DO NOTHING
      RETURNING todo_id`,
-    [input.accountId, input.chatType, input.chatId, input.sourceMessageId, input.senderId, input.source, input.scheduleId ?? null, input.jobId ?? null, input.text]);
+    [input.accountId, input.chatType, input.chatId, input.sourceMessageId, input.senderId, input.source, input.scheduleId ?? null, input.jobId ?? null, input.text, input.status ?? 'open']);
   return result.rows[0]?.todo_id ?? null;
 }
 
@@ -74,13 +76,19 @@ export async function readTodoAutoCapture(client: Queryable): Promise<boolean> {
   return !(typeof value === 'object' && value !== null && (value as { enabled?: unknown }).enabled === false);
 }
 
+/** A `pending` todo that waits for the judge. */
+export interface PendingTodo { todoId: string; accountId: string; chatType: TodoChatType; chatId: string; sourceMessageId: string | null }
+export interface TodoJudgeMessage { senderId: string | null; senderName: string | null; text: string; occurredAt: Date }
+export interface TodoJudgeContext { candidate: TodoJudgeMessage; quoted: TodoJudgeMessage | null; before: TodoJudgeMessage[] }
+
 /** The message that an ingress path stored. */
 export interface TodoCaptureSource { accountId: string; chatType: string; chatId: string; messageId: string }
 
 /**
  * Automatic capture (docs/design/group-todos.md section 2). Called inside a fresh, authorized ingress transaction after the message row
- * is stored. A live message of a group or room becomes a todo when it mentions the Primary Admin or everyone ('@all'), or replies to a
- * message of the Primary Admin. The messages of the Primary Admin and of the Agent account never become todos. Returns 1 when a todo was written.
+ * is stored. A live message of a group or room becomes a candidate (`pending`, decided later by the judge outside this transaction) when it
+ * mentions the Primary Admin or replies to a message of the Primary Admin. '@all' is no trigger. The messages of the Primary Admin and of
+ * the Agent account never become todos. Returns 1 when a candidate was written.
  */
 export async function captureTodo(client: Queryable, source: TodoCaptureSource): Promise<number> {
   if (source.chatType !== 'group' && source.chatType !== 'room') return 0;
@@ -101,10 +109,10 @@ export async function captureTodo(client: Queryable, source: TodoCaptureSource):
   if (!message || !message.sender) return 0;
   if (message.sender === message.admin_mid || message.sender === message.agent_mid || message.sender === message.own_mid) return 0;
   const mentionIds = Array.isArray(message.mention_ids) ? message.mention_ids.filter((id): id is string => typeof id === 'string') : [];
-  const kind: TodoSource | null = mentionIds.includes(message.admin_mid) || mentionIds.includes('@all') ? 'mention' : message.replies_to_admin ? 'reply' : null;
+  const kind: TodoSource | null = mentionIds.includes(message.admin_mid) ? 'mention' : message.replies_to_admin ? 'reply' : null;
   if (!kind) return 0;
   const id = await insertTodo(client, { accountId: source.accountId, chatType: source.chatType, chatId: source.chatId, sourceMessageId: source.messageId,
-    senderId: message.sender, source: kind, text: todoText(message.text, message.kind) });
+    senderId: message.sender, source: kind, text: todoText(message.text, message.kind), status: 'pending' });
   return id ? 1 : 0;
 }
 
@@ -138,11 +146,15 @@ export function captureRuleTodoSafely(client: Queryable, input: { accountId: str
 export class TodoRepository {
   constructor(private readonly pool: Pool) {}
 
-  /** The todos that match the filter, newest first (at most TODO_LIST_MAX). `accountIds` limits the todos to those accounts. */
+  /**
+   * The todos that match the filter, newest first (at most TODO_LIST_MAX). `accountIds` limits the todos to those accounts.
+   * `pending` is never listed. `skipped` is listed only when the filter asks for it.
+   */
   async list(filter: TodoListFilter = {}, accountIds?: readonly string[]): Promise<Todo[]> {
     const values: unknown[] = [];
     const where: string[] = [];
     if (filter.status) { values.push(filter.status); where.push(`t.status = $${values.length}`); }
+    else where.push("t.status IN ('open', 'done', 'dismissed')");
     if (filter.since) { values.push(filter.since); where.push(`t.created_at >= $${values.length}::timestamptz`); }
     if (filter.chat) { values.push(filter.chat.chatType, filter.chat.chatId); where.push(`t.chat_type = $${values.length - 1} AND t.chat_id = $${values.length}`); }
     if (accountIds) { values.push([...accountIds]); where.push(`t.account_id = ANY($${values.length}::text[])`); }
@@ -173,6 +185,7 @@ export class TodoRepository {
          SELECT DISTINCT ON (t.chat_type, t.chat_id) t.chat_type, t.chat_id, t.created_at, ${CONVERSATION_TITLE_SQL} AS title
          FROM todos t LEFT JOIN conversations c ON c.account_id = t.account_id AND c.chat_type = t.chat_type AND c.chat_id = t.chat_id
          ${PEER_CONTACT_JOIN}
+         WHERE t.status <> 'pending'
          ORDER BY t.chat_type, t.chat_id, t.created_at DESC) x
        ORDER BY x.created_at DESC LIMIT 500`)).rows;
     return rows.map((row) => ({ chatType: row.chat_type, chatId: row.chat_id, chatTitle: row.title }));
@@ -204,20 +217,70 @@ export class TodoRepository {
     return { created: false, todo: (await this.get(existing!.todo_id))! };
   }
 
-  /** Sets the status. Reopening clears `closed_at`; a change between two closed states sets it again. Throws TodoError (NOT_FOUND). */
-  async update(todoId: string, status: TodoStatus): Promise<Todo> {
+  /**
+   * Sets the status. Reopening clears `closed_at`; a change between two closed states sets it again. A `pending` todo does not change
+   * (the judge owns it) and a `skipped` todo can only move to `open`. Throws TodoError (NOT_FOUND).
+   */
+  async update(todoId: string, status: TodoSettableStatus): Promise<Todo> {
     const result = await this.pool.query(
       `UPDATE todos SET status = $2::text, updated_at = clock_timestamp(),
          closed_at = CASE WHEN $2::text = 'open' THEN NULL WHEN status = $2::text THEN closed_at ELSE clock_timestamp() END
-       WHERE todo_id = $1`, [todoId, status]);
-    if (result.rowCount === 0) throw new TodoError('NOT_FOUND', 'The todo does not exist.');
+       WHERE todo_id = $1 AND status <> 'pending' AND (status <> 'skipped' OR $2::text = 'open')`, [todoId, status]);
+    if (result.rowCount === 0) throw new TodoError('NOT_FOUND', 'The todo does not exist or cannot change to this status.');
     return (await this.get(todoId))!;
   }
 
-  /** Deletes the todos that were closed longer ago than the retention. Returns how many rows it deleted. */
+  /** Deletes the todos that were closed longer ago than the retention, and the skipped todos that are older than the retention. Returns how many rows it deleted. */
   async purgeClosed(retentionDays: number = TODO_RETENTION_DAYS): Promise<number> {
-    const result = await this.pool.query('DELETE FROM todos WHERE closed_at IS NOT NULL AND closed_at < clock_timestamp() - make_interval(days => $1::int)', [retentionDays]);
+    const result = await this.pool.query(
+      `DELETE FROM todos WHERE (closed_at IS NOT NULL AND closed_at < clock_timestamp() - make_interval(days => $1::int))
+         OR (status = 'skipped' AND created_at < clock_timestamp() - make_interval(days => $1::int))`, [retentionDays]);
     return result.rowCount ?? 0;
+  }
+
+  /** The oldest `pending` todo that is not in `exclude`, or null. */
+  async nextPending(exclude: readonly string[] = []): Promise<PendingTodo | null> {
+    const row = (await this.pool.query<{ todo_id: string; account_id: string; chat_type: TodoChatType; chat_id: string; source_message_id: string | null }>(
+      `SELECT todo_id, account_id, chat_type, chat_id, source_message_id FROM todos
+       WHERE status = 'pending' AND NOT (todo_id = ANY($1::uuid[])) ORDER BY created_at, todo_id LIMIT 1`, [[...exclude]])).rows[0];
+    return row ? { todoId: row.todo_id, accountId: row.account_id, chatType: row.chat_type, chatId: row.chat_id, sourceMessageId: row.source_message_id } : null;
+  }
+
+  /**
+   * What the judge reads for one pending todo: the candidate message, the Primary Admin message that it replies to, and the 10 messages
+   * before it in the same chat (oldest first). Null when the candidate message is gone.
+   */
+  async judgeContext(todo: PendingTodo): Promise<TodoJudgeContext | null> {
+    if (todo.sourceMessageId === null) return null;
+    const { accountId, chatType, chatId, sourceMessageId } = todo;
+    const select = async (where: string, values: unknown[], tail: string): Promise<Array<TodoJudgeMessage & { messageId: string; replyTo: string | null }>> =>
+      (await this.pool.query<{ message_id: string; reply_to: string | null; sender_id: string | null; sender_name: string | null; text: string; kind: string; occurred_at: Date }>(
+        `SELECT m.message_id, m.reply_to_message_id AS reply_to, m.sender_id, ${SENDER_NAME_SQL} AS sender_name, COALESCE(m.text_content, '') AS text, m.kind, m.occurred_at
+         FROM messages m
+         JOIN line_accounts la ON la.account_id = m.account_id
+         LEFT JOIN conversations c ON c.account_id = m.account_id AND c.chat_type = m.chat_type AND c.chat_id = m.chat_id
+         LEFT JOIN conversation_members cm ON cm.account_id = m.account_id AND cm.chat_type = m.chat_type AND cm.chat_id = m.chat_id AND cm.member_id = m.sender_id
+         ${SENDER_CONTACT_JOIN}
+         ${PEER_CONTACT_JOIN}
+         WHERE m.account_id = $1 AND m.chat_type = $2 AND m.chat_id = $3 AND ${where}
+           AND COALESCE(m.content->>'type', '') <> 'unsent' AND NOT (m.raw ? 'sourceDeleted') ${tail}`, [accountId, chatType, chatId, ...values])).rows.map((row) => ({
+        messageId: row.message_id, replyTo: row.reply_to, senderId: row.sender_id, senderName: row.sender_name,
+        text: todoText(row.text, row.kind), occurredAt: row.occurred_at }));
+    const candidate = (await select('m.message_id = $4', [sourceMessageId], 'LIMIT 1'))[0];
+    if (!candidate) return null;
+    const quoted = candidate.replyTo ? (await select('m.message_id = $4', [candidate.replyTo], 'LIMIT 1'))[0] ?? null : null;
+    const before = await select('(m.occurred_at, m.message_id) < (SELECT occurred_at, message_id FROM messages WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3 AND message_id = $4)',
+      [sourceMessageId], 'ORDER BY m.occurred_at DESC, m.message_id DESC LIMIT 10');
+    const strip = ({ messageId: _id, replyTo: _reply, ...message }: TodoJudgeMessage & { messageId: string; replyTo: string | null }): TodoJudgeMessage => message;
+    return { candidate: strip(candidate), quoted: quoted ? strip(quoted) : null, before: before.reverse().map(strip) };
+  }
+
+  /** The judge decided a `pending` todo: `open` when it is a todo, else `skipped`. Returns false when the todo is not pending any more. */
+  async settleJudged(todoId: string, isTodo: boolean, reason: string | null): Promise<boolean> {
+    const result = await this.pool.query(
+      `UPDATE todos SET status = CASE WHEN $2::boolean THEN 'open' ELSE 'skipped' END, judge_reason = $3::text, updated_at = clock_timestamp()
+       WHERE todo_id = $1 AND status = 'pending'`, [todoId, isTodo, reason === null ? null : Array.from(reason).slice(0, 300).join('')]);
+    return (result.rowCount ?? 0) > 0;
   }
 
   async getAutoCapture(): Promise<boolean> {

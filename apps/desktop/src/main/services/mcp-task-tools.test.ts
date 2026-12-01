@@ -150,6 +150,28 @@ database('task tools: authorization and semantics (real database)', () => {
     expect(errorCode(await room.call('task_cancel', { taskNumber: target.number }))).toBe('item_closed');
   });
 
+  it('lets the admin update the limits of an open task and wakes the task with the requirement', async () => {
+    const task = await makeTask('to update');
+    const room = open(await roomJob());
+    expect(errorCode(await room.call('task_update', { taskNumber: task.number }))).toBe('invalid_argument');
+    expect(errorCode(await room.call('task_update', { taskNumber: 999_999, limits: 'x' }))).toBe('not_found');
+    expect(resultOf(await room.call('task_update', { taskNumber: task.number, limits: 'Pay up to 900' })).structuredContent).toMatchObject({ task: { number: task.number } });
+    expect(await tasks.getTask(task.taskId)).toMatchObject({ limits: 'Pay up to 900', requirementRev: task.requirementRev + 1 });
+    const wakes = await pool.query("SELECT reason FROM agent_task_wakes WHERE task_id = $1 AND state = 'open'", [task.taskId]);
+    expect(wakes.rows.length).toBe(1);
+    expect(JSON.stringify((await pool.query('SELECT payload FROM agent_task_wakes WHERE task_id = $1', [task.taskId])).rows)).toContain('requirement');
+  });
+
+  it('lets a task job write notebook entries that task_get shows, and refuses the admin', async () => {
+    const task = await makeTask('notebook');
+    const own = open(await taskJob(task.taskId));
+    expect(errorCode(await own.call('task_note_set', { key: '', value: 'x' }))).toBe('invalid_argument');
+    expect(resultOf(await own.call('task_note_set', { key: '日期', value: '12/10 18:30，確定' })).structuredContent).toMatchObject({ notes: [{ key: '日期', value: '12/10 18:30，確定' }] });
+    expect(resultOf(await own.call('task_get')).structuredContent?.notes).toMatchObject([{ key: '日期', value: '12/10 18:30，確定' }]);
+    const room = open(await roomJob());
+    expect(errorCode(await room.call('task_note_set', { key: 'k', value: 'v' }))).toBe('task_not_permitted');
+  });
+
   it('answers a question by number, shows the open ask in task_get, and keeps the admin message unsent', async () => {
     const task = await makeTask();
     const own = open(await taskJob(task.taskId));

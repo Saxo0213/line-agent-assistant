@@ -328,6 +328,7 @@ describe('schedule tools (mocked repository)', () => {
     const service = new McpService({ pool: {} as Pool, tokens, messages: {} as MessageRepository, schedules: handler });
     const listed = await service.handleExternalJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
     expect(JSON.stringify(listed.body)).toContain('list_schedules');
+    expect(JSON.stringify(listed.body)).toContain('managedBy');
     const called = await service.handleExternalJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_schedules', arguments: {} } });
     expect(called.httpStatus).toBe(200);
     expect(handler.listExternal).toHaveBeenCalledWith(['agent']);

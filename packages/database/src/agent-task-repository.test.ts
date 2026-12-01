@@ -63,6 +63,20 @@ database('Agent task repository (real database)', () => {
     await expect(repo.closeTask(task.taskId, { outcome: 'done', closeNote: 'again' }, agent, NOW)).rejects.toMatchObject({ code: 'item_closed' });
   });
 
+  it('keeps a task notebook: the same key replaces the entry, the 51st new key is refused, a missing key is not_found, a closed task is read only', async () => {
+    const task = await make();
+    await repo.setNote(task.taskId, '日期', '12/10，待確認', agent, NOW);
+    const replaced = await repo.setNote(task.taskId, '日期', '12/10 18:30，確定', agent, at(1000));
+    expect(replaced.map((note) => [note.key, note.value])).toEqual([['日期', '12/10 18:30，確定']]);
+    for (let i = 1; i < 50; i++) await repo.setNote(task.taskId, `key ${i}`, 'v', agent, at(2000 + i));
+    await expect(repo.setNote(task.taskId, 'one too many', 'v', agent, NOW)).rejects.toMatchObject({ code: 'limit_reached' });
+    await expect(repo.setNote(task.taskId, 'key 1', 'changed', agent, NOW)).resolves.toHaveLength(50);
+    await expect(repo.removeNote(task.taskId, 'missing', agent, NOW)).rejects.toMatchObject({ code: 'not_found' });
+    await expect(repo.removeNote(task.taskId, 'key 1', agent, NOW)).resolves.toHaveLength(49);
+    await repo.closeTask(task.taskId, { outcome: 'done', closeNote: 'ok' }, agent, NOW);
+    await expect(repo.setNote(task.taskId, 'late', 'v', agent, NOW)).rejects.toMatchObject({ code: 'item_closed' });
+  });
+
   it('folds requirement and answer events into the one open wake', async () => {
     const task = await make();
     await repo.updateRequirement(task.taskId, { goal: 'new goal' }, admin, NOW);
@@ -308,6 +322,19 @@ database('Agent task message watch (real database)', () => {
     expect(await capture(await ingest('r2', { replyTo: 'agent-msg', chatId: 'g2' }))).toBe(0);
     expect(await capture(await ingest('r3', { replyTo: 'agent-msg' }))).toBe(1);
     expect(await openItems(task.taskId)).toMatchObject([{ messageId: 'r3' }]);
+  });
+
+  it('tells before storage whether a message matches an open task trigger, with the same match as the capture', async () => {
+    const { task } = await watcher({ mentionAgent: true, keywords: ['flight'] });
+    const probe = { accountId: 'agent', chatType: 'group', chatId: 'g1', senderId: 'u-alice', mentionIds: ['u-agent'], replyToMessageId: null, text: 'FLIGHT?' };
+    expect(await repo.matchesOpenTaskTrigger(probe)).toBe(true);
+    expect(await repo.matchesOpenTaskTrigger({ ...probe, mentionIds: [] })).toBe(false);
+    expect(await repo.matchesOpenTaskTrigger({ ...probe, senderId: 'u-agent' })).toBe(false);
+    await ingest('agent-q', { senderId: 'u-agent' });
+    await watcher({ replyToAgent: true });
+    expect(await repo.matchesOpenTaskTrigger({ ...probe, mentionIds: [], text: 'x', replyToMessageId: 'agent-q' })).toBe(true);
+    await repo.closeTask(task.taskId, { outcome: 'done', closeNote: 'ok' }, agent, NOW);
+    expect(await repo.matchesOpenTaskTrigger(probe)).toBe(false);
   });
 
   it('matches keywords without case, and not a text with no keyword', async () => {

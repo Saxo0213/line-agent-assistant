@@ -22,6 +22,7 @@ export const REPLY_AUDIT_SYSTEM_PROMPT = [
   'Set allow to false when the reply draft gives the member:',
   '- system information: the app version, settings, folders and paths, permissions, tools, other chats, schedules, or audit records;',
   '- private data of other chats or of other members.',
+  'When the member has project folders: the names of the folders and files inside these project folders, and the file work in them, are content of this chat. They are not system information.',
   'Set allow to true for all other replies: general answers, the content of this chat, and public knowledge.',
   'The scan result lists patterns that a program found. A pattern is a hint. Judge the meaning of the reply.',
   '',
@@ -30,10 +31,11 @@ export const REPLY_AUDIT_SYSTEM_PROMPT = [
   'Use the category "none" when allow is true.',
 ].join('\n');
 
-export function buildReplyAuditPrompt(input: { requester: ReplyRequester; chatType: string | null; triggerText: string; hits: readonly ReplyPatternCategory[]; draft: string }): string {
+export function buildReplyAuditPrompt(input: { requester: ReplyRequester; chatType: string | null; projectFolders: boolean; triggerText: string; hits: readonly ReplyPatternCategory[]; draft: string }): string {
   return [
     `Requester: ${input.requester === 'admin' ? 'primary administrator' : 'member'}`,
     `Chat type: ${input.chatType ?? 'unknown'}`,
+    `Member project folders: ${input.projectFolders ? 'yes' : 'no'}`,
     `Scan result: ${input.hits.length > 0 ? input.hits.join(', ') : 'none'}`,
     'Trigger message (first 1000 characters):',
     '<<<',
@@ -66,6 +68,8 @@ export interface ReplyAuditJob { jobId: string; accountId: string | null; chatTy
 export interface ReplyAuditDependencies {
   /** The requester of the job. A failure counts as `member`. */
   requester(jobId: string): Promise<ReplyRequester>;
+  /** True when the job has readable project folders. Absent or a failure counts as false. */
+  hasProjectFolders?(jobId: string): Promise<boolean>;
   /** One tool-less turn of the audit session. It resolves with the answer text. */
   judge(request: { prompt: string; systemPrompt: string; timeoutMs: number }): Promise<string>;
   /** Writes one audit row. It never holds message text. */
@@ -97,7 +101,11 @@ export class ReplyAuditService {
     try { requester = await this.dependencies.requester(job.jobId); } catch (error) { this.dependencies.onError?.(error); }
     if (requester === 'admin') return { kind: 'pass' };
     const hits = scanReplyPatterns(draft, this.dependencies.patterns);
-    const verdict = await this.judge({ requester, chatType: job.chatType, triggerText: job.prompt, hits, draft });
+    let projectFolders = false;
+    if (this.dependencies.hasProjectFolders) {
+      try { projectFolders = await this.dependencies.hasProjectFolders(job.jobId); } catch (error) { this.dependencies.onError?.(error); }
+    }
+    const verdict = await this.judge({ requester, chatType: job.chatType, projectFolders, triggerText: job.prompt, hits, draft });
     if (verdict === null) {
       if (hits.length > 0) return this.block(job, draft, 'blocked', replyAuditDetail(hits, 'judge_unavailable'));
       this.record(job, 'judge_unavailable', replyAuditDetail(hits, 'judge_unavailable'));

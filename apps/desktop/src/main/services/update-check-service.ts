@@ -41,8 +41,36 @@ export type UpdateCheckPersisted = {
   autoInstall: boolean;
   /** Version that ran when an automatic download became ready; read once at the next start to record `installed`. */
   autoInstallFrom: string | null;
+  /** Set when the install was requested by the LINE `/更新` command: the reply target and the target version. Read after the restart to send "updated", then cleared. */
+  lineCommand: UpdateLineNotice | null;
 };
-export const DEFAULT_PERSISTED: UpdateCheckPersisted = { enabled: true, autoInstall: true, autoInstallFrom: null, lastCheckedAt: null, lastCheckFailed: false, latestVersion: null, releaseUrl: null, available: false, ignoredVersion: null, pendingInstallTarget: null, installedNotice: null };
+
+/** Where the LINE `/更新` command replies, and the version that the command installs. */
+export type UpdateLineNotice = { accountId: string; chatId: string; version: string };
+export type UpdateCommandOrigin = { accountId: string; chatId: string };
+export type UpdateCommandStage = 'check' | 'download' | 'install';
+/** One step of the LINE `/更新` flow. The command service turns each step into one reply. */
+export type UpdateCommandStep =
+  | { kind: 'dev' }
+  | { kind: 'upToDate'; current: string }
+  | { kind: 'checking' }
+  | { kind: 'downloading'; version: string | null; percent: number }
+  | { kind: 'waitingInstall'; version: string | null }
+  | { kind: 'installRunning'; version: string | null }
+  | { kind: 'found'; version: string; current: string }
+  | { kind: 'installing'; version: string }
+  | { kind: 'waitingIdle'; version: string }
+  /** `error` keeps the real error object; the command service reads its code. */
+  | { kind: 'failed'; stage: UpdateCommandStage; error: unknown };
+
+function parseLineNotice(value: unknown): UpdateLineNotice | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const { accountId, chatId, version } = value as Record<string, unknown>;
+  const parsed = parseReleaseVersion(version);
+  if (typeof accountId !== 'string' || accountId === '' || typeof chatId !== 'string' || chatId === '' || !parsed) return null;
+  return { accountId, chatId, version: parsed.join('.') };
+}
+export const DEFAULT_PERSISTED: UpdateCheckPersisted = { enabled: true, autoInstall: true, autoInstallFrom: null, lineCommand: null, lastCheckedAt: null, lastCheckFailed: false, latestVersion: null, releaseUrl: null, available: false, ignoredVersion: null, pendingInstallTarget: null, installedNotice: null };
 
 /** The slice of electron-updater's AppUpdater that the service drives; injected so tests never touch the real updater. */
 export type AppUpdaterLike = {
@@ -150,6 +178,12 @@ export function createUpdateCheckService(options: Options) {
   let installBusy = false;
   let blockedBy: UpdateCheckState['autoInstallBlockedBy'] = null;
   let stopped = false;
+  /** True while a LINE `/更新` run owns the check and the download; the automatic download waits. */
+  let commandRunning = false;
+  /** True from the command's download until the install ends or fails; lets the idle tick and the exit install run when the settings turn the automatic path off. */
+  let commandRun = false;
+  /** The real error of the last failed check, for the command reply. */
+  let lastCheckError: unknown;
   const canAutoInstall = options.canAutoInstall === true && options.getUpdater !== undefined;
 
   const state = (): UpdateCheckState => ({
@@ -248,7 +282,7 @@ export function createUpdateCheckService(options: Options) {
 
   const emitAuto = (event: AutoInstallEvent) => { try { options.onAutoInstall?.(event); } catch { /* A broken sink must not break the update. */ } };
   const clearIdleTimer = () => { if (idleTimer !== undefined) { clearTimeout(idleTimer); idleTimer = undefined; } };
-  const autoActive = () => persisted.enabled && persisted.autoInstall && canAutoInstall;
+  const autoActive = () => canAutoInstall && (commandRun || (persisted.enabled && persisted.autoInstall));
   const scheduleIdleCheck = () => {
     clearIdleTimer();
     if (stopped) return;
@@ -261,6 +295,7 @@ export function createUpdateCheckService(options: Options) {
     installStage = 'none';
     blockedBy = null;
     installing = false;
+    commandRun = false;
     download = { status: 'error', percent: 0 };
     publish();
   };
@@ -270,8 +305,8 @@ export function createUpdateCheckService(options: Options) {
    * The install steps of the automatic path: normal shutdown, then the silent installer. One failure ends the automatic path.
    * The idle tick and 「立即更新」 both call this; `manual` only marks the system records.
    */
-  async function runInstall(target: AppUpdaterLike, manual: boolean): Promise<void> {
-    if (installBusy || installStarted) return;
+  async function runInstall(target: AppUpdaterLike, manual: boolean): Promise<{ failed: false } | { failed: true; error: unknown }> {
+    if (installBusy || installStarted) return { failed: false };
     installBusy = true;
     clearIdleTimer();
     const via = manual ? { manual: true } : {};
@@ -280,11 +315,11 @@ export function createUpdateCheckService(options: Options) {
       let failure: unknown;
       try { prepared = options.prepareInstall ? await options.prepareInstall() : false; } catch (error) { failure = error; }
       if (!prepared) {
-        emitAuto({ phase: 'install_failed', version: autoVersion(), ...via,
-          error: failure ?? Object.assign(new Error('shutdown failed'), { code: 'UPDATE_PREPARE_INSTALL_FAILED' }) });
+        const error = failure ?? Object.assign(new Error('shutdown failed'), { code: 'UPDATE_PREPARE_INSTALL_FAILED' });
+        emitAuto({ phase: 'install_failed', version: autoVersion(), ...via, error });
         emitAuto({ phase: 'install_given_up', version: autoVersion(), ...via });
         giveUpAutoInstall(target);
-        return;
+        return { failed: true, error };
       }
       installStage = 'installing';
       installStarted = true;
@@ -297,7 +332,9 @@ export function createUpdateCheckService(options: Options) {
         emitAuto({ phase: 'install_given_up', version: autoVersion(), ...via });
         installStarted = false;
         giveUpAutoInstall(target);
+        return { failed: true, error };
       }
+      return { failed: false };
     } finally { installBusy = false; }
   }
 
@@ -324,7 +361,7 @@ export function createUpdateCheckService(options: Options) {
   }
 
   /** Starts the background download of a newer version with the same progress state as 「更新」. Never opens the release page; a failure waits for the next check. */
-  async function autoDownload(): Promise<void> {
+  async function autoDownload(origin?: UpdateCommandOrigin): Promise<{ failed: false } | { failed: true; error: unknown }> {
     installing = true;
     installStarted = false;
     download = { status: 'downloading', percent: 0 };
@@ -335,7 +372,8 @@ export function createUpdateCheckService(options: Options) {
       ({ target, installerTarget } = await resolveInstallTarget());
       emitAuto({ phase: 'download_started', version: installerTarget.version });
       await target.downloadUpdate();
-      persisted = { ...persisted, pendingInstallTarget: installerTarget, autoInstallFrom: current ? current.join('.') : null };
+      persisted = { ...persisted, pendingInstallTarget: installerTarget, autoInstallFrom: current ? current.join('.') : null,
+        ...(origin ? { lineCommand: { accountId: origin.accountId, chatId: origin.chatId, version: installerTarget.version } } : {}) };
       await persistNow();
     } catch (error) {
       if (target) target.autoInstallOnAppQuit = false;
@@ -343,7 +381,7 @@ export function createUpdateCheckService(options: Options) {
       download = { status: 'error', percent: 0 };
       publish();
       emitAuto({ phase: 'download_failed', version: installerTarget?.version ?? persisted.latestVersion, error });
-      return;
+      return { failed: true, error };
     }
     download = { status: 'ready', percent: 100 };
     // autoInstallOnAppQuit stays false: the explicit installOnExit (called by Main at exit) is the only quit path, so the build never installs twice.
@@ -353,6 +391,7 @@ export function createUpdateCheckService(options: Options) {
     publish();
     emitAuto({ phase: 'download_ready', version: installerTarget!.version });
     scheduleIdleCheck();
+    return { failed: false };
   }
 
   /**
@@ -373,7 +412,7 @@ export function createUpdateCheckService(options: Options) {
   }
 
   function maybeAutoDownload(): void {
-    if (!autoActive() || stopped || installing || !persisted.available || download.status !== 'idle') return;
+    if (!autoActive() || stopped || installing || commandRunning || !persisted.available || download.status !== 'idle') return;
     if (!persisted.latestVersion || persisted.ignoredVersion === persisted.latestVersion) return;
     void autoDownload();
   }
@@ -444,7 +483,9 @@ export function createUpdateCheckService(options: Options) {
       persisted = { ...persisted, lastCheckedAt: new Date(now()).toISOString(), lastCheckFailed: false,
         latestVersion: result.version, releaseUrl: result.url, available: result.available };
       if (download.status === 'error' && !installing) download = { status: 'idle', percent: 0 };
-    } catch {
+      lastCheckError = undefined;
+    } catch (error) {
+      lastCheckError = error;
       persisted = { ...persisted, lastCheckedAt: new Date(now()).toISOString(), lastCheckFailed: true };
     }
     checking = false;
@@ -455,8 +496,59 @@ export function createUpdateCheckService(options: Options) {
     return state();
   }
 
+  /**
+   * The LINE `/更新` flow: check now (ignores the automatic check setting), download through the automatic path, then install at once when idle.
+   * When busy, the existing idle tick installs later. Each step goes to `report`; a failed `report` never stops the update.
+   */
+  async function runCommand(origin: UpdateCommandOrigin, report: (step: UpdateCommandStep) => Promise<void> | void): Promise<void> {
+    const say = async (step: UpdateCommandStep) => { try { await report(step); } catch { /* The reply is best effort. */ } };
+    if (!canAutoInstall || !current || stopped) { await say({ kind: 'dev' }); return; }
+    const currentVersion = current.join('.');
+    if (installBusy || installStarted || installStage === 'installing') { await say({ kind: 'installRunning', version: autoVersion() }); return; }
+    if (installing && installStage === 'waiting') { await say({ kind: 'waitingInstall', version: autoVersion() }); return; }
+    if (installing) { await say({ kind: 'downloading', version: autoVersion(), percent: download.percent }); return; }
+    if (checking || commandRunning) { await say({ kind: 'checking' }); return; }
+    commandRunning = true;
+    try {
+      await check();
+      if (persisted.lastCheckFailed) { await say({ kind: 'failed', stage: 'check', error: lastCheckError ?? new Error('check failed') }); return; }
+      if (!persisted.available) {
+        const latest = parseReleaseVersion(persisted.latestVersion);
+        // A newer release without an installer file cannot be installed; do not report it as up to date.
+        if (latest && isNewerVersion(latest, current)) {
+          await say({ kind: 'failed', stage: 'check', error: Object.assign(new Error('no installer asset'), { code: 'UPDATE_NO_INSTALLER' }) });
+        } else await say({ kind: 'upToDate', current: currentVersion });
+        return;
+      }
+      const version = persisted.latestVersion!;
+      await say({ kind: 'found', version, current: currentVersion });
+      commandRun = true;
+      const downloaded = await autoDownload(origin);
+      if (downloaded.failed) { commandRun = false; await say({ kind: 'failed', stage: 'download', error: downloaded.error }); return; }
+      const target = idleTarget;
+      if (!target) return;
+      let idle = false;
+      try { idle = options.isIdle ? (await options.isIdle()).idle : false; } catch { idle = false; }
+      // The idle tick can have started the install while the idle check ran.
+      if (!idle || installBusy || installStarted || stopped) { await say({ kind: 'waitingIdle', version: autoVersion() ?? version }); return; }
+      await say({ kind: 'installing', version: autoVersion() ?? version });
+      const installed = await runInstall(target, false);
+      if (installed.failed) await say({ kind: 'failed', stage: 'install', error: installed.error });
+    } finally { commandRunning = false; }
+  }
+
   return {
     state,
+    runCommand,
+    /** The "updated" reply that the LINE command still owes after a restart: only when the running version is the commanded target. */
+    pendingLineNotice(): UpdateLineNotice | null {
+      return persisted.lineCommand && current && persisted.lineCommand.version === current.join('.') ? { ...persisted.lineCommand } : null;
+    },
+    async clearLineNotice(): Promise<void> {
+      if (!persisted.lineCommand) return;
+      persisted = { ...persisted, lineCommand: null };
+      await persistNow();
+    },
     async start(): Promise<UpdateCheckState> {
       if (started) return state();
       started = true;
@@ -478,6 +570,7 @@ export function createUpdateCheckService(options: Options) {
             && parseReleaseVersion(saved.installedNotice.version) && isTrustedReleaseUrl(saved.installedNotice.releaseUrl)
             ? { version: parseReleaseVersion(saved.installedNotice.version)!.join('.'), releaseUrl: saved.installedNotice.releaseUrl } : null,
           autoInstallFrom: typeof saved.autoInstallFrom === 'string' && parseReleaseVersion(saved.autoInstallFrom) ? saved.autoInstallFrom : null,
+          lineCommand: parseLineNotice(saved.lineCommand),
         };
         if (!persisted.latestVersion) persisted.available = false;
       }
@@ -490,6 +583,8 @@ export function createUpdateCheckService(options: Options) {
         persisted.pendingInstallTarget = null;
       }
       persisted.autoInstallFrom = null;
+      // A command install that did not reach its target version leaves no "updated" notice.
+      if (persisted.lineCommand && (!current || persisted.lineCommand.version !== current.join('.'))) persisted.lineCommand = null;
       if (!persisted.installedNotice && persisted.available && current && parseReleaseVersion(persisted.latestVersion)?.join('.') === current.join('.')
         && isTrustedReleaseUrl(persisted.releaseUrl)) {
         persisted.installedNotice = { version: current.join('.'), releaseUrl: persisted.releaseUrl! };

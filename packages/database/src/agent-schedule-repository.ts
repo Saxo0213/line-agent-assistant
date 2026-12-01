@@ -22,6 +22,9 @@ import {
 
 export type AgentScheduleErrorCode = 'SCHEDULE_NOT_FOUND' | 'SCHEDULE_LIMIT' | 'SCHEDULE_NO_FUTURE_TIME' | 'SCHEDULE_INVALID' | 'SCHEDULE_INVALID_TARGET';
 
+/** Message of an external update or delete that names a schedule created in the app. */
+const APP_SCHEDULE_MESSAGE = 'This schedule was created in the app. The external client can change only the schedules it created.';
+
 export class AgentScheduleError extends Error {
   constructor(readonly code: AgentScheduleErrorCode, message: string) {
     super(message);
@@ -140,9 +143,16 @@ export class AgentScheduleRepository {
   async listExternalScoped(accountIds: readonly string[]): Promise<AgentSchedule[]> {
     return this.transaction(async (client) => {
       const allowed = await this.assertExternalAccountAuthority(client, accountIds);
+      // An external schedule is listed when its scope is inside the allowed accounts.
+      // An app schedule (scope NULL) is listed when its targets, delivery and Agent action use only the allowed accounts.
       const result = await client.query<ScheduleRow>(`SELECT ${COLUMNS} FROM agent_schedules
-        WHERE external_account_scope IS NOT NULL AND external_account_scope <@ $1::text[] ORDER BY created_at ASC, schedule_id ASC`, [allowed]);
-      return result.rows.map(toSchedule);
+        WHERE (external_account_scope IS NOT NULL AND external_account_scope <@ $1::text[])
+          OR (external_account_scope IS NULL
+            AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(targets) AS target WHERE NOT (target->>'accountId' = ANY($1::text[])))
+            AND (delivery->>'mode' <> 'line_target' OR delivery->'target'->>'accountId' = ANY($1::text[]))
+            AND COALESCE(task->'actions'->'agent'->'target'->>'accountId' = ANY($1::text[]), true))
+        ORDER BY created_at ASC, schedule_id ASC`, [allowed]);
+      return result.rows.map((row) => ({ ...toSchedule(row), managedBy: row.external_account_scope === null ? 'app' as const : 'external' as const }));
     });
   }
 
@@ -238,7 +248,8 @@ export class AgentScheduleRepository {
       const currentAuthority = await this.assertExternalAccountAuthority(client, allowedAccountIds);
       const current = (await client.query<ScheduleRow>(`SELECT ${COLUMNS} FROM agent_schedules WHERE schedule_id = $1 FOR UPDATE`, [scheduleId])).rows[0];
       const scope = current?.external_account_scope;
-      if (!current || scope === null || scope === undefined || scope.some((accountId) => !currentAuthority.includes(accountId))) {
+      if (current && scope === null) throw new AgentScheduleError('SCHEDULE_NOT_FOUND', APP_SCHEDULE_MESSAGE);
+      if (!current || scope === undefined || scope === null || scope.some((accountId) => !currentAuthority.includes(accountId))) {
         throw new AgentScheduleError('SCHEDULE_NOT_FOUND', 'Schedule not found.');
       }
       if (requiredAccountIds.some((accountId) => !scope.includes(accountId))) {
@@ -255,6 +266,8 @@ export class AgentScheduleRepository {
   async deleteExternalScoped(scheduleId: string, allowedAccountIds: readonly string[]): Promise<boolean> {
     return this.transaction(async (client) => {
       const currentAuthority = await this.assertExternalAccountAuthority(client, allowedAccountIds);
+      const app = await client.query('SELECT 1 FROM agent_schedules WHERE schedule_id = $1 AND external_account_scope IS NULL', [scheduleId]);
+      if ((app.rowCount ?? 0) > 0) throw new AgentScheduleError('SCHEDULE_NOT_FOUND', APP_SCHEDULE_MESSAGE);
       const result = await client.query(`DELETE FROM agent_schedules WHERE schedule_id = $1 AND external_account_scope IS NOT NULL
         AND external_account_scope <@ $2::text[]`, [scheduleId, currentAuthority]);
       return (result.rowCount ?? 0) > 0;

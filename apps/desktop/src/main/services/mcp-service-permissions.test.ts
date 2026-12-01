@@ -254,7 +254,7 @@ describe('todo tools', () => {
   const chat = { accountId: 'a', chatType: 'group' as const, chatId: 'g' };
   const todo = { todoId: '11111111-1111-4111-8111-111111111111', accountId: 'a', chatType: 'group' as const, chatId: 'g', chatTitle: 'G', sourceMessageId: 'm1', senderId: 's',
     senderName: 'S', source: 'agent' as const, scheduleId: null, jobId: null, text: 'call back', status: 'open' as const,
-    createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z', closedAt: null };
+    judgeReason: null, createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z', closedAt: null };
   function todoHarness(todoTools: string[]) {
     const added: unknown[] = [];
     const tokens = {

@@ -249,7 +249,8 @@ describe('administrative archive admission', () => {
 
 describe('LineService group mention authorization fast path', () => {
   function setup(options: { primary?: boolean; primaryError?: boolean; friend?: boolean; handledMessageId?: string;
-    groupAdmin?: boolean; freeMode?: never; freeActive?: boolean; chatProvider?: 'claude' | 'codex'; quotaRoute?: { provider: 'claude' | 'codex'; sourceId: string | null } | null } = {}) {
+    groupAdmin?: boolean; freeMode?: never; freeActive?: boolean; chatProvider?: 'claude' | 'codex'; quotaRoute?: { provider: 'claude' | 'codex'; sourceId: string | null } | null;
+    matchesTaskTrigger?: (probe: any) => Promise<boolean> } = {}) {
     const providerChanges: Array<string | null> = [];
     const modelWrites: Array<{ provider: string; model: string | null }> = [];
     const personaChanges: unknown[] = [];
@@ -307,7 +308,7 @@ describe('LineService group mention authorization fast path', () => {
       async () => [{ sourceId: "claude", provider: "claude", kind: "system", label: "Claude", isDefault: true, fallbackEnabled: true, fallbackPosition: 0, createdAt: "", updatedAt: "" },
         { sourceId: "acct-0000000002", provider: "claude", kind: "managed", label: "Work", isDefault: false, fallbackEnabled: true, fallbackPosition: 1, createdAt: "", updatedAt: "" }] as never,
       async () => options.quotaRoute ?? null,
-      undefined, undefined, async () => options.groupAdmin === true,
+      undefined, undefined, async () => options.groupAdmin === true, options.matchesTaskTrigger,
     );
     return { service, freeCommands, folderCommands, calls, archived, kicked, replies, enrollmentInputs, friendScopes, commands, providerChanges, modelWrites, personaChanges };
   }
@@ -544,6 +545,40 @@ describe('LineService group mention authorization fast path', () => {
     expect(friendScopes).toEqual([{ kind: 'CHAT', chatType: 'group', chatId: 'g' }]);
     expect(archived[0]!.decisions).toEqual([expect.objectContaining({ eligible: true, prompt: 'do this' })]);
     expect(kicked).toEqual(['g']);
+  });
+
+  it('gives a mention that matches an open task trigger to the task: no Agent job, no auto-reply', async () => {
+    const matchesTaskTrigger = vi.fn(async () => true);
+    const { service, archived, kicked, replies } = setup({ matchesTaskTrigger });
+    await service.bind({ accountId: 'a', workerInstanceId: 'w1', controlEpoch: 1, mode: 'ACTIVE_CONTROL' });
+    await service.handleWorkerEvent('w1', { ...batch(), envelopes: [groupMessage({ text: '@Agent do this',
+      mentionIds: ['agent-mid'], mentionRanges: [{ start: 0, end: 6, userId: 'agent-mid' }] })] });
+    await service.idleRoomEffects();
+    expect(matchesTaskTrigger).toHaveBeenCalledTimes(1);
+    expect(archived[0]!.decisions).toEqual([{ eligible: false, action: 'ignore' }]);
+    expect(kicked).toEqual([]);
+    expect(replies).toEqual([]);
+  });
+
+  it('keeps the Agent job when the task trigger check fails', async () => {
+    const matchesTaskTrigger = vi.fn(async () => { throw new Error('trigger lookup unavailable'); });
+    const { service, archived, kicked } = setup({ matchesTaskTrigger });
+    await service.bind({ accountId: 'a', workerInstanceId: 'w1', controlEpoch: 1, mode: 'ACTIVE_CONTROL' });
+    await service.handleWorkerEvent('w1', { ...batch(), envelopes: [groupMessage({ text: '@Agent do this',
+      mentionIds: ['agent-mid'], mentionRanges: [{ start: 0, end: 6, userId: 'agent-mid' }] })] });
+    expect(matchesTaskTrigger).toHaveBeenCalledTimes(1);
+    expect(archived[0]!.decisions).toEqual([expect.objectContaining({ eligible: true, prompt: 'do this' })]);
+    expect(kicked).toEqual(['g']);
+  });
+
+  it('keeps the Agent job of the Primary Administrator in the direct chat and skips the task trigger check', async () => {
+    const matchesTaskTrigger = vi.fn(async () => true);
+    const { service, archived, kicked } = setup({ primary: true, matchesTaskTrigger });
+    await service.bind({ accountId: 'a', workerInstanceId: 'w1', controlEpoch: 1, mode: 'ACTIVE_CONTROL' });
+    await service.handleWorkerEvent('w1', { ...batch(), envelopes: [{ ...batch().envelopes[0]!, text: 'do this' }] });
+    expect(matchesTaskTrigger).not.toHaveBeenCalled();
+    expect(archived[0]!.decisions).toEqual([expect.objectContaining({ eligible: true, prompt: 'do this' })]);
+    expect(kicked).toEqual(['c']);
   });
 
   it('keeps a sender without a whitelist grant ineligible', async () => {
@@ -1649,6 +1684,29 @@ database('LineService transaction and worker identity', () => {
       envelopes: [command('cmd-free', '/free', false), command('cmd-mention-free', '@Agent /free', true), command('cmd-ordinary', '@Agent ordinary text', true)] });
     await service.idleRoomEffects();
     expect(replies).toEqual(['/free', 'ordinary text']);
+  });
+
+  it('sends no auto-reply for a message that matches an open task trigger, and keeps it when the check fails', async () => {
+    await messages.upsertConversationCatalog('a', [{ chatType: 'group', chatId: 'task-room', title: 'Task room', members: [] }]);
+    const replies: string[] = [];
+    const probes: string[] = [];
+    const service = new BaseLineService(accounts, messages, settings, { async send() {} },
+      { kick() {}, async stopChat() {}, async resetChat() {} }, undefined, undefined, undefined, admins,
+      { async inspect() { return { status: 'available', version: 0, path: 'C:\\trusted' }; } },
+      { async respond(_envelope: InboundEnvelope, body: string) { replies.push(body); } } as never,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      async (probe: { text: string }) => { probes.push(probe.text ?? ''); if (probe.text?.includes('boom')) throw new Error('db down'); return probe.text?.includes('flight') === true; });
+    const source = { ...batch().envelopes[0]!, chatType: 'group' as const, chatId: 'task-room', senderId: 'member',
+      mentionIds: ['agent-mid'], mentionRanges: [{ start: 0, end: 6, userId: 'agent-mid' }] };
+    const make = (messageId: string, text: string) => ({ ...source, eventId: `${messageId}-event`, messageId, text });
+    service.bind({ accountId: 'a', workerInstanceId: 'task-room-worker', controlEpoch: 1, mode: 'ACTIVE_CONTROL' });
+    await service.handleWorkerEvent('task-room-worker', { ...batch(), workerInstanceId: 'task-room-worker', batchId: 'task-room',
+      cursorAfter: cursor('961'),
+      envelopes: [make('task-hit', '@Agent flight time'), make('task-miss', '@Agent other'), make('task-error', '@Agent boom')] });
+    await service.idleRoomEffects();
+    expect(probes).toHaveLength(3);
+    expect(replies).toEqual(['other', 'boom']);
   });
 
   it('keeps room Agent jobs closed even after Worker readiness until member grants are wired', async () => {

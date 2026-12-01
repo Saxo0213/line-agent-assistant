@@ -11,14 +11,17 @@ const REQUEST_TIMEOUT_MS = 10_000;
 export const SEND_REQUEST_TIMEOUT_MS = 610_000;
 /** wait_for_admin_reply waits up to 600 s for a reply of the Primary Admin; it gets the same long timeout and does not block other requests. */
 const LONG_TOOL_NAMES: readonly string[] = ['send_to_target', 'wait_for_admin_reply'];
+/** codex_assist waits for a Codex run of up to 30 minutes (the HTTP backstop is 1850 s); it does not block other requests either. */
+export const CODEX_ASSIST_REQUEST_TIMEOUT_MS = 1_860_000;
 type JsonRpcId = string | number | null;
 type JsonRpcRequest = { jsonrpc?: unknown; id?: JsonRpcId; method?: unknown; params?: unknown };
 
 /** The timeout of one request: long only for a tools/call of send_to_target or wait_for_admin_reply. */
 export function requestTimeoutMs(request: JsonRpcRequest): number {
   const params = request.params;
-  const isSend = request.method === 'tools/call' && !!params && typeof params === 'object' && !Array.isArray(params)
-    && LONG_TOOL_NAMES.includes((params as { name?: unknown }).name as string);
+  const isTool = request.method === 'tools/call' && !!params && typeof params === 'object' && !Array.isArray(params);
+  const isSend = isTool && LONG_TOOL_NAMES.includes((params as { name?: unknown }).name as string);
+  if (isTool && (params as { name?: unknown }).name === 'codex_assist') return CODEX_ASSIST_REQUEST_TIMEOUT_MS;
   return isSend ? SEND_REQUEST_TIMEOUT_MS : REQUEST_TIMEOUT_MS;
 }
 
@@ -82,7 +85,7 @@ export async function runBridge(env: NodeJS.ProcessEnv, input = stdin, output = 
       controller.abort();
     }
     };
-    if (timeoutMs === SEND_REQUEST_TIMEOUT_MS) {
+    if (timeoutMs === SEND_REQUEST_TIMEOUT_MS || timeoutMs === CODEX_ASSIST_REQUEST_TIMEOUT_MS) {
       // A send waits for the paced send queue (up to 600 s). It must not block the line loop: later requests go on while it runs.
       // Each answer is one synchronous write of one whole line, so lines from parallel requests never interleave.
       const running = forward().catch(() => undefined).finally(() => { sends.delete(running); });

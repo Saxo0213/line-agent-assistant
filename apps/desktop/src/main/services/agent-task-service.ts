@@ -13,7 +13,7 @@ export const AGENT_TASK_DEADLINE_CLOSE_NOTE = 'The deadline passed and the task 
 
 export type AgentTaskTickStore = Pick<AgentTaskRepository,
   'dueTriggers' | 'fireTrigger' | 'submittedWakes' | 'finishWake' | 'tasksPastDeadline' | 'closeTask' | 'openWakesToDispatch' | 'claimWake'
-  | 'getTask' | 'getSession' | 'listTriggers' | 'loadWakeMessages' | 'primaryAdminMid'
+  | 'getTask' | 'getSession' | 'listTriggers' | 'listNotes' | 'loadWakeMessages' | 'primaryAdminMid'
   | 'pendingAskNotices' | 'claimAskNotice' | 'finishAskNotice' | 'pendingReports' | 'claimReport' | 'failReport'>;
 
 export interface AgentTaskServiceOptions {
@@ -183,13 +183,14 @@ export class AgentTaskService {
     const items = wake.payload.filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null && !Array.isArray(item));
     const refs = items.filter((item) => item['reason'] === 'message').map((item) => ({
       accountId: String(item['accountId'] ?? ''), chatType: String(item['chatType'] ?? ''), chatId: String(item['chatId'] ?? ''), messageId: String(item['messageId'] ?? '') }));
-    const [messages, adminMid, triggers] = await Promise.all([store.loadWakeMessages(refs), store.primaryAdminMid(), store.listTriggers(wake.taskId)]);
+    const [messages, adminMid, triggers, notes] = await Promise.all([store.loadWakeMessages(refs), store.primaryAdminMid(), store.listTriggers(wake.taskId),
+      store.listNotes(wake.taskId)]);
     const triggerSenders = new Map(triggers.map((trigger) => [trigger.triggerId, trigger.filter?.senders] as const));
     const prompt = agentTaskWakePrompt({
       task, wake: { reason: wake.reason, payload: wake.payload }, now: this.now(),
       // The session counts only when its provider is the task provider: a mismatch starts the session again before the run.
       hasSession: session !== null && session.externalSessionId !== null && session.provider === task.provider,
-      messages, triggerSenders, adminMid });
+      messages, triggerSenders, adminMid, notes });
     return { prompt, task };
   }
 }
@@ -204,7 +205,7 @@ export function agentTaskAskNoticeText(notice: Pick<AgentTaskAskNotice, 'number'
   const ask = agentTaskAskOf(notice.data);
   const question = notice.data['limit'] === 'wakes' ? '這個任務已喚醒 200 次。要繼續嗎？'
     : ask ? agentTaskAskText(ask) : String(notice.data['text'] ?? '');
-  return `[任務 #${notice.number}] 需要你的回覆\n目標：${notice.goal}\n問題：${question}\n回覆時請註明 #${notice.number}。`;
+  return `[任務 #${notice.number}] 需要你的回覆\n目標：${notice.goal}\n問題：${question}\n請直接回覆選項編號或你的決定。`;
 }
 
 /**

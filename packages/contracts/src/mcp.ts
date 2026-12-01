@@ -402,8 +402,17 @@ export const SET_SUMMARY_GUIDE_TOOL_NAME = 'set_summary_guide' as const;
 export const GET_CHAT_RULES_TOOL_NAME = 'get_chat_rules' as const;
 /** Internal-only tool: changes the Agent rules of the chat of the job. Same principal as get_chat_rules. */
 export const SET_CHAT_RULES_TOOL_NAME = 'set_chat_rules' as const;
+/** Internal-only tool: gives a piece of work to the Codex CLI. Only the desktop operator, the Primary Admin and a task run. */
+export const CODEX_ASSIST_TOOL_NAME = 'codex_assist' as const;
+export const CODEX_ASSIST_LIMITS = { request: 8_000, files: 8, minMinutes: 1, maxMinutes: 30, defaultMinutes: 10 } as const;
+export const CodexAssistToolInputSchema = z.strictObject({
+  request: z.string().min(1).max(CODEX_ASSIST_LIMITS.request),
+  workspaceFiles: z.array(z.string().min(1).max(1024)).max(CODEX_ASSIST_LIMITS.files).optional(),
+  timeoutMinutes: z.number().int().min(CODEX_ASSIST_LIMITS.minMinutes).max(CODEX_ASSIST_LIMITS.maxMinutes).optional(),
+});
+export type CodexAssistToolInput = z.infer<typeof CodexAssistToolInputSchema>;
 export const McpInternalToolNameSchema = z.enum([
-  ...McpToolNameSchema.options, AGENT_ROOM_HISTORY_TOOL_NAME, LIST_SEND_TARGETS_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME,
+  ...McpToolNameSchema.options, CODEX_ASSIST_TOOL_NAME, AGENT_ROOM_HISTORY_TOOL_NAME, LIST_SEND_TARGETS_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME,
   GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, GET_CHAT_RULES_TOOL_NAME, SET_CHAT_RULES_TOOL_NAME, ...CHAT_NOTES_TOOL_NAMES, ...TODO_TOOL_NAMES, ...SCHEDULE_TOOL_NAMES, ...AGENT_TASK_TOOL_NAMES, ...CHAT_DOWNLOAD_FOLDER_TOOL_NAMES, ...EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME,
 ]);
 export type McpInternalToolName = z.infer<typeof McpInternalToolNameSchema>;

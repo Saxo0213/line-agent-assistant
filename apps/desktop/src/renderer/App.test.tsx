@@ -223,6 +223,10 @@ function fakeApi(): DesktopApi {
     setLineSquareReceive: vi.fn(async (enabled) => enabled),
     getAgentResidentLimits: vi.fn(async () => ({ maxResidents: 5, idleMinutes: 10 })),
     setAgentResidentLimits: vi.fn(async (limits) => limits),
+    getJevSettings: vi.fn(async () => ({ enabled: false, hasKey: false, dailyLimit: null, usage: { dayCalls: 0, dayInputTokens: 0, monthCalls: 0, monthInputTokens: 0, lastCode: null, lastAt: null } })),
+    setJevApiKey: vi.fn(async () => ({ enabled: true, hasKey: true, dailyLimit: null, usage: { dayCalls: 0, dayInputTokens: 0, monthCalls: 0, monthInputTokens: 0, lastCode: null, lastAt: null } })),
+    disableJev: vi.fn(async () => ({ enabled: false, hasKey: false, dailyLimit: null, usage: { dayCalls: 0, dayInputTokens: 0, monthCalls: 0, monthInputTokens: 0, lastCode: null, lastAt: null } })),
+    setJevDailyLimit: vi.fn(async (dailyLimit: number | null) => ({ enabled: false, hasKey: false, dailyLimit, usage: { dayCalls: 0, dayInputTokens: 0, monthCalls: 0, monthInputTokens: 0, lastCode: null, lastAt: null } })),
     getAgentPersona: vi.fn(async () => ({ description: '', liveliness: 'normal' as const })),
     setAgentPersona: vi.fn(async (persona) => persona),
     submitAgentRoomPrompt: vi.fn(async () => ({ type: 'submitAgentRoomPrompt', requestId: 'x', ok: true, jobId: 'job-1' } as const)),
@@ -311,6 +315,8 @@ function fakeApi(): DesktopApi {
     getChatWorkNotes: vi.fn(async () => ({ type: 'accepted' as const, requestId: 'r', ok: true as const })),
     getChatWorkNoteVersion: vi.fn(async () => ({ type: 'accepted' as const, requestId: 'r', ok: true as const })),
     saveChatWorkNote: vi.fn(async () => ({ type: 'accepted' as const, requestId: 'r', ok: true as const })),
+    listAgentTasks: vi.fn(async () => ({ items: [], nextCursor: null })),
+    getAgentTask: vi.fn(async () => null),
     listTodos: vi.fn(async () => ({ todos: [], openCount: 0, chats: [] })),
     addTodo: vi.fn(),
     updateTodo: vi.fn(),
@@ -1586,7 +1592,7 @@ describe('operator console', () => {
     render(<App api={fakeApi()} />);
     const navigation = await screen.findByRole('navigation', { name: '主要導覽' });
     expect(Array.from(navigation.querySelectorAll('.nav-short'), (item) => item.textContent)).toEqual([
-      '聊天', '助理', '排程', '搜尋', '待辦', '任務', '設定',
+      '聊天', '助理', '排程', '委派', '搜尋', '待辦', '任務', '設定',
     ]);
     fireEvent.click(screen.getByRole('button', { name: '設定' }));
     expect(await screen.findByRole('tab', { name: '紀錄' })).toBeTruthy();

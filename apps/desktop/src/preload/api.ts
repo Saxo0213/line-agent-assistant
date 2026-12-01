@@ -4,11 +4,15 @@ import {
   AgentSchedulePreviewNewMessagesInputSchema,
   PendingAgentApprovalSchema,
   type DownloadBridgeIntervals,
+  type JevSettingsStatus,
+  type AgentTaskDetail,
+  type AgentTaskListFilter,
+  type AgentTaskListResult,
   type Todo,
   type TodoAddFromAdminInput,
   type TodoListFilter,
   type TodoPage,
-  type TodoStatus,
+  type TodoSettableStatus,
   type AgentResidentLimits,
   type OutgoingMention,
   type AgentApprovalDecision,
@@ -269,13 +273,22 @@ export type DesktopApi = {
   getChatWorkNotes(input: { accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string }): Promise<IpcResult>;
   getChatWorkNoteVersion(input: { accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string; version: number }): Promise<IpcResult>;
   saveChatWorkNote(input: { accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string; text: string; baseVersion: number }): Promise<IpcResult>;
+  /** The 任務 page. Read only; local data only. Each rejects with the error code of an error result. */
+  listAgentTasks(filter: AgentTaskListFilter): Promise<AgentTaskListResult>;
+  getAgentTask(taskNumber: number): Promise<AgentTaskDetail | null>;
   /** The 待辦 page (docs/design/group-todos.md). Local data only. Each rejects with the error code of an error result. */
   listTodos(filter?: TodoListFilter): Promise<TodoPage>;
   addTodo(input: TodoAddFromAdminInput): Promise<{ created: boolean; todo: Todo }>;
-  updateTodo(todoId: string, status: TodoStatus): Promise<Todo>;
+  updateTodo(todoId: string, status: TodoSettableStatus): Promise<Todo>;
   getTodoOpenCount(): Promise<number>;
   getTodoAutoCapture(): Promise<boolean>;
   setTodoAutoCapture(enabled: boolean): Promise<boolean>;
+  /** Settings → 助理 → Jev. The API key is never returned. Each rejects with the error code of an error result. */
+  getJevSettings(): Promise<JevSettingsStatus>;
+  setJevApiKey(apiKey: string): Promise<JevSettingsStatus>;
+  disableJev(): Promise<JevSettingsStatus>;
+  /** A whole number from 1 to 1,000,000, or null for no limit. */
+  setJevDailyLimit(dailyLimit: number | null): Promise<JevSettingsStatus>;
   /** Settings → 資料夾. Each resolves to its own result type or an error result with a PROJECT_FOLDER_* code. */
   listProjectFolders(input: ProjectFolderChatInput): Promise<IpcResult>;
   /** Opens the OS folder picker in Main; resolves to `{ type: 'chooseProjectFolder', path }` (path is null when cancelled). */
@@ -569,12 +582,18 @@ export function createDesktopApi(transport: Transport): DesktopApi {
     getChatWorkNotes: (input) => request({ type: 'getChatWorkNotes', ...input }),
     getChatWorkNoteVersion: (input) => request({ type: 'getChatWorkNoteVersion', ...input }),
     saveChatWorkNote: (input) => request({ type: 'saveChatWorkNote', ...input }),
+    async listAgentTasks(filter) { const result = await request({ type: 'listAgentTasks', ...filter }); if (result.type !== 'listAgentTasks') throwIpcErrorOrUnexpected(result, 'Unexpected task response'); return result.result; },
+    async getAgentTask(taskNumber) { const result = await request({ type: 'getAgentTask', taskNumber }); if (result.type !== 'getAgentTask') throwIpcErrorOrUnexpected(result, 'Unexpected task response'); return result.detail; },
     async listTodos(filter) { const result = await request({ type: 'listTodos', ...(filter ?? {}) }); if (result.type !== 'listTodos') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.page; },
     async addTodo(input) { const result = await request({ type: 'addTodo', ...input }); if (result.type !== 'addTodo') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return { created: result.created, todo: result.todo }; },
     async updateTodo(todoId, status) { const result = await request({ type: 'updateTodo', todoId, status }); if (result.type !== 'updateTodo') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.todo; },
     async getTodoOpenCount() { const result = await request({ type: 'getTodoOpenCount' }); if (result.type !== 'getTodoOpenCount') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.count; },
     async getTodoAutoCapture() { const result = await request({ type: 'getTodoAutoCapture' }); if (result.type !== 'getTodoAutoCapture') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.enabled; },
     async setTodoAutoCapture(enabled) { const result = await request({ type: 'setTodoAutoCapture', enabled }); if (result.type !== 'setTodoAutoCapture') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.enabled; },
+    async getJevSettings() { const result = await request({ type: 'getJevSettings' }); if (result.type !== 'getJevSettings') throwIpcErrorOrUnexpected(result, 'Unexpected Jev settings response'); return { enabled: result.enabled, hasKey: result.hasKey, dailyLimit: result.dailyLimit, usage: result.usage }; },
+    async setJevApiKey(apiKey) { const result = await request({ type: 'setJevApiKey', apiKey }); if (result.type !== 'setJevApiKey') throwIpcErrorOrUnexpected(result, 'Unexpected Jev settings response'); return { enabled: result.enabled, hasKey: result.hasKey, dailyLimit: result.dailyLimit, usage: result.usage }; },
+    async disableJev() { const result = await request({ type: 'disableJev' }); if (result.type !== 'disableJev') throwIpcErrorOrUnexpected(result, 'Unexpected Jev settings response'); return { enabled: result.enabled, hasKey: result.hasKey, dailyLimit: result.dailyLimit, usage: result.usage }; },
+    async setJevDailyLimit(dailyLimit) { const result = await request({ type: 'setJevDailyLimit', dailyLimit }); if (result.type !== 'setJevDailyLimit') throwIpcErrorOrUnexpected(result, 'Unexpected Jev settings response'); return { enabled: result.enabled, hasKey: result.hasKey, dailyLimit: result.dailyLimit, usage: result.usage }; },
     listProjectFolders: (input) => request({ type: 'listProjectFolders', ...input }),
     chooseProjectFolder: () => request({ type: 'chooseProjectFolder' }),
     bindProjectFolder: (input) => request({ type: 'bindProjectFolder', ...input }),

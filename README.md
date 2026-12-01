@@ -26,7 +26,7 @@
 </tr>
 </table>
 
-v1.0.440 adds Agent tasks (the Agent sends, waits for a reply and reports), a group todo list, per-chat work notes, start at Windows login, and group admins. Since v1.0.395 the app updates itself: a new version downloads in the background and installs when the app is idle, then the app reopens. Older versions update once with the app's **Check for updates**. See the [v1.0.419 → v1.0.440 release notes](docs/releases/v1.0.440.md) for the changes, and the [v1.0.419 release notes](docs/releases/v1.0.419.md) for the previous version.
+v1.0.457 adds a Tasks page, task notebooks, optional Jev task-message judging, tasks that survive a restart, the codex_assist tool, the LINE /更新 command, and project folder work for members. Since v1.0.395 the app updates itself: a new version downloads in the background and installs when the app is idle, then the app reopens. Older versions update once with the app's **Check for updates**. See the [v1.0.440 → v1.0.457 release notes](docs/releases/v1.0.457.md) for the changes, and the [v1.0.440 release notes](docs/releases/v1.0.440.md) for the previous version.
 
 ## Installation
 

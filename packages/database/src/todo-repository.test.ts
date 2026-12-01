@@ -33,7 +33,7 @@ database('todo repository', () => {
   });
   afterEach(async () => { await close?.(); });
 
-  it('captures a mention of the admin, a mention of everyone and a reply to the admin, and nothing else', async () => {
+  it('captures a pending candidate for a mention of the admin and a reply to the admin, and nothing else', async () => {
     await message('agent', 'm-admin-mention', { sender: MEMBER, mentions: [ADMIN] });
     await message('agent', 'm-all', { sender: MEMBER, mentions: ['@all'] });
     await message('agent', 'admin-says', { sender: ADMIN });
@@ -44,12 +44,45 @@ database('todo repository', () => {
     await message('agent', 'm-from-agent', { sender: AGENT, mentions: [ADMIN] });
     await message('agent', 'm-direct', { sender: MEMBER, mentions: [ADMIN], chatType: 'direct', chatId: 'd1' });
     const counts = await Promise.all(['m-admin-mention', 'm-all', 'm-reply', 'm-plain', 'm-reply-other', 'm-from-admin', 'm-from-agent'].map((id) => capture('agent', id)));
-    expect(counts).toEqual([1, 1, 1, 0, 0, 0, 0]);
+    expect(counts).toEqual([1, 0, 1, 0, 0, 0, 0]);
     expect(await capture('agent', 'm-direct', 'direct', 'd1')).toBe(0);
-    const rows = (await todos.list()).map((todo) => [todo.sourceMessageId, todo.source, todo.status, todo.senderId, todo.chatTitle]).sort();
-    expect(rows).toEqual([
-      ['m-admin-mention', 'mention', 'open', MEMBER, 'Group One'], ['m-all', 'mention', 'open', MEMBER, 'Group One'], ['m-reply', 'reply', 'open', MEMBER, 'Group One'],
-    ]);
+    const rows = (await pool.query('SELECT source_message_id, source, status, sender_id FROM todos ORDER BY source_message_id')).rows.map((row) => [row.source_message_id, row.source, row.status, row.sender_id]);
+    expect(rows).toEqual([['m-admin-mention', 'mention', 'pending', MEMBER], ['m-reply', 'reply', 'pending', MEMBER]]);
+    expect(await todos.list()).toEqual([]);
+    expect(await todos.openCount()).toBe(0);
+  });
+
+  it('settles a pending todo from the judge and lists a skipped todo only on request', async () => {
+    await message('agent', 'before-1', { sender: 'member-2', text: 'earlier talk' });
+    await message('agent', 'admin-says', { sender: ADMIN, text: 'who can check?' });
+    await message('agent', 'cand-1', { sender: MEMBER, text: 'I can check', replyTo: 'admin-says' });
+    await message('agent', 'cand-2', { sender: MEMBER, text: 'haha', mentions: [ADMIN] });
+    await capture('agent', 'cand-1');
+    await capture('agent', 'cand-2');
+    const first = (await todos.nextPending())!;
+    expect(first.sourceMessageId).toBe('cand-1');
+    expect((await todos.nextPending([first.todoId]))!.sourceMessageId).toBe('cand-2');
+    const context = (await todos.judgeContext(first))!;
+    expect(context.candidate.text).toBe('I can check');
+    expect(context.quoted).toMatchObject({ senderId: ADMIN, text: 'who can check?' });
+    expect(context.before.map((item) => item.text)).toEqual(['earlier talk', 'who can check?']);
+    expect(await todos.settleJudged(first.todoId, true, 'asks the admin')).toBe(true);
+    expect(await todos.settleJudged(first.todoId, false, 'again')).toBe(false);
+    const second = (await todos.nextPending())!;
+    expect(await todos.settleJudged(second.todoId, false, 'banter')).toBe(true);
+    expect(await todos.nextPending()).toBeNull();
+    expect((await todos.list()).map((todo) => [todo.sourceMessageId, todo.status, todo.judgeReason])).toEqual([['cand-1', 'open', 'asks the admin']]);
+    expect((await todos.list({ status: 'skipped' })).map((todo) => [todo.sourceMessageId, todo.closedAt, todo.judgeReason])).toEqual([['cand-2', null, 'banter']]);
+    expect(await todos.openCount()).toBe(1);
+    // A skipped todo only moves to open; a pending todo does not change.
+    await expect(todos.update(second.todoId, 'done')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(await todos.update(second.todoId, 'open')).toMatchObject({ status: 'open', closedAt: null });
+    await pool.query("UPDATE todos SET status = 'pending', judge_reason = NULL WHERE todo_id = $1", [second.todoId]);
+    await expect(todos.update(second.todoId, 'open')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    // The purge deletes a skipped todo that is older than the retention.
+    await todos.settleJudged(second.todoId, false, 'banter');
+    await pool.query("UPDATE todos SET created_at = now() - interval '91 days' WHERE todo_id = $1", [second.todoId]);
+    expect(await todos.purgeClosed()).toBe(1);
   });
 
   it('keeps one todo for a message that both accounts receive', async () => {
@@ -57,7 +90,7 @@ database('todo repository', () => {
     await message('admin', 'shared', { sender: MEMBER, mentions: [ADMIN], text: 'please check' });
     expect(await capture('agent', 'shared')).toBe(1);
     expect(await capture('admin', 'shared')).toBe(0);
-    expect(await todos.list()).toHaveLength(1);
+    expect((await pool.query('SELECT count(*) AS count FROM todos')).rows[0].count).toBe('1');
   });
 
   it('skips the capture when the setting is off and works again when it is on', async () => {

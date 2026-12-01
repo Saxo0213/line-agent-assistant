@@ -11,7 +11,8 @@ afterEach(() => cleanup());
 
 const todo = (id: string, status: Todo['status'], text: string): Todo => ({ todoId: `00000000-0000-4000-8000-00000000000${id}`, accountId: 'agent', chatType: 'group', chatId: 'g1',
   chatTitle: 'Project group', sourceMessageId: 'm1', senderId: 'u1', senderName: 'Alice', source: 'mention', scheduleId: null, jobId: null, text, status,
-  createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z', closedAt: status === 'open' ? null : '2026-12-01T01:00:00.000Z' });
+  judgeReason: status === 'skipped' ? 'Banter' : null,
+  createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z', closedAt: status === 'open' || status === 'skipped' ? null : '2026-12-01T01:00:00.000Z' });
 const page = (todos: Todo[]): TodoPage => ({ todos, openCount: todos.filter((item) => item.status === 'open').length, chats: [{ chatType: 'group', chatId: 'g1', chatTitle: 'Project group' }] });
 
 function renderTodos(api: Partial<DesktopApi>, extra: Partial<React.ComponentProps<typeof Todos>> = {}) {
@@ -24,6 +25,16 @@ function renderTodos(api: Partial<DesktopApi>, extra: Partial<React.ComponentPro
 }
 
 describe('Todos page', () => {
+  it('shows the reason of a skipped todo and adds it to the todos', async () => {
+    const skipped = todo('2', 'skipped', 'haha ok');
+    const listTodos = vi.fn(async () => page([skipped]));
+    const updateTodo = vi.fn(async () => ({ ...skipped, status: 'open' as const }));
+    renderTodos({ listTodos, updateTodo });
+    expect(await screen.findByText('Reason: Banter')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Add to todos' }));
+    await waitFor(() => expect(updateTodo).toHaveBeenCalledWith(skipped.todoId, 'open'));
+  });
+
   it('loads the open todos, reports the count, closes a todo and opens its chat', async () => {
     const open = todo('1', 'open', 'Please reply');
     const listTodos = vi.fn()

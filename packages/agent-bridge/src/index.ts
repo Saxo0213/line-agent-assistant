@@ -11,6 +11,7 @@ import {codexArguments,codexResumeNotFound,CodexEvents,isValidCodexModel} from '
 import {extensionEnvironment} from './extensions.js';
 import {projectInstructionDigest} from './project-instructions.js';
 import {claudeJudgeArguments,codexJudgeArguments,judgeInput,JUDGE_DEFAULT_TIMEOUT_MS,JUDGE_MAX_IMAGES,type JudgeRequest,type JudgeResult} from './judge.js';
+import {AssistError,codexAssistArguments,listGeneratedImages,type AssistRequest,type AssistResult} from './assist.js';
 import {isAuthenticationDiagnostic} from './failure.js';
 export {providerFailureResetAt} from './failure.js';
 export {isValidCodexModel} from './codex.js';
@@ -304,6 +305,54 @@ export class AgentCliBridge {
       if(exit.code!==0) throw new Error('Judge CLI exited unsuccessfully');
       if(finalText===undefined || sessionId===undefined) throw new Error('Judge produced no answer');
       return {text:finalText,sessionId};
+    } finally {
+      clearTimeout(timer);
+      await child.cancel().catch(()=>{});
+      await child.exited.catch(()=>undefined);
+    }
+  }
+  /**
+   * One Codex turn with a workspace-write sandbox and its own tools (shell, image generation) in a folder that the caller made.
+   * Reuses the executable resolver, child environment and process runner of the judge. Resolves with the final text, the thread id and
+   * the images that Codex saved for the thread. Every failure rejects with an AssistError (fixed message, never the prompt).
+   */
+  async assist(request:AssistRequest):Promise<AssistResult> {
+    if(this.closing) throw new AssistError('unavailable','Agent bridge is closing');
+    if(this.options.enabled===false) throw new AssistError('unavailable','Agent support is disabled');
+    let workspace:string;
+    try {
+      workspace=await realpath(request.workspacePath);
+      if(!(await stat(workspace)).isDirectory()) throw new Error('not a directory');
+    } catch {throw new AssistError('failed','Assist workspace is not a directory');}
+    const executable=await this.resolver.resolve('codex');
+    if(!executable) throw new AssistError('unavailable','The official CLI is unavailable');
+    const launch=await this.accountLaunch('codex',request.account);
+    if(!launch.signedIn) throw new AssistError('not_signed_in','The CLI account is not signed in');
+    const parentEnv=this.options.environment ?? process.env;
+    const {env}=buildChildEnvironment(parentEnv);
+    const child=this.runner.start({file:executable.file,args:[...executable.prefixArgs,...codexAssistArguments(workspace)],
+      cwd:workspace,input:request.prompt,env,...(Object.keys(launch.accountEnv).length?{accountEnv:launch.accountEnv}:{})});
+    let timedOut=false;
+    const timer=setTimeout(()=>{timedOut=true;void child.cancel().catch(()=>{});},request.timeoutMs);
+    const stderr=(async()=>{let length=0;for await(const chunk of child.stderr) length+=chunk.byteLength;})().catch(()=>undefined);
+    const parser=new CodexEvents();
+    let threadId:string|undefined,finalText:string|undefined,failure:string|undefined;
+    try {
+      for await(const value of parseJsonl(child.stdout)) {
+        for(const event of parser.accept(value)) {
+          if(event.type==='started') threadId=event.externalSessionId;
+          else if(event.type==='completed') finalText=event.finalText;
+          else if(event.type==='failed') failure=event.message;
+        }
+      }
+      const exit=await child.exited;
+      await stderr;
+      if(timedOut) throw new AssistError('timeout','Assist timed out');
+      if(failure!==undefined) throw new AssistError('failed','Assist failed');
+      if(exit.code!==0) throw new AssistError('failed','Assist CLI exited unsuccessfully');
+      if(finalText===undefined || threadId===undefined) throw new AssistError('failed','Assist produced no answer');
+      const codexHome=launch.accountEnv.CODEX_HOME || parentEnv.CODEX_HOME || join(parentEnv.USERPROFILE || parentEnv.HOME || '', '.codex');
+      return {text:finalText,threadId,generatedImages:await listGeneratedImages(codexHome,threadId)};
     } finally {
       clearTimeout(timer);
       await child.cancel().catch(()=>{});
@@ -620,6 +669,8 @@ export {NodeProcessRunner} from './process-runner.js';
 export type {ProcessRunner,ProcessSpec,RunningProcess} from './process-runner.js';
 export {CLAUDE_JUDGE_MODEL,CODEX_JUDGE_REASONING_OVERRIDE,JUDGE_DEFAULT_TIMEOUT_MS,claudeJudgeArguments,codexJudgeArguments} from './judge.js';
 export type {JudgeRequest,JudgeResult} from './judge.js';
+export {AssistError,ASSIST_DEFAULT_TIMEOUT_MS,codexAssistArguments} from './assist.js';
+export type {AssistRequest,AssistResult,AssistFailureCode} from './assist.js';
 export {ACCOUNT_MARKER,accountCredentialFile,accountDirectory,createAccountDirectory,removeAccountDirectory} from './account-directory.js';
 export {accountEnvironment} from './child-environment.js';
 export type {AccountEnv,AccountRef} from './child-environment.js';

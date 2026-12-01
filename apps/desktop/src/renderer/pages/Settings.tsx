@@ -22,6 +22,7 @@ import { environmentTextFor } from '../../desktop-environment-copy.js';
 import { AgentExtensionsSettings } from './AgentExtensionsSettings.js';
 import { AgentPersonaSettings } from './AgentPersonaSettings.js';
 import { AgentResidentSettings } from './AgentResidentSettings.js';
+import { JevSettings } from './JevSettings.js';
 import { AutoStartSwitch } from './AutoStartSwitch.js';
 import { TodoAutoCaptureSwitch } from './TodoAutoCaptureSwitch.js';
 
@@ -625,6 +626,7 @@ export function Settings({ api, headingRef, defaultProvider = 'claude', provider
         </div>}
         {mcpRestartNotice && typeof api.mcpLocalClientStatus === 'function' && <p className="mcp-local-restart-note">{desktopText('restartClaudeDesktopCodexToApply')}</p>}
       </section>}
+      <JevSettings api={api} />
       <AgentExtensionsSettings api={api} />
       <AgentPermissions api={api} accounts={accounts} />
     </div> : tab === 'help' ? <section role="tabpanel" className="panel conversation-help">
@@ -662,6 +664,7 @@ export function Settings({ api, headingRef, defaultProvider = 'claude', provider
           <tr className="conversation-help-group"><th scope="rowgroup" colSpan={3}>{desktopText('cmdHelpGroupAuth')}</th></tr>
           <tr><th scope="row"><code>/adduser</code>、<code>/新增使用者</code></th><td>{desktopText('userAuthorization')}</td><td><p>{desktopText('addUsersToTheAgentAccessAllowlistInDirect')}</p><p>{desktopText('cmdHelpAdduserGroup')}</p><p>{desktopText('cmdHelpAdduserCode')}</p></td></tr>
           <tr><th scope="row"><code>/權限</code>、<code>/permissions</code></th><td>{desktopText('cmdHelpPermissionsPurpose')}</td><td>{desktopText('cmdHelpPermissionsDescription')}</td></tr>
+          <tr><th scope="row"><code>/更新</code>、<code>/update</code></th><td>{desktopText('cmdHelpUpdatePurpose')}</td><td>{desktopText('cmdHelpUpdateDescription')}</td></tr>
         </tbody>
         <tbody>
           <tr className="conversation-help-group"><th scope="rowgroup" colSpan={3}>{desktopText('cmdHelpGroupSetup')}</th></tr>

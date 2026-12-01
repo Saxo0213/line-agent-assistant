@@ -35,7 +35,7 @@ describe('launch-scoped MCP adapter configuration',()=>{
     expect(args[args.indexOf('--disallowedTools')+1]).toContain('Bash');
     const config=JSON.parse(args[args.indexOf('--mcp-config')+1]!);
     expect(config).toEqual({mcpServers:{linejs:{type:'http',url:mcp.endpoint,headers:{Authorization:'Bearer ${LINEJS_INTERNAL_MCP_TOKEN}'}}}});
-    expect(args[args.indexOf('--allowedTools')+1]).toBe('mcp__linejs__list_targets,mcp__linejs__query_target_messages,mcp__linejs__query_target_messages_by_time,mcp__linejs__list_active_chats,mcp__linejs__list_chat_albums,mcp__linejs__get_chat_album,mcp__linejs__read_message_attachment,mcp__linejs__query_agent_room_history,mcp__linejs__list_send_targets,mcp__linejs__send_to_target,mcp__linejs__list_schedules,mcp__linejs__create_schedule,mcp__linejs__update_schedule,mcp__linejs__delete_schedule,mcp__linejs__list_chat_download_folders,mcp__linejs__add_chat_download_folder,mcp__linejs__set_chat_download_folder_description,mcp__linejs__set_chat_default_download_folder,mcp__linejs__remove_chat_download_folder,mcp__linejs__forward_to_session,mcp__linejs__get_summary_guide,mcp__linejs__set_summary_guide,mcp__linejs__get_chat_rules,mcp__linejs__set_chat_rules,mcp__linejs__get_chat_notes,mcp__linejs__update_chat_notes,mcp__linejs__todo_list,mcp__linejs__todo_add,mcp__linejs__todo_update,Write,Edit');
+    expect(args[args.indexOf('--allowedTools')+1]).toBe('mcp__linejs__list_targets,mcp__linejs__query_target_messages,mcp__linejs__query_target_messages_by_time,mcp__linejs__list_active_chats,mcp__linejs__list_chat_albums,mcp__linejs__get_chat_album,mcp__linejs__read_message_attachment,mcp__linejs__query_agent_room_history,mcp__linejs__list_send_targets,mcp__linejs__send_to_target,mcp__linejs__list_schedules,mcp__linejs__create_schedule,mcp__linejs__update_schedule,mcp__linejs__delete_schedule,mcp__linejs__list_chat_download_folders,mcp__linejs__add_chat_download_folder,mcp__linejs__set_chat_download_folder_description,mcp__linejs__set_chat_default_download_folder,mcp__linejs__remove_chat_download_folder,mcp__linejs__forward_to_session,mcp__linejs__get_summary_guide,mcp__linejs__set_summary_guide,mcp__linejs__get_chat_rules,mcp__linejs__set_chat_rules,mcp__linejs__get_chat_notes,mcp__linejs__update_chat_notes,mcp__linejs__todo_list,mcp__linejs__todo_add,mcp__linejs__todo_update,mcp__linejs__codex_assist,mcp__linejs__task_create,mcp__linejs__task_answer,mcp__linejs__task_list,mcp__linejs__task_get,mcp__linejs__task_cancel,mcp__linejs__task_events,mcp__linejs__task_update,mcp__linejs__task_stage,mcp__linejs__task_trigger_set,mcp__linejs__task_trigger_remove,mcp__linejs__task_ask,mcp__linejs__task_close,mcp__linejs__task_note_set,mcp__linejs__task_note_remove,Write,Edit');
     expect(args[args.indexOf('--tools')+1]).not.toContain('Bash');
     expect(args[args.indexOf('--allowedTools')+1]).not.toContain('Bash');
     expect(args.join('\n')).not.toContain(TOKEN);
@@ -47,8 +47,8 @@ describe('launch-scoped MCP adapter configuration',()=>{
     expect(overrides).toEqual([
       'mcp_servers.linejs.url="http://127.0.0.1:38471/mcp"',
       'mcp_servers.linejs.bearer_token_env_var="LINEJS_INTERNAL_MCP_TOKEN"',
-      'mcp_servers.linejs.enabled_tools=["list_targets","query_target_messages","query_target_messages_by_time","list_active_chats","list_chat_albums","get_chat_album","read_message_attachment","query_agent_room_history","list_send_targets","send_to_target","list_schedules","create_schedule","update_schedule","delete_schedule","list_chat_download_folders","add_chat_download_folder","set_chat_download_folder_description","set_chat_default_download_folder","remove_chat_download_folder","forward_to_session","get_summary_guide","set_summary_guide","get_chat_rules","set_chat_rules","get_chat_notes","update_chat_notes","todo_list","todo_add","todo_update"]',
-      'mcp_servers.linejs.tool_timeout_sec=600',
+      'mcp_servers.linejs.enabled_tools=["list_targets","query_target_messages","query_target_messages_by_time","list_active_chats","list_chat_albums","get_chat_album","read_message_attachment","query_agent_room_history","list_send_targets","send_to_target","list_schedules","create_schedule","update_schedule","delete_schedule","list_chat_download_folders","add_chat_download_folder","set_chat_download_folder_description","set_chat_default_download_folder","remove_chat_download_folder","forward_to_session","get_summary_guide","set_summary_guide","get_chat_rules","set_chat_rules","get_chat_notes","update_chat_notes","todo_list","todo_add","todo_update","codex_assist","task_create","task_answer","task_list","task_get","task_cancel","task_events","task_update","task_stage","task_trigger_set","task_trigger_remove","task_ask","task_close","task_note_set","task_note_remove"]',
+      'mcp_servers.linejs.tool_timeout_sec=1860',
       'mcp_servers.linejs.tools.list_targets.approval_mode="approve"',
       'mcp_servers.linejs.tools.query_target_messages.approval_mode="approve"',
       'mcp_servers.linejs.tools.query_target_messages_by_time.approval_mode="approve"',
@@ -78,6 +78,9 @@ describe('launch-scoped MCP adapter configuration',()=>{
       'mcp_servers.linejs.tools.todo_list.approval_mode="approve"',
       'mcp_servers.linejs.tools.todo_add.approval_mode="approve"',
       'mcp_servers.linejs.tools.todo_update.approval_mode="approve"',
+      'mcp_servers.linejs.tools.codex_assist.approval_mode="approve"',
+      ...['task_create','task_answer','task_list','task_get','task_cancel','task_events','task_update','task_stage','task_trigger_set','task_trigger_remove','task_ask','task_close','task_note_set','task_note_remove']
+        .map((tool)=>`mcp_servers.linejs.tools.${tool}.approval_mode="approve"`),
     ]);
     expect(args.join('\n')).not.toContain(TOKEN);
     expect(args.at(-1)).toBe('-');
@@ -110,7 +113,7 @@ describe('child environment for the capability',()=>{
     const run:AgentRunRequest={...request(provider,root),mcp};
     const result=payload(await collect(bridge(provider,{...process.env,[INTERNAL_MCP_TOKEN_ENV]:'li_job_'+'S'.repeat(43)}).run(run)));
     expect(result.env[INTERNAL_MCP_TOKEN_ENV]).toBe(TOKEN);
-    expect(result.env.MCP_TOOL_TIMEOUT).toBe('600000');
+    expect(result.env.MCP_TOOL_TIMEOUT).toBe('1860000');
     expect(JSON.stringify(result.args)).not.toContain(TOKEN);
     expect(result.input).toBe('Hello');
   });

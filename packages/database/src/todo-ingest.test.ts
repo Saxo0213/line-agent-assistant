@@ -40,9 +40,12 @@ database('todo capture on the live ingress path', () => {
     await messages.prepareBatchConversations(batch);
     await messages.ingestBatchSource(batch, new Set(), input.fresh ?? true);
   };
-  const ids = async () => (await todos.list()).map((todo) => `${todo.sourceMessageId}:${todo.source}`).sort();
+  // Reads the table, so that the `pending` candidates show as well.
+  const rows = async () => (await pool.query<{ source_message_id: string; source: string; status: string; text: string; sender_id: string; chat_id: string }>(
+    'SELECT source_message_id, source, status, text, sender_id, chat_id FROM todos')).rows;
+  const ids = async () => (await rows()).map((todo) => `${todo.source_message_id}:${todo.source}`).sort();
 
-  it('adds a todo for a live mention of the admin and for @all, and ignores history, direct chats and the admin', async () => {
+  it('adds a pending candidate for a live mention of the admin and a reply to the admin, and ignores @all, history, direct chats and the admin', async () => {
     await ingest('mention-admin', { mentions: [ADMIN], text: 'please look' });
     await ingest('mention-all', { mentions: ['@all'] });
     await ingest('history', { mentions: [ADMIN], fresh: false });
@@ -50,8 +53,11 @@ database('todo capture on the live ingress path', () => {
     await ingest('from-admin', { sender: ADMIN, mentions: ['@all'] });
     await ingest('reply', { replyTo: 'from-admin' });
     await ingest('plain', {});
-    expect(await ids()).toEqual(['mention-admin:mention', 'mention-all:mention', 'reply:reply']);
-    expect((await todos.list()).find((todo) => todo.sourceMessageId === 'mention-admin')).toMatchObject({ text: 'please look', senderId: 'u-alice', chatId: 'g-todo' });
+    expect(await ids()).toEqual(['mention-admin:mention', 'reply:reply']);
+    expect((await rows()).find((todo) => todo.source_message_id === 'mention-admin')).toMatchObject({ text: 'please look', sender_id: 'u-alice', chat_id: 'g-todo', status: 'pending' });
+    // A pending candidate is neither listed nor counted.
+    expect(await todos.list()).toEqual([]);
+    expect(await todos.openCount()).toBe(0);
   });
 
   it('adds a todo for a matching rule with the todo action, with and without other actions', async () => {

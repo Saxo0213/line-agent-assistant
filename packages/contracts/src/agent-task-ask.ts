@@ -57,9 +57,9 @@ export function agentTaskAskText(ask: AgentTaskAsk): string {
   const decisions = ask.questions.map((question, index) => {
     const head = ask.questions.length > 1 ? `${index + 1}. ${question.prompt}` : question.prompt;
     const options = question.options.map((option, at) => {
-      const recommended = question.recommended === at ? ' (recommended)' : '';
+      const recommended = question.recommended === at ? '（建議）' : '';
       const detail = option.detail ? `: ${option.detail}` : '';
-      return `   - ${option.label}${recommended}${detail}`;
+      return `   ${at + 1}. ${option.label}${recommended}${detail}`;
     });
     return [head, ...options].join('\n');
   });

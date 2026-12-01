@@ -12,6 +12,8 @@ export interface ReplyAuditRuntimeOptions {
   resolvePolicy(jobId: string): Promise<JobPolicy | null>;
   /** True when a free-mode job was triggered by a message of the Primary Admin. Absent: a free-mode job stays `member`. */
   freeModeAdminTrigger?(jobId: string): Promise<boolean>;
+  /** True when the job has readable project folders. Absent: the member has none. */
+  hasProjectFolders?(jobId: string): Promise<boolean>;
   /** The default provider, resolved when a judge turn starts (the same rule as the free-mode judge). */
   provider(): Promise<AgentProvider>;
   /** The effective default account source of the provider. */
@@ -44,6 +46,7 @@ export function createReplyAuditService(options: ReplyAuditRuntimeOptions): Repl
   if (!judge || !directory) return undefined;
   return new ReplyAuditService({
     requester: (jobId) => requesterOfJob(options.resolvePolicy, jobId, options.freeModeAdminTrigger),
+    ...(options.hasProjectFolders ? { hasProjectFolders: options.hasProjectFolders } : {}),
     judge: async ({ prompt, systemPrompt, timeoutMs }) => {
       const provider = await options.provider();
       const account = await options.account(provider);

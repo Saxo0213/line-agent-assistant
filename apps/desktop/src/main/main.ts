@@ -367,6 +367,15 @@ async function initializeServices(): Promise<void> {
       ...(process.env.LOCALAPPDATA ? [path.join(process.env.LOCALAPPDATA, 'LineAgentAssistant'), path.join(process.env.LOCALAPPDATA, 'LINEJS')] : [])]
       .filter((entry): entry is string => typeof entry === 'string' && entry !== ''),
     locale: getEffectiveLocale(),
+    // The update service is created later by createWindow; each call reads it then. Without it the LINE `/更新` command answers "development build".
+    updateControl: {
+      run: async (origin, report) => {
+        if (updateCheck) await updateCheck.runCommand(origin, report);
+        else await report({ kind: 'dev' });
+      },
+      pendingNotice: () => updateCheck?.pendingLineNotice() ?? null,
+      clearNotice: async () => { await updateCheck?.clearLineNotice(); },
+    },
     mcpLocalClientAppPath: app.getAppPath(), mcpLocalClientPackaged: app.isPackaged,
     previewCacheRoot: path.join(app.getPath('userData'), 'cache', 'line-image-previews'),
     mediaCacheRoot: path.join(app.getPath('userData'), 'avatar-cache'),

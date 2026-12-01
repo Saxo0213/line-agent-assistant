@@ -208,6 +208,36 @@ export class SecretStore {
     for (const kind of kinds) await rm(join(this.root, 'secrets', secretFileName(accountId, kind)), { force: true });
   }
 
+  /** Named secrets (one DPAPI-protected file each, `named-<name>.bin`). The name is a fixed code constant, never user input. */
+  async loadNamed(name: string): Promise<string | null> {
+    const path = this.namedPath(name);
+    let cipher: Buffer;
+    try { cipher = await readFile(path); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+    return Buffer.from(await this.backend.unprotect(cipher)).toString('utf8');
+  }
+
+  async saveNamed(name: string, value: string): Promise<void> {
+    const path = this.namedPath(name);
+    const folder = join(this.root, 'secrets');
+    await mkdir(folder, { recursive: true });
+    const cipher = Buffer.from(await this.backend.protect(Buffer.from(value, 'utf8')));
+    const temporary = join(folder, `named.${randomUUID()}.tmp`);
+    try {
+      await writeFile(temporary, cipher, { mode: 0o600, flag: 'wx' });
+      await rename(temporary, path);
+    } finally { await rm(temporary, { force: true }); }
+  }
+
+  async clearNamed(name: string): Promise<void> {
+    await rm(this.namedPath(name), { force: true });
+  }
+
+  private namedPath(name: string): string {
+    if (!/^[a-z0-9-]{1,64}$/.test(name)) throw new Error('Invalid secret name');
+    return join(this.root, 'secrets', `named-${name}.bin`);
+  }
+
   private validAccount(accountId: string): void {
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(accountId)) throw new Error('Invalid account identity');
   }
