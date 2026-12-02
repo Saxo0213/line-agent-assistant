@@ -15,6 +15,10 @@ import { classifyRoomControl } from './room-control.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { systemPrefixed } from './line-prompts.js';
+
+/** Every app-written reply starts with the system prefix (en); the tests compare the text after it. */
+const withoutSystemPrefix = (text: string): string => { expect(text.startsWith('[System] ')).toBe(true); return text.slice('[System] '.length); };
 const database = process.env.TEST_DATABASE_URL ? describe : describe.skip;
 const cursor = (revision: string) => ({ version: 1 as const, revision, globalRev: '0', individualRev: '0' });
 class LineService extends BaseLineService {
@@ -71,7 +75,7 @@ describe('Agent status reply localization', () => {
       undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, locale);
     await service.bind(binding);
     await (service as any).applyPendingAction(binding, { accountId: 'a', chatType: 'direct', chatId: 'chat' }, 'message');
-    expect(commands[0]).toMatchObject({ type: 'sendText', chatType: 'direct', chatId: 'chat', replyToMessageId: 'message', text: expected });
+    expect(commands[0]).toMatchObject({ type: 'sendText', chatType: 'direct', chatId: 'chat', replyToMessageId: 'message', text: systemPrefixed(locale, expected) });
     if (jobId) expect(commands[0]?.type === 'sendText' ? commands[0].text : '').toContain(jobId);
   });
 });
@@ -91,7 +95,7 @@ describe('stop and new acknowledgements', () => {
       undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, locale);
     await service.bind(binding);
     await (service as any).applyPendingAction(binding, { accountId: 'a', chatType: 'direct', chatId: 'chat' }, 'message');
-    expect(commands[0]).toMatchObject({ type: 'sendText', chatId: 'chat', replyToMessageId: 'message', text: expected });
+    expect(commands[0]).toMatchObject({ type: 'sendText', chatId: 'chat', replyToMessageId: 'message', text: systemPrefixed(locale, expected) });
   });
 });
 
@@ -319,7 +323,7 @@ describe('LineService group mention authorization fast path', () => {
   });
 
   describe('/persona chat override', () => {
-    const sentTexts = (commands: LineWorkerCommand[]) => commands.flatMap((command) => command.type === 'sendText' ? [command.text] : []);
+    const sentTexts = (commands: LineWorkerCommand[]) => commands.flatMap((command) => command.type === 'sendText' ? [withoutSystemPrefix(command.text)] : []);
     async function run(options: Parameters<typeof setup>[0], envelope: InboundEnvelope) {
       const harness = setup(options);
       await harness.service.bind({ accountId: 'a', workerInstanceId: 'w1', controlEpoch: 1, mode: 'ACTIVE_CONTROL' });
@@ -364,7 +368,7 @@ describe('LineService group mention authorization fast path', () => {
   });
 
   describe('group admin commands', () => {
-    const sentTexts = (commands: LineWorkerCommand[]) => commands.flatMap((command) => command.type === 'sendText' ? [command.text] : []);
+    const sentTexts = (commands: LineWorkerCommand[]) => commands.flatMap((command) => command.type === 'sendText' ? [withoutSystemPrefix(command.text)] : []);
     const mention = { mentionIds: ['agent-mid'], mentionRanges: [{ start: 0, end: 6, userId: 'agent-mid' }] };
     async function run(options: Parameters<typeof setup>[0], envelope: InboundEnvelope) {
       const harness = setup(options);
@@ -402,7 +406,7 @@ describe('LineService group mention authorization fast path', () => {
   });
 
   describe('/quota current source line', () => {
-    const sentTexts = (commands: LineWorkerCommand[]) => commands.flatMap((command) => command.type === 'sendText' ? [command.text] : []);
+    const sentTexts = (commands: LineWorkerCommand[]) => commands.flatMap((command) => command.type === 'sendText' ? [withoutSystemPrefix(command.text)] : []);
     async function run(quotaRoute: { provider: 'claude' | 'codex'; sourceId: string | null } | null) {
       const harness = setup({ primary: true, chatProvider: 'claude', quotaRoute });
       await harness.service.bind({ accountId: 'a', workerInstanceId: 'w1', controlEpoch: 1, mode: 'ACTIVE_CONTROL' });
@@ -422,7 +426,7 @@ describe('LineService group mention authorization fast path', () => {
   });
 
   describe('/model per provider', () => {
-    const sentTexts = (commands: LineWorkerCommand[]) => commands.flatMap((command) => command.type === 'sendText' ? [command.text] : []);
+    const sentTexts = (commands: LineWorkerCommand[]) => commands.flatMap((command) => command.type === 'sendText' ? [withoutSystemPrefix(command.text)] : []);
     async function run(options: Parameters<typeof setup>[0], text: string) {
       const harness = setup(options);
       await harness.service.bind({ accountId: 'a', workerInstanceId: 'w1', controlEpoch: 1, mode: 'ACTIVE_CONTROL' });
@@ -457,7 +461,7 @@ describe('LineService group mention authorization fast path', () => {
   describe('/agent chat override', () => {
     const mentioned = (text: string, messageId = 'agent-command') => groupMessage({ messageId, text,
       mentionIds: ['agent-mid'], mentionRanges: [{ start: 0, end: 6, userId: 'agent-mid' }] });
-    const sentTexts = (commands: LineWorkerCommand[]) => commands.flatMap((command) => command.type === 'sendText' ? [command.text] : []);
+    const sentTexts = (commands: LineWorkerCommand[]) => commands.flatMap((command) => command.type === 'sendText' ? [withoutSystemPrefix(command.text)] : []);
     async function run(options: Parameters<typeof setup>[0], envelope: InboundEnvelope) {
       const harness = setup(options);
       await harness.service.bind({ accountId: 'a', workerInstanceId: 'w1', controlEpoch: 1, mode: 'ACTIVE_CONTROL' });

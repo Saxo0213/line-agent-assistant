@@ -52,7 +52,7 @@ const GAP_SAMPLE = 100;
 
 export type AgentTaskActor = { kind: 'agent' | 'admin' | 'system'; id?: string };
 export type AgentTaskTriggerKind = 'message' | 'timer' | 'recurring' | 'deadline';
-export type AgentTaskWakeReason = 'created' | 'message' | 'timer' | 'recurring' | 'deadline' | 'answer' | 'requirement';
+export type AgentTaskWakeReason = 'created' | 'message' | 'timer' | 'recurring' | 'deadline' | 'answer' | 'requirement' | 'drift';
 export type AgentTaskCloseOutcome = 'done' | 'refused' | 'blocked' | 'canceled';
 export type AgentTaskReportState = 'none' | 'pending' | 'sent' | 'failed';
 export type AgentTaskEventKind = 'made' | 'edited' | 'status' | 'stage' | 'asked' | 'answered' | 'trigger' | 'wake' | 'closed';
@@ -166,6 +166,28 @@ export interface AgentTaskJevCandidate {
 export interface AgentTaskJevMessageInput { accountId: string; chatType: string; chatId: string; messageId?: string; senderId: string; replyToMessageId: string | null; before: Date; limit: number }
 export interface AgentTaskJevMessageView { at: Date; senderName: string; isAgent: boolean; text: string }
 export interface AgentTaskJevMessageContext { chatTitle: string; senderName: string; quoted: AgentTaskJevMessageView | null; recent: AgentTaskJevMessageView[] }
+
+/** The state of the drift of a message trigger: none (no drift seen), pending (moved on, waits for a good moment), woken (a drift wake was added). */
+export type AgentTaskDriftState = 'none' | 'pending' | 'woken';
+/** One enabled message trigger of an open task that names a chat. `senders` is null when the trigger has no sender filter. */
+export interface AgentTaskDriftTarget { taskId: string; triggerId: string; senders: string[] | null; driftState: AgentTaskDriftState }
+export type AgentTaskJudgmentDecision = 'reply' | 'related_info' | 'forgot_pending' | 'forgot_woken' | 'unrelated';
+/** One judgment row to store. `momentGood` is null when the judge gave no moment answer. */
+export interface AgentTaskJudgmentInput {
+  taskId: string; accountId: string; chatType: string; chatId: string; messageId: string; decision: AgentTaskJudgmentDecision;
+  replyProbability: number; forgotProbability: number; momentGood: number | null;
+}
+/** The probabilities that a drift wake item carries. */
+export interface AgentTaskDriftJudge { reply: number; forgot: number; momentGood: number | null }
+/** One judged message of a task, as the task page lists it. `at` is the message time (the judgment time when the message is gone). */
+export interface AgentTaskJudgmentView {
+  judgmentId: number; chatType: string; chatId: string; messageId: string; at: string; senderName: string; decision: AgentTaskJudgmentDecision;
+  replyProbability: number; forgotProbability: number; momentGood: number | null; consumed: boolean; createdAt: string;
+}
+/** A related_info judgment that the next run of the task shows. */
+export interface AgentTaskRelatedInfo extends AgentTaskMessageRef { judgmentId: number }
+/** A task keeps at most this many judgment rows. */
+export const AGENT_TASK_JUDGMENTS_MAX = 200;
 
 /** The dedicated provider session of a task (design 8-1). A null external id means the next turn starts a new session. */
 export interface AgentTaskSession {
@@ -642,7 +664,8 @@ export class AgentTaskRepository {
         if (!existing.rows[0]) throw new AgentTaskError('not_found', 'The trigger does not exist.');
         if (existing.rows[0].kind === 'deadline') throw invalid('The deadline trigger is set by the system.');
         row = (await client.query<TriggerRow>(
-          `UPDATE agent_task_triggers SET kind = $7, enabled = true, filter = $1::jsonb, due_at = $2, recurrence = $3::jsonb, next_fire_at = $4, note = $5, updated_at = $6
+          `UPDATE agent_task_triggers SET kind = $7, enabled = true, filter = $1::jsonb, due_at = $2, recurrence = $3::jsonb, next_fire_at = $4, note = $5, updated_at = $6,
+             drift_state = 'none'
            WHERE trigger_id = $8 RETURNING ${TRIGGER_COLUMNS}`,
           [...values, input.kind, input.triggerId],
         )).rows[0];
@@ -927,6 +950,115 @@ export class AgentTaskRepository {
   /** Adds one message wake outside the ingress. See addMessageWake. */
   addMessageWake(taskId: string, source: TaskCaptureSource, options: { triggerId?: string; judge: TaskMessageJudge; triggerNotAfterMessage?: boolean }): Promise<AgentTaskWake | null> {
     return addMessageWake(this.pool, taskId, source, options);
+  }
+
+  /**
+   * The enabled message triggers of open tasks whose filter names this chat (a trigger without a chat list names no chat). One entry for each
+   * trigger, with its drift state. Read-only.
+   */
+  async driftTargets(chat: { accountId: string; chatType: string; chatId: string }): Promise<AgentTaskDriftTarget[]> {
+    const rows = (await this.pool.query<{ trigger_id: string; task_id: string; filter: unknown; drift_state: AgentTaskDriftState }>(
+      `SELECT t.trigger_id, t.task_id, t.filter, t.drift_state FROM agent_task_triggers t JOIN agent_tasks k ON k.task_id = t.task_id
+       WHERE t.kind = 'message' AND t.enabled AND k.status = ANY($1::text[]) ORDER BY t.task_id, t.created_at, t.trigger_id`,
+      [[...AGENT_TASK_OPEN_STATUSES]])).rows;
+    const targets: AgentTaskDriftTarget[] = [];
+    for (const row of rows) {
+      const filter = AgentTaskMessageFilterSchema.safeParse(row.filter);
+      if (!filter.success || !filter.data.chats?.some((item) => item.accountId === chat.accountId && item.chatType === chat.chatType && item.chatId === chat.chatId)) continue;
+      targets.push({ taskId: row.task_id, triggerId: row.trigger_id, senders: filter.data.senders ?? null, driftState: row.drift_state });
+    }
+    return targets;
+  }
+
+  /** Moves the drift state of an enabled message trigger from `from` to `to` in one conditional update. Returns false when the state was not `from`. */
+  async setDriftState(triggerId: string, from: AgentTaskDriftState, to: AgentTaskDriftState, now: Date = new Date()): Promise<boolean> {
+    const result = await this.pool.query(
+      `UPDATE agent_task_triggers SET drift_state = $3, updated_at = $4 WHERE trigger_id = $1 AND kind = 'message' AND enabled AND drift_state = $2`, [triggerId, from, to, now]);
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  /**
+   * Adds a drift wake for the trigger and sets its drift state to woken, in one transaction. It works only when the state is one of `from`.
+   * Returns null when the message is gone or is from the Agent, the trigger or task is gone or closed, the state is not in `from`, or the
+   * message already sits in a wake item of the task.
+   */
+  async addDriftWake(triggerId: string, source: TaskCaptureSource, from: readonly AgentTaskDriftState[], judge: AgentTaskDriftJudge, now: Date = new Date()): Promise<AgentTaskWake | null> {
+    return this.transaction(async (client) => {
+      const owner = await client.query<{ task_id: string }>(`SELECT task_id FROM agent_task_triggers WHERE trigger_id = $1 AND kind = 'message'`, [triggerId]);
+      if (!owner.rows[0]) return null;
+      const taskId = owner.rows[0].task_id;
+      // Lock order is task, then trigger, as in setTrigger.
+      await client.query('SELECT 1 FROM agent_tasks WHERE task_id = $1 FOR UPDATE', [taskId]);
+      const trigger = (await client.query<{ enabled: boolean; drift_state: AgentTaskDriftState }>(
+        'SELECT enabled, drift_state FROM agent_task_triggers WHERE trigger_id = $1 FOR UPDATE', [triggerId])).rows[0];
+      if (!trigger || !trigger.enabled || !from.includes(trigger.drift_state)) return null;
+      const stored = await matchStoredMessage(client, source, []);
+      if (!stored) return null;
+      const duplicate = (await client.query(
+        `SELECT 1 FROM agent_task_wakes WHERE task_id = $1 AND payload @> jsonb_build_array(jsonb_build_object(
+           'accountId', $2::text, 'chatType', $3::text, 'chatId', $4::text, 'messageId', $5::text)) LIMIT 1`,
+        [taskId, source.accountId, source.chatType, source.chatId, source.messageId])).rowCount === 1;
+      if (duplicate) return null;
+      const wake = await addWake(client, taskId, { reason: 'drift', triggerId, payloadItem: {
+        reason: 'drift', triggerId, accountId: source.accountId, chatType: source.chatType, chatId: source.chatId, messageId: source.messageId,
+        senderId: stored.sender, at: stored.occurredAt.toISOString(), judge: { by: 'jev', ...judge } } }, now);
+      if (!wake) return null;
+      await client.query(`UPDATE agent_task_triggers SET drift_state = 'woken', updated_at = $2 WHERE trigger_id = $1`, [triggerId, now]);
+      return wake;
+    });
+  }
+
+  /** Stores the judgment rows of one message, then deletes the older rows of each task beyond AGENT_TASK_JUDGMENTS_MAX. */
+  async recordJudgments(entries: readonly AgentTaskJudgmentInput[], now: Date = new Date()): Promise<void> {
+    if (entries.length === 0) return;
+    await this.transaction(async (client) => {
+      for (const entry of entries) {
+        await client.query(
+          `INSERT INTO agent_task_message_judgments (task_id, account_id, chat_type, chat_id, message_id, decision, reply_probability, forgot_probability, moment_good, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [entry.taskId, entry.accountId, entry.chatType, entry.chatId, entry.messageId, entry.decision, entry.replyProbability, entry.forgotProbability, entry.momentGood, now]);
+      }
+      for (const taskId of new Set(entries.map((entry) => entry.taskId))) {
+        await client.query(
+          `DELETE FROM agent_task_message_judgments WHERE task_id = $1 AND judgment_id NOT IN (
+             SELECT judgment_id FROM agent_task_message_judgments WHERE task_id = $1 ORDER BY created_at DESC, judgment_id DESC LIMIT $2)`,
+          [taskId, AGENT_TASK_JUDGMENTS_MAX]);
+      }
+    });
+  }
+
+  /** The latest judgments of one task, newest first, with the message time and the sender name. */
+  async listJudgments(taskId: string, limit = 50): Promise<AgentTaskJudgmentView[]> {
+    const result = await this.pool.query<{ judgment_id: string; chat_type: string; chat_id: string; message_id: string; at: Date; sender_name: string | null; decision: AgentTaskJudgmentDecision;
+      reply_probability: number; forgot_probability: number; moment_good: number | null; consumed: boolean; created_at: Date }>(
+      `SELECT j.judgment_id, j.chat_type, j.chat_id, j.message_id, COALESCE(m.occurred_at, j.created_at) AS at, ${SENDER_NAME_SQL} sender_name, j.decision,
+         j.reply_probability, j.forgot_probability, j.moment_good, j.consumed, j.created_at
+       FROM agent_task_message_judgments j
+       LEFT JOIN messages m ON m.account_id = j.account_id AND m.chat_type = j.chat_type AND m.chat_id = j.chat_id AND m.message_id = j.message_id
+       LEFT JOIN line_accounts la ON la.account_id = j.account_id
+       LEFT JOIN conversations c ON c.account_id = j.account_id AND c.chat_type = j.chat_type AND c.chat_id = j.chat_id
+       LEFT JOIN conversation_members cm ON cm.account_id = m.account_id AND cm.chat_type = m.chat_type AND cm.chat_id = m.chat_id AND cm.member_id = m.sender_id
+       ${SENDER_CONTACT_JOIN}
+       ${PEER_CONTACT_JOIN}
+       WHERE j.task_id = $1 ORDER BY j.created_at DESC, j.judgment_id DESC LIMIT $2`,
+      [taskId, Math.min(Math.max(Math.trunc(limit), 1), 50)]);
+    return result.rows.map((row) => ({ judgmentId: Number(row.judgment_id), chatType: row.chat_type, chatId: row.chat_id, messageId: row.message_id, at: iso(row.at),
+      senderName: row.sender_name ?? '', decision: row.decision, replyProbability: row.reply_probability, forgotProbability: row.forgot_probability,
+      momentGood: row.moment_good, consumed: row.consumed, createdAt: iso(row.created_at) }));
+  }
+
+  /** The related_info judgments of a task that no run showed yet, oldest first. */
+  async listRelatedInfo(taskId: string, limit = 20): Promise<AgentTaskRelatedInfo[]> {
+    const result = await this.pool.query<{ judgment_id: string; account_id: string; chat_type: string; chat_id: string; message_id: string }>(
+      `SELECT judgment_id, account_id, chat_type, chat_id, message_id FROM agent_task_message_judgments
+       WHERE task_id = $1 AND decision = 'related_info' AND NOT consumed ORDER BY created_at ASC, judgment_id ASC LIMIT $2`, [taskId, Math.max(1, Math.trunc(limit))]);
+    return result.rows.map((row) => ({ judgmentId: Number(row.judgment_id), accountId: row.account_id, chatType: row.chat_type, chatId: row.chat_id, messageId: row.message_id }));
+  }
+
+  /** Marks judgment rows as shown to a run. */
+  async markJudgmentsConsumed(judgmentIds: readonly number[]): Promise<void> {
+    if (judgmentIds.length === 0) return;
+    await this.pool.query('UPDATE agent_task_message_judgments SET consumed = true WHERE judgment_id = ANY($1::bigint[])', [judgmentIds]);
   }
 
   /**

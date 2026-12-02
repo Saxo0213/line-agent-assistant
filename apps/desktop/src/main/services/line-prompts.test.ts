@@ -33,7 +33,7 @@ describe('LINE prompt translations', () => {
   it('lists every command in the /help reply in every locale, short enough for one LINE message', () => {
     for (const locale of ['en', 'zh-TW', 'ja', 'ko'] as const) {
       const text = lineHelpText(locale);
-      for (const command of ['/new', '/stop', '/status', '/quota', '/agent codex|claude|default', '/model', '/free', '/persona', '/folder', '/adduser', '/permissions', '/help']) {
+      for (const command of ['/new', '/stop', '/status', '/quota', '/ver', '/agent codex|claude|default', '/model', '/free', '/persona', '/folder', '/adduser', '/permissions', '/help']) {
         expect(text).toContain(command);
       }
       expect(text.length).toBeLessThan(1500);

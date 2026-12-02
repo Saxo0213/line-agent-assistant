@@ -3,6 +3,7 @@ import { win32 } from 'node:path';
 import type { ProjectFolderEntry, ProjectFolderErrorCode, WritableConversationKey } from '@line-agent/contracts';
 import { type ProjectFolderMode, type ProjectFolderRepository } from '@line-agent/database';
 import type { SystemTextInput, SystemTextResult } from './agent-line-send-service.js';
+import { systemPrefixed } from './line-prompts.js';
 import { validateProjectFolderPath, type ProjectPathPolicy, type ProjectPathReason } from './project-folder-path.js';
 import type { FolderCommand } from './trigger-router.js';
 
@@ -56,6 +57,8 @@ export type ProjectFolderStore =Pick<ProjectFolderRepository, 'list' | 'bind' | 
 export interface ProjectFolderServiceOptions {
   store: ProjectFolderStore;
   sendSystemText(input: SystemTextInput): Promise<SystemTextResult>;
+  /** The app locale of the system prefix of the replies (default en). */
+  locale?: string;
   /** Evaluated on every bind and every job start. */
   policy: ProjectPathPolicy;
   secondaryStorage?: { executeFolderCommand(key: WritableConversationKey, actor: string, command: FolderCommand): Promise<string> };
@@ -164,7 +167,7 @@ export class ProjectFolderService {
   private async notify(key: WritableConversationKey, text: string): Promise<void> {
     try {
       await this.options.sendSystemText({ runId: randomUUID(), principalId: PROJECT_FOLDER_AUDIT_PRINCIPAL,
-        target: { accountId: key.accountId, chatType: key.chatType, chatId: key.chatId }, text });
+        target: { accountId: key.accountId, chatType: key.chatType, chatId: key.chatId }, text: systemPrefixed(this.options.locale ?? 'en', text) });
     } catch (error) { this.options.onError?.(error); }
   }
 }

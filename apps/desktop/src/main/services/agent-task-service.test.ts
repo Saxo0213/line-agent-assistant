@@ -24,7 +24,7 @@ function fixture(overrides: Partial<Record<string, unknown>> = {}, extra: Partia
     tasksPastDeadline: vi.fn(async () => []), closeTask: vi.fn(async () => task()), openWakesToDispatch: vi.fn(async () => []),
     claimWake: vi.fn(async (_wakeId: string, _jobId: string) => ({ claimed: true as const, wake: wake([]) })),
     getTask: vi.fn(async () => task()), getSession: vi.fn(async () => null), listTriggers: vi.fn(async () => []),
-    listNotes: vi.fn(async () => []), loadWakeMessages: vi.fn(async () => new Map()), primaryAdminMid: vi.fn(async () => null),
+    listNotes: vi.fn(async () => []), listRelatedInfo: vi.fn(async () => []), markJudgmentsConsumed: vi.fn(async () => undefined), loadWakeMessages: vi.fn(async () => new Map()), primaryAdminMid: vi.fn(async () => null),
     pendingAskNotices: vi.fn(async () => []), claimAskNotice: vi.fn(async () => null), finishAskNotice: vi.fn(async () => true),
     pendingReports: vi.fn(async () => []), claimReport: vi.fn(async () => null), failReport: vi.fn(async () => true), ...overrides };
   const submit = vi.fn(async (_request: unknown, jobId: string) => ({ jobId }));
@@ -142,7 +142,7 @@ describe('AgentTaskService admin notices', () => {
     const input = f.send.mock.calls[0]![0];
     expect(input.target).toMatchObject({ accountId: 'agent', chatType: 'direct', chatId: 'u-admin' });
     expect(input.runId).toMatch(/^[0-9a-f-]{36}$/);
-    expect(input.text).toBe('[任務 #7] 需要你的回覆\n目標：Book dinner\n問題：Pay up to 800?\n   1. Yes\n   2. No\n請直接回覆選項編號或你的決定。');
+    expect(input.text).toBe('[System] [任務 #7] 需要你的回覆\n目標：Book dinner\n問題：Pay up to 800?\n   1. Yes\n   2. No\n請直接回覆選項編號或你的決定。');
     expect(f.store.claimAskNotice.mock.invocationCallOrder[0]).toBeLessThan(f.send.mock.invocationCallOrder[0]!);
     expect(f.store.finishAskNotice).toHaveBeenCalledWith(5, 'sent');
     expect(f.store.finishAskNotice).toHaveBeenCalledTimes(1);
@@ -180,7 +180,7 @@ describe('AgentTaskService admin notices', () => {
     await once.service.tick();
     await once.service.tick();
     expect(once.send).toHaveBeenCalledTimes(1);
-    expect(once.send.mock.calls[0]![0].text).toBe('[任務 #7] 已結束：完成\n目標：Book dinner\n\nTable booked for Thursday.');
+    expect(once.send.mock.calls[0]![0].text).toBe('[System] [任務 #7] 已結束：完成\n目標：Book dinner\n\nTable booked for Thursday.');
     expect(once.store.failReport).not.toHaveBeenCalled();
     const failed = noticeFixture({ pendingReports: vi.fn(async () => [closedTask()]), claimReport: vi.fn(async () => closedTask()) }, [{ status: 'failed' }]);
     await failed.service.tick();

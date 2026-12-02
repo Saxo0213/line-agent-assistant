@@ -4,7 +4,7 @@ import type { InboundEnvelope, LineWorkerCommand, LineWorkerEvent, WorkerBinding
 import type { AccountRepository, AdminRepository } from '@line-agent/database';
 import { AUDIT_ERROR_CODES, type AuditErrorCode, type OperationalAudit } from './operational-audit.js';
 import type { Locale } from '../../locale.js';
-import { linePrompt } from './line-prompts.js';
+import { linePrompt, systemPrefixed } from './line-prompts.js';
 import { stageManualMedia } from './manual-media-staging.js';
 
 type ActiveBinding = WorkerBinding & { mode: 'ACTIVE_CONTROL' };
@@ -225,7 +225,7 @@ export class OwnQrService {
     try {
       if (!await this.admitted(envelope, binding)) return;
       await this.deps.workers.send({ type: 'sendText', ...workerFields(binding), chatType: 'direct', chatId: envelope.chatId,
-        requestId: randomUUID(), text, replyToMessageId: null });
+        requestId: randomUUID(), text: systemPrefixed(this.deps.locale ?? 'en', text), replyToMessageId: null });
     } catch { /* The reply is best effort. */ }
   }
 }

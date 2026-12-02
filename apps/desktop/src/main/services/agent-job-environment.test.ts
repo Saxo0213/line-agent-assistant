@@ -42,16 +42,16 @@ describe('job workspace and provider tools are selected from the job row', () =>
       .toEqual({ ok:false, code:'EXECUTION_POLICY_UNAVAILABLE', message:'The Agent execution policy could not be loaded.' });
   });
   it('row 1/4c: operator and primary-admin 1:1 run in the top layer with the default workspace-write policy', async () => {
-    const full = { localTools: true, fileRead: true, fileWrite: true, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level: 'workspace_write' as const, webTools: true, interactiveApproval:true };
+    const full = { localTools: true, fileRead: true, fileWrite: true, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level: 'workspace_write' as const, webTools: true, interactiveApproval:true, approvalMode: 'operator' as const };
     const operator = await environment({ principal: { kind: 'operator' }, accountId: 'acc', chatType: 'direct', chatId: '__local_agent_room__',
       permissions: allPermissions('ALLOW'), linkedChats: [], groupAdmin: false }).prepare('j');
     expect(operator).toEqual({ ok: true, workspacePath: workspace, tools: full, requester: 'admin' });
     const admin = await environment({ principal: { kind: 'admin', userId: 'A' }, accountId: 'acc', chatType: 'direct', chatId: 'A',
       permissions: allPermissions('ALLOW'), linkedChats: [], groupAdmin: false }).prepare('j');
-    expect(admin).toEqual({ ok: true, workspacePath: workspace, tools: { ...full, interactiveApproval:false }, requester: 'admin' });
+    expect(admin).toEqual({ ok: true, workspacePath: workspace, tools: { ...full, interactiveApproval:false, approvalMode: 'none' }, requester: 'admin' });
   });
 
-  it('a group admin job has the requester admin and no extensions', async () => {
+  it('a group admin job has the requester member and no extensions', async () => {
     let extensionCalls = 0;
     const service = new AgentJobEnvironmentService({
       resolvePolicy: async () => user('group', 'g-admin', { groupAdmin: true,
@@ -59,7 +59,7 @@ describe('job workspace and provider tools are selected from the job row', () =>
       resolveExtensions: async () => { extensionCalls += 1; return { mcpServers: [], toolAdditions: [] } as never; },
       folders: new ChatFolderService(store, { current: async () => workspace }), workspace: { current: async () => workspace } });
     const plan = await service.prepare('j');
-    expect(plan).toMatchObject({ ok: true, requester: 'admin' });
+    expect(plan).toMatchObject({ ok: true, requester: 'member' });
     expect(plan).not.toHaveProperty('extensions');
     expect(extensionCalls).toBe(0);
   });
@@ -93,7 +93,7 @@ describe('job workspace and provider tools are selected from the job row', () =>
     if (!plan.ok) throw new Error('expected plan');
     expect(plan.workspacePath.startsWith(join(workspace, 'groups'))).toBe(true);
     // A whitelisted user never gets the workspace root, and without links nothing is mounted.
-    expect(plan.tools).toEqual({ localTools: false, fileRead: true, fileWrite: false, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level: 'workspace_write', webTools: true, interactiveApproval:false, chatRulesProtected: true });
+    expect(plan.tools).toEqual({ localTools: false, fileRead: true, fileWrite: false, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level: 'workspace_write', webTools: true, interactiveApproval:false, approvalMode: 'policy', chatRulesProtected: true });
     const writable = await environment(user('group', 'g-three', { permissions: userPermissions({ 'chat_folder.write': 'ALLOW' }) })).prepare('j');
     expect(writable).toMatchObject({ ok: true, workspacePath: plan.workspacePath, tools: { fileWrite: true, localTools: false } });
     const none = await environment(user('group', 'g-three', { permissions: userPermissions({ 'chat_folder.read': 'DENY' }) })).prepare('j');

@@ -19,6 +19,7 @@ import {
 import { AgentScheduleError, resolveCurrentAgentKey, type AgentLineage, type AgentScheduleClaim, type AgentScheduleClaimResult, type AgentScheduleRepository, type ScheduleForwardRepository } from '@line-agent/database';
 import { composeForwardRunContext, composeScheduleRunContext, composeScheduledPrompt, computeScheduleWindow, type ScheduleTimeWindow } from './agent-schedule-prompt.js';
 import type { AgentScheduleMessageContext, AgentScheduleMessageReader } from './agent-schedule-reader.js';
+import { systemPrefixed } from './line-prompts.js';
 import { NEW_MESSAGES_EMPTY_LINE, evaluateNewMessages, listedText, type NewMessagesEvaluation, type ScheduleOwnDelivery } from './agent-schedule-rules.js';
 
 export const AGENT_SCHEDULE_TICK_MS = 30_000;
@@ -59,6 +60,8 @@ export interface AgentScheduleServiceOptions {
   submit: (input: AgentScheduleSubmission) => Promise<{ jobId: string }>;
   /** Sends the text of a system message schedule (no Agent job, no provider). Called only after the claim transaction committed. */
   sendSystemText?: AgentScheduleSystemSender;
+  /** The app locale of the system prefix of the new-messages list (default en). */
+  locale?: string;
   /** Reads the messages of a window for new_messages schedules (same scope, redaction and audit as a scheduled Agent run). */
   readMessages?: AgentScheduleMessageReader;
   targets?: AgentScheduleTargetResolver;
@@ -249,7 +252,9 @@ export class AgentScheduleService {
         let status: 'sent' | 'failed' | 'unknown' = 'failed';
         try {
           const target = await this.deliveryTarget(claim.delivery);
-          if (target && this.options.sendSystemText) status = (await this.options.sendSystemText({ runId: claim.runId, target, text })).status;
+          // The new-messages list is app-written, so it gets the system prefix (the text of a message schedule is the user's own and stays exact).
+          if (target && this.options.sendSystemText) status = (await this.options.sendSystemText({ runId: claim.runId, target,
+            text: systemPrefixed(this.options.locale ?? 'en', text) })).status;
         } catch (error) {
           this.options.onError?.(error);
         }

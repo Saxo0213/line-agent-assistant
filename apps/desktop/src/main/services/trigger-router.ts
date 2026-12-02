@@ -257,6 +257,8 @@ export type TriggerDecision =
   /** A served non-administrator sent a bare `/agent claude|codex`: reply with the usage hint, change nothing. */
   | { type: 'agent_usage'; provider: AgentProvider }
   | { type: 'agent_quota' }
+  /** `/ver` or `/版本`: reply with the app version, same sender gates as `/quota`. No Agent job. */
+  | { type: 'app_version' }
   /** `/權限` in a group or room, sent by a served sender: reply with the fixed hint, never route to the Agent. */
   | { type: 'permission_hint' }
   /** `/help`, `/說明` or `/指令` from the Primary Administrator in the one-to-one chat: reply with the command list. No Agent job. */
@@ -281,9 +283,10 @@ export function routeTrigger(envelope: InboundEnvelope, context: TriggerContext)
     && context.ownMid !== null && envelope.senderId !== context.ownMid
     && !(typeof envelope.raw === 'object' && envelope.raw !== null && !Array.isArray(envelope.raw) && envelope.raw.contentState === 'decrypt_failed')) {
     const text = textWithoutOwnMention(envelope, context.ownMid);
-    if (/^\/(?:quota|額度)$/i.test(text)
-      && (envelope.chatType === 'direct' ? context.senderIsPrimaryAdmin
-        : (context.agentEnabled || (context.primaryAdmin ?? context.senderIsPrimaryAdmin)) && hasOwnMention(envelope, context.ownMid))) return { type: 'agent_quota' };
+    const quotaGate = envelope.chatType === 'direct' ? context.senderIsPrimaryAdmin
+      : (context.agentEnabled || (context.primaryAdmin ?? context.senderIsPrimaryAdmin)) && hasOwnMention(envelope, context.ownMid);
+    if (/^\/(?:quota|額度)$/i.test(text) && quotaGate) return { type: 'agent_quota' };
+    if (/^\/(?:ver|版本)$/i.test(text) && quotaGate) return { type: 'app_version' };
   }
   // Group free mode (docs/architecture/group-free-mode.md): `/free` is a Primary Administrator command, mention optional.
   // The sender gates of routeNormalTrigger (live, text, not own, decrypt_failed) hold for every free decision too.

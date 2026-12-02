@@ -16,7 +16,7 @@ const resultOf = (response: Awaited<ReturnType<Rpc>>) =>
 const FOLDER_ID = '22222222-2222-4222-8222-222222222222';
 const DEFAULT_ID = '33333333-3333-4333-8333-333333333333';
 
-function harness(options: { chatFolders?: boolean; deny?: boolean; storage?: AgentChatFolderHandler; scope?: 'full' | 'own_chat' } = {}) {
+function harness(options: { chatFolders?: boolean; deny?: boolean; storage?: AgentChatFolderHandler; scope?: 'full' | 'own_chat'; permissions?: ReturnType<typeof allPermissions> } = {}) {
   const refusals: Array<string | undefined> = [];
   const status = { defaultFolder: { folderId: DEFAULT_ID, root: 'C:\\default', queued: 0, claimed: 0, completed: 1, failed: 0 },
     folders: [{ folderId: FOLDER_ID, root: 'C:\\invoices', description: 'invoices', queued: 0, claimed: 0, completed: 2, failed: 0 }], waitingClassification: 0, decisions: [] };
@@ -36,7 +36,8 @@ function harness(options: { chatFolders?: boolean; deny?: boolean; storage?: Age
       if (options.deny) throw new McpDomainError('PERMISSION_DENIED', 'no');
       const client = { query: async (sql: string) => sql.includes('FROM agent_jobs')
         ? { rows: [{ account_id: 'acc', chat_type: 'group', chat_id: 'Cgroup' }] } : { rows: [{}], rowCount: 1 } };
-      const result = await input.execute({ client, principalId: 'internal:primary_admin:1', authorizedAccountIds: ['acc'], chatFolderScope: options.scope ?? 'full' });
+      const result = await input.execute({ client, principalId: 'internal:primary_admin:1', authorizedAccountIds: ['acc'], chatFolderScope: options.scope ?? 'full',
+        permissions: options.permissions ?? allPermissions('ALLOW') });
       refusals.push(result.refused);
       return result.data;
     },
@@ -129,6 +130,20 @@ describe('download folder tools for a whitelisted user (own chat)', () => {
     expect(h.storage.setDefaultFolder).not.toHaveBeenCalled();
     expect(h.storage.removeFolder).not.toHaveBeenCalled();
     await h.service.shutdown();
+  });
+
+  it('refuses a member without chat_folder.read or chat_folder.write, and lists no absolute path', async () => {
+    const noRead = harness({ scope: 'own_chat', permissions: { ...allPermissions('ALLOW'), 'chat_folder.read': 'DENY' } });
+    expect(errorCode(await noRead.call('list_chat_download_folders', {}))).toBe('PERMISSION_DENIED');
+    expect(noRead.refusals).toEqual(['PERMISSION_DENIED']);
+    const noWrite = harness({ scope: 'own_chat', permissions: { ...allPermissions('ALLOW'), 'chat_folder.write': 'DENY' } });
+    expect(errorCode(await noWrite.call('add_chat_download_folder', { path: 'a', description: 'x' }))).toBe('PERMISSION_DENIED');
+    expect(noWrite.storage.addSubfolder).not.toHaveBeenCalled();
+    const allowed = harness({ scope: 'own_chat' });
+    const text = JSON.stringify(resultOf(await allowed.call('list_chat_download_folders', {})).structuredContent);
+    expect(text).not.toMatch(/[A-Za-z]:\\|invoices\\\\|"root"/);
+    expect(text).toContain('"path":"default"');
+    await Promise.all([noRead, noWrite, allowed].map((entry) => entry.service.shutdown()));
   });
 
   it('refuses a room member (no folder authority): no tools and a refused call', async () => {

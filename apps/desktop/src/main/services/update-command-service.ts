@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { InboundEnvelope, LineWorkerCommand, LineWorkerEvent, WorkerBinding } from '@line-agent/contracts';
 import type { AccountRepository, AdminRepository } from '@line-agent/database';
 import type { Locale } from '../../locale.js';
-import { linePrompt } from './line-prompts.js';
+import { linePrompt, systemPrefixed } from './line-prompts.js';
 import type { UpdateCommandOrigin, UpdateCommandStep, UpdateLineNotice } from './update-check-service.js';
 
 type ActiveBinding = WorkerBinding & { mode: 'ACTIVE_CONTROL' };
@@ -163,7 +163,7 @@ export class UpdateCommandService {
         || !await this.deps.admins.isPrimaryAdministrator(envelope.accountId, envelope.chatId, envelope.senderId)
         || !await this.bindingCurrent(binding)) return;
       await this.deps.workers.send({ type: 'sendText', ...workerFields(binding), chatType: 'direct', chatId: envelope.chatId,
-        requestId: randomUUID(), text, replyToMessageId: null });
+        requestId: randomUUID(), text: systemPrefixed(this.deps.locale ?? 'en', text), replyToMessageId: null });
     } catch { /* The reply is best effort. */ }
   }
 }

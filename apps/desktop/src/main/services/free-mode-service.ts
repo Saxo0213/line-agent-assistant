@@ -3,6 +3,7 @@ import type { AgentPersona, AgentProvider, InboundEnvelope } from '@line-agent/c
 import { buildFreeModeJudgePrompt, personaFingerprint } from './agent-persona.js';
 import type { FreeModeKey, FreeModeRow, RoomFreeModeRepository } from '@line-agent/database';
 import type { SystemTextInput, SystemTextResult } from './agent-line-send-service.js';
+import { systemPrefixed } from './line-prompts.js';
 import { FREE_MODE_MAX_MINUTES, FREE_MODE_MIN_MINUTES, type FreeCommand } from './trigger-router.js';
 
 /** Quiet time after the last pending message before the batch goes to the judge. */
@@ -84,6 +85,8 @@ export interface FreeModeServiceOptions {
   /** True when the account is the Agent account and the group or room exists. Free mode turns on only then. */
   roomAvailable(key: FreeModeKey): Promise<boolean>;
   sendSystemText(input: SystemTextInput): Promise<SystemTextResult>;
+  /** The app locale of the system prefix of the notices (default en). */
+  locale?: string;
   provider(key: FreeModeKey): Promise<AgentProvider>;
   /** The Agent persona in force for the chat (docs/architecture/agent-persona.md). Absent or failing: the neutral, normal-liveliness default. */
   persona?(key: FreeModeKey): Promise<AgentPersona>;
@@ -489,7 +492,7 @@ export class FreeModeService {
   private async notify(key: FreeModeKey, text: string): Promise<void> {
     try {
       await this.options.sendSystemText({ runId: randomUUID(), principalId: FREE_MODE_AUDIT_PRINCIPAL,
-        target: { accountId: key.accountId, chatType: key.chatType, chatId: key.chatId }, text });
+        target: { accountId: key.accountId, chatType: key.chatType, chatId: key.chatId }, text: systemPrefixed(this.options.locale ?? 'en', text) });
     } catch (error) { this.options.onError?.(error); }
   }
 }

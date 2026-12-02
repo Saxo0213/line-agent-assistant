@@ -4,7 +4,7 @@ import type { AgentExecutionLevel, LineWorkerCommand, LineWorkerEvent } from '@l
 import { AgentPermissionError, type AgentPermissionRepository } from '@line-agent/database';
 import type { RoomAutomationTransport } from './room-automation.js';
 import type { Locale } from '../../locale.js';
-import { linePrompt, type LinePromptKey } from './line-prompts.js';
+import { linePrompt, systemPrefixed, type LinePromptKey } from './line-prompts.js';
 import { PERMISSION_COMMAND_PATTERN } from './trigger-router.js';
 
 type Envelope = Extract<LineWorkerEvent, { type: 'batch' }>['envelopes'][number];
@@ -17,7 +17,7 @@ export type PermissionCommandTransport = RoomAutomationTransport;
  * sent, so a message classified before the user could have seen the question is never claimed.
  * A choose entry's policyVersion stays null until its list read succeeded; it is armed only after that.
  */
-type Base = { id: number; armed: boolean; expiresAt: number };
+type Base = { id: number; armed: boolean; expiresAt: number; invalid: number };
 type ChoosePending = Base & { stage: 'choose'; policyVersion: number | null };
 type ConfirmPending = Base & { stage: 'confirm'; policyVersion: number; level: AgentExecutionLevel };
 type GroupRef = { chatType: 'group' | 'room'; chatId: string; title: string };
@@ -28,18 +28,27 @@ type TargetPending = Base & { stage: 'target'; targets: TargetEntry[] };
 /** Step 2: the whitelisted persons of one group. */
 type PersonPending = Base & { stage: 'person'; group: GroupRef; people: PersonRef[] };
 type CapSubject = PersonRef & { chatType: 'group' | 'room' | 'direct'; chatId: string; scope: string };
-/** Step 3: the capability list. `values` and `versions` are the snapshot that the user saw (versions guard each write). */
-type CapsPending = Base & { stage: 'caps'; subject: CapSubject; values: boolean[]; versions: number[]; changed: number };
+/**
+ * Step 3: the capability list of one or more persons of the same chat. `values` and `versions` are the snapshot that the user
+ * saw: per item, true (all picked persons have it), false (none) or null (mixed); `versions[item][person]` guards each write.
+ * `current[item][person]` is the effective value of each person, so a toggle writes only the persons that change.
+ */
+type CapsPending = Base & { stage: 'caps'; subjects: CapSubject[]; values: Array<boolean | null>; versions: number[][]; current: boolean[][]; changed: number };
 /** The group admin role is one more item after the catalog items; it is shown only for a group or room subject. */
 const GROUP_ADMIN_TOGGLE = 'group_admin';
-type Toggle = { permission: AgentPermissionId | typeof GROUP_ADMIN_TOGGLE; effect: 'ALLOW' | 'DENY'; expectedVersion: number; label: string };
-type CapConfirmPending = Base & { stage: 'capConfirm'; subject: CapSubject; toggles: Toggle[]; riskyLabels: string[]; changed: number };
+type Toggle = { permission: AgentPermissionId | typeof GROUP_ADMIN_TOGGLE; effect: 'ALLOW' | 'DENY'; label: string;
+  writes: Array<{ subject: CapSubject; expectedVersion: number }> };
+type CapConfirmPending = Base & { stage: 'capConfirm'; subjects: CapSubject[]; toggles: Toggle[]; riskyLabels: string[]; changed: number };
 type Pending = ChoosePending | ConfirmPending | TargetPending | PersonPending | CapsPending | CapConfirmPending;
 type Queued = { envelope: Envelope; ticket: PermissionTicket };
 export type PermissionTicket =
   | { kind: 'list' }
   | { kind: 'reply'; pendingId: number }
-  | { kind: 'clear'; pendingId: number };
+  | { kind: 'clear'; pendingId: number }
+  /** An unreadable reply while a dialogue is open: claimed, answered with one line, the stage stays open. */
+  | { kind: 'invalid'; pendingId: number }
+  /** A numbers-only reply shortly after a dialogue expired: claimed and answered with the expiry notice. */
+  | { kind: 'expired'; pendingId: number };
 export type PermissionCommandOptions = {
   onDiagnostic?: (diagnostic: SafeDiagnostic) => void;
   now?: () => number;
@@ -47,6 +56,8 @@ export type PermissionCommandOptions = {
   /** Called after at least one allowlist capability rule was written, so an open Settings page can reload. */
   onPermissionsChanged?: () => void;
   locale?: Locale | string;
+  /** The member mids of one group or room. When it is missing or it fails, the group has no members. */
+  groupMembers?: (key: { accountId: string; chatType: 'group' | 'room'; chatId: string }) => Promise<ReadonlySet<string>>;
 };
 
 /** LINE accepts 5000 characters per text; the lists stay below this and say how many rows were left out. */
@@ -54,6 +65,11 @@ const LIST_TEXT_LIMIT = 4500;
 const NAME_LIMIT = 80;
 const NOTE_RESERVE = 120;
 const PENDING_TTL_MS = 120_000;
+/** A numbers-only reply this soon after expiry gets the expiry notice. The memory is the pending map itself, bounded by PENDING_LIMIT. */
+const EXPIRED_NOTICE_MS = 600_000;
+const INVALID_LIMIT = 3;
+const INVALID_ECHO_LIMIT = 20;
+const CAP_NAMES_LIMIT = 60;
 const PENDING_LIMIT = 64;
 const CHAT_QUEUE_LIMIT = 4;
 const GLOBAL_QUEUE_LIMIT = 64;
@@ -61,10 +77,6 @@ const levels: readonly AgentExecutionLevel[] = ['read_only', 'workspace_write', 
 const promptKeys: Record<AgentExecutionLevel, 'permissionReadOnly' | 'permissionWorkspaceWrite' | 'permissionTrust' | 'permissionFull'> = {
   read_only: 'permissionReadOnly', workspace_write: 'permissionWorkspaceWrite', trust: 'permissionTrust', full: 'permissionFull',
 };
-const choices = new Map<string, AgentExecutionLevel>([
-  ['1', 'read_only'], ['2', 'workspace_write'], ['3', 'trust'], ['4', 'full'],
-  ['１', 'read_only'], ['２', 'workspace_write'], ['３', 'trust'], ['４', 'full'],
-]);
 /** The local workspace permission (files and commands on this computer) is a major permission: Settings only, never this dialogue. */
 const SETTINGS_ONLY_CAPABILITY: AgentPermissionId = 'agent.local_tools';
 type DialogueCapability = Exclude<AgentPermissionId, typeof SETTINGS_ONLY_CAPABILITY>;
@@ -80,43 +92,83 @@ const capabilityKeys: Record<DialogueCapability, LinePromptKey> = {
 const dialogueCapabilities = AGENT_PERMISSIONS.filter((entry) => entry.id !== SETTINGS_ONLY_CAPABILITY);
 /** Turning this ON widens what the Agent can write, so it needs a confirmation. */
 const riskyCapabilities: ReadonlySet<AgentPermissionId> = new Set<AgentPermissionId>(['project_folder.write']);
-const doneWords: ReadonlySet<string> = new Set(['0', '完成', 'done', '結束', '完了', '완료']);
+const doneWords: ReadonlySet<string> = new Set(['0', '完成', 'done', '結束', '完了', '완료', '取消', 'cancel']);
 const keyOf = (envelope: Envelope) => `${envelope.accountId}\0${envelope.chatId}`;
 const isCommand = (text: string) => PERMISSION_COMMAND_PATTERN.test(text);
 const isConfirmation = (text: string) => text === '確認' || text === '是' || /^(?:yes|[yｙＹ])$/i.test(text);
-const asciiDigits = (text: string) => text.replace(/[０-９]/g, (digit) => String.fromCharCode(digit.charCodeAt(0) - 0xFEE0));
-/** One whole number reply, or null. */
-const parseIndex = (text: string): number | null => {
-  const value = asciiDigits(text.trim());
-  return /^\d{1,4}$/.test(value) ? Number(value) : null;
+/** Full-width ASCII (U+FF01-FF5E) and the ideographic space become plain ASCII. */
+const asciiText = (text: string) => text.replace(/[！-～]/g, (char) => String.fromCharCode(char.charCodeAt(0) - 0xFEE0)).replace(/　/g, ' ');
+const isDone = (text: string) => doneWords.has(asciiText(text.trim()).toLowerCase());
+const SELECTION_TEXT_LIMIT = 200;
+const RANGE_DASHES = '\\-~–—‐‑−';
+const rangeToken = new RegExp(`^\\d{1,4}(?:[${RANGE_DASHES}]\\d{1,4})?$`);
+const rangeSplit = new RegExp(`[${RANGE_DASHES}]`);
+const numbersOnly = new RegExp(`^[\\d\\s,、${RANGE_DASHES}]+$`);
+/** A reply that has only numbers, ranges and their separators (after full-width conversion). */
+const isNumbersOnly = (text: string) => { const value = asciiText(text.trim()); return /\d/.test(value) && numbersOnly.test(value); };
+type Selection = { kind: 'done' } | { kind: 'items'; indexes: number[] };
+/** One entry by exact name, else by the one entry whose name contains the text (case-insensitive); -1 when none or ambiguous. */
+const findName = (query: string, names: readonly string[]): number => {
+  const needle = query.toLowerCase();
+  const folded = names.map((name) => asciiText(name).toLowerCase());
+  const exact = folded.flatMap((name, index) => name === needle ? [index] : []);
+  if (exact.length) return exact.length === 1 ? exact[0]! : -1;
+  const partial = folded.flatMap((name, index) => name && name.includes(needle) ? [index] : []);
+  return partial.length === 1 ? partial[0]! : -1;
 };
-const isDone = (text: string) => doneWords.has(asciiDigits(text.trim()).toLowerCase());
-/** Capability numbers separated by space, comma or 、; null when any token is not a valid number. Zero-based, ascending, unique. */
-const parseToggles = (text: string, count: number): number[] | null => {
-  const tokens = asciiDigits(text.trim()).split(/[\s,，、]+/).filter(Boolean);
-  if (!tokens.length) return null;
+/**
+ * The one parser of every numbered stage. Accepts end words, `全部`/`all`, numbers, ranges (2-3, 2~3) and names,
+ * separated by space, comma or 、. Indexes are zero-based, ascending and unique. A stage with `multi` false
+ * accepts exactly one item. Returns null for an invalid reply.
+ */
+const parseSelection = (text: string, count: number, names: readonly string[], multi: boolean): Selection | null => {
+  const value = asciiText(text.trim());
+  if (!value || value.length > SELECTION_TEXT_LIMIT) return null;
+  if (doneWords.has(value.toLowerCase())) return { kind: 'done' };
   const picked = new Set<number>();
-  for (const token of tokens) {
-    if (!/^\d{1,2}$/.test(token)) return null;
-    const value = Number(token);
-    if (value < 1 || value > count) return null;
-    picked.add(value - 1);
+  if (/^(?:全部|all)$/i.test(value)) {
+    if (!multi) return null;
+    for (let index = 0; index < count; index += 1) picked.add(index);
+  } else {
+    const tokens = value.split(/[\s,、]+/).filter(Boolean);
+    const wholeName = tokens.every((token) => rangeToken.test(token)) ? -1 : findName(value, names);
+    if (wholeName >= 0) picked.add(wholeName);
+    else for (const token of tokens) {
+      if (rangeToken.test(token)) {
+        const [first, last = first] = token.split(rangeSplit).map(Number) as [number, number?];
+        if (first! < 1 || last! < first! || last! > count) return null;
+        for (let number = first!; number <= last!; number += 1) picked.add(number - 1);
+        continue;
+      }
+      const index = findName(token, names);
+      if (index < 0) return null;
+      picked.add(index);
+    }
   }
-  return [...picked].sort((a, b) => a - b);
+  if (!picked.size || (!multi && picked.size !== 1)) return null;
+  return { kind: 'items', indexes: [...picked].sort((a, b) => a - b) };
 };
 const cleanName = (text: string) => text.replace(/\s+/g, ' ').trim().slice(0, NAME_LIMIT);
 
-/** The whitelisted persons of one group, as the Settings account selector shows them for that group. */
-const peopleOfGroup = (state: PermissionState, group: Pick<GroupRef, 'chatType' | 'chatId'>): PersonRef[] => state.subjects
-  .filter((user) => user.grantScope === 'ACCOUNT' || user.chatScopes.some((scope) => scope.chatType === group.chatType && scope.chatId === group.chatId))
-  .map((user) => ({ mid: user.mid, name: cleanName(user.displayName || user.mid) || user.mid }));
+/** The member mids of each group, keyed by `memberKey`. A group that is not in the map has no known members. */
+type GroupMembers = ReadonlyMap<string, ReadonlySet<string>>;
+const memberKey = (group: Pick<GroupRef, 'chatType' | 'chatId'>) => `${group.chatType}\0${group.chatId}`;
+/** The whitelisted persons of one group, as the Settings account selector shows them for that group: members of the group only. */
+const peopleOfGroup = (state: PermissionState, group: Pick<GroupRef, 'chatType' | 'chatId'>, members: GroupMembers): PersonRef[] => {
+  const mids = members.get(memberKey(group));
+  if (!mids) return [];
+  return state.subjects
+    .filter((user) => mids.has(user.mid)
+      && (user.grantScope === 'ACCOUNT' || user.chatScopes.some((scope) => scope.chatType === group.chatType && scope.chatId === group.chatId)))
+    .map((user) => ({ mid: user.mid, name: cleanName(user.displayName || user.mid) || user.mid }));
+};
 /** The groups of the Settings group selector that have at least one eligible whitelisted person. */
-const groupsOf = (state: PermissionState): GroupRef[] => {
+const groupsOf = (state: PermissionState, members: GroupMembers): GroupRef[] => {
   const groups: GroupRef[] = [];
   for (const chat of state.eligibleChats) {
     if (chat.chatType !== 'group' && chat.chatType !== 'room') continue;
     const group = { chatType: chat.chatType, chatId: chat.chatId, title: cleanName(chat.title || chat.chatId) || chat.chatId };
-    if (peopleOfGroup(state, group).length) groups.push(group);
+    if (peopleOfGroup(state, group, members).length) groups.push(group);
   }
   return groups;
 };
@@ -139,7 +191,8 @@ const capabilityStates = (state: PermissionState, subject: CapSubject) => dialog
 });
 
 /** True when the message belongs to the permission dialogue and must not reach an Agent. */
-export const claimed = (ticket: PermissionTicket | null): boolean => ticket?.kind === 'list' || ticket?.kind === 'reply';
+export const claimed = (ticket: PermissionTicket | null): boolean => ticket?.kind === 'list' || ticket?.kind === 'reply'
+  || ticket?.kind === 'invalid' || ticket?.kind === 'expired';
 
 /**
  * In-memory `/權限` dialogue for the primary administrator's direct chat.
@@ -162,6 +215,7 @@ export class PermissionCommandService {
   private readonly onPermissionsChanged: (() => void) | undefined;
   private readonly locale: Locale | string;
   private readonly onDiagnostic: PermissionCommandOptions['onDiagnostic'];
+  private readonly groupMembers: PermissionCommandOptions['groupMembers'];
   private queued = 0;
   private nextId = 1;
 
@@ -172,6 +226,22 @@ export class PermissionCommandService {
     this.onPermissionsChanged = options.onPermissionsChanged;
     this.locale = options.locale ?? 'en';
     this.onDiagnostic = options.onDiagnostic;
+    this.groupMembers = options.groupMembers;
+  }
+
+  /** Loads the member set of each group or room of the state (or only of `only`). A missing option or a failed lookup gives an empty set. */
+  private async loadMembers(accountId: string, state: PermissionState, only?: Pick<GroupRef, 'chatType' | 'chatId'>): Promise<GroupMembers> {
+    const result = new Map<string, ReadonlySet<string>>();
+    const lookup = this.groupMembers;
+    if (!lookup) return result;
+    const chats = state.eligibleChats.flatMap((chat) => (chat.chatType === 'group' || chat.chatType === 'room')
+      && (!only || (chat.chatType === only.chatType && chat.chatId === only.chatId))
+      ? [{ chatType: chat.chatType, chatId: chat.chatId }] : []);
+    await Promise.all(chats.map(async (chat) => {
+      if (this.closed) return;
+      try { result.set(memberKey(chat), await lookup({ accountId, ...chat })); } catch { /* No members: the group stays out of the list. */ }
+    }));
+    return result;
   }
 
   private label(level: AgentExecutionLevel): string { return linePrompt(this.locale, promptKeys[level]); }
@@ -189,14 +259,33 @@ export class PermissionCommandService {
     const text = envelope.text.trim();
     if (isCommand(text)) return { kind: 'list' };
     const pending = this.pending.get(keyOf(envelope));
-    if (!pending || !pending.armed || pending.expiresAt <= this.now()) return null;
-    // Confirmation and capability replies are always claimed: any other text cancels the dialogue with a reply.
-    if (pending.stage === 'confirm' || pending.stage === 'capConfirm' || pending.stage === 'caps') return { kind: 'reply', pendingId: pending.id };
-    const index = parseIndex(text);
-    const valid = pending.stage === 'choose' ? choices.has(text)
-      : pending.stage === 'target' ? index !== null && index >= 1 && index <= pending.targets.length + 1
-        : index !== null && index >= 1 && index <= pending.people.length;
-    return valid ? { kind: 'reply', pendingId: pending.id } : { kind: 'clear', pendingId: pending.id };
+    if (!pending || !pending.armed) return null;
+    const numbered = pending.stage !== 'confirm' && pending.stage !== 'capConfirm';
+    if (pending.expiresAt <= this.now()) {
+      // A numbers-only reply soon after expiry gets the expiry notice instead of reaching the Agent.
+      return numbered && this.now() - pending.expiresAt <= EXPIRED_NOTICE_MS && !text.startsWith('/') && envelope.mentionIds.length === 0
+        && isNumbersOnly(text) ? { kind: 'expired', pendingId: pending.id } : null;
+    }
+    // Confirmation replies are always claimed: any other text cancels the dialogue with a reply.
+    if (!numbered) return { kind: 'reply', pendingId: pending.id };
+    // A slash command or a message that mentions the Agent is not an answer: the dialogue ends and the message is routed as before.
+    if (text.startsWith('/') || envelope.mentionIds.length > 0) return { kind: 'clear', pendingId: pending.id };
+    return this.parse(pending, text) ? { kind: 'reply', pendingId: pending.id } : { kind: 'invalid', pendingId: pending.id };
+  }
+
+  /** The parsed reply of a numbered stage, or null when it is invalid there. */
+  private parse(pending: ChoosePending | TargetPending | PersonPending | CapsPending | ConfirmPending | CapConfirmPending, text: string): Selection | null {
+    if (pending.stage === 'choose') return parseSelection(text, levels.length, [], false);
+    if (pending.stage === 'target') return parseSelection(text, pending.targets.length + 1, ['', ...pending.targets.map((entry) => entry.kind === 'group' ? entry.title : entry.name)], false);
+    if (pending.stage === 'person') return parseSelection(text, pending.people.length, pending.people.map((person) => person.name), true);
+    if (pending.stage === 'caps') return parseSelection(text, pending.values.length, [], true);
+    return null;
+  }
+
+  /** The highest number of the stage's list, for the invalid reply. */
+  private optionCount(pending: Pending): number {
+    return pending.stage === 'choose' ? levels.length : pending.stage === 'target' ? pending.targets.length + 1
+      : pending.stage === 'person' ? pending.people.length : pending.stage === 'caps' ? pending.values.length : 1;
   }
 
   /**
@@ -245,8 +334,8 @@ export class PermissionCommandService {
     }
   }
 
-  private create<T extends Pending>(key: string, entry: Omit<T, 'id' | 'armed' | 'expiresAt'>): T {
-    const pending = { ...entry, id: this.nextId++, armed: false, expiresAt: this.now() + PENDING_TTL_MS } as T;
+  private create<T extends Pending>(key: string, entry: Omit<T, 'id' | 'armed' | 'expiresAt' | 'invalid'>): T {
+    const pending = { ...entry, id: this.nextId++, armed: false, expiresAt: this.now() + PENDING_TTL_MS, invalid: 0 } as T;
     this.pending.delete(key);
     this.pending.set(key, pending);
     if (this.pending.size > PENDING_LIMIT) {
@@ -274,7 +363,7 @@ export class PermissionCommandService {
       if (!await this.transport.isCurrentControl(binding) || this.closed) return false;
       const requestId = randomUUID();
       const command: SendTextCommand = { type: 'sendText', ...binding, accountId: envelope.accountId, chatType: 'direct',
-        chatId: envelope.chatId, requestId, text, replyToMessageId: envelope.messageId };
+        chatId: envelope.chatId, requestId, text: systemPrefixed(this.locale, text), replyToMessageId: envelope.messageId };
       const result = await this.transport.send(command, this.abort.signal);
       return !this.closed && result.type === 'sendResult' && result.requestId === requestId && result.accountId === binding.accountId
         && result.workerInstanceId === binding.workerInstanceId && result.controlEpoch === binding.controlEpoch
@@ -300,6 +389,27 @@ export class PermissionCommandService {
       if (this.pending.get(key)?.id === ticket.pendingId) this.pending.delete(key);
       return;
     }
+    if (ticket.kind === 'expired') {
+      if (this.pending.get(key)?.id !== ticket.pendingId) return;
+      this.pending.delete(key);
+      await this.reply(envelope, linePrompt(this.locale, 'permissionExpiredReply'));
+      return;
+    }
+    if (ticket.kind === 'invalid') {
+      const pending = this.pending.get(key);
+      if (!pending || pending.id !== ticket.pendingId) { await this.reply(envelope, linePrompt(this.locale, 'permissionStale')); return; }
+      pending.invalid += 1;
+      if (pending.invalid >= INVALID_LIMIT) {
+        this.pending.delete(key);
+        await this.reply(envelope, linePrompt(this.locale, 'permissionInvalidEnd'));
+        return;
+      }
+      pending.expiresAt = this.now() + PENDING_TTL_MS;
+      const echo = (envelope.text ?? '').replace(/\s+/g, ' ').trim().slice(0, INVALID_ECHO_LIMIT);
+      await this.reply(envelope, linePrompt(this.locale, pending.stage === 'person' || pending.stage === 'caps' ? 'permissionInvalidReply' : 'permissionInvalidReplyOne',
+        { name: echo, text: String(this.optionCount(pending)) }));
+      return;
+    }
     try {
       if (ticket.kind === 'list') {
         const pending = this.create<TargetPending>(key, { stage: 'target', targets: [] });
@@ -309,7 +419,9 @@ export class PermissionCommandService {
           throw error;
         }
         if (!this.current(key, pending)) return;
-        const groups = groupsOf(state).map((group): TargetEntry => ({ kind: 'group', ...group }));
+        const members = await this.loadMembers(envelope.accountId, state);
+        if (!this.current(key, pending)) return;
+        const groups = groupsOf(state, members).map((group): TargetEntry => ({ kind: 'group', ...group }));
         const persons = personalOf(state).map((person): TargetEntry => ({ kind: 'person', ...person }));
         const rows = [...groups, ...persons];
         const list = this.numberedList(linePrompt(this.locale, 'permissionTargetHeader'), [`1. ${linePrompt(this.locale, 'permissionTargetLevel')}`],
@@ -328,7 +440,7 @@ export class PermissionCommandService {
       if (pending.stage === 'caps') { await this.pickCapabilities(key, envelope, pending, text); return; }
       if (pending.stage === 'capConfirm') {
         if (!isConfirmation(text)) { await this.reply(envelope, linePrompt(this.locale, 'permissionCancelled')); return; }
-        await this.applyToggles(key, envelope, pending.subject, pending.toggles, pending.changed);
+        await this.applyToggles(key, envelope, pending.subjects, pending.toggles, pending.changed);
         return;
       }
       if (pending.stage === 'confirm') {
@@ -338,7 +450,9 @@ export class PermissionCommandService {
         await this.reply(envelope, linePrompt(this.locale, 'permissionLoosened', { level: this.label(pending.level) }));
         return;
       }
-      const level = choices.get(text), policyVersion = pending.policyVersion;
+      const selection = this.parse(pending, text);
+      if (selection?.kind === 'done') { await this.reply(envelope, linePrompt(this.locale, 'permissionCancelled')); return; }
+      const level = selection ? levels[selection.indexes[0]!] : undefined, policyVersion = pending.policyVersion;
       if (!level || policyVersion === null) { await this.reply(envelope, linePrompt(this.locale, 'permissionFailure')); return; }
       const policy = await this.read();
       if (level === policy.level) {
@@ -400,14 +514,17 @@ export class PermissionCommandService {
   }
 
   private async pickTarget(key: string, envelope: Envelope, pending: TargetPending, text: string): Promise<void> {
-    const index = parseIndex(text);
-    if (index === 1) { await this.startLevels(key, envelope); return; }
-    const entry = index === null ? undefined : pending.targets[index - 2];
+    const selection = this.parse(pending, text);
+    if (selection?.kind === 'done') { await this.reply(envelope, linePrompt(this.locale, 'permissionCancelled')); return; }
+    const index = selection ? selection.indexes[0]! : -1;
+    if (index === 0) { await this.startLevels(key, envelope); return; }
+    const entry = pending.targets[index - 1];
     if (!entry) { await this.reply(envelope, linePrompt(this.locale, 'permissionStale')); return; }
     const state = await this.readState(envelope.accountId);
     if (entry.kind === 'group') {
-      const group = groupsOf(state).find((item) => item.chatType === entry.chatType && item.chatId === entry.chatId);
-      const people = group ? peopleOfGroup(state, group) : [];
+      const members = await this.loadMembers(envelope.accountId, state, entry);
+      const group = groupsOf(state, members).find((item) => item.chatType === entry.chatType && item.chatId === entry.chatId);
+      const people = group ? peopleOfGroup(state, group, members) : [];
       if (!group || !people.length) { await this.reply(envelope, linePrompt(this.locale, 'permissionStale')); return; }
       if (this.closed) return;
       const next = this.create<PersonPending>(key, { stage: 'person', group, people });
@@ -418,80 +535,109 @@ export class PermissionCommandService {
     }
     const person = personalOf(state).find((item) => item.mid === entry.mid);
     if (!person) { await this.reply(envelope, linePrompt(this.locale, 'permissionStale')); return; }
-    await this.showCapabilities(key, envelope, state, { ...person, chatType: 'direct', chatId: person.mid,
-      scope: linePrompt(this.locale, 'permissionCapScopeDirect') }, 0, '');
+    await this.showCapabilities(key, envelope, state, [{ ...person, chatType: 'direct', chatId: person.mid,
+      scope: linePrompt(this.locale, 'permissionCapScopeDirect') }], 0, '');
   }
 
   private async pickPerson(key: string, envelope: Envelope, pending: PersonPending, text: string): Promise<void> {
-    const index = parseIndex(text);
-    const chosen = index === null ? undefined : pending.people[index - 1];
-    if (!chosen) { await this.reply(envelope, linePrompt(this.locale, 'permissionStale')); return; }
+    const selection = this.parse(pending, text);
+    if (selection?.kind === 'done') { await this.reply(envelope, linePrompt(this.locale, 'permissionCancelled')); return; }
+    const chosen = selection ? selection.indexes.map((index) => pending.people[index]) : [];
+    if (!chosen.length || chosen.some((person) => !person)) { await this.reply(envelope, linePrompt(this.locale, 'permissionStale')); return; }
     const state = await this.readState(envelope.accountId);
-    const group = groupsOf(state).find((item) => item.chatType === pending.group.chatType && item.chatId === pending.group.chatId);
-    const person = group ? peopleOfGroup(state, group).find((item) => item.mid === chosen.mid) : undefined;
-    if (!group || !person) { await this.reply(envelope, linePrompt(this.locale, 'permissionStale')); return; }
-    await this.showCapabilities(key, envelope, state, { ...person, chatType: group.chatType, chatId: group.chatId, scope: group.title }, 0, '');
+    const members = await this.loadMembers(envelope.accountId, state, pending.group);
+    const group = groupsOf(state, members).find((item) => item.chatType === pending.group.chatType && item.chatId === pending.group.chatId);
+    const current = group ? peopleOfGroup(state, group, members) : [];
+    const people = chosen.map((person) => current.find((item) => item.mid === person!.mid));
+    if (!group || people.some((person) => !person)) { await this.reply(envelope, linePrompt(this.locale, 'permissionStale')); return; }
+    await this.showCapabilities(key, envelope, state, people.map((person) => ({ ...person!, chatType: group.chatType, chatId: group.chatId, scope: group.title })), 0, '');
   }
 
-  /** Sends the capability list of one subject and waits for the next number reply. */
-  private async showCapabilities(key: string, envelope: Envelope, state: PermissionState, subject: CapSubject, changed: number, prefix: string): Promise<void> {
-    if (this.closed) return;
-    const states: Array<{ allowed: boolean; version: number; label: string }> = capabilityStates(state, subject)
-      .map((item) => ({ allowed: item.allowed, version: item.version, label: linePrompt(this.locale, capabilityKeys[item.id]) }));
-    if (subject.chatType !== 'direct') {
-      const admin = state.groupAdmins.find((item) => item.mid === subject.mid && item.chatType === subject.chatType && item.chatId === subject.chatId);
-      states.push({ allowed: !!admin, version: admin?.version ?? 0, label: linePrompt(this.locale, 'permissionCapGroupAdmin') });
+  /** The names of the picked persons for the header; long lists end with the localized 「等 N 人」. */
+  private subjectNames(subjects: CapSubject[]): string {
+    const names = subjects.map((subject) => subject.name);
+    const all = names.join(', ');
+    if (all.length <= CAP_NAMES_LIMIT) return all;
+    let shown = 0, length = 0;
+    for (const name of names) {
+      length += name.length + 2;
+      if (shown > 0 && length > CAP_NAMES_LIMIT) break;
+      shown += 1;
     }
-    const pending = this.create<CapsPending>(key, { stage: 'caps', subject, values: states.map((item) => item.allowed),
-      versions: states.map((item) => item.version), changed });
-    const items = states.map((item, index) => `${index + 1}. ${item.label} [${this.yesNo(item.allowed)}]`);
-    await this.prompt(key, pending, envelope, `${prefix}${linePrompt(this.locale, 'permissionCapHeader', { name: subject.name, scope: subject.scope })}\n`
+    return `${names.slice(0, shown).join(', ')} ${linePrompt(this.locale, 'permissionCapMore', { name: String(names.length - shown) })}`;
+  }
+
+  /** Sends the capability list of one or more subjects of the same chat and waits for the next number reply. */
+  private async showCapabilities(key: string, envelope: Envelope, state: PermissionState, subjects: CapSubject[], changed: number, prefix: string): Promise<void> {
+    if (this.closed) return;
+    const first = subjects[0]!;
+    const perSubject = subjects.map((subject) => {
+      const items = capabilityStates(state, subject).map((item) => ({ allowed: item.allowed, version: item.version }));
+      if (subject.chatType !== 'direct') {
+        const admin = state.groupAdmins.find((item) => item.mid === subject.mid && item.chatType === subject.chatType && item.chatId === subject.chatId);
+        items.push({ allowed: !!admin, version: admin?.version ?? 0 });
+      }
+      return items;
+    });
+    const labels = dialogueCapabilities.map((entry) => linePrompt(this.locale, capabilityKeys[entry.id as DialogueCapability]));
+    if (first.chatType !== 'direct') labels.push(linePrompt(this.locale, 'permissionCapGroupAdmin'));
+    const current = labels.map((_, index) => perSubject.map((items) => items[index]!.allowed));
+    const values = current.map((row): boolean | null => row.every(Boolean) ? true : row.some(Boolean) ? null : false);
+    const versions = labels.map((_, index) => perSubject.map((items) => items[index]!.version));
+    const pending = this.create<CapsPending>(key, { stage: 'caps', subjects, values, versions, current, changed });
+    const items = labels.map((label, index) => `${index + 1}. ${label} [${this.yesNo(values[index]!)}]`);
+    await this.prompt(key, pending, envelope, `${prefix}${linePrompt(this.locale, 'permissionCapHeader', { name: this.subjectNames(subjects), scope: first.scope })}\n`
       + `${items.join('\n')}\n${linePrompt(this.locale, 'permissionCapReply')}\n${linePrompt(this.locale, 'permissionCapLocalOnly')}`);
   }
 
-  private yesNo(value: boolean): string { return linePrompt(this.locale, value ? 'permissionCapYes' : 'permissionCapNo'); }
+  private yesNo(value: boolean | null): string {
+    return linePrompt(this.locale, value === null ? 'permissionCapMixed' : value ? 'permissionCapYes' : 'permissionCapNo');
+  }
 
   private async pickCapabilities(key: string, envelope: Envelope, pending: CapsPending, text: string): Promise<void> {
-    if (isDone(text)) { await this.reply(envelope, linePrompt(this.locale, 'permissionCapDone', { name: String(pending.changed) })); return; }
-    const picked = parseToggles(text, pending.values.length);
-    if (!picked) { await this.reply(envelope, linePrompt(this.locale, 'permissionCancelled')); return; }
-    const toggles = picked.map((index): Toggle => {
-      const effect = pending.values[index] ? 'DENY' : 'ALLOW', expectedVersion = pending.versions[index]!;
+    const selection = this.parse(pending, text);
+    if (selection?.kind === 'done') { await this.reply(envelope, linePrompt(this.locale, 'permissionCapDone', { name: String(pending.changed) })); return; }
+    if (!selection) { await this.reply(envelope, linePrompt(this.locale, 'permissionCancelled')); return; }
+    const toggles = selection.indexes.map((index): Toggle => {
+      // From yes to no; from no or mixed to yes. Only the persons whose value changes are written.
+      const effect = pending.values[index] === true ? 'DENY' : 'ALLOW';
+      const writes = pending.subjects.flatMap((subject, person) => pending.current[index]![person] === (effect === 'ALLOW') ? []
+        : [{ subject, expectedVersion: pending.versions[index]![person]! }]);
       if (index >= dialogueCapabilities.length) {
-        return { permission: GROUP_ADMIN_TOGGLE, effect, expectedVersion, label: linePrompt(this.locale, 'permissionCapGroupAdmin') };
+        return { permission: GROUP_ADMIN_TOGGLE, effect, label: linePrompt(this.locale, 'permissionCapGroupAdmin'), writes };
       }
       const permission = dialogueCapabilities[index]!.id as DialogueCapability;
-      return { permission, effect, expectedVersion, label: linePrompt(this.locale, capabilityKeys[permission]) };
+      return { permission, effect, label: linePrompt(this.locale, capabilityKeys[permission]), writes };
     });
     // Turning on the group admin role also needs a confirmation: it opens the management commands of the group.
     const risky = toggles.filter((toggle) => toggle.effect === 'ALLOW'
       && (toggle.permission === GROUP_ADMIN_TOGGLE || riskyCapabilities.has(toggle.permission)));
-    if (!risky.length) { await this.applyToggles(key, envelope, pending.subject, toggles, pending.changed); return; }
+    if (!risky.length) { await this.applyToggles(key, envelope, pending.subjects, toggles, pending.changed); return; }
     // Turning on a risky item needs a confirmation; the whole selection is applied together or not at all.
     if (this.closed) return;
     const riskyLabels = risky.map((toggle) => toggle.label);
-    const confirm = this.create<CapConfirmPending>(key, { stage: 'capConfirm', subject: pending.subject, toggles, riskyLabels, changed: pending.changed });
+    const confirm = this.create<CapConfirmPending>(key, { stage: 'capConfirm', subjects: pending.subjects, toggles, riskyLabels, changed: pending.changed });
     await this.prompt(key, confirm, envelope, linePrompt(this.locale, 'permissionCapConfirm', { text: riskyLabels.join(' / ') }));
   }
 
   /** Writes each toggle through the same repository method as the Settings page, then sends the updated list. */
-  private async applyToggles(key: string, envelope: Envelope, subject: CapSubject, toggles: Toggle[], changedBefore: number): Promise<void> {
+  private async applyToggles(key: string, envelope: Envelope, subjects: CapSubject[], toggles: Toggle[], changedBefore: number): Promise<void> {
     let written = 0;
     try {
-      for (const toggle of toggles) {
+      for (const toggle of toggles) for (const { subject, expectedVersion } of toggle.writes) {
         if (this.closed) throw new Error('Permission command service closed.');
         // Defense in depth: no reply can reach the Settings-only capability.
         if (toggle.permission === SETTINGS_ONLY_CAPABILITY) throw new AgentPermissionError('UNKNOWN_PERMISSION', 'This permission can be changed only in Settings.');
         if (toggle.permission === GROUP_ADMIN_TOGGLE) {
           if (subject.chatType === 'direct') throw new AgentPermissionError('INVALID_CHAT', 'A group admin belongs to a group or room.');
           await this.repository.setGroupAdmin({ accountId: envelope.accountId, mid: subject.mid, chatType: subject.chatType, chatId: subject.chatId,
-            enabled: toggle.effect === 'ALLOW', expectedVersion: toggle.expectedVersion }, 'line_primary_admin');
+            enabled: toggle.effect === 'ALLOW', expectedVersion }, 'line_primary_admin');
           written += 1;
           continue;
         }
         await this.repository.setPermission({ accountId: envelope.accountId, subject: { kind: 'USER', mid: subject.mid },
           chatType: subject.chatType, chatId: subject.chatId, permission: toggle.permission, effect: toggle.effect,
-          expectedVersion: toggle.expectedVersion }, 'line_primary_admin');
+          expectedVersion }, 'line_primary_admin');
         written += 1;
       }
     } finally {
@@ -507,7 +653,7 @@ export class PermissionCommandService {
       await this.reply(envelope, summary);
       return;
     }
-    await this.showCapabilities(key, envelope, state, subject, changedBefore + toggles.length, `${summary}\n\n`);
+    await this.showCapabilities(key, envelope, state, subjects, changedBefore + toggles.length, `${summary}\n\n`);
   }
 
   /** Awaits the repository until it commits or rolls back; a write that commits during close() stays committed. */

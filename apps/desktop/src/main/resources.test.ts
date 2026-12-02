@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { resolveDatabaseMigrations, resolveJobHost, resolveWorkerEntry } from './resources.js';
+import { resolveCodexPermissionHook, resolveDatabaseMigrations, resolveJobHost, resolveWorkerEntry } from './resources.js';
 
 describe('runtime resources', () => {
   it('resolves the worktree worker from desktop dist and packaged worker from resources', () => {
@@ -15,5 +15,7 @@ describe('runtime resources', () => {
     expect(resolveJobHost(true, dist, 'C:\\resources')).toBe(path.join('C:\\resources', 'native', 'JobHost.exe'));
     expect(resolveDatabaseMigrations(false, dist, 'C:\\resources')).toBe(path.join('C:', 'repo', 'packages', 'database', 'migrations'));
     expect(resolveJobHost(false, dist, 'C:\\resources')).toBe(path.join('C:', 'repo', 'packages', 'agent-bridge', 'dist', 'native', 'JobHost.exe'));
+    expect(resolveCodexPermissionHook(true, dist, 'C:\\resources')).toBe(path.join('C:\\resources', 'native', 'codex-permission-hook.mjs'));
+    expect(resolveCodexPermissionHook(false, dist, 'C:\\resources')).toBe(path.join('C:', 'repo', 'packages', 'agent-bridge', 'dist', 'native', 'codex-permission-hook.mjs'));
   });
 });

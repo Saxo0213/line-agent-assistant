@@ -1,4 +1,4 @@
-import type {AgentEvent,AgentRunRequest} from '@line-agent/contracts';
+import {toolApprovalMode,type AgentEvent,type AgentRunRequest} from '@line-agent/contracts';
 import {asIdentifier,asObject,asText,asUsage} from './jsonl.js';
 import {classifyProviderFailure,providerMessage} from './failure.js';
 import {claudeMcpConfig,claudeMcpToolNames,claudePermissionPromptToolName} from './mcp.js';
@@ -76,9 +76,38 @@ export function claudeResidentArguments(request:AgentRunRequest,options:{systemP
 export function claudeUserTurnLine(text:string):string {
   return JSON.stringify({type:'user',message:{role:'user',content:text}})+'\n';
 }
+/**
+ * Arguments of a member job (approval mode `policy`). The CLI starts with the tools, folders and deny rules of the member's permissions.
+ * Anything those settings do not allow reaches the internal permission prompt tool, and the app answers it from the current permissions.
+ * Only the internal MCP tools are pre-allowed. Never full access, also at level `full`.
+ */
+function claudePolicyToolArguments(request:AgentRunRequest,mcpEndpoint:string,level:string):string[] {
+  const policy=request.tools;
+  const readOnly=level==='read_only';
+  const tools:string[]=[
+    ...(policy.fileRead?['Read','Glob','Grep']:[]),
+    ...(policy.fileWrite&&!readOnly?['Write','Edit']:[]),
+    ...(policy.localTools&&!readOnly?['Bash']:[]),
+    ...(policy.webTools?CLAUDE_WEB_TOOLS:[]),
+  ];
+  const projectDirs=policy.projectDirs??[];
+  const directories=[...(policy.fileRead?policy.linkedReadDirs:[]),...projectDirs.map(dir=>dir.path)];
+  const chatBase=claudePermissionPath(request.workspacePath);
+  const deny=[...claudeProjectDenyRules(projectDirs),...claudeReadOnlyDenyRules([...(policy.fileWrite?policy.linkedReadDirs:[]),...(policy.ownFolderReadOnly?[request.workspacePath]:[])]),
+    `Edit(${chatBase}/.claude/**)`,...claudeChatRulesDenyRules(request.workspacePath),
+    ...(policy.ownFolderUnreadable?[`Read(${chatBase}/**)`]:[])];
+  const extension=claudeExtensionPlan(request.extensions);
+  const allowed=[...new Set([...claudeMcpToolNames(),...extension.allowedTools])];
+  return ['--restricted','--permission-mode','default','--permission-prompt-tool',claudePermissionPromptToolName,'--strict-mcp-config',
+    ...directories.flatMap(directory=>['--add-dir',directory]),'--tools',tools.join(','),
+    '--settings',JSON.stringify({permissions:{deny}}),
+    ...(tools.includes('Bash')?[]:['--disallowedTools','Bash']),
+    '--mcp-config',claudeMcpConfig({endpoint:mcpEndpoint},extension.servers),'--allowedTools',allowed.join(',')];
+}
 /** The permission, tool, add-dir, settings, MCP and allowedTools arguments. `mcpEndpoint` is the internal MCP URL; without it the job has no internal MCP. */
 export function claudeToolArguments(request:AgentRunRequest,mcpEndpoint:string|undefined):string[] {
   const level=request.tools.level ?? (request.tools.localTools?'workspace_write':'read_only');
+  if(toolApprovalMode(request.tools)==='policy'&&mcpEndpoint) return claudePolicyToolArguments(request,mcpEndpoint,level);
   const fullAccess=level==='full'&&request.tools.localTools;
   const allowed:string[]=[...(mcpEndpoint?claudeMcpToolNames():[]),...(request.tools.fileWrite&&['workspace_write','trust','full'].includes(level)?['Write','Edit']:[])];
   const interactive=request.tools.interactiveApproval&&!!mcpEndpoint;

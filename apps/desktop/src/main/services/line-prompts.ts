@@ -18,17 +18,19 @@ const keys = [
   'permissionCapConfirm', 'permissionCapChanged', 'permissionCapDone',
   'permissionCapCurrentChat', 'permissionCapAllChats', 'permissionCapFolderRead', 'permissionCapFolderWrite', 'permissionCapLocalOnly',
   'permissionCapProjectFolderRead', 'permissionCapProjectFolderWrite', 'permissionCapGroupAdmin',
+  'permissionCapMixed', 'permissionCapMore', 'permissionInvalidReply', 'permissionInvalidReplyOne', 'permissionInvalidEnd', 'permissionExpiredReply',
   'agentStopped', 'agentNothingToStop', 'agentNewStarted', 'agentSwitched', 'agentSwitchedDefault', 'agentSwitchUsage',
   'personaDescriptionSet', 'personaTooLong', 'personaLivelinessSet', 'personaCleared', 'personaStatus', 'personaNone', 'personaSourceGroup', 'personaSourceGlobal',
   'personaLivelinessQuiet', 'personaLivelinessNormal', 'personaLivelinessLively', 'personaFailed',
   'rulesStatus', 'rulesNone', 'rulesBaseEmpty', 'rulesFileItem', 'rulesSet', 'rulesCleared', 'rulesAdded', 'rulesRemoved', 'rulesRemoveMissing',
-  'rulesBadName', 'rulesUsage', 'rulesTooLarge', 'rulesMarker', 'rulesUnsafe', 'rulesFailed', 'helpCmdRules', 'replyAuditBlocked', 'startupMissed',
-  'helpTitle', 'helpMentionNote', 'helpMentionNoteGroupAdmin', 'helpSectionChat', 'helpCmdNew', 'helpCmdStop', 'helpCmdStatus', 'helpCmdQuota',
+  'rulesBadName', 'rulesUsage', 'rulesTooLarge', 'rulesMarker', 'rulesUnsafe', 'rulesFailed', 'helpCmdRules', 'startupMissed',
+  'helpTitle', 'helpMentionNote', 'helpMentionNoteGroupAdmin', 'helpSectionChat', 'helpCmdNew', 'helpCmdStop', 'helpCmdStatus', 'helpCmdQuota', 'helpCmdVer', 'appVersion',
   'helpCmdAgentOnce', 'helpCmdHelp', 'helpSectionAgent', 'helpCmdAgentSwitch', 'helpCmdModel', 'helpSectionGroup', 'helpCmdFree', 'helpCmdPersona',
   'helpSectionFolder', 'helpCmdFolder', 'helpSectionUsers', 'helpCmdAdduser', 'helpCmdPermissions',
   'ownQrSuccess', 'ownQrSuccessNoImage', 'ownQrCurrent', 'ownQrCurrentNoImage', 'ownQrFailed',
   'updateDev', 'updateUpToDate', 'updateFound', 'updateInstalling', 'updateWaitingIdle', 'updateChecking',
   'updateDownloading', 'updateWaitingInstall', 'updateInstallRunning', 'updateFailed', 'updateDone',
+  'systemPrefix',
 ] as const;
 export type LinePromptKey = typeof keys[number];
 type PromptCatalog = Record<Locale, Record<LinePromptKey, (params: PromptParams) => string>>;
@@ -48,7 +50,7 @@ export const LINE_PROMPT_CATALOG = {
     permissionTargetHeader: () => 'Choose what to configure. Reply with a number (valid for 2 minutes):',
     permissionTargetLevel: () => 'Agent execution level', permissionTargetGroup: () => '[Group]', permissionTargetPerson: () => '[Person]',
     permissionTargetTruncated: ({ name }) => `(The list is too long; ${name} more not shown.)`,
-    permissionPersonHeader: ({ name }) => `Allowlisted members of "${name}". Reply with a number (valid for 2 minutes):`,
+    permissionPersonHeader: ({ name }) => `Allowlisted members of "${name}". Reply with a number or a name; several are allowed (for example 2,3 or 2-3). Valid for 2 minutes:`,
     permissionCapHeader: ({ name, scope }) => `Permissions of ${name} (${scope}):`,
     permissionCapReply: () => 'Reply with number(s) to switch Yes/No; several are allowed (for example 1 3 or 1,3). Reply 0 or "done" to finish (valid for 2 minutes).',
     permissionCapYes: () => 'Yes', permissionCapNo: () => 'No', permissionCapScopeDirect: () => 'Personal',
@@ -60,6 +62,11 @@ export const LINE_PROMPT_CATALOG = {
     permissionCapLocalOnly: () => 'Change the local workspace permission (files and commands) in the desktop Settings.',
     permissionCapProjectFolderRead: () => 'Read project folders', permissionCapProjectFolderWrite: () => 'Write to project folders',
     permissionCapGroupAdmin: () => 'Group admin',
+    permissionCapMixed: () => 'Mixed', permissionCapMore: ({ name }) => `and ${name} more`,
+    permissionInvalidReply: ({ name, text }) => `Cannot read "${name}". Reply with a number from 1 to ${text}, for example 2 or 2,3. Reply 0 to finish.`,
+    permissionInvalidReplyOne: ({ name, text }) => `Cannot read "${name}". Reply with one number from 1 to ${text}, for example 2. Reply 0 to finish.`,
+    permissionInvalidEnd: () => 'Permission setup ended after 3 unreadable replies. Send /permissions to start again.',
+    permissionExpiredReply: () => 'Permission setup has expired. Send /permissions again.',
     enrollmentExpired: () => 'The add-user flow expired. Send /adduser again.',
     enrollmentDirectRequest: () => 'Share the LINE contact you want to add.',
     enrollmentGroupRequest: () => 'Mention the users to add in this group (@AGENT @user1 @user2, up to 10).',
@@ -108,7 +115,6 @@ export const LINE_PROMPT_CATALOG = {
     rulesMarker: () => 'AGENTS.md holds a text that looks like the rules marker. Remove that text from the chat folder first',
     rulesUnsafe: () => 'The rule files of this chat are not plain files. Check the chat folder first',
     rulesFailed: () => 'Could not save the rules. Please try again later',
-    replyAuditBlocked: () => 'The administrator manages this item.',
     startupMissed: () => 'Commands or calls received while the system restarted were not run. Please send them again if needed.',
     helpTitle: () => 'Available commands',
     helpMentionNote: () => 'In a group, mention @Agent first, then type the command (/free, /persona and /folder work without the mention).',
@@ -118,6 +124,7 @@ export const LINE_PROMPT_CATALOG = {
     helpCmdStop: () => '/stop: stop the running work',
     helpCmdStatus: () => '/status: show the Agent status',
     helpCmdQuota: () => '/quota: show the model quota',
+    helpCmdVer: () => '/ver: show the LINEJS version', appVersion: ({ version }) => `LINEJS version: ${version}`,
     helpCmdAgentOnce: () => '/agent codex|claude <text>: use that Agent for this message only',
     helpCmdHelp: () => '/help: show this list',
     helpSectionAgent: () => '[Agent settings]',
@@ -148,6 +155,7 @@ export const LINE_PROMPT_CATALOG = {
     updateInstallRunning: ({ version }) => `The install of v${version} is already running.`,
     updateFailed: ({ stage, code }) => `Update failed at stage ${stage} (${code}). The app stays on the current version.`,
     updateDone: ({ version }) => `Updated to v${version}.`,
+    systemPrefix: () => '[System] ',
   },
   'zh-TW': {
     permissionReadOnly: () => '唯讀', permissionWorkspaceWrite: () => '工作區可寫',
@@ -161,7 +169,7 @@ export const LINE_PROMPT_CATALOG = {
     permissionTargetHeader: () => '選擇要設定的對象，回覆數字（2 分鐘內有效）：',
     permissionTargetLevel: () => 'Agent 執行層級', permissionTargetGroup: () => '[群組]', permissionTargetPerson: () => '[個人]',
     permissionTargetTruncated: ({ name }) => `（名單過長，其餘 ${name} 項未列出）`,
-    permissionPersonHeader: ({ name }) => `「${name}」的白名單成員，回覆數字（2 分鐘內有效）：`,
+    permissionPersonHeader: ({ name }) => `「${name}」的白名單成員，回覆數字或名字，可多選（如 2,3 或 2-3）；2 分鐘內有效：`,
     permissionCapHeader: ({ name, scope }) => `${name}（${scope}）目前的權限：`,
     permissionCapReply: () => '回覆編號切換 是／否，可一次多選（如 1 3 或 1、3）；回覆 0 或「完成」結束（2 分鐘內有效）',
     permissionCapYes: () => '是', permissionCapNo: () => '否', permissionCapScopeDirect: () => '個人',
@@ -173,6 +181,11 @@ export const LINE_PROMPT_CATALOG = {
     permissionCapLocalOnly: () => '請在桌面版設定中變更「使用本機工作區（讀檔／執行指令）」。',
     permissionCapProjectFolderRead: () => '讀取專案資料夾', permissionCapProjectFolderWrite: () => '寫入專案資料夾',
     permissionCapGroupAdmin: () => '群組管理者',
+    permissionCapMixed: () => '部分', permissionCapMore: ({ name }) => `等 ${name} 人`,
+    permissionInvalidReply: ({ name, text }) => `看不懂「${name}」。請回覆 1–${text} 的數字，例如 2 或 2,3；回覆 0 結束。`,
+    permissionInvalidReplyOne: ({ name, text }) => `看不懂「${name}」。請回覆 1–${text} 的其中一個數字，例如 2；回覆 0 結束。`,
+    permissionInvalidEnd: () => '連續 3 次看不懂，已結束權限設定。請重新輸入 /權限。',
+    permissionExpiredReply: () => '權限設定已逾時，請重新輸入 /權限。',
     enrollmentExpired: () => '新增使用者流程已過期，請重新輸入 /adduser。',
     enrollmentDirectRequest: () => '請分享要新增的 LINE 聯絡人。',
     enrollmentGroupRequest: () => '請在此群組標記要新增的使用者（@AGENT @使用者1 @使用者2，最多 10 位）。',
@@ -218,7 +231,6 @@ export const LINE_PROMPT_CATALOG = {
     rulesMarker: () => 'AGENTS.md 內有與規則標記相同的文字，請先從聊天室資料夾移除該文字',
     rulesUnsafe: () => '此聊天室的規則檔不是一般檔案，請先檢查聊天室資料夾',
     rulesFailed: () => '規則儲存失敗，請稍後再試',
-    replyAuditBlocked: () => '此項由管理者管理。',
     startupMissed: () => '系統重新啟動期間收到的指令或呼叫未執行，需要的話請再送一次。',
     helpTitle: () => '可用指令',
     helpMentionNote: () => '群組內請先標註 @Agent，再輸入指令（/free、/persona、/folder 可不標註）。',
@@ -228,6 +240,7 @@ export const LINE_PROMPT_CATALOG = {
     helpCmdStop: () => '/stop：停止進行中的工作',
     helpCmdStatus: () => '/status：查看 Agent 狀態',
     helpCmdQuota: () => '/quota（/額度）：查看模型額度',
+    helpCmdVer: () => '/ver（/版本）：查看 LINEJS 版本', appVersion: ({ version }) => `LINEJS 版本：${version}`,
     helpCmdAgentOnce: () => '/agent codex|claude 內容：這則改用指定 Agent',
     helpCmdHelp: () => '/help（/說明、/指令）：顯示本說明',
     helpSectionAgent: () => '【Agent 設定】',
@@ -258,6 +271,7 @@ export const LINE_PROMPT_CATALOG = {
     updateInstallRunning: ({ version }) => `v${version} 正在安裝中`,
     updateFailed: ({ stage, code }) => `更新失敗（階段 ${stage}，${code}），保留目前版本`,
     updateDone: ({ version }) => `已更新到 v${version}`,
+    systemPrefix: () => '[系統] ',
   },
   ja: {
     permissionReadOnly: () => '読み取り専用', permissionWorkspaceWrite: () => 'ワークスペース書き込み',
@@ -272,7 +286,7 @@ export const LINE_PROMPT_CATALOG = {
     permissionTargetHeader: () => '設定する対象を選び、番号で返信してください（有効時間：2分）：',
     permissionTargetLevel: () => 'Agent実行レベル', permissionTargetGroup: () => '[グループ]', permissionTargetPerson: () => '[個人]',
     permissionTargetTruncated: ({ name }) => `（一覧が長いため、残り${name}件は表示していません）`,
-    permissionPersonHeader: ({ name }) => `「${name}」の許可リストのメンバー。番号で返信してください（有効時間：2分）：`,
+    permissionPersonHeader: ({ name }) => `「${name}」の許可リストのメンバー。番号または名前で返信してください。複数選択可（例：2,3 または 2-3）。有効時間：2分：`,
     permissionCapHeader: ({ name, scope }) => `${name}（${scope}）の現在の権限：`,
     permissionCapReply: () => '番号で はい／いいえ を切り替えます。複数指定も可能です（例：1 3 または 1、3）。0 または「完了」で終了します（有効時間：2分）。',
     permissionCapYes: () => 'はい', permissionCapNo: () => 'いいえ', permissionCapScopeDirect: () => '個人',
@@ -284,6 +298,11 @@ export const LINE_PROMPT_CATALOG = {
     permissionCapLocalOnly: () => '「ローカルワークスペースを使用（ファイルとコマンド）」はデスクトップ版の設定で変更してください。',
     permissionCapProjectFolderRead: () => 'プロジェクトフォルダーを読み取る', permissionCapProjectFolderWrite: () => 'プロジェクトフォルダーに書き込む',
     permissionCapGroupAdmin: () => 'グループ管理者',
+    permissionCapMixed: () => '一部', permissionCapMore: ({ name }) => `ほか${name}名`,
+    permissionInvalidReply: ({ name, text }) => `「${name}」を読み取れません。1〜${text} の番号で返信してください（例：2 または 2,3）。0 で終了します。`,
+    permissionInvalidReplyOne: ({ name, text }) => `「${name}」を読み取れません。1〜${text} のうち1つの番号で返信してください（例：2）。0 で終了します。`,
+    permissionInvalidEnd: () => '3回続けて読み取れなかったため、権限の設定を終了しました。/permissions をもう一度送信してください。',
+    permissionExpiredReply: () => '権限の設定は期限切れです。/permissions をもう一度送信してください。',
     enrollmentExpired: () => 'ユーザー追加の手順が期限切れです。/adduser をもう一度送信してください。',
     enrollmentDirectRequest: () => '追加するLINE連絡先を共有してください。',
     enrollmentGroupRequest: () => 'このグループで追加するユーザーをメンションしてください（@AGENT @ユーザー1 @ユーザー2、最大10人）。',
@@ -331,7 +350,6 @@ export const LINE_PROMPT_CATALOG = {
     rulesMarker: () => 'AGENTS.md にルールのマーカーと同じ文字列があります。先にチャットフォルダーから削除してください',
     rulesUnsafe: () => 'このチャットのルールファイルが通常のファイルではありません。先にチャットフォルダーを確認してください',
     rulesFailed: () => 'ルールを保存できませんでした。しばらくしてからもう一度お試しください',
-    replyAuditBlocked: () => 'この項目は管理者が管理しています。',
     startupMissed: () => 'システムの再起動中に受信したコマンドまたは呼び出しは実行されませんでした。必要でしたらもう一度送信してください。',
     helpTitle: () => '使えるコマンド',
     helpMentionNote: () => 'グループでは、先に @Agent をメンションしてからコマンドを入力してください（/free、/persona、/folder はメンション不要）。',
@@ -341,6 +359,7 @@ export const LINE_PROMPT_CATALOG = {
     helpCmdStop: () => '/stop：実行中の作業を停止',
     helpCmdStatus: () => '/status：Agent の状態を表示',
     helpCmdQuota: () => '/quota（/額度）：モデルの利用枠を表示',
+    helpCmdVer: () => '/ver（/版本）：LINEJS のバージョンを表示', appVersion: ({ version }) => `LINEJS バージョン：${version}`,
     helpCmdAgentOnce: () => '/agent codex|claude 内容：このメッセージだけ指定の Agent を使用',
     helpCmdHelp: () => '/help（/說明、/指令）：この一覧を表示',
     helpSectionAgent: () => '【Agent 設定】',
@@ -371,6 +390,7 @@ export const LINE_PROMPT_CATALOG = {
     updateInstallRunning: ({ version }) => `v${version} をインストール中です`,
     updateFailed: ({ stage, code }) => `更新に失敗しました（段階 ${stage}、${code}）。現在のバージョンを維持します`,
     updateDone: ({ version }) => `v${version} に更新しました`,
+    systemPrefix: () => '[システム] ',
   },
   ko: {
     permissionReadOnly: () => '읽기 전용', permissionWorkspaceWrite: () => '작업 공간 쓰기',
@@ -385,7 +405,7 @@ export const LINE_PROMPT_CATALOG = {
     permissionTargetHeader: () => '설정할 대상을 선택하고 번호로 답장하세요(2분 동안 유효):',
     permissionTargetLevel: () => 'Agent 실행 수준', permissionTargetGroup: () => '[그룹]', permissionTargetPerson: () => '[개인]',
     permissionTargetTruncated: ({ name }) => `(목록이 길어 나머지 ${name}개는 표시하지 않았습니다)`,
-    permissionPersonHeader: ({ name }) => `"${name}"의 허용 목록 멤버입니다. 번호로 답장하세요(2분 동안 유효):`,
+    permissionPersonHeader: ({ name }) => `"${name}"의 허용 목록 멤버입니다. 번호 또는 이름으로 답장하세요. 여러 명 선택 가능(예: 2,3 또는 2-3). 2분 동안 유효:`,
     permissionCapHeader: ({ name, scope }) => `${name}(${scope})의 현재 권한:`,
     permissionCapReply: () => '번호로 예/아니요를 전환합니다. 여러 개도 가능합니다(예: 1 3 또는 1、3). 0 또는 "완료"를 보내면 종료합니다(2분 동안 유효).',
     permissionCapYes: () => '예', permissionCapNo: () => '아니요', permissionCapScopeDirect: () => '개인',
@@ -397,6 +417,11 @@ export const LINE_PROMPT_CATALOG = {
     permissionCapLocalOnly: () => '"로컬 작업 공간 사용(파일 및 명령)"은 데스크톱 설정에서 변경하세요.',
     permissionCapProjectFolderRead: () => '프로젝트 폴더 읽기', permissionCapProjectFolderWrite: () => '프로젝트 폴더에 쓰기',
     permissionCapGroupAdmin: () => '그룹 관리자',
+    permissionCapMixed: () => '일부', permissionCapMore: ({ name }) => `외 ${name}명`,
+    permissionInvalidReply: ({ name, text }) => `"${name}"을(를) 읽을 수 없습니다. 1~${text} 번호로 답장하세요(예: 2 또는 2,3). 0을 보내면 종료합니다.`,
+    permissionInvalidReplyOne: ({ name, text }) => `"${name}"을(를) 읽을 수 없습니다. 1~${text} 중 번호 하나로 답장하세요(예: 2). 0을 보내면 종료합니다.`,
+    permissionInvalidEnd: () => '3번 연속 읽을 수 없어 권한 설정을 종료했습니다. /permissions를 다시 보내세요.',
+    permissionExpiredReply: () => '권한 설정이 만료되었습니다. /permissions를 다시 보내세요.',
     enrollmentExpired: () => '사용자 추가 절차가 만료되었습니다. /adduser를 다시 보내세요.',
     enrollmentDirectRequest: () => '추가할 LINE 연락처를 공유하세요.',
     enrollmentGroupRequest: () => '이 그룹에서 추가할 사용자를 멘션하세요(@AGENT @사용자1 @사용자2, 최대 10명).',
@@ -444,7 +469,6 @@ export const LINE_PROMPT_CATALOG = {
     rulesMarker: () => 'AGENTS.md에 규칙 마커와 같은 문자열이 있습니다. 먼저 채팅 폴더에서 제거하세요',
     rulesUnsafe: () => '이 채팅의 규칙 파일이 일반 파일이 아닙니다. 먼저 채팅 폴더를 확인하세요',
     rulesFailed: () => '규칙을 저장하지 못했습니다. 잠시 후 다시 시도하세요',
-    replyAuditBlocked: () => '이 항목은 관리자가 관리합니다.',
     startupMissed: () => '시스템을 다시 시작하는 동안 받은 명령이나 호출은 실행되지 않았습니다. 필요하면 다시 보내 주세요.',
     helpTitle: () => '사용 가능한 명령',
     helpMentionNote: () => '그룹에서는 먼저 @Agent를 멘션한 뒤 명령을 입력하세요(/free, /persona, /folder는 멘션 없이 사용 가능).',
@@ -454,6 +478,7 @@ export const LINE_PROMPT_CATALOG = {
     helpCmdStop: () => '/stop: 진행 중인 작업 중지',
     helpCmdStatus: () => '/status: Agent 상태 보기',
     helpCmdQuota: () => '/quota(/額度): 모델 사용량 보기',
+    helpCmdVer: () => '/ver(/版本): LINEJS 버전 보기', appVersion: ({ version }) => `LINEJS 버전: ${version}`,
     helpCmdAgentOnce: () => '/agent codex|claude 내용: 이 메시지만 지정한 Agent 사용',
     helpCmdHelp: () => '/help(/說明, /指令): 이 안내 보기',
     helpSectionAgent: () => '[Agent 설정]',
@@ -484,6 +509,7 @@ export const LINE_PROMPT_CATALOG = {
     updateInstallRunning: ({ version }) => `v${version}을(를) 설치하는 중입니다`,
     updateFailed: ({ stage, code }) => `업데이트에 실패했습니다(단계 ${stage}, ${code}). 현재 버전을 유지합니다`,
     updateDone: ({ version }) => `v${version}(으)로 업데이트했습니다`,
+    systemPrefix: () => '[시스템] ',
   },
 } satisfies PromptCatalog;
 
@@ -496,13 +522,13 @@ export function lineHelpText(locale: Locale | string, variant: 'primary_admin' |
   // A group admin sees only the commands that work in its own group or room.
   const groupAdminBlocks: LinePromptKey[][] = [
     ['helpTitle', 'helpMentionNoteGroupAdmin'],
-    ['helpSectionChat', 'helpCmdNew', 'helpCmdStop', 'helpCmdStatus', 'helpCmdQuota', 'helpCmdAgentOnce', 'helpCmdHelp'],
+    ['helpSectionChat', 'helpCmdNew', 'helpCmdStop', 'helpCmdStatus', 'helpCmdQuota', 'helpCmdVer', 'helpCmdAgentOnce', 'helpCmdHelp'],
     ['helpSectionAgent', 'helpCmdAgentSwitch', 'helpCmdModel'],
     ['helpSectionGroup', 'helpCmdFree', 'helpCmdPersona', 'helpCmdRules'],
   ];
   const blocks: LinePromptKey[][] = variant === 'group_admin' ? groupAdminBlocks : [
     ['helpTitle', 'helpMentionNote'],
-    ['helpSectionChat', 'helpCmdNew', 'helpCmdStop', 'helpCmdStatus', 'helpCmdQuota', 'helpCmdAgentOnce', 'helpCmdHelp'],
+    ['helpSectionChat', 'helpCmdNew', 'helpCmdStop', 'helpCmdStatus', 'helpCmdQuota', 'helpCmdVer', 'helpCmdAgentOnce', 'helpCmdHelp'],
     ['helpSectionAgent', 'helpCmdAgentSwitch', 'helpCmdModel'],
     ['helpSectionGroup', 'helpCmdFree', 'helpCmdPersona', 'helpCmdRules'],
     ['helpSectionFolder', 'helpCmdFolder'],
@@ -514,4 +540,10 @@ export function lineHelpText(locale: Locale | string, variant: 'primary_admin' |
 export function linePrompt(locale: Locale | string, key: LinePromptKey, params: PromptParams = {}): string {
   const parsed = LocaleSchema.safeParse(locale);
   return LINE_PROMPT_CATALOG[parsed.success ? parsed.data : 'en'][key](params);
+}
+
+/** Starts a LINE text that the app wrote itself with the localized system prefix. A text that has the prefix already stays as it is. */
+export function systemPrefixed(locale: Locale | string, text: string): string {
+  const prefix = linePrompt(locale, 'systemPrefix');
+  return text.startsWith(prefix) ? text : `${prefix}${text}`;
 }

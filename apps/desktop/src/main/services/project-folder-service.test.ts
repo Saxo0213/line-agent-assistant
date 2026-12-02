@@ -56,7 +56,7 @@ windows('ProjectFolderService', () => {
     sent = [];
     memory = memoryStore();
     service = new ProjectFolderService({ store: memory.store, policy,
-      sendSystemText: async (input) => { sent.push(input); return { status: 'sent' }; } });
+      sendSystemText: async (input) => { expect(input.text.startsWith('[System] ')).toBe(true); sent.push({ ...input, text: input.text.slice('[System] '.length) }); return { status: 'sent' }; } });
   });
   afterEach(async () => { await rm(base, { recursive: true, force: true }); });
 
@@ -117,7 +117,7 @@ windows('ProjectFolderService', () => {
   it('reports a store failure instead of staying silent, and keeps later commands working', async () => {
     const errors: unknown[] = [];
     const failing = new ProjectFolderService({ store: { ...memory.store, async list() { throw new Error('db down'); } }, policy,
-      sendSystemText: async (input) => { sent.push(input); return { status: 'sent' }; }, onError: (error) => errors.push(error) });
+      sendSystemText: async (input) => { expect(input.text.startsWith('[System] ')).toBe(true); sent.push({ ...input, text: input.text.slice('[System] '.length) }); return { status: 'sent' }; }, onError: (error) => errors.push(error) });
     await failing.handleCommand(KEY, 'mid-admin', { type: 'folder', action: 'list' });
     expect(sent.at(-1)!.text).toBe(PROJECT_FOLDER_TEXT.failed);
     expect(errors).toHaveLength(1);

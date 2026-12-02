@@ -109,6 +109,8 @@ export const AgentToolPolicySchema = z.strictObject({
   projectDirs: z.array(z.strictObject({ path: z.string().min(1), writable: z.boolean() })).max(8).default([]),
   /** True when file writes are enabled only for writable project folders: the job's own chat folder must stay read-only. */
   ownFolderReadOnly: z.boolean().optional(),
+  /** True when file reads are enabled only for project folders: the job's own chat folder must not be read (the member has no chat_folder.read). */
+  ownFolderUnreadable: z.boolean().optional(),
   /** True when the job runs in a chat folder and may not change that folder's AGENTS.md, CLAUDE.md or rules/**. */
   chatRulesProtected: z.boolean().optional(),
   /** Canonical workspace root mounted (one `--add-dir`) for admin/operator jobs whose cwd is below it; null otherwise. */
@@ -119,8 +121,19 @@ export const AgentToolPolicySchema = z.strictObject({
   webTools: z.boolean().default(false),
   /** True only for Agent room UI jobs acting as the operator. */
   interactiveApproval: z.boolean(),
+  /**
+   * Who answers the Claude permission requests of the job: `operator` = a human card (Agent room), `policy` = the app answers from the
+   * current permissions of the member (no card, no wait), `none` = no permission prompt tool. Absent = `operator` when
+   * `interactiveApproval` is true, else `none`.
+   */
+  approvalMode: z.enum(['operator', 'policy', 'none']).optional(),
 });
 export type AgentToolPolicy = z.infer<typeof AgentToolPolicySchema>;
+export type AgentApprovalMode = 'operator' | 'policy' | 'none';
+/** The approval mode of a tool policy, with the fallback for objects that do not carry `approvalMode`. */
+export function toolApprovalMode(tools: Pick<AgentToolPolicy, 'interactiveApproval' | 'approvalMode'>): AgentApprovalMode {
+  return tools.approvalMode ?? (tools.interactiveApproval ? 'operator' : 'none');
+}
 
 export const PERMISSION_VERSION_CONFLICT = 'PERMISSION_VERSION_CONFLICT';
 /** WRITE links need path-scoped Claude permission rules that could not be verified offline, so they fail closed. */

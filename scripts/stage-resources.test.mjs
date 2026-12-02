@@ -28,6 +28,7 @@ test('stages and verifies the complete packaged runtime resource contract', asyn
     'line-worker/node_modules/@line-agent/line-chrome/dist/index.js',
     'line-worker/node_modules/zod/package.json',
     'native/JobHost.exe',
+    'native/codex-permission-hook.mjs',
     'database/migrations/001_initial.sql',
     'database/migrations/005_pending_route_recovery.sql',
     'skills/linejs-mcp/SKILL.md',

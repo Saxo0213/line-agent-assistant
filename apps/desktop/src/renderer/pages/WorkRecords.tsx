@@ -4,7 +4,7 @@ import type { ConversationKey } from '@line-agent/contracts';
 import type { DesktopApi } from '../../preload/api.js';
 import type { SystemErrorCode } from '../../desktop-protocol.js';
 import { lineServerErrorText } from '../line-server-error-copy.js';
-import { diagnosticLabels, diagnosticRecovery } from '../diagnostic-copy.js';
+import { databaseResourceTitle, diagnosticLabels, diagnosticRecovery } from '../diagnostic-copy.js';
 
 type Tab = 'activity' | 'errors';
 const WORK_RECORDS_TAB_KEY = 'line-agent:work-records-tab';
@@ -113,7 +113,7 @@ export function WorkRecords({ api, onOpen, headingRef }: { api: DesktopApi; onOp
       {errors?.partial && <p className="monitor-note">{desktopText('someRecordsAreTemporarilyUnavailable')}</p>}
       <div className="work-record-list"><div className="work-record-column-header work-record-grid work-record-error-header" aria-hidden="true"><span>{desktopText('time')}</span><span>{desktopText('records')}</span><span>{desktopText('action')}</span><span>{desktopText('status')}</span></div>{errors?.errors.map((row, index) => <article className="work-record-row work-record-grid work-record-error-row" key={`${row.createdAt}:${row.code}:${index}`}>
         <div className="work-record-row-meta"><time dateTime={row.createdAt}><span className="work-record-date">{localDate(row.createdAt)}</span><span className="work-record-clock">{localClock(row.createdAt)}</span></time></div>
-        <div className="work-record-row-content"><h2>{systemLabel(row.action)}</h2><p>{lineServerErrorText(locale, row.code) ?? errorExplanationText[row.code]?.(desktopText) ?? desktopText('unknownError')}</p><code>{row.code}</code>
+        <div className="work-record-row-content"><h2>{systemLabel(row.action)}</h2><p>{databaseResourceTitle(locale, row.diagnostic) ?? lineServerErrorText(locale, row.code) ??errorExplanationText[row.code]?.(desktopText) ?? desktopText('unknownError')}</p><code>{row.code}</code>
           {row.correlationId && <p className="work-record-reference">{diagnosticLabels[locale].reference}: <code>{row.correlationId}</code></p>}
         </div>
         <div className="work-record-row-action">{row.diagnostic ? <dl>

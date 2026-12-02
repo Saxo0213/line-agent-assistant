@@ -223,6 +223,49 @@ describe('project folders (/folder) reach the providers',()=>{
     expect(settings.permissions.ask).toEqual(['Bash']);
     expect(settings.permissions.deny).toHaveLength(1);
   });
+  it('a member job (policy) pre-allows only the internal MCP tools and uses the permission prompt tool',()=>{
+    const args=claudeArguments({...request('claude',root,{tools:projectTools({approvalMode:'policy',localTools:false,webTools:true,level:'full'})}),mcp});
+    expect(value(args,'--permission-mode')).toBe('default');
+    expect(value(args,'--permission-prompt-tool')).toBe(claudePermissionPromptToolName);
+    expect(args).toContain('--restricted');
+    expect(value(args,'--tools')).toBe('Read,Glob,Grep,Write,Edit,WebSearch,WebFetch');
+    expect(value(args,'--allowedTools')).toBe(claudeMcpToolNames().join(','));
+    expect(dirsOf(args)).toEqual([ro.path,rw.path]);
+    const deny=JSON.parse(value(args,'--settings')).permissions.deny as string[];
+    expect(deny).toEqual(expect.arrayContaining(['Edit(//d/Company/Docs Read/**)',expect.stringContaining('/.claude/**'),expect.stringContaining('/AGENTS.md')]));
+    expect(args).toContain('--disallowedTools');
+    const withBash=claudeArguments({...request('claude',root,{tools:projectTools({approvalMode:'policy'})}),mcp});
+    expect(value(withBash,'--tools')).toContain('Bash');
+    expect(value(withBash,'--allowedTools')).not.toContain('Bash');
+  });
+  it('a Codex member job (policy) runs the permission hook, never danger-full-access, and keeps other approval modes unchanged',()=>{
+    const hook={runtime:'C:\\Program Files\\app\\app.exe',script:'C:\\app\\native\\codex-permission-hook.mjs'};
+    const off=(args:string[],feature:string)=>args.some((arg,index)=>arg===feature&&args[index-1]==='--disable');
+    const member=(tools:Partial<AgentRunRequest['tools']>)=>codexArguments({...request('codex',root,{tools:projectTools({approvalMode:'policy',...tools})}),mcp},root,{permissionHook:hook});
+    const full=member({level:'full',localTools:true});
+    expect(full).toContain('--dangerously-bypass-hook-trust');
+    expect(full).not.toContain('danger-full-access');
+    expect(value(full,'--sandbox')).toBe('workspace-write');
+    const hookConfig=full.find(arg=>arg.startsWith('hooks.PreToolUse='))!;
+    expect(hookConfig).toContain('matcher="*"');
+    expect(hookConfig).toContain(JSON.stringify(`& '${hook.runtime}' '${hook.script}' '${mcp.endpoint}'`).slice(1,-1));
+    expect(hookConfig).toContain('Out-String');
+    expect(off(full,'shell_tool')).toBe(false);
+    expect(off(full,'computer_use')).toBe(false);
+    const readOnlyMember=member({localTools:false,fileWrite:false});
+    expect(value(readOnlyMember,'--sandbox')).toBe('read-only');
+    expect(off(readOnlyMember,'shell_tool')).toBe(false);
+    expect(off(readOnlyMember,'computer_use')).toBe(true);
+    const noFiles=member({localTools:false,fileRead:false,fileWrite:false,projectDirs:[]});
+    expect(off(noFiles,'shell_tool')).toBe(true);
+    // Without the hook script a member job runs chat-only.
+    const noHook=codexArguments({...request('codex',root,{tools:projectTools({approvalMode:'policy',localTools:true,level:'full'})}),mcp},root);
+    expect(noHook.some(arg=>arg.startsWith('hooks.'))).toBe(false);
+    expect(value(noHook,'--sandbox')).toBe('read-only');
+    expect(off(noHook,'shell_tool')).toBe(true);
+    // Other approval modes keep their arguments.
+    expect(codexArguments({...request('codex',root),mcp},root,{permissionHook:hook})).toEqual(codexArguments({...request('codex',root),mcp},root));
+  });
   it('adds nothing when there are no project folders or all of them are writable',()=>{
     expect(claudeArguments(request('claude',root))).toEqual(previousClaudeArguments(request('claude',root)));
     const writableOnly=claudeArguments(request('claude',root,{tools:projectTools({projectDirs:[rw]})}));

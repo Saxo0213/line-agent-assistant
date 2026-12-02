@@ -3,7 +3,7 @@ import type { InboundEnvelope, LineWorkerCommand, LineWorkerEvent, WorkerBinding
 import type { AccountRepository, AdminRepository, FriendWhitelistRepository } from '@line-agent/database';
 import type { OperationalAudit, AuditErrorCode, AuditResultCode } from './operational-audit.js';
 import type { Locale } from '../../locale.js';
-import { linePrompt } from './line-prompts.js';
+import { linePrompt, systemPrefixed } from './line-prompts.js';
 
 type ActiveBinding = WorkerBinding & { mode: 'ACTIVE_CONTROL' };
 type SecretCandidate = Readonly<{ code: string; exact: boolean }> | null | undefined;
@@ -672,7 +672,7 @@ export class FriendEnrollmentService {
         || !await this.bindingCurrent(context.binding) || !stillCurrent()) return 'failed';
       const requestId = randomUUID();
       const result = await this.deps.workers.send({ type: 'sendText', ...workerFields(context.binding), chatType, chatId,
-        requestId, text, replyToMessageId: null });
+        requestId, text: systemPrefixed(this.deps.locale ?? 'en', text), replyToMessageId: null });
       if (!matchesResult(result, context.binding) || result.requestId !== requestId) return 'unknown';
       return result.status === 'sent' ? 'sent' : result.status === 'failed' ? 'failed' : 'unknown';
     } catch { return 'unknown'; }

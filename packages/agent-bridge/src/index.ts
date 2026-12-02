@@ -2,12 +2,12 @@ import {createHash} from 'node:crypto';
 import {statSync} from 'node:fs';
 import {readFile,realpath, stat} from 'node:fs/promises';
 import {basename,join} from 'node:path';
-import {AgentRunRequestSchema, type AgentEvent,type AgentProvider,type AgentRunRequest,type ResumeSessionValidationResult} from '@line-agent/contracts';
+import {AgentRunRequestSchema, toolApprovalMode, type AgentEvent,type AgentProvider,type AgentRunRequest,type ResumeSessionValidationResult} from '@line-agent/contracts';
 import {AuthController,type AuthStatus} from './auth.js';
 import {accountCredentialFile} from './account-directory.js';
 import {accountEnvironment,buildChildEnvironment,CLAUDE_GIT_BASH_PATH_ENV,gitBashPath,type AccountEnv,type AccountRef} from './child-environment.js';
 import {claudeArguments,ClaudeEvents,claudeResidentArguments,claudeResumeNotFound} from './claude.js';
-import {codexArguments,codexResumeNotFound,CodexEvents,isValidCodexModel} from './codex.js';
+import {codexArguments,codexResumeNotFound,CodexEvents,ELECTRON_RUN_AS_NODE_ENV,isValidCodexModel,type CodexPermissionHook} from './codex.js';
 import {extensionEnvironment} from './extensions.js';
 import {projectInstructionDigest} from './project-instructions.js';
 import {claudeJudgeArguments,codexJudgeArguments,judgeInput,JUDGE_DEFAULT_TIMEOUT_MS,JUDGE_MAX_IMAGES,type JudgeRequest,type JudgeResult} from './judge.js';
@@ -15,6 +15,7 @@ import {AssistError,codexAssistArguments,listGeneratedImages,type AssistRequest,
 import {isAuthenticationDiagnostic} from './failure.js';
 export {providerFailureResetAt} from './failure.js';
 export {isValidCodexModel} from './codex.js';
+export type {CodexPermissionHook} from './codex.js';
 import {isWithin,WindowsExecutableResolver,type ExecutableResolver,type ResolvedExecutable} from './executable-resolver.js';
 import {parseJsonl} from './jsonl.js';
 import {NodeProcessRunner,type ProcessRunner,type RunningProcess} from './process-runner.js';
@@ -42,6 +43,11 @@ export interface BridgeOptions {
   maxResidents?:number;
   /** Root of the managed account directories (userData/llm-accounts). A managed account source needs it. */
   accountsDirectory?:string;
+  /**
+   * The PreToolUse hook of Codex member jobs (approval mode `policy`). `runtime` is the Node runtime. When it is the Electron executable, set
+   * `runtimeIsElectron` so that the child gets ELECTRON_RUN_AS_NODE=1. Without it, a Codex member job runs chat-only.
+   */
+  codexPermissionHook?:CodexPermissionHook&{runtimeIsElectron?:boolean};
 }
 /** Options of one resident Claude turn. */
 export interface ResidentTurnOptions {
@@ -449,12 +455,15 @@ export class AgentCliBridge {
       if(!prepared.ok) {yield prepared.event;return;}
       const {job,request,workspace,executionRequest,executable,accountEnv}=prepared;
       const {env}=buildChildEnvironment(this.options.environment ?? process.env);
+      const codexHook=this.options.codexPermissionHook;
+      const hookOptions=codexHook?{permissionHook:{runtime:codexHook.runtime,script:codexHook.script}}:{};
       const child=this.runner.start({
         ...(Object.keys(accountEnv).length?{accountEnv}:{}),
-        file:executable.file, args:[...executable.prefixArgs,...(executionRequest.provider==='codex'?codexArguments(executionRequest,workspace):this.spillClaude(claudeArguments(executionRequest)))],
+        file:executable.file, args:[...executable.prefixArgs,...(executionRequest.provider==='codex'?codexArguments(executionRequest,workspace,hookOptions):this.spillClaude(claudeArguments(executionRequest)))],
         cwd:workspace, input:request.prompt, env, ...(executionRequest.mcp?{mcpToken:executionRequest.mcp.token}:{}),
         ...(()=>{
-          const extraEnv={...(executionRequest.extensions?extensionEnvironment(executionRequest):{}),...(executionRequest.provider==='claude'?this.claudeGitBashEnvironment():{})};
+          const extraEnv={...(executionRequest.extensions?extensionEnvironment(executionRequest):{}),...(executionRequest.provider==='claude'?this.claudeGitBashEnvironment():{}),
+            ...(codexHook?.runtimeIsElectron&&executionRequest.provider==='codex'&&toolApprovalMode(executionRequest.tools)==='policy'?{[ELECTRON_RUN_AS_NODE_ENV]:'1'}:{})};
           return Object.keys(extraEnv).length?{extraEnv}:{};
         })(),
       }); job.child=child;job.finishLaunch();

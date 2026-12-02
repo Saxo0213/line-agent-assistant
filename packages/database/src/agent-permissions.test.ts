@@ -277,38 +277,39 @@ database('Agent permissions, chat folders and folder links', () => {
     const userJob = await seedJob('group', 'g1', 'user-a');
     const policy = (await resolveJobPolicy(pool, userJob))!;
     expect(policy.principal).toEqual({ kind: 'user', senderMid: 'user-a' });
-    expect(deriveToolPolicy(policy)).toEqual({ localTools: false, fileRead: true, fileWrite: true, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level: 'workspace_write', webTools: true, interactiveApproval:false });
+    expect(deriveToolPolicy(policy)).toEqual({ localTools: false, fileRead: true, fileWrite: true, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level: 'workspace_write', webTools: true, interactiveApproval:false, approvalMode: 'policy' });
     await set({ kind: 'USER', mid: 'user-a' }, 'chat_folder.write', 'ALLOW', 0);
     await set({ kind: 'USER', mid: 'user-a' }, 'chat_folder.read', 'DENY', 0);
-    expect(deriveToolPolicy((await resolveJobPolicy(pool, userJob))!)).toEqual({ localTools: false, fileRead: false, fileWrite: true, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level: 'workspace_write', webTools: true, interactiveApproval:false });
+    expect(deriveToolPolicy((await resolveJobPolicy(pool, userJob))!)).toEqual({ localTools: false, fileRead: false, fileWrite: true, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level: 'workspace_write', webTools: true, interactiveApproval:false, approvalMode: 'policy' });
     await set({ kind: 'USER', mid: 'user-a' }, 'agent.local_tools', 'ALLOW', 0);
     expect(deriveToolPolicy((await resolveJobPolicy(pool, userJob))!).localTools).toBe(true);
     const adminPolicy = (await resolveJobPolicy(pool, await seedJob('group', 'g1', 'mid-admin')))!;
     expect(adminPolicy.principal.kind).toBe('admin');
-    expect(deriveToolPolicy(adminPolicy)).toMatchObject({ localTools: true, webTools: true, interactiveApproval:false });
+    expect(deriveToolPolicy(adminPolicy)).toMatchObject({ localTools: true, webTools: true, interactiveApproval:false, approvalMode: 'none' });
     const uiPolicy = (await resolveJobPolicy(pool, await seedJob('direct', 'admin-direct', 'x', 'ui')))!;
     expect(uiPolicy.principal.kind).toBe('operator');
     expect(uiPolicy).toMatchObject({ accountId: null, chatType: null, chatId: null, linkedChats: [] });
-    expect(deriveToolPolicy(uiPolicy)).toMatchObject({ localTools: true, fileRead: true, fileWrite: true, webTools: true, interactiveApproval:true });
+    expect(deriveToolPolicy(uiPolicy)).toMatchObject({ localTools: true, fileRead: true, fileWrite: true, webTools: true, interactiveApproval:true, approvalMode: 'operator' });
     expect(deriveToolPolicy({ principal: { kind: 'unresolved' }, permissions: policy.permissions }).webTools).toBe(false);
     expect(await resolveJobPolicy(pool, randomUUID())).toBeNull();
     await clearRules();
   });
 
-  it('group admin: ALLOW only in its own chat and only with a covering grant; conflicts, state list and JobPolicy.groupAdmin', async () => {
+  it('group admin: the role changes no capability; it needs a covering grant; conflicts, state list and JobPolicy.groupAdmin', async () => {
     await clearRules();
     const admin = (mid: string, chatId: string, enabled: boolean, expectedVersion: number) =>
       repo.setGroupAdmin({ accountId: ACCOUNT, mid, chatType: 'group', chatId, enabled, expectedVersion }, 'tester');
     const g1 = { chatType: 'group', chatId: 'g1' } as const;
     const names = ['records.query_current_chat', 'chat_folder.read', 'chat_folder.write', 'project_folder.read', 'project_folder.write'] as const;
-    expect((await resolveUserPermissions(pool, ACCOUNT, 'user-a', g1))['project_folder.write']).toBe('DENY');
+    const beforeRole = await resolveUserPermissions(pool, ACCOUNT, 'user-a', g1);
+    expect(beforeRole['project_folder.write']).toBe('DENY');
     expect(await admin('user-a', 'g1', true, 0)).toBe(1);
     expect(await isGroupAdmin(pool, ACCOUNT, 'group', 'g1', 'user-a')).toBe(true);
     expect(await isGroupAdmin(pool, ACCOUNT, 'group', 'g2', 'user-a')).toBe(false);
     expect(await isGroupAdmin(pool, ACCOUNT, 'group', 'g1', 'user-b')).toBe(false);
     expect(await isGroupAdmin(pool, ACCOUNT, 'direct', 'user-a', 'user-a')).toBe(false);
     const inG1 = await resolveUserPermissions(pool, ACCOUNT, 'user-a', g1);
-    for (const name of names) expect(inG1[name]).toBe('ALLOW');
+    for (const name of names) expect(inG1[name]).toBe(beforeRole[name]);
     expect(inG1['agent.local_tools']).toBe('DENY');
     expect(inG1['records.query_all_chats']).toBe('DENY');
     expect((await resolveUserPermissions(pool, ACCOUNT, 'user-a', { chatType: 'group', chatId: 'g2' }))['project_folder.write']).toBe('DENY');
@@ -327,7 +328,7 @@ database('Agent permissions, chat folders and folder links', () => {
     const freeJob = await seedJob('group', 'g1', 'user-a');
     expect(await isFreeModePrimaryAdminTrigger(pool, freeJob)).toBe(false);
     await pool.query('UPDATE agent_jobs SET free_mode = true WHERE job_id = $1', [freeJob]);
-    expect(await isFreeModePrimaryAdminTrigger(pool, freeJob)).toBe(true);
+    expect(await isFreeModePrimaryAdminTrigger(pool, freeJob)).toBe(false);
     expect((await resolveJobPolicy(pool, freeJob))!.groupAdmin).toBe(false);
     const otherFree = await seedJob('group', 'g1', 'user-b');
     await pool.query('UPDATE agent_jobs SET free_mode = true WHERE job_id = $1', [otherFree]);
@@ -364,7 +365,7 @@ database('Agent permissions, chat folders and folder links', () => {
       .rejects.toMatchObject({ code: 'INVALID_CHAT' });
     expect(await repo.setGroupAdmin({ accountId: ACCOUNT, mid: 'user-c', ...g1, enabled: true, expectedVersion: 0 }, 'tester')).toBe(1);
     const inG1 = await resolveUserPermissions(pool, ACCOUNT, 'user-c', g1);
-    for (const name of ['records.query_current_chat', 'chat_folder.read', 'chat_folder.write', 'project_folder.read', 'project_folder.write'] as const) expect(inG1[name]).toBe('ALLOW');
+    expect(inG1['project_folder.write']).toBe('DENY');
     expect((await resolveUserPermissions(pool, ACCOUNT, 'user-c', { chatType: 'group', chatId: 'g2' }))['project_folder.write']).toBe('DENY');
     expect(grant.scopeKind).toBe('CHAT');
     await repo.setGroupAdmin({ accountId: ACCOUNT, mid: 'user-c', ...g1, enabled: false, expectedVersion: 1 }, 'tester');

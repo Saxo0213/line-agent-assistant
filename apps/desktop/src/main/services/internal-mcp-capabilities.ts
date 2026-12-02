@@ -31,6 +31,8 @@ export interface InternalMcpApprovalBinding {
   /** Provider session identity plus session generation; session allowlists are keyed by it. */
   readonly sessionKey: string;
   readonly workspaceRoot: string;
+  /** `policy`: the app answers from the current member permissions (no card). Absent or `operator`: the human card flow. */
+  readonly mode?: 'operator' | 'policy';
 }
 
 export type InternalMcpObservation = 'initialized' | 'tools_listed' | 'available';
@@ -74,7 +76,8 @@ export class InternalMcpCapabilityRegistry {
   private newCapability(input: {
     jobId: string; accountId: string | null; generation: number; endpointInstance: string; approval?: InternalMcpApprovalBinding | null;
   }): InternalMcpCapability {
-    const approval = input.approval ? { sessionKey: input.approval.sessionKey, workspaceRoot: input.approval.workspaceRoot } : null;
+    const approval = input.approval ? { sessionKey: input.approval.sessionKey, workspaceRoot: input.approval.workspaceRoot,
+      ...(input.approval.mode ? { mode: input.approval.mode } : {}) } : null;
     return { jobId: input.jobId, accountId: input.accountId, generation: input.generation,
       endpointInstance: input.endpointInstance, approval, controller: new AbortController(), initialized: false, toolsListed: false, available: false };
   }

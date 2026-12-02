@@ -1,4 +1,4 @@
-import type {AgentEvent, AgentRunRequest} from '@line-agent/contracts';
+import {toolApprovalMode,type AgentEvent,type AgentRunRequest} from '@line-agent/contracts';
 import {asIdentifier,asObject,asText,asUsage} from './jsonl.js';
 import {classifyProviderFailure} from './failure.js';
 import {codexMcpOverrides} from './mcp.js';
@@ -6,14 +6,49 @@ import {codexExtensionPlan,codexWebSearchOverrides} from './extensions.js';
 
 /** Codex features that run commands or read local files. A job without the local tools permission runs with all of them off. */
 export const CODEX_LOCAL_FEATURES=['shell_tool','unified_exec','computer_use','browser_use','browser_use_external','code_mode_host','view_image','multi_agent'] as const;
-export function codexArguments(request:AgentRunRequest,workspace:string) {
+/** Codex features that stay off for a member job even when the member has local tools. */
+// `code_mode_host` is not in the list: Codex 0.163 finds and calls its shell and MCP tools through it, so the tools fail while it is off.
+const CODEX_MEMBER_OFF_FEATURES=['computer_use','browser_use','browser_use_external','multi_agent'] as const;
+/** The script that Codex runs before each tool call of a member job, and the runtime that starts it. */
+export interface CodexPermissionHook {
+  /** Absolute path of the Node runtime (for Electron, the Electron executable; the caller sets ELECTRON_RUN_AS_NODE=1 in the child environment). */
+  runtime:string;
+  /** Absolute path of codex-permission-hook.mjs. */
+  script:string;
+}
+/** Environment variable that makes the Electron executable run a script as plain Node. */
+export const ELECTRON_RUN_AS_NODE_ENV='ELECTRON_RUN_AS_NODE';
+/** The `-c` hook arguments. The command runs the script with the MCP endpoint; the token reaches it through the child environment. */
+function codexHookArguments(endpoint:string,hook:CodexPermissionHook):string[] {
+  // Codex runs a hook command in PowerShell and lets the call continue when the hook cannot run. The wrapper turns a script that did not run
+  // (no runtime, no output, output that is not a JSON object) into a deny. `Out-String` makes PowerShell wait for the Electron executable
+  // (a GUI program) and capture its output.
+  const quote=(value:string)=>`'${value.replaceAll('\'','\'\'')}'`;
+  const denyOutput=JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'deny',permissionDecisionReason:'The asker has no permission for this.'}});
+  const command=`$o = ([string]($input | & ${quote(hook.runtime)} ${quote(hook.script)} ${quote(endpoint)} | Out-String)).Trim(); if ($o.StartsWith('{')) { $o } else { ${quote(denyOutput)} }`;
+  return ['-c',`hooks.PreToolUse=[{matcher="*",hooks=[{type="command",command=${JSON.stringify(command)}}]}]`,'--dangerously-bypass-hook-trust'];
+}
+export function codexArguments(request:AgentRunRequest,workspace:string,options:{permissionHook?:CodexPermissionHook}={}) {
+  // A member job (approval mode `policy`): the app answers every tool call from the current permissions through a PreToolUse hook.
+  // Without the hook or the MCP endpoint the app cannot answer, so the job runs chat-only.
+  const policy=toolApprovalMode(request.tools)==='policy';
+  const hookArguments=policy&&request.mcp&&options.permissionHook?codexHookArguments(request.mcp.endpoint,options.permissionHook):undefined;
   // Codex has no approval broker, so its sandbox is the enforcement boundary.
   // Without the local tools permission, the run is plain conversation plus the MCP tools: read-only sandbox and every local-execution feature off.
-  const chatOnly=!request.tools.localTools;
+  const chatOnly=policy?hookArguments===undefined:!request.tools.localTools;
   const level=request.tools.level ?? 'workspace_write';
   // A read-only project folder cannot be protected inside danger-full-access, so such a job runs in workspace-write instead.
-  const sandbox=chatOnly||!request.tools.fileWrite||request.tools.ownFolderReadOnly||level==='read_only'?'read-only':level==='full'&&!(request.tools.projectDirs??[]).some(dir=>!dir.writable)?'danger-full-access':'workspace-write';
-  const disabled=chatOnly?CODEX_LOCAL_FEATURES.flatMap(feature=>['--disable',feature]):[];
+  // A member job never runs in danger-full-access: file changes need file write and the hook checks every file.
+  const sandbox=policy
+    ?chatOnly||!request.tools.fileWrite||request.tools.ownFolderReadOnly||level==='read_only'?'read-only':'workspace-write'
+    :chatOnly||!request.tools.fileWrite||request.tools.ownFolderReadOnly||level==='read_only'?'read-only':level==='full'&&!(request.tools.projectDirs??[]).some(dir=>!dir.writable)?'danger-full-access':'workspace-write';
+  // A member job keeps the shell tool (the hook allows only the commands the member may run) when the member has a file or local permission.
+  const memberShell=policy&&!chatOnly&&(request.tools.fileRead||request.tools.fileWrite||request.tools.localTools);
+  // Every member job keeps the code mode host (see above); it also keeps MCP tools working when the shell is off.
+  const offFeatures:readonly string[]=policy&&!chatOnly
+    ?[...(memberShell?[]:['shell_tool','unified_exec']),'view_image',...(request.tools.localTools?[]:CODEX_MEMBER_OFF_FEATURES)]
+    :chatOnly?CODEX_LOCAL_FEATURES:[];
+  const disabled=offFeatures.flatMap(feature=>['--disable',feature]);
   // `--add-dir` (an exec-level option, so it also precedes `resume`) adds writable roots to the workspace-write sandbox only; reading is never limited by directory.
   const writableDirs=sandbox==='workspace-write'?(request.tools.projectDirs??[]).filter(dir=>dir.writable).flatMap(dir=>['--add-dir',dir.path]):[];
   const images=codexImageArguments(request);
@@ -21,7 +56,7 @@ export function codexArguments(request:AgentRunRequest,workspace:string) {
   const model=request.model?.trim();
   // Order follows CliTalkAgent. A fresh `--image` is variadic, so it goes before `--sandbox`: the trailing `-` then cannot become an image value.
   // On `resume` the flag is a single-value option after the session id. The process cwd is the workspace, so there is no `-C`.
-  return ['exec','--json','--skip-git-repo-check','--ignore-user-config',...(resume?[]:images),'--sandbox',sandbox,...disabled,...writableDirs,...(model?['-m',model]:[]),...(request.mcp?codexMcpOverrides(request.mcp):[]),...codexExtensionPlan(request.extensions).overrides,...codexWebSearchOverrides(request.extensions,request.tools.webTools),...(resume?['resume',request.resumeSessionId!,...images]:[]),'-'];
+  return ['exec','--json','--skip-git-repo-check','--ignore-user-config',...(resume?[]:images),'--sandbox',sandbox,...disabled,...writableDirs,...(model?['-m',model]:[]),...(request.mcp?codexMcpOverrides(request.mcp):[]),...(hookArguments?['-c','windows.sandbox="elevated"',...hookArguments]:[]),...codexExtensionPlan(request.extensions).overrides,...codexWebSearchOverrides(request.extensions,request.tools.webTools),...(resume?['resume',request.resumeSessionId!,...images]:[]),'-'];
 }
 /** CliTalkAgent `normalize_model_for_provider` (Codex): 1-128 characters, `[A-Za-z0-9._:/-]`, and not a Claude alias. */
 export function isValidCodexModel(value:string):boolean {

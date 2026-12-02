@@ -21,7 +21,7 @@ import { createMainWindowOptions } from './main-window-options.js';
 import { createWindowGeometryPersistence, readWindowGeometry } from './window-geometry.js';
 import { isAllowedNavigation, rendererContentSecurityPolicy } from './security.js';
 import { agentBridgeEnabled, isPackagedHeadlessSmoke, registerMainWindowReadyDisplay } from './startup-mode.js';
-import { resolveDatabaseMigrations, resolveJobHost, resolveSkillsDirectory, resolveWorkerEntry } from './resources.js';
+import { resolveCodexPermissionHook, resolveDatabaseMigrations, resolveJobHost, resolveSkillsDirectory, resolveWorkerEntry } from './resources.js';
 import { BootstrapSettings, bootstrapFromEnvironment } from './services/bootstrap-settings.js';
 import { SecretStore } from './services/secret-store.js';
 import { ChromeLtsmService } from './services/chrome-ltsm-service.js';
@@ -100,6 +100,7 @@ const csp = rendererContentSecurityPolicy(app.isPackaged, rendererUrl);
 const workerEntry = resolveWorkerEntry(app.isPackaged, appDir, process.resourcesPath);
 const migrationDirectory = resolveDatabaseMigrations(app.isPackaged, appDir, process.resourcesPath);
 const jobHostFile = resolveJobHost(app.isPackaged, appDir, process.resourcesPath);
+const codexPermissionHookFile = resolveCodexPermissionHook(app.isPackaged, appDir, process.resourcesPath);
 let service: DesktopServiceFacade = createDisconnectedFacade();
 let connectedService: DesktopServiceFacade | undefined;
 let operationalAudit: OperationalAudit | undefined;
@@ -302,6 +303,8 @@ async function initializeServices(): Promise<void> {
     validateResumeSession: (request) => agents.validateResumeSession(request),
     spillDirectory: path.join(app.getPath('userData'), 'agent', 'spawn-args'),
     accountsDirectory: path.join(app.getPath('userData'), 'llm-accounts'),
+    // The hook of Codex member jobs runs as plain Node through the app executable (ELECTRON_RUN_AS_NODE=1).
+    codexPermissionHook: { runtime: process.execPath, script: codexPermissionHookFile, runtimeIsElectron: true },
     maxResidents: MAX_INTERNAL_MCP_CAPABILITIES - 3 });
   environmentBridge = bridge;
   startupCleanup.add(() => bridge.shutdown());
@@ -361,12 +364,11 @@ async function initializeServices(): Promise<void> {
     attachmentBrokerHelperPath: path.join(path.dirname(workerEntry), 'native', 'AttachmentBroker.exe'),
     freeModeJudgeDirectory: path.join(app.getPath('userData'), 'free-mode-judge'),
     attachmentClassifierDirectory: path.join(app.getPath('userData'), 'attachment-classifier'),
-    replyAuditDirectory: path.join(app.getPath('userData'), 'reply-audit'), appVersion: app.getVersion(),
     chatResourceDiagnosticsDirectory: app.getPath('userData'),
     projectFolderProtectedPaths: [app.getPath('userData'), app.getAppPath(), path.dirname(process.execPath), process.resourcesPath,
       ...(process.env.LOCALAPPDATA ? [path.join(process.env.LOCALAPPDATA, 'LineAgentAssistant'), path.join(process.env.LOCALAPPDATA, 'LINEJS')] : [])]
       .filter((entry): entry is string => typeof entry === 'string' && entry !== ''),
-    locale: getEffectiveLocale(),
+    locale: getEffectiveLocale(), appVersion: app.getVersion(),
     // The update service is created later by createWindow; each call reads it then. Without it the LINE `/更新` command answers "development build".
     updateControl: {
       run: async (origin, report) => {

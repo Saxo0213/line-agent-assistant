@@ -21,7 +21,7 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { AGENT_PERMISSIONS, AGENT_ROOM_KEY, DEFAULT_AGENT_RESIDENT_LIMITS, AGENT_SCHEDULE_QUEUE_KEY, AGENT_TASK_QUEUE_KEY, DEFAULT_AGENT_STATUS_ICONS, DEFAULT_DOWNLOAD_BRIDGE_INTERVALS, NativeAttachmentDescriptorSchema, NativeStickerMetadataSchema, isLocalAgentRoom, isWritableChatType, isLineServerErrorCode, lineResultErrorMessage, relationAddServerError, talkServerError } from '@line-agent/contracts';
 import {
-  AccountRepository, AdminRepository, AgentPermissionError, AgentExtensionsRepository, AgentPermissionRepository, AGENT_RUNTIME_DEFAULTS, AgentRepository, AgentScheduleError, AgentScheduleRepository, resolveAgentLineage, resolveJobPolicy, isFreeModePrimaryAdminTrigger, isGroupAdmin, resolveUserPermissions, deriveToolPolicy, FREE_MODE_MEMBER_ID, AlbumNotificationTaskRepository, ChatAlbumCatalogRepository, type AlbumNotificationTaskChat, type AlbumNotificationTaskErrorCode, walkAlbumTaskMessagePages, AutoResponderRepository, ExternalMonitorRepository, FriendWhitelistRepository, McpDomainError, McpTokenRepository, MessageRepository, memberCardAddable, AttachmentStorageRepository, bridgeNativeEnvelope, nativeMessageText, ProjectFolderRepository, RoomFreeModeRepository, ExternalSessionRepository, SettingsRepository, ProviderQuotaRepository, AccountSourceRepository, PendingTurnRepository, effectiveDefaultId, normalizedFallbackOrder, migrate, parseLineStickerDescriptor,
+  AccountRepository, AdminRepository, AgentPermissionError, AgentExtensionsRepository, AgentPermissionRepository, AGENT_RUNTIME_DEFAULTS, AgentRepository, AgentScheduleError, AgentScheduleRepository, resolveAgentLineage, resolveJobPolicy, isGroupAdmin, resolveUserPermissions, deriveToolPolicy, FREE_MODE_MEMBER_ID, AlbumNotificationTaskRepository, ChatAlbumCatalogRepository, type AlbumNotificationTaskChat, type AlbumNotificationTaskErrorCode, walkAlbumTaskMessagePages, AutoResponderRepository, ExternalMonitorRepository, FriendWhitelistRepository, McpDomainError, McpTokenRepository, MessageRepository, memberCardAddable, AttachmentStorageRepository, bridgeNativeEnvelope, nativeMessageText, ProjectFolderRepository, RoomFreeModeRepository, ExternalSessionRepository, SettingsRepository, ProviderQuotaRepository, AccountSourceRepository, PendingTurnRepository, effectiveDefaultId, normalizedFallbackOrder, migrate, parseLineStickerDescriptor,
   CONVERSATION_PICTURE_SQL, NAME_RESOLUTION_GROUP_COLUMNS, nativeReactions, ownMessageSql, PEER_CONTACT_JOIN, SENDER_CONTACT_JOIN, SENDER_NAME_SQL, SENDER_PICTURE_SQL, conversationPictureSql, senderNameSql, senderPictureSql,
 } from '@line-agent/database';
 import type { Attachment, BridgeVerificationCounts, ExternalDirectPollInput, ExternalDirectPollResult, ExternalObservation } from '@line-agent/database';
@@ -72,7 +72,7 @@ import { DeliveryService } from './services/delivery-service.js';
 import { AgentLineSendService } from './services/agent-line-send-service.js';
 import { ExternalSessionService } from './services/external-session-service.js';
 import { redactAppPaths } from './services/line-reply-path-redaction.js';
-import { PermissionCommandService, type PermissionCommandTransport } from './services/permission-command.js';
+import { PermissionCommandService, type PermissionCommandOptions, type PermissionCommandTransport } from './services/permission-command.js';
 import { ContentReprojectionService } from './services/content-reprojection-service.js';
 import { HealthService, kindPreview } from './services/health-service.js';
 import { AdminChangeError, AdminPairingService, type AdminChangeOutcome } from './services/admin-pairing-service.js';
@@ -94,6 +94,7 @@ import { DpapiUserSecretBackend, type SecretBackend, type SecretStore } from './
 import { JevSettings } from './services/jev-settings.js';
 import { JevUsageTracker } from './services/jev-usage.js';
 import { JevTaskJudge, type JevJudgeResult } from './services/jev-task-judge.js';
+import { applyJevExtras } from './services/task-drift.js';
 import { AttachmentPreviewService, createRepositoryPreviewAuthority, type PreviewPresenter } from './attachment-preview.js';
 import { createAttachmentIntegrity } from './attachment-integrity.js';
 import { AttachmentOpenService, resolveStoredAttachmentFolder } from './attachment-open.js';
@@ -117,8 +118,7 @@ import { runCleanupInOrder, StartupCleanup } from './startup-cleanup.js';
 import type { DirectMonitorPage, ImportCatalogPage, ImportCursor, ImportDirectoryPage, ImportProgress, ImportRow } from './services/js-external-reader/protocol.js';
 import { createFirstImportProgressLog } from './services/first-import-progress-log.js';
 import { classifyExternalMonitorFailure, clearExternalMonitorDiagnostic, ExternalMonitorDiagnosticFailure, externalMonitorDatabaseFailure, externalMonitorBootstrapReason, externalMonitorFailureDetail, externalMonitorProgressMessage, recordExternalMonitorDiagnostic as persistExternalMonitorDiagnostic, type ExternalMonitorDiagnosticProducer, type ExternalMonitorFailureDetail, type ExternalMonitorFailurePhase } from './services/external-monitor-diagnostics.js';
-import { linePrompt } from './services/line-prompts.js';
-import { createReplyAuditService } from './services/reply-audit-runtime.js';
+import { linePrompt, systemPrefixed } from './services/line-prompts.js';
 import { createOwnAvatarRefreshScheduler, runOwnAvatarRefreshes } from './services/own-avatar-refresh-scheduler.js';
 import { cleanupStaleManualMedia, ManualMediaError, stageManualMedia } from './services/manual-media-staging.js';
 import { createManualMediaAdmission } from './services/manual-media-admission.js';
@@ -220,6 +220,8 @@ export interface IntegratedAgent extends AgentRunner {
 export interface ConnectedFacadeOptions {
   /** Immutable effective locale captured by the main process during startup. */
   locale?: Locale;
+  /** Packaged desktop version (`app.getVersion()`), shown by the LINE command `/ver`. */
+  appVersion?: string;
   pool: Pool;
   workers: IntegratedWorkerGateway;
   agent: IntegratedAgent;
@@ -234,10 +236,6 @@ export interface ConnectedFacadeOptions {
   freeModeJudgeDirectory?: string;
   /** App-managed directory (a sibling of the free-mode judge directory) for the image copies of the attachment classifier. */
   attachmentClassifierDirectory?: string;
-  /** App-managed empty directory that is the working directory of the reply audit session. Absent: no reply audit runs. */
-  replyAuditDirectory?: string;
-  /** The packaged app version (app.getVersion()); the reply audit scan looks for it in a reply. */
-  appVersion?: string;
   previewCacheRoot?: string;
   mediaCacheRoot?: string;
   /** Handle-anchored Main archive store; absent adapters fail closed. */
@@ -511,9 +509,10 @@ export function createPermissionCommandService(
   locale: Locale | string = 'en',
   onDiagnostic?: (diagnostic: import('@line-agent/contracts').SafeDiagnostic) => void,
   onPermissionsChanged?: () => void,
+  groupMembers?: PermissionCommandOptions['groupMembers'],
 ): PermissionCommandService {
   return new PermissionCommandService(repository, transport, { onPolicyChanged, locale, ...(onDiagnostic ? { onDiagnostic } : {}),
-    ...(onPermissionsChanged ? { onPermissionsChanged } : {}) });
+    ...(onPermissionsChanged ? { onPermissionsChanged } : {}), ...(groupMembers ? { groupMembers } : {}) });
 }
 
 export async function createConnectedFacade(options: ConnectedFacadeOptions): Promise<DesktopServiceFacade> {
@@ -1088,6 +1087,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   };
   // Single owner of pending interactive tool approvals (memory only, bounded); the renderer only answers by approvalId.
   const approvalBroker = new AgentApprovalBroker({ repository: permissionRepository, resolveWritePathEvidence,
+    resolveMemberState: (jobId) => agentJobEnvironment.memberToolState(jobId),
     publish: (event) => {
       if (event.type === 'requested') options.publish?.({ type: 'agentApprovalRequested', approval: event.approval });
       else options.publish?.({ type: 'agentApprovalResolved', approvalId: event.approvalId, jobId: event.jobId, outcome: event.outcome });
@@ -1129,6 +1129,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     },
     submit: (input) => agentService.submitScheduled(input),
     sendSystemText: (input) => agentLineSend.sendSystemText({ runId: input.runId, target: input.target, text: input.text }),
+    locale: options.locale ?? 'en',
     // new_messages reads: Main calls the MCP tool itself with the schedule principal (internal:schedule). mcpService is built right after this service.
     readMessages: createScheduleMessageReader((tool, context) => mcpService.callInternalTool(tool, context ?? { sourceType: 'schedule', accountScope: null })),
     publish: () => { options.publish?.({ type: 'agentSchedulesChanged' }); },
@@ -1147,6 +1148,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     submit: (request, jobId) => agentService.submitTask(request, jobId), workspacePath: () => workspace.current(),
     // Admin notices go through the same send path and the same admin chat lookup as the schedule system messages.
     sendSystemText: (input) => agentLineSend.sendSystemText({ runId: input.runId, target: input.target, text: input.text }),
+    locale: options.locale ?? 'en',
     primaryAdminChat: () => agentSchedules.primaryAdminChat(),
     onError: (error) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); } });
   stopAgentSchedules = onceCleanup(async () => { await photoText.stop(); await scheduleForward.stop(); await agentSchedules.stop(); await agentTasks.stop(); });
@@ -1475,7 +1477,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       if (job.sourceType !== 'line') return;
       const noticeBinding = await validateJobNotice(job.jobId);
       if (!noticeBinding) return;
-      await agentLineSend.sendSystemText({ runId: randomUUID(), target: { accountId: job.accountId, chatType: job.chatType, chatId: job.chatId }, text,
+      await agentLineSend.sendSystemText({ runId: randomUUID(), target: { accountId: job.accountId, chatType: job.chatType, chatId: job.chatId }, text: systemPrefixed(options.locale ?? 'en', text),
         principalId: 'system:provider_quota',
         validateBeforeSend: async (binding) => binding.accountId === noticeBinding.accountId && binding.workerInstanceId === noticeBinding.workerInstanceId
           && binding.controlEpoch === noticeBinding.controlEpoch && !!await validateJobNotice(job.jobId, noticeBinding) });
@@ -1764,7 +1766,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         if (closing || !options.workers.isCurrentActiveControlBinding(binding)) return;
         const result = await sendLineCommand({ type: 'sendText', ...binding, accountId,
           requestId: randomUUID(), chatType: 'direct', chatId,
-          text: linePrompt(options.locale ?? 'en', 'adminWelcome'), replyToMessageId: null });
+          text: systemPrefixed(options.locale ?? 'en', linePrompt(options.locale ?? 'en', 'adminWelcome')), replyToMessageId: null });
         if (result.status !== 'sent') console.warn('[admin-pairing] welcome send did not report sent');
       } catch (error) {
         options.audit?.failure(diagnosticFailure('sendText', 'execute', error),
@@ -1860,12 +1862,13 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   const roomAutomation = new RoomAutomationService(autoresponders, lineReplyTransport);
   const permissionCommands = createPermissionCommandService(permissionRepository, lineReplyTransport,
     publishExecutionPolicyChanged, options.locale ?? 'en', (diagnostic) => options.audit?.failure(diagnostic),
-    () => options.publish?.({ type: 'agentPermissionsChanged' }));
+    () => options.publish?.({ type: 'agentPermissionsChanged' }),
+    async (key) => new Set((await messages.listConversationMembers(key)).map((member) => member.mid)));
   // Group free mode: durable window per chat, debounced member messages, one room-member Agent job per batch.
   freeMode = new FreeModeService({ store: freeModeStore,
     roomAvailable: async (key) => (await accounts.getAccount(key.accountId))?.productRole === 'AGENT'
       && (await settings.getConversationAgent(key)) !== null,
-    sendSystemText: (input) => agentLineSend.sendSystemText(input),
+    sendSystemText: (input) => agentLineSend.sendSystemText(input), locale: options.locale ?? 'en',
     provider: async (key) => resolveChatProvider(settings, (await settings.getConversationAgent(key))?.provider),
     workspacePath: async () => { const inspection = await workspace.inspect(); return inspection.status === 'available' ? inspection.path : null; },
     kick: (key) => agentService.kick(key),
@@ -1892,7 +1895,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   startupCleanup.add(() => freeMode?.stop());
   // /folder: company project folders bound to a chat by the Primary Administrator (docs/architecture/project-folders.md).
   projectFolders = new ProjectFolderService({ store: new ProjectFolderRepository(options.pool),
-    sendSystemText: (input) => agentLineSend.sendSystemText(input),
+    sendSystemText: (input) => agentLineSend.sendSystemText(input), locale: options.locale ?? 'en',
     policy: defaultProjectPathPolicy({ homeDirectory: process.env.USERPROFILE ?? homedir(),
       protectedPaths: options.projectFolderProtectedPaths ?? [],
       workspace: async () => { const inspection = await workspace.inspect(); return inspection.status === 'available' ? inspection.path : inspection.configuredPath; } }),
@@ -1978,35 +1981,26 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       }
       if (!await taskRepository.isAgentAccount(message.accountId)) return;
       const judged = await judgeTaskMessage(message);
-      if (judged.kind === 'task') { await taskRepository.addMessageWake(judged.taskId, source, { judge: { by: 'jev', probability: judged.probability }, triggerNotAfterMessage: message.startup === true }); return; }
-      if (judged.kind === 'none') return;
+      if (judged.kind === 'task') await taskRepository.addMessageWake(judged.taskId, source, { judge: { by: 'jev', probability: judged.probability }, triggerNotAfterMessage: message.startup === true });
+      if (judged.kind !== 'unavailable') {
+        // Drift and related information (a startup message is old: no drift or information action). A failure here never changes the wake above.
+        if (message.startup !== true) {
+          try { await applyJevExtras(taskRepository, { ...source, senderId: message.senderId }, judged, judged.kind === 'task' ? judged.taskId : null); }
+          catch (error) { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); }
+        }
+        return;
+      }
       // Jev is unavailable: the rules match of the stored message wakes the tasks (fallback).
       for (const match of await taskRepository.matchStoredMessage(source, { triggerNotAfterMessage: message.startup === true })) {
         await taskRepository.addMessageWake(match.taskId, source, { triggerId: match.triggerId, judge: { by: 'rules', fallback: judged.code }, triggerNotAfterMessage: message.startup === true });
       }
-    });
+    }, options.appVersion);
   lineServiceReady = true;
-  // The reply to a non-admin chat is audited after the path redaction and before the LINE send (docs/design/non-admin-reply-audit.md).
-  const replyAudit = createReplyAuditService({
-    judge: options.agent.judge ? (input) => options.agent.judge!(input) : undefined, directory: options.replyAuditDirectory,
-    resolvePolicy: (jobId) => resolveJobPolicy(options.pool, jobId),
-    freeModeAdminTrigger: (jobId) => isFreeModePrimaryAdminTrigger(options.pool, jobId),
-    hasProjectFolders: async (jobId) => (await agentJobEnvironment.readableProjectFolders(jobId)).length > 0,
-    provider: () => resolveDefaultProvider(settings), account: (provider) => quotaAccount(provider),
-    appendEvent: (jobId, event) => agents.appendEvent(jobId, event),
-    record: (entry) => options.audit?.observed('agent_reply_audit', { initiator: 'system',
-      ...(entry.accountId ? { accountId: entry.accountId } : {}), jobId: entry.jobId, resultCode: entry.resultCode,
-      diagnostic: { operation: 'agent', stage: 'execute', category: entry.resultCode === 'blocked' ? 'denied' : entry.resultCode === 'allowed' ? 'unknown' : 'unavailable',
-        recovery: 'none', outcome: 'recovered', detail: entry.detail } }),
-    blockedText: linePrompt(options.locale ?? 'en', 'replyAuditBlocked'),
-    ...(options.appVersion ? { appVersion: options.appVersion } : {}),
-    onError: (error) => options.audit?.failure(diagnosticFailure('agent', 'execute', error)) });
   delivery = new DeliveryService(agents, {
     binding: (accountId) => options.workers.binding(accountId),
     waitModeAck: (accountId, mode, timeoutMs) => options.workers.waitModeAck(accountId, mode, timeoutMs),
     send: sendLineCommand,
-  }, canWriteLine, (diagnostic, identity) => options.audit?.failure(diagnostic, identity), redactLineText,
-  replyAudit ? (job, texts) => replyAudit.review(job, texts) : undefined);
+  }, canWriteLine, (diagnostic, identity) => options.audit?.failure(diagnostic, identity), redactLineText);
   stopDelivery = onceCleanup(() => delivery.shutdown());
   startupCleanup.add(stopDelivery);
   // Queued jobs are reclaimed only after the MCP listener is bound (see below) so their capability can be minted.
@@ -2402,7 +2396,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       if (closing || !options.workers.isCurrentActiveControlBinding(binding)) return;
       await sendLineCommand({ type: 'sendText', ...binding, accountId: notice.accountId, requestId: randomUUID(),
         chatType: 'direct', chatId: notice.chatId,
-        text: linePrompt(options.locale ?? 'en', 'updateDone', { version: notice.version }), replyToMessageId: null });
+        text: systemPrefixed(options.locale ?? 'en', linePrompt(options.locale ?? 'en', 'updateDone', { version: notice.version })), replyToMessageId: null });
     } catch { console.warn('[update-command] updated notice send failed'); }
   }
 

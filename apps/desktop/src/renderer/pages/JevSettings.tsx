@@ -111,7 +111,8 @@ export function JevSettings({ api }: { api: DesktopApi }) {
   const lastCode = usage?.lastCode ?? null;
 
   return <section className="panel agent-jev-settings" aria-labelledby="agent-jev-title">
-    <div className="panel-top"><h2 id="agent-jev-title">{desktopText('jevTitle')}</h2></div>
+    <div className="panel-top"><h2 id="agent-jev-title">{desktopText('jevTitle')}</h2>
+      <button type="button" onClick={openConsole}>{desktopText('jevConsoleOpen')}</button></div>
     <label className="agent-jev-switch"><input type="checkbox" role="switch" checked={checked} disabled={busy || !status}
       onChange={(event) => toggle(event.target.checked)} /> {desktopText('jevSwitch')}</label>
     {confirming && <div className="agent-jev-row" role="alertdialog" aria-label={desktopText('jevConfirmText')}>

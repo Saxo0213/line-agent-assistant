@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentPermissionRepository } from '@line-agent/database';
 import { BASH_COMMAND_MAX_LENGTH, decideToolUse, type ExecutionAllowlist, type WritePathEvidence } from '@line-agent/contracts';
+import { decideMemberToolUse, type MemberDecision, type MemberToolState } from './agent-member-permission.js';
 
 export type ApprovalDecision = 'once' | 'session' | 'always' | 'deny';
 export type PermissionPromptResult =
@@ -15,6 +16,8 @@ export type AgentApprovalEvent =
 export interface AgentApprovalBrokerDependencies {
   repository: Pick<AgentPermissionRepository, 'getExecutionPolicy' | 'listToolAllowlist' | 'addToolAllowlistEntry' | 'recordExecutionApproval'>;
   resolveWritePathEvidence(target: string, workspaceRoot: string): Promise<WritePathEvidence | null>;
+  /** The current permissions, level and folders of a member job (read again for each request); null when they cannot be resolved. */
+  resolveMemberState?(jobId: string): Promise<MemberToolState | null>;
   publish(event: AgentApprovalEvent): void;
   now?(): number;
   randomId?(): string;
@@ -36,7 +39,10 @@ interface PendingEntry {
 interface SessionEntry { version: number; values: Array<{ kind: 'tool' | 'bash_command'; value: string }>; touched: number }
 export interface ApprovalRequestInput {
   jobId: string; sessionKey: string; workspaceRoot: string; tool: string; input: Record<string, unknown>; signal: AbortSignal;
+  /** `policy`: a member job, answered by the app from the current permissions. Absent or `operator`: the human card flow. */
+  mode?: 'operator' | 'policy';
 }
+const MEMBER_DENIED_MESSAGE = 'The asker has no permission for this.';
 /** Global cap on requests still in their automatic phase (preliminary reads, automatic decision, audit). */
 export const MAX_AUTOMATIC_IN_FLIGHT = 64;
 const denied = (message = 'LINEJS execution policy denied this tool.'): PermissionPromptResult => ({ behavior: 'deny', message });
@@ -86,6 +92,7 @@ export class AgentApprovalBroker {
 
   private async evaluate(input: ApprovalRequestInput, leaveAutomatic: () => void): Promise<PermissionPromptResult> {
     const stopped = () => this.closed || input.signal.aborted;
+    if (input.mode === 'policy') return this.evaluateMember(input, stopped);
     const policy = await this.deps.repository.getExecutionPolicy();
     if (stopped()) return denied();
     const session = this.sessions.get(input.sessionKey);
@@ -134,6 +141,28 @@ export class AgentApprovalBroker {
       input.signal.addEventListener('abort', entry.abort, { once: true });
       this.deps.publish({ type: 'requested', approval: view });
     });
+  }
+
+  /**
+   * A member job: the app answers from the CURRENT permissions of the member. No card, no wait, no timeout. Every answer is audited with
+   * actor `system`. A state that cannot be read denies.
+   */
+  private async evaluateMember(input: ApprovalRequestInput, stopped: () => boolean): Promise<PermissionPromptResult> {
+    const state = this.deps.resolveMemberState ? await this.deps.resolveMemberState(input.jobId).catch(() => null) : null;
+    if (stopped()) return denied();
+    const decision: MemberDecision = state ? await decideMemberToolUse(state, input.workspaceRoot, input.tool, input.input, this.deps.resolveWritePathEvidence) : { allow: false };
+    if (stopped()) return denied();
+    const command = input.tool === 'Bash' && typeof input.input.command === 'string' ? input.input.command : undefined;
+    const pathValue = input.input.file_path ?? input.input.notebook_path ?? input.input.path;
+    const detail = { jobId: input.jobId, tool: input.tool, outcome: decision.allow ? 'auto_allow' : 'auto_deny',
+      ...(command === undefined ? {} : { command }), ...(typeof pathValue === 'string' ? { path: pathValue } : {}) };
+    if (decision.allow) {
+      try { await this.deps.repository.recordExecutionApproval(detail, 'system'); }
+      catch { return denied(MEMBER_DENIED_MESSAGE); }
+      return this.closed ? denied() : { behavior: 'allow', updatedInput: input.input };
+    }
+    await this.audit(detail, 'system');
+    return denied(MEMBER_DENIED_MESSAGE);
   }
 
   async decide(approvalId: string, decision: ApprovalDecision): Promise<void> {

@@ -91,7 +91,7 @@ describe('quoted reply of the Primary Admin to an external session', () => {
     expect(h.quoteReplies).toEqual([{ sessionKey: 'session-key-0001', inboundMessageId: 'm-in-1', text: 'ok, go ahead', attachmentIds: [] }]);
     expect(h.archived[0]!.decisions).toEqual([{ eligible: false, action: 'ignore' }]);
     expect(h.kicked).toEqual([]);
-    expect(h.systemTexts).toEqual([{ text: '已轉給【Build #2】。', principalId: 'system:external_session', chatId: 'u-admin' }]);
+    expect(h.systemTexts).toEqual([{ text: '[System] 已轉給【Build #2】。', principalId: 'system:external_session', chatId: 'u-admin' }]);
   });
 
   it('keeps the normal Agent route for a closed session and adds the notice', async () => {
@@ -99,7 +99,7 @@ describe('quoted reply of the Primary Admin to an external session', () => {
     expect(h.quoteReplies).toEqual([]);
     expect(h.archived[0]!.decisions[0]).toMatchObject({ eligible: true, prompt: 'ok, go ahead' });
     expect(h.kicked).toEqual(['u-admin']);
-    expect(h.systemTexts.map((item) => item.text)).toEqual(['【Build #2】已結束，訊息交給 Agent。']);
+    expect(h.systemTexts.map((item) => item.text)).toEqual(['[System] 【Build #2】已結束，訊息交給 Agent。']);
   });
 
   it('keeps a quoted command as a command', async () => {

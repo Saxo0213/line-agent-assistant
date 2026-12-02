@@ -74,7 +74,12 @@ async function setup(options: { productRole?: 'AGENT' | 'PRIMARY_ADMIN'; ticket?
   return { service, workers, admins, audit, sent, media, mediaCheck, root, ticketStore };
 }
 
-const textsOf = (sent: LineWorkerCommand[]) => sent.map((command) => (command as { text?: string }).text ?? '');
+const textsOf = (sent: LineWorkerCommand[]) => sent.map((command) => {
+  const text = (command as { text?: string }).text ?? '';
+  if (!('text' in command)) return text;
+  expect(text.startsWith('[系統] ')).toBe(true);
+  return text.slice('[系統] '.length);
+});
 
 describe('OwnQrService', () => {
   it('makes a ticket, sends the PNG, then sends the link and removes the staged file', async () => {

@@ -19,7 +19,7 @@ const listText = (current: AgentExecutionLevel) => {
 };
 const LIST_WORKSPACE_WRITE = '目前 Agent 執行權限：工作區可寫\n回覆數字變更（2 分鐘內有效）：\n1. 唯讀\n2. 工作區可寫（目前）\n3. 信任\n4. 全部放行';
 const TARGET_LIST = '選擇要設定的對象，回覆數字（2 分鐘內有效）：\n1. Agent 執行層級\n2. [群組] HA\n3. [群組] Room\n4. [個人] 劉禹玹';
-const PERSON_LIST = '「HA」的白名單成員，回覆數字（2 分鐘內有效）：\n1. 劉禹玹\n2. Bob';
+const PERSON_LIST = '「HA」的白名單成員，回覆數字或名字，可多選（如 2,3 或 2-3）；2 分鐘內有效：\n1. 劉禹玹\n2. Bob';
 const CAP_FOOTER = '回覆編號切換 是／否，可一次多選（如 1 3 或 1、3）；回覆 0 或「完成」結束（2 分鐘內有效）\n請在桌面版設定中變更「使用本機工作區（讀檔／執行指令）」。';
 /** The capability list of 劉禹玹 in HA; `values` are the six 是/否 marks in order. */
 const capList = (values: string[], scope = 'HA', prefix = '', admin = '否') => `${prefix}劉禹玹（${scope}）目前的權限：\n${[
@@ -187,9 +187,14 @@ function setup(level: AgentExecutionLevel = 'workspace_write', locale: Locale | 
   let changed = 0;
   let permissionsChanged = 0;
   const service = new PermissionCommandService(repository, transport, { now: () => clock.now, onPolicyChanged: () => { changed += 1; },
-    onPermissionsChanged: () => { permissionsChanged += 1; }, locale });
+    onPermissionsChanged: () => { permissionsChanged += 1; }, locale,
+    groupMembers: async (key) => new Set(key.chatId === 'g1' ? ['u-alice', 'u-bob'] : ['u-alice']) });
   /** Texts of every attempted reply. */
-  const replies = () => transport.commands.map((command) => command.text);
+  const replies = () => transport.commands.map((command) => {
+    const prefix = ['[系統] ', '[System] ', '[システム] ', '[시스템] '].find((candidate) => command.text.startsWith(candidate));
+    expect(prefix).toBeDefined();
+    return command.text.slice(prefix!.length);
+  });
   const idle = async () => { for (let index = 0; index < 1000 && service.sizes().runners; index += 1) await Promise.resolve(); };
   /** Classifies, enqueues and drains one admitted message as LineService does for a direct admin message. */
   const say = async (text: string, overrides: Partial<InboundEnvelope> = {}) => {
@@ -387,7 +392,7 @@ describe('PermissionCommandService', () => {
     await personal.say('/權限'); await personal.say('4');
     expect(personal.replies().at(-1)).not.toContain('群組管理者');
     await personal.say('7');
-    expect(personal.replies().at(-1)).toBe('已取消');
+    expect(personal.replies().at(-1)).toBe('看不懂「7」。請回覆 1–6 的數字，例如 2 或 2,3；回覆 0 結束。');
     expect(personal.repository.adminWrites).toEqual([]);
     // The row changed after the list was shown.
     const stale = setup();
@@ -403,7 +408,7 @@ describe('PermissionCommandService', () => {
       await say('/權限'); await say('2'); await say('1');
       expect(replies().at(-1)!.split('\n').slice(1, 8).join('\n')).not.toContain('本機工作區');
       expect(await say(crafted)).toBe(true);
-      expect(replies().at(-1)).toBe('已取消');
+      expect(replies().at(-1)).toBe(`看不懂「${crafted}」。請回覆 1–7 的數字，例如 2 或 2,3；回覆 0 結束。`);
       expect(repository.permissionWrites).toEqual([]);
     }
   });
@@ -421,7 +426,7 @@ describe('PermissionCommandService', () => {
       const { say, replies, repository } = setup();
       await say('/權限'); await say('2'); await say('1');
       expect(await say(bad)).toBe(true);
-      expect(replies().at(-1)).toBe('已取消');
+      expect(replies().at(-1)).toBe(`看不懂「${bad}」。請回覆 1–7 的數字，例如 2 或 2,3；回覆 0 結束。`);
       expect(repository.permissionWrites).toEqual([]);
     }
   });
@@ -491,11 +496,11 @@ describe('PermissionCommandService', () => {
     }
   });
 
-  it('releases a non-number at the choose stage to the Agent and clears pending', async () => {
+  it('releases a slash command at the choose stage to the Agent and clears pending', async () => {
     const { say, replies, service, levels } = setup();
     await levels();
-    expect(service.classify(envelope('hello'), true)).toEqual({ kind: 'clear', pendingId: expect.any(Number) });
-    expect(await say('hello')).toBe(false);
+    expect(service.classify(envelope('/hello'), true)).toEqual({ kind: 'clear', pendingId: expect.any(Number) });
+    expect(await say('/hello')).toBe(false);
     expect(await say('5')).toBe(false);
     expect(await say('1')).toBe(false);
     expect(replies()).toEqual([TARGET_LIST, LIST_WORKSPACE_WRITE]);
@@ -523,7 +528,8 @@ describe('PermissionCommandService', () => {
     const late = setup('full');
     await late.levels();
     late.clock.now = 120_000;
-    expect(await late.say('1')).toBe(false);
+    expect(await late.say('1')).toBe(true);
+    expect(late.replies().at(-1)).toBe('權限設定已逾時，請重新輸入 /權限。');
     expect(late.repository.writes).toEqual([]);
     expect(await late.say('1')).toBe(false);
   });
@@ -561,8 +567,8 @@ describe('PermissionCommandService', () => {
     clock.now = 169_999;
     expect(service.classify(envelope('1'), true)).toEqual({ kind: 'reply', pendingId: expect.any(Number) });
     clock.now = 170_000;
-    expect(service.classify(envelope('1'), true)).toBeNull();
-    expect(await say('1')).toBe(false);
+    expect(service.classify(envelope('1'), true)).toEqual({ kind: 'expired', pendingId: expect.any(Number) });
+    expect(await say('1')).toBe(true);
     expect(repository.writes).toEqual([]);
 
     // The confirm question is likewise armed when its send resolves as sent.
@@ -688,7 +694,7 @@ describe('PermissionCommandService', () => {
     const choice = envelope('3');
     const stale = service.classify(choice, true)!;
     expect(stale.kind).toBe('reply');
-    const stop = envelope('hello');
+    const stop = envelope('/hello');
     const staleClear = service.classify(stop, true)!;
     expect(staleClear.kind).toBe('clear');
     const list = envelope('/權限');
@@ -805,8 +811,8 @@ describe('PermissionCommandService', () => {
     await levels();
     const tickets = ['hello', '3', '/權限', '確認', '3', 'hello'].map((text) => service.classify(envelope(text), true));
     const id = (tickets[1] as Extract<PermissionTicket, { kind: 'reply' }>).pendingId;
-    expect(tickets).toEqual([{ kind: 'clear', pendingId: id }, { kind: 'reply', pendingId: id }, { kind: 'list' },
-      { kind: 'clear', pendingId: id }, { kind: 'reply', pendingId: id }, { kind: 'clear', pendingId: id }]);
+    expect(tickets).toEqual([{ kind: 'invalid', pendingId: id }, { kind: 'reply', pendingId: id }, { kind: 'list' },
+      { kind: 'invalid', pendingId: id }, { kind: 'reply', pendingId: id }, { kind: 'invalid', pendingId: id }]);
     expect(repository.reads).toBe(1);
     expect(replies()).toEqual([TARGET_LIST, LIST_WORKSPACE_WRITE]);
     expect(await say('3')).toBe(true);

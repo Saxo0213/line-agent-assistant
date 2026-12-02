@@ -1,3 +1,4 @@
+import { basename as basenameOf, isAbsolute as isAbsolutePath, relative as relativePath, sep as pathSeparator } from 'node:path';
 import {
   AGENT_ROOM_HISTORY_TOOL_NAME,
   GET_SUMMARY_GUIDE_TOOL_NAME,
@@ -1874,7 +1875,7 @@ export class McpService {
       const requestedAccountId = typeof rawArguments.accountId === 'string' && rawArguments.accountId.trim() ? rawArguments.accountId.trim() : undefined;
       const staged = await this.track(() => this.options.tokens.executeForInternalAgent<Staged>({
         context, toolName, signal, ...(requestedAccountId ? { requestedAccountId } : {}),
-        execute: async ({ client, authorizedAccountIds, chatFolderScope }) => {
+        execute: async ({ client, authorizedAccountIds, chatFolderScope, permissions }) => {
           // The authority is derived by the repository from the durable job row in this transaction; never from the arguments.
           // Absent means the narrower authority (fail closed).
           const authority: ChatFolderScope = chatFolderScope ?? 'own_chat';
@@ -1891,6 +1892,11 @@ export class McpService {
             'SELECT account_id, chat_type, chat_id FROM agent_jobs WHERE job_id = $1', [context.jobId])).rows[0];
           let key: WritableConversationKey;
           if (authority === 'own_chat') {
+            // A member job: listing needs chat_folder.read, every change needs chat_folder.write (re-resolved for this call; absent fails closed).
+            const needed = toolName === LIST_CHAT_DOWNLOAD_FOLDERS_TOOL_NAME ? 'chat_folder.read' : 'chat_folder.write';
+            if (permissions?.[needed] !== 'ALLOW') {
+              return { data: { kind: 'error', code: 'PERMISSION_DENIED', message: 'This job does not have permission to use this tool.' }, resultCount: 0, refused: 'PERMISSION_DENIED' as const };
+            }
             // Whitelisted user: only the chat of the job. Any explicit target that is not that chat is refused and audited.
             const ownType = job?.chat_type;
             const own: WritableConversationKey | null = job?.account_id && job.chat_id && (ownType === 'direct' || ownType === 'group' || ownType === 'room')
@@ -1933,14 +1939,26 @@ export class McpService {
       const isClassified = async (folderId: string) => (await storage.getStatus(key)).folders.some((folder) => folder.folderId === folderId);
       if (toolName === LIST_CHAT_DOWNLOAD_FOLDERS_TOOL_NAME) {
         const status = await storage.getStatus(key);
-        // The fixed attachment location is an app-internal path; a whitelisted user does not get it.
-        return { data: { toolName, ...chat, ...(ownChatOnly ? {} : { fixedLocation: storage.fixedLocation }), defaultFolder: status.defaultFolder, folders: status.folders,
+        if (ownChatOnly) {
+          // A member gets no absolute path: the default folder by its name, a classification folder by its path inside the default folder.
+          const base = status.defaultFolder?.root ?? null;
+          const relativeOf = (root: string): string => {
+            const inside = base ? relativePath(base, root) : '';
+            return base && inside && !inside.startsWith('..') && !isAbsolutePath(inside) ? inside.split(pathSeparator).join('/') : basenameOf(root);
+          };
+          const { root: defaultRoot, ...defaultRest } = status.defaultFolder ?? { root: '' };
+          return { data: { toolName, ...chat, defaultFolder: status.defaultFolder ? { ...defaultRest, path: basenameOf(defaultRoot) } : null,
+            folders: status.folders.map(({ root, ...folder }) => ({ ...folder, path: relativeOf(root) })),
+            waitingClassification: status.waitingClassification, folderLimit: CHAT_EXTRA_FOLDER_LIMIT } };
+        }
+        // The fixed attachment location is an app-internal path; only the full authority gets it.
+        return { data: { toolName, ...chat, fixedLocation: storage.fixedLocation, defaultFolder: status.defaultFolder, folders: status.folders,
           waitingClassification: status.waitingClassification, folderLimit: CHAT_EXTRA_FOLDER_LIMIT } };
       }
       if (toolName === ADD_CHAT_DOWNLOAD_FOLDER_TOOL_NAME) {
         const result = ownChatOnly ? await storage.addSubfolder(key, args.path as string, args.description as string)
           : await storage.addFolder(key, args.path as string, args.description as string);
-        return result.ok ? { data: { toolName, ok: true, ...chat, folderId: result.folderId ?? null, root: result.root ?? null, folderCount: result.count, historyCopyStarted: result.backfill ?? false } } : failed(result);
+        return result.ok ? { data: { toolName, ok: true, ...chat, folderId: result.folderId ?? null, ...(ownChatOnly ? {} : { root: result.root ?? null }), folderCount: result.count, historyCopyStarted: result.backfill ?? false } } : failed(result);
       }
       if (toolName === SET_CHAT_DOWNLOAD_FOLDER_DESCRIPTION_TOOL_NAME) {
         if (ownChatOnly && !await isClassified(args.folderId as string)) return { error: { code: 'NOT_FOUND' } };
@@ -2614,7 +2632,7 @@ export class McpService {
           // The wait is bounded by the broker (global and per-job pending limits, policy timeout) and ends when the
           // capability is released or the HTTP request aborts; it does not hold one of the short-request slots.
           const decision = await broker.request({ jobId: capability.jobId, sessionKey: approval.sessionKey,
-            workspaceRoot: approval.workspaceRoot, tool: toolName, input: toolInput, signal });
+            workspaceRoot: approval.workspaceRoot, tool: toolName, input: toolInput, signal, ...(approval.mode ? { mode: approval.mode } : {}) });
           await finalCheck(null);
           return respond(decision);
         }

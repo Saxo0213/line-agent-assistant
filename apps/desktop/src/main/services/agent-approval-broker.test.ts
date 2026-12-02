@@ -311,3 +311,76 @@ describe('AgentApprovalBroker', () => {
     expect(h.timers.size).toBe(0); expect(h.timerSets).toBe(h.timerClears); expect(add).toHaveBeenCalledTimes(1); expect(remove).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('AgentApprovalBroker member (policy) jobs', () => {
+  function member(permissions: Record<string, string>) {
+    const audits: Array<{ detail: Record<string, unknown>; actor: string }> = [];
+    const repo = { getExecutionPolicy: vi.fn(), listToolAllowlist: vi.fn(),
+      recordExecutionApproval: vi.fn(async (detail: Record<string, unknown>, actor: string) => { audits.push({ detail, actor }); }) };
+    const broker = new AgentApprovalBroker({ repository: repo as never, publish: () => undefined,
+      resolveWritePathEvidence: async (target, root) => ({ resolvedTarget: target, resolvedWorkspaceRoot: root }),
+      resolveMemberState: async () => ({ permissions: permissions as never, level: 'workspace_write', webTools: false,
+        folders: [{ path: 'C:\\proj', writable: false }] }) });
+    const ask = (tool: string, input: Record<string, unknown>) =>
+      broker.request({ jobId: 'job', sessionKey: 's', workspaceRoot: 'C:\\chat', tool, input, signal: new AbortController().signal, mode: 'policy' });
+    return { ask, audits, repo };
+  }
+  it('answers file requests from the current permissions, without a card', async () => {
+    const m = member({ 'chat_folder.read': 'ALLOW', 'chat_folder.write': 'ALLOW', 'agent.local_tools': 'DENY' });
+    expect((await m.ask('Read', { file_path: 'C:\\chat\\a.txt' })).behavior).toBe('allow');
+    expect((await m.ask('Read', { file_path: 'C:\\other\\a.txt' })).behavior).toBe('deny');
+    expect((await m.ask('Read', { file_path: 'C:\\proj\\a.txt' })).behavior).toBe('allow');
+    expect((await m.ask('Write', { file_path: 'C:\\proj\\a.txt' })).behavior).toBe('deny');
+    expect((await m.ask('Write', { file_path: 'C:\\chat\\a.txt' })).behavior).toBe('allow');
+    expect(await m.ask('Write', { file_path: 'C:\\chat\\.claude\\settings.json' })).toMatchObject({ behavior: 'deny', message: 'The asker has no permission for this.' });
+    expect((await m.ask('Edit', { file_path: 'C:\\chat\\AGENTS.md' })).behavior).toBe('deny');
+    expect((await m.ask('Task', {})).behavior).toBe('deny');
+    expect(m.repo.getExecutionPolicy).not.toHaveBeenCalled();
+    expect(m.audits.every((entry) => entry.actor === 'system')).toBe(true);
+    expect(m.audits.map((entry) => entry.detail.outcome)).toEqual(['auto_allow', 'auto_deny', 'auto_allow', 'auto_deny', 'auto_allow', 'auto_deny', 'auto_deny', 'auto_deny']);
+  });
+  it('denies a Glob or Grep pattern that is absolute or has a .. segment', async () => {
+    const m = member({ 'chat_folder.read': 'ALLOW', 'agent.local_tools': 'DENY' });
+    expect((await m.ask('Glob', { pattern: '**/*.txt' })).behavior).toBe('allow');
+    expect((await m.ask('Glob', { pattern: 'C:\\other\\*.txt' })).behavior).toBe('deny');
+    expect((await m.ask('Glob', { pattern: '/etc/*' })).behavior).toBe('deny');
+    expect((await m.ask('Glob', { pattern: '..\\other\\*' })).behavior).toBe('deny');
+    expect((await m.ask('Grep', { pattern: 'x', glob: '*.txt' })).behavior).toBe('allow');
+    expect((await m.ask('Grep', { pattern: 'x', glob: 'C:/other/*.txt' })).behavior).toBe('deny');
+    expect((await m.ask('Grep', { pattern: 'x', glob: '../*.txt' })).behavior).toBe('deny');
+  });
+  it('allows a simple shell read of the chat folder without local tools, and nothing else (Codex)', async () => {
+    const m = member({ 'chat_folder.read': 'ALLOW', 'chat_folder.write': 'ALLOW', 'agent.local_tools': 'DENY' });
+    const allowed = async (command: string) => (await m.ask('Bash', { command })).behavior === 'allow';
+    expect(await allowed('Get-Content \'C:\\chat\\a.txt\'')).toBe(true);
+    expect(await allowed('Get-Content a.txt')).toBe(true);
+    expect(await allowed('dir')).toBe(true);
+    expect(await allowed('rg -i foo C:\\proj')).toBe(true);
+    expect(await allowed('Get-Content \'C:\\other\\a.txt\'')).toBe(false);
+    expect(await allowed('Get-Content ..\\a.txt')).toBe(false);
+    expect(await allowed('Get-Content a.txt | Select-String x')).toBe(false);
+    expect(await allowed('Get-Content a.txt; Remove-Item a.txt')).toBe(false);
+    expect(await allowed('Get-Content a.txt > b.txt')).toBe(false);
+    expect(await allowed('Get-Content $env:TEMP\\a.txt')).toBe(false);
+    expect(await allowed('Get-Content env:LINEJS_INTERNAL_MCP_TOKEN')).toBe(false);
+    expect(await allowed('Get-Content -Path:C:\\other\\a.txt')).toBe(false);
+    expect(await allowed('rg --pre=powershell x .')).toBe(false);
+    expect(await allowed('Remove-Item a.txt')).toBe(false);
+    expect((await member({ 'agent.local_tools': 'DENY' }).ask('Bash', { command: 'Get-Content a.txt' })).behavior).toBe('deny');
+  });
+  it('allows apply_patch only when every file of the patch passes the write check (Codex)', async () => {
+    const m = member({ 'chat_folder.read': 'ALLOW', 'chat_folder.write': 'ALLOW', 'agent.local_tools': 'DENY' });
+    const patch = (...lines: string[]) => ({ command: ['*** Begin Patch', ...lines, '*** End Patch'].join('\n') });
+    expect((await m.ask('apply_patch', patch('*** Add File: a.txt', '+x'))).behavior).toBe('allow');
+    expect((await m.ask('apply_patch', patch('*** Update File: a.txt', '@@', '-x', '+y', '*** Move to: b.txt'))).behavior).toBe('allow');
+    expect((await m.ask('apply_patch', patch('*** Add File: C:\\other\\a.txt', '+x'))).behavior).toBe('deny');
+    expect((await m.ask('apply_patch', patch('*** Update File: a.txt', '*** Move to: ..\\b.txt'))).behavior).toBe('deny');
+    expect((await m.ask('apply_patch', patch('*** Add File: .claude\\settings.json', '+x'))).behavior).toBe('deny');
+    expect((await m.ask('apply_patch', patch('*** Add File: C:\\proj\\a.txt', '+x'))).behavior).toBe('deny');
+    expect((await m.ask('apply_patch', { command: 'no header' })).behavior).toBe('deny');
+  });
+  it('allows Bash only with agent.local_tools ALLOW', async () => {
+    expect((await member({ 'agent.local_tools': 'ALLOW' }).ask('Bash', { command: 'dir' })).behavior).toBe('allow');
+    expect((await member({ 'agent.local_tools': 'DENY' }).ask('Bash', { command: 'dir' })).behavior).toBe('deny');
+  });
+});

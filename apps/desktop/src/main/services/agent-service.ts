@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { diagnosticFailure, type SafeDiagnostic } from '@line-agent/contracts';
+import { diagnosticFailure, toolApprovalMode, type SafeDiagnostic } from '@line-agent/contracts';
 import { AGENT_ROOM_KEY, AGENT_SCHEDULE_QUEUE_KEY, AGENT_TASK_QUEUE_KEY, isAgentScheduleQueueKey, isAgentTaskQueueKey, type AgentTaskStatus, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN, AgentProviderSchema, type AgentAttachmentUpload, type AgentEvent, type AgentProvider, type AgentRunRequest, type WritableConversationKey } from '@line-agent/contracts';
 import { AgentAttachmentError, DEFAULT_ATTACHMENT_PROMPT, attachmentPromptSection, removeJobAttachments, resolveStoredAttachments, storeAttachments, validateUploads, type ResolvedAttachment } from './agent-attachments.js';
 import { projectFolderPromptSection } from './project-folder-prompt.js';
@@ -12,12 +12,11 @@ import type { ReplyContextResolver } from './agent-reply-context.js';
 import type { ResidentReaped, ResidentTurnOptions } from '@line-agent/agent-bridge';
 import { decideSelfHeal, emptyReplyFailure, isBlankCompletion, markAfterSelfHeal, needsLineSendCheck, type FailedAgentEvent, type SelfHealContext } from './agent-self-heal.js';
 import { formatIdentityBlock, withAgentRoomHistoryHint, withIdentityBlock, withMcpSkill, withOutputChannel, type JobIdentityView } from './mcp-skill.js';
-import { REQUESTER_LINES } from './reply-audit-service.js';
 import { buildTranscript, withTranscriptPreamble } from './agent-transcript.js';
 import { agentUpgradeNoticeText, type AgentUpgradeNotice } from './agent-upgrade-notice.js';
 import { buildResidentPrompt, parseResidentKey, residentIdentity, residentKey, type ResidentIdentity } from './agent-resident.js';
 import { isScheduledRunRequestId } from './agent-schedule-service.js';
-import type { AgentJobEnvironment, AgentJobPlan } from './agent-job-environment.js';
+import { REQUESTER_LINES, type AgentJobEnvironment, type AgentJobPlan } from './agent-job-environment.js';
 import { AgentFailoverTurns, ALL_SOURCES_EXHAUSTED_TEXT, NO_AVAILABLE_SOURCE_TEXT, type FailoverTurnContext, type FailoverTurnStore } from './agent-failover-turns.js';
 /** Plan texts T6 and T7 (CliTalkAgent ChatAvailabilityCode user messages); defined in agent-failover-turns.ts. */
 export { ALL_SOURCES_EXHAUSTED_TEXT, NO_AVAILABLE_SOURCE_TEXT };
@@ -28,8 +27,8 @@ export interface InternalMcpLauncher {
   /** Mints a per-job capability bound to the live listener, or null when the listener is unavailable. */
   mint(job: {
     jobId: string; accountId: string | null; generation: number;
-    /** Set only for interactive-approval (operator) jobs; enables the internal permission prompt tool. */
-    approval: { sessionKey: string; workspaceRoot: string } | null;
+    /** Set for operator jobs (human card) and member jobs (`mode: 'policy'`); enables the internal permission prompt tool. */
+    approval: { sessionKey: string; workspaceRoot: string; mode?: 'operator' | 'policy' } | null;
   }): { endpoint: string; token: string } | null;
   /** Synchronously closes admission and aborts in-flight requests for the job. A resident token stays. */
   release(jobId: string): void;
@@ -39,7 +38,7 @@ export interface InternalMcpLauncher {
    */
   bindResident?(input: {
     residentKey: string; fresh: boolean; jobId: string; accountId: string | null; generation: number;
-    approval: { sessionKey: string; workspaceRoot: string } | null;
+    approval: { sessionKey: string; workspaceRoot: string; mode?: 'operator' | 'policy' } | null;
   }): { endpoint: string; token: string } | { endpoint: string; rebound: true } | null;
   /** Deletes the token of a resident process and aborts its current capability. */
   releaseResident?(residentKey: string): void;
@@ -1051,7 +1050,7 @@ export class AgentService {
         const resident = job.provider === 'claude' && job.sourceType !== 'schedule' && sessionKey !== undefined
           && typeof this.bridge.runResident === 'function';
         let runRequest = request;
-        // The 發問者 line of a LINE job (docs/design/non-admin-reply-audit.md): run request only.
+        // The 發問者 line of a LINE job : run request only.
         const requesterLine = job.sourceType === 'line' && plan.requester ? REQUESTER_LINES[plan.requester] : null;
         // A Codex one-shot job of a chat or the room (not a schedule): the resident turn timeout, the chat's model, and a retry without resume.
         const codexOneShot = job.provider === 'codex' && job.sourceType !== 'schedule';
@@ -1084,8 +1083,9 @@ ${scheduleContext}` : request.prompt;
           const bindMcp = (fresh: boolean): { token: string } | 'rebound' | null => {
             if (!launcher || !mcpEndpoint) return fresh ? null : 'rebound';
             try {
-              const approval = plan.tools.interactiveApproval
-                ? { sessionKey: approvalSessionKey(sessionKey, sessionGeneration), workspaceRoot: plan.workspacePath } : null;
+              const approvalMode = toolApprovalMode(plan.tools);
+              const approval = approvalMode !== 'none'
+                ? { sessionKey: approvalSessionKey(sessionKey, sessionGeneration), workspaceRoot: plan.workspacePath, mode: approvalMode } : null;
               const bound = launcher.bindResident?.({ residentKey: turnKey, fresh, jobId: job.jobId,
                 accountId: job.accountId, generation: job.generation, approval }) ?? null;
               if (bound === null) return null;
@@ -1111,8 +1111,9 @@ ${scheduleContext}` : request.prompt;
           try {
             const skill = await this.mcpLauncher.skill();
             // Session allowlists are keyed by the provider session plus its generation, so `/new` starts empty.
-            const approval = plan.tools.interactiveApproval
-              ? { sessionKey: approvalSessionKey(sessionKey ?? { schedule: job.jobId }, sessionGeneration), workspaceRoot: plan.workspacePath } : null;
+            const approvalMode = toolApprovalMode(plan.tools);
+            const approval = approvalMode !== 'none'
+              ? { sessionKey: approvalSessionKey(sessionKey ?? { schedule: job.jobId }, sessionGeneration), workspaceRoot: plan.workspacePath, mode: approvalMode } : null;
             launch = this.mcpLauncher.mint({ jobId: job.jobId, accountId: job.accountId, generation: job.generation, approval });
             if (launch) {
               // Add history guidance on every eligible run, including provider-resumed sessions. The hint sits after

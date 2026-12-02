@@ -5,7 +5,7 @@ import type { AccountCapabilities } from '@line-agent/database';
 import type { Locale } from '../../locale.js';
 import { FriendEnrollmentService } from './friend-enrollment-service.js';
 import { LineService } from './line-service.js';
-import { linePrompt } from './line-prompts.js';
+import { linePrompt, systemPrefixed } from './line-prompts.js';
 
 const binding: WorkerBinding & { mode: 'ACTIVE_CONTROL' } = {
   accountId: 'account-a', workerInstanceId: 'worker-a', controlEpoch: 3,
@@ -171,7 +171,7 @@ describe('FriendEnrollmentService', () => {
       expect(initial?.type === 'sendText' ? initial.text : '').toContain(firstPrompt);
       await ctx.service.handle(codeMessage('LW-ABCDEFG2'), { code: 'LW-ABCDEFG2', exact: true });
       const reply = ctx.workers.send.mock.calls.at(-1)?.[0];
-      expect(reply?.type === 'sendText' ? reply.text : '').toBe(successReply);
+      expect(reply?.type === 'sendText' ? reply.text : '').toBe(systemPrefixed(locale, successReply));
       expect(ctx.whitelist.activateForEnrollment).toHaveBeenCalledWith(expect.objectContaining({
         accountId: 'account-a', targetMid, scope: { kind: 'ACCOUNT' }, adminUserId: 'admin-mid', adminChatId: 'admin-chat',
       }));
@@ -475,7 +475,7 @@ describe('FriendEnrollmentService', () => {
     expect(ctx.whitelist.getActiveAuthorization).toHaveBeenNthCalledWith(1, 'account-a', targetMid,
       { kind: 'CHAT', chatType: 'group', chatId: 'origin-room' });
     expect(ctx.workers.send.mock.calls.at(-1)?.[0]).toMatchObject({
-      type: 'sendText', chatType: 'group', chatId: 'origin-room', text: '已完成此群組的使用者授權。',
+      type: 'sendText', chatType: 'group', chatId: 'origin-room', text: '[系統] 已完成此群組的使用者授權。',
     });
 
     await confirmGroupEnrollment('repeat');
@@ -486,7 +486,7 @@ describe('FriendEnrollmentService', () => {
     expect(ctx.whitelist.getActiveAuthorization).toHaveBeenNthCalledWith(2, 'account-a', targetMid,
       { kind: 'CHAT', chatType: 'group', chatId: 'origin-room' });
     expect(ctx.workers.send.mock.calls.at(-1)?.[0]).toMatchObject({
-      type: 'sendText', chatType: 'group', chatId: 'origin-room', text: '此使用者已具備此群組的授權。',
+      type: 'sendText', chatType: 'group', chatId: 'origin-room', text: '[系統] 此使用者已具備此群組的授權。',
     });
   });
 
@@ -569,7 +569,7 @@ describe('FriendEnrollmentService', () => {
     await ctx.service.handle(multiCommand([targetMid, targetMid]), null, ownMid);
     await ctx.service.handle(groupCodeMessage('LW-ABCDEFG2'), { code: 'LW-ABCDEFG2', exact: true }, ownMid);
     expect(ctx.whitelist.activateForEnrollment).toHaveBeenCalledTimes(1);
-    expect(ctx.workers.send.mock.calls.at(-1)?.[0]).toMatchObject({ chatType: 'group', text: linePrompt('zh-TW', 'enrollmentGrantedGroup') });
+    expect(ctx.workers.send.mock.calls.at(-1)?.[0]).toMatchObject({ chatType: 'group', text: systemPrefixed('zh-TW', linePrompt('zh-TW', 'enrollmentGrantedGroup')) });
   });
 
   it('rejects more than ten targets with an error text and starts no challenge', async () => {
@@ -786,7 +786,7 @@ describe('FriendEnrollmentService', () => {
     await startDirect(ctx);
     await ctx.service.handle(codeMessage('LW-BCDEFGH2'), { code: 'LW-BCDEFGH2', exact: true });
     const reply = ctx.workers.send.mock.calls.at(-1)?.[0];
-    expect(reply?.type === 'sendText' ? reply.text : '').toBe(linePrompt(locale, 'enrollmentTokenExpired'));
+    expect(reply?.type === 'sendText' ? reply.text : '').toBe(systemPrefixed(locale, linePrompt(locale, 'enrollmentTokenExpired')));
     expect(ctx.workers.checkFriendRelation).not.toHaveBeenCalled();
     expect(ctx.whitelist.activate).not.toHaveBeenCalled();
   });
@@ -797,7 +797,7 @@ describe('FriendEnrollmentService', () => {
     await startDirect(ctx);
     await ctx.service.handle(codeMessage('LW-ABCDEFG2'), { code: 'LW-ABCDEFG2', exact: true });
     const reply = ctx.workers.send.mock.calls.at(-1)?.[0];
-    expect(reply?.type === 'sendText' ? reply.text : '').toBe(linePrompt(locale, 'enrollmentDirectFailed'));
+    expect(reply?.type === 'sendText' ? reply.text : '').toBe(systemPrefixed(locale, linePrompt(locale, 'enrollmentDirectFailed')));
     expect(ctx.whitelist.activate).not.toHaveBeenCalled();
   });
 
@@ -980,7 +980,7 @@ describe('FriendEnrollmentService', () => {
       await ctx.service.handle(primaryCode('LW-ABCDEFG2'), { code: 'LW-ABCDEFG2', exact: true });
       expect(ctx.whitelist.activateForEnrollment).not.toHaveBeenCalled();
       const last = sentTexts(ctx).at(-1);
-      expect(last).toMatchObject({ chatType: 'group', chatId: 'origin-room', text: linePrompt('zh-TW', 'enrollmentGroupFailed') });
+      expect(last).toMatchObject({ chatType: 'group', chatId: 'origin-room', text: systemPrefixed('zh-TW', linePrompt('zh-TW', 'enrollmentGroupFailed')) });
     });
 
     it('sends the code only to the Primary Admin 1:1 and a neutral notice to the group', async () => {

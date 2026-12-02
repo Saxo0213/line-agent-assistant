@@ -13,4 +13,31 @@ export const diagnosticLabels: Record<Locale, { operation: string; stage: string
   ja: { operation: '操作', stage: '段階', reason: '理由', failureKind: 'LINEJS エラー種別', upstreamStatus: 'HTTP ステータス', upstreamCode: 'LINE 応答コード', detail: '詳細', recovery: '対処', reference: '参照番号', legacy: '詳細な診断情報は記録されていません。' },
   ko: { operation: '작업', stage: '단계', reason: '원인', failureKind: 'LINEJS 오류 종류', upstreamStatus: 'HTTP 상태', upstreamCode: 'LINE 응답 코드', detail: '세부 정보', recovery: '복구 방법', reference: '참조', legacy: '진단 세부 정보가 기록되지 않았습니다.' },
 };
-export function diagnosticRecovery(locale: Locale, diagnostic: SafeDiagnostic): string { return recovery[locale][diagnostic.recovery]; }
+const databaseResourceCopy: Record<Locale, Record<string, { title: string; recovery: string }>> = {
+  en: {
+    'code:53200': { title: 'Database out of memory', recovery: 'The computer has no free memory left. Close unused programs, then retry this action.' },
+    'code:53100': { title: 'Database disk full', recovery: 'Free up disk space, then retry this action.' },
+    'code:53300': { title: 'Database connections full', recovery: 'Wait a moment, then retry this action.' },
+    'code:53000': { title: 'Database resources insufficient', recovery: 'Close unused programs, then retry this action.' },
+  },
+  'zh-TW': {
+    'code:53200': { title: '資料庫記憶體不足', recovery: '電腦的可用記憶體已用完。請關閉不用的程式，再重試這項操作。' },
+    'code:53100': { title: '資料庫磁碟空間不足', recovery: '請清出磁碟空間，再重試這項操作。' },
+    'code:53300': { title: '資料庫連線數已滿', recovery: '請稍候再重試這項操作。' },
+    'code:53000': { title: '資料庫資源不足', recovery: '請關閉不用的程式，再重試這項操作。' },
+  },
+  ja: {
+    'code:53200': { title: 'データベースのメモリ不足', recovery: 'コンピューターの空きメモリがありません。使っていないプログラムを閉じてから、操作を再試行してください。' },
+    'code:53100': { title: 'データベースのディスク容量不足', recovery: 'ディスクの空き容量を確保してから、操作を再試行してください。' },
+    'code:53300': { title: 'データベースの接続数が上限', recovery: 'しばらく待ってから、操作を再試行してください。' },
+    'code:53000': { title: 'データベースのリソース不足', recovery: '使っていないプログラムを閉じてから、操作を再試行してください。' },
+  },
+  ko: {
+    'code:53200': { title: '데이터베이스 메모리 부족', recovery: '컴퓨터의 사용 가능한 메모리가 모두 소진되었습니다. 사용하지 않는 프로그램을 닫고 작업을 다시 시도하세요.' },
+    'code:53100': { title: '데이터베이스 디스크 공간 부족', recovery: '디스크 공간을 확보한 뒤 작업을 다시 시도하세요.' },
+    'code:53300': { title: '데이터베이스 연결 수 초과', recovery: '잠시 기다린 뒤 작업을 다시 시도하세요.' },
+    'code:53000': { title: '데이터베이스 리소스 부족', recovery: '사용하지 않는 프로그램을 닫고 작업을 다시 시도하세요.' },
+  },
+};
+export function databaseResourceTitle(locale: Locale, diagnostic: SafeDiagnostic | undefined): string | undefined { return diagnostic?.detail ? databaseResourceCopy[locale][diagnostic.detail]?.title : undefined; }
+export function diagnosticRecovery(locale: Locale, diagnostic: SafeDiagnostic): string { return (diagnostic.detail ? databaseResourceCopy[locale][diagnostic.detail]?.recovery : undefined) ?? recovery[locale][diagnostic.recovery]; }

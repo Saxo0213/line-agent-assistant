@@ -244,6 +244,15 @@ describe('provider quota system command', () => {
     expect(routeTrigger(envelope({text:'@Agent /quota',...mention}),{...context,agentEnabled:true})).toEqual({type:'agent_quota'});
     expect(routeTrigger(envelope({text:'@Agent /quota now',...mention}),context).type).not.toBe('agent_quota');
   });
+  it('routes /ver and /版本 to app_version with the /quota gates',()=>{
+    const direct=(text:string)=>envelope({chatType:'direct',text,mentionIds:[],mentionRanges:[]});
+    const admin={...context,senderIsPrimaryAdmin:true,primaryAdmin:true};
+    expect(routeTrigger(direct('/ver'),admin)).toEqual({type:'app_version'});
+    expect(routeTrigger(direct('/版本'),admin)).toEqual({type:'app_version'});
+    expect(routeTrigger(direct('/ver'),{...context,primaryAdmin:false,senderIsPrimaryAdmin:false})).toEqual({type:'ignore'});
+    expect(routeTrigger(envelope({text:'/ver',mentionIds:[],mentionRanges:[]}),{...context,agentEnabled:true}).type).not.toBe('app_version');
+    expect(routeTrigger(envelope({text:'@Agent /ver',...mention}),{...context,agentEnabled:true})).toEqual({type:'app_version'});
+  });
 });
 
 describe('/model command', () => {

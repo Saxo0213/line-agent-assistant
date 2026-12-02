@@ -3,8 +3,14 @@ import { join } from 'node:path';
 import type { AgentRunExtensions, AgentToolPolicy } from '@line-agent/contracts';
 import { deriveToolPolicy, type JobPolicy } from '@line-agent/database';
 import type { AgentExecutionLevel } from '@line-agent/contracts';
+import type { MemberToolState } from './agent-member-permission.js';
 import type { ChatFolderService } from './chat-folders.js';
 import type { ChatRulesService } from './chat-rules-service.js';
+
+/** Who asked. `admin` is the Primary Admin (an operator job counts as admin); every other asker is a member. */
+export type JobRequester = 'admin' | 'member';
+/** The 發問者 line of a LINE job prompt. */
+export const REQUESTER_LINES: Record<JobRequester, string> = { admin: '發問者：主要管理者', member: '發問者：成員' };
 
 export type AgentJobPlan =
   | { ok: true; workspacePath: string; tools: AgentToolPolicy; extensions?: AgentRunExtensions;
@@ -67,7 +73,7 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
   async prepare(jobId: string, topLayer?: string): Promise<AgentJobPlan> {
     const resolved: { policy: JobPolicy | null } = { policy: null };
     const prepared = await this.prepareWorkspace(jobId, topLayer, resolved);
-    const plan: AgentJobPlan = prepared.ok ? { ...prepared, requester: extensionsEligible(resolved.policy) || resolved.policy?.groupAdmin === true ? 'admin' : 'member' } : prepared;
+    const plan: AgentJobPlan = prepared.ok ? { ...prepared, requester: extensionsEligible(resolved.policy) ? 'admin' : 'member' } : prepared;
     if (!plan.ok || !this.dependencies.resolveExtensions || !extensionsEligible(resolved.policy)) return plan;
     // Extras are an addition: if they cannot be read the job still runs with exactly the tools it had before.
     let extensions: AgentRunExtensions | null = null;
@@ -101,6 +107,26 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
       const level = await this.dependencies.getExecutionLevel?.() ?? 'workspace_write';
       return (await this.projectDirs(policy, level)).map((dir) => dir.path);
     } catch { return []; }
+  }
+
+  /**
+   * The CURRENT permissions, level and folders of a member (principal `user`) job, for the app's own answers to permission requests.
+   * Read again for every request. Null for any other principal or when the state cannot be resolved (the caller denies).
+   */
+  async memberToolState(jobId: string): Promise<MemberToolState | null> {
+    try {
+      const policy = await this.dependencies.resolvePolicy(jobId);
+      if (!policy || policy.principal.kind !== 'user' || policy.accountId === null) return null;
+      const level = await this.dependencies.getExecutionLevel?.() ?? 'workspace_write';
+      const tools = deriveToolPolicy(policy, level);
+      const folders: MemberToolState['folders'] = (await this.projectDirs(policy, level)).map((dir) => ({ path: dir.path, writable: dir.writable }));
+      if (policy.permissions['chat_folder.read'] === 'ALLOW') {
+        for (const linked of policy.linkedChats) {
+          folders.push({ path: (await this.dependencies.folders.resolve(policy.accountId, linked.chatType, linked.chatId, 'system:agent-job')).path, writable: false });
+        }
+      }
+      return { permissions: policy.permissions, level, webTools: tools.webTools, folders };
+    } catch { return null; }
   }
 
   private async prepareWorkspace(jobId: string, topLayer: string | undefined, resolved: { policy: JobPolicy | null }): Promise<AgentJobPlan> {
@@ -141,13 +167,20 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
         return { ok: true, workspacePath: own.path, tools: withProjectDirs({ ...protectedTools, workspaceRootDir: await realpath(await this.dependencies.workspace.current()) },
           await this.projectDirs(policy, level)) };
       }
+      // Linked group folders are read-only mounts: given only with chat_folder.read ALLOW.
+      const mayReadChatFolder = policy.permissions['chat_folder.read'] === 'ALLOW';
       const linkedReadDirs: string[] = [];
-      for (const linked of policy.linkedChats) {
-        linkedReadDirs.push((await this.dependencies.folders.resolve(policy.accountId, linked.chatType, linked.chatId, 'system:agent-job')).path);
+      if (mayReadChatFolder) {
+        for (const linked of policy.linkedChats) {
+          linkedReadDirs.push((await this.dependencies.folders.resolve(policy.accountId, linked.chatType, linked.chatId, 'system:agent-job')).path);
+        }
       }
       const projectDirs = await this.projectDirs(policy, level);
+      const withLinked = linkedReadDirs.length > 0 ? { ...protectedTools, fileRead: true, linkedReadDirs } : protectedTools;
+      const memberTools = withProjectDirs(withLinked, projectDirs);
+      // File read tools that exist only for project folders must not read the chat folder itself.
       return { ok: true, workspacePath: own.path,
-        tools: withProjectDirs(linkedReadDirs.length > 0 ? { ...protectedTools, fileRead: true, linkedReadDirs } : protectedTools, projectDirs) };
+        tools: !mayReadChatFolder && memberTools.fileRead ? { ...memberTools, ownFolderUnreadable: true } : memberTools };
     } catch (error) {
       const code = (error as { code?: unknown }).code === 'CHAT_FOLDER_UNAVAILABLE' ? 'CHAT_FOLDER_UNAVAILABLE' : 'WORKSPACE_UNAVAILABLE';
       return fail(code, code === 'CHAT_FOLDER_UNAVAILABLE'

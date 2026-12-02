@@ -285,7 +285,7 @@ describe('interactive approval binding at launch', () => {
   it('passes an approval binding only for interactive-approval jobs', async () => {
     expect(await launch(false, {})).toEqual([null]);
     const [approval] = await launch(true, { sessionKey, sessionGeneration: 4 });
-    expect(approval).toEqual({ sessionKey: approvalSessionKey(sessionKey, 4), workspaceRoot: 'C:\trusted\room' });
+    expect(approval).toEqual({ sessionKey: approvalSessionKey(sessionKey, 4), workspaceRoot: 'C:\trusted\room', mode: 'operator' });
   });
 
   it('keys the session allowlist by provider session and generation, so /new yields a new session', async () => {

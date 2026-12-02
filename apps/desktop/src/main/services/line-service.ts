@@ -14,7 +14,7 @@ import type { WorkspaceInspection } from './workspace-authority.js';
 import type { AgentReaction } from './agent-service.js';
 import { claimed as permissionTicketClaimed, type PermissionCommandService, type PermissionTicket } from './permission-command.js';
 import type { Locale } from '../../locale.js';
-import { linePrompt, lineHelpText } from './line-prompts.js';
+import { linePrompt, lineHelpText, systemPrefixed } from './line-prompts.js';
 import { resolveChatProvider, resolveDefaultProvider } from './default-provider.js';
 import { formatProviderQuota, ProviderQuotaService, type ProviderQuotaSnapshot } from './provider-quota-service.js';
 import type { SystemTextResult } from './agent-line-send-service.js';
@@ -144,6 +144,8 @@ export class LineService {
     private readonly matchesTaskTrigger?: (probe: TaskTriggerProbe) => Promise<boolean>,
     /** Called after the ingress commit for each stored live message that an Agent task may watch (Jev mode wakes the task there). Fire and forget: it never blocks or fails ingest. */
     private readonly onTaskMessageStored?: (message: TaskStoredMessage) => Promise<void> | void,
+    /** Packaged desktop version for `/ver`. Without it `/ver` is an ordinary message. */
+    private readonly appVersion?: string,
   ) { this.quotaService = quotaService ?? new ProviderQuotaService((provider, account) => this.agents.queryQuota!(provider, account)); }
 
   private reportFailure(stage: SafeDiagnostic['stage'], error?: unknown): void {
@@ -363,14 +365,14 @@ export class LineService {
           : linePrompt(this.locale, 'agentIdle');
         const freeLine = this.freeMode?.statusText(key) ?? null;
         const text = freeLine ? `${base}\n${freeLine}` : base;
-        await this.worker.send({ type: 'sendText', ...binding, ...key, requestId: randomUUID(),
-          text, replyToMessageId: messageId });
+        await this.sendChatText(binding, key, text, messageId);
       }
     });
   }
 
+  /** Sends a text that the app wrote itself (a command reply or a notice), so it starts with the system prefix. */
   private async sendChatText(binding: BoundWorker, key: WritableConversationKey, text: string, replyToMessageId: string): Promise<void> {
-    await this.worker.send({ type: 'sendText', ...binding, ...key, requestId: randomUUID(), text, replyToMessageId });
+    await this.worker.send({ type: 'sendText', ...binding, ...key, requestId: randomUUID(), text: systemPrefixed(this.locale, text), replyToMessageId });
   }
 
   /**
@@ -400,7 +402,7 @@ export class LineService {
       }
     }
     if (!this.sendSystemText) return;
-    try { await this.sendSystemText({ runId: randomUUID(), target: key, text, principalId: 'system:external_session' }); }
+    try { await this.sendSystemText({ runId: randomUUID(), target: key, text: systemPrefixed(this.locale, text), principalId: 'system:external_session' }); }
     catch (error) { this.reportFailure('persist', error); }
   }
 
@@ -493,7 +495,7 @@ export class LineService {
         ...(route && routeRow ? [`目前使用來源：${routeRow.label}（${route.provider === 'codex' ? 'Codex' : 'Claude'}）`] : [])].join('\n'),
         ...quotas.map(({ quota, label }) => formatProviderQuota(quota, label))].join('\n\n');
       if (this.sendSystemText) {
-        const result = await this.sendSystemText({ runId: randomUUID(), target: key, text, principalId: 'system:provider_quota' });
+        const result = await this.sendSystemText({ runId: randomUUID(), target: key, text: systemPrefixed(this.locale, text), principalId: 'system:provider_quota' });
         if (result.status !== 'sent') this.reportFailure('execute', new Error(`Quota status LINE send ${result.status}`));
       } else await this.sendChatText(binding, key, text, messageId);
     } catch (error) { this.reportFailure('execute', error); }
@@ -1021,6 +1023,7 @@ export class LineService {
     const freeDispatches = new Map<string, FreeDispatch>();
     const agentDispatches = new Map<string, AgentDispatch>();
       const quotaDispatches = new Set<string>();
+      const versionDispatches = new Set<string>();
     const permissionHintDispatches = new Set<string>();
     const helpDispatches = new Set<string>();
     const groupAdminHelpIds = new Set<string>();
@@ -1084,11 +1087,12 @@ export class LineService {
       if (taskOwned || primaryAdmin === true || friendAuthorization !== null || routed.type !== 'ignore') noAutoReplyIds.add(envelope.messageId);
       const agentDispatch = routed.type === 'agent_provider' || routed.type === 'agent_usage' || routed.type === 'agent_model' ? routed : null;
       if (routed.type === 'agent_quota') quotaDispatches.add(envelope.messageId);
+      if (routed.type === 'app_version' && !permissionClaimed && control.type === 'none' && !sensitive) versionDispatches.add(envelope.messageId);
       if (routed.type === 'permission_hint' && !permissionClaimed && control.type === 'none' && !sensitive) permissionHintDispatches.add(envelope.messageId);
       if (routed.type === 'help' && !permissionClaimed && control.type === 'none' && !sensitive) helpDispatches.add(envelope.messageId);
       const routedDecision: Exclude<TriggerDecision, FreeCommand | FolderCommand | PersonaCommand | RulesCommand | { type: 'free_message' } | AgentDispatch> = routed.type === 'free' || routed.type === 'free_range' || routed.type === 'folder'
         || routed.type === 'persona' || routed.type === 'rules' || routed.type === 'free_message' || routed.type === 'agent_provider' || routed.type === 'agent_usage' || routed.type === 'agent_model'
-        || routed.type === 'agent_quota' || routed.type === 'permission_hint' || routed.type === 'help' ? { type: 'ignore' } : routed;
+        || routed.type === 'agent_quota' || routed.type === 'app_version' || routed.type === 'permission_hint' || routed.type === 'help' ? { type: 'ignore' } : routed;
       const authorization = !primaryAdmin && friendAuthorization ? {
         directGrantId: friendAuthorization.grantId,
         directGrantVersion: friendAuthorization.version,
@@ -1160,7 +1164,7 @@ export class LineService {
     // Configuration/dialogue effects retain their existing live receiver. Do not close their canonical route.
     if (recovered?.monitorReceipt && ((!existingRoutes.size && decisions.every((decision)=>!decision.eligible && !('workspaceFailure' in decision) && decision.action==='ignore'))
       || monitorLiveFallback || primaryAdminLookupFailedIds.size || permissionTickets.size || freeDispatches.size || folderDispatches.size
-      || personaDispatches.size || rulesDispatches.size || agentDispatches.size || quotaDispatches.size || administrative.size
+      || personaDispatches.size || rulesDispatches.size || agentDispatches.size || quotaDispatches.size || versionDispatches.size || administrative.size
       || prepared.some(({ control, sensitive }) => control.type !== 'none' || sensitive))) return [];
     const admissionPromise = useIndependentIngest
       ? this.messages.admitLiveBatch(sourceBatch, decisions, recovered?.monitorReceipt)
@@ -1323,6 +1327,13 @@ export class LineService {
       this.scheduleRoomEffect(() => this.applyQuotaCommand(binding, quotaKey, envelope.messageId));
     }
     for (const { envelope } of admitted) {
+      if (!versionDispatches.has(envelope.messageId) || !this.appVersion || administrative.has(envelope.messageId)
+        || primaryAdminLookupFailedIds.has(envelope.messageId) || this.bindings.get(binding.workerInstanceId) !== binding) continue;
+      const versionKey: WritableConversationKey = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
+      const version = this.appVersion;
+      this.scheduleRoomEffect(() => this.sendChatText(binding, versionKey, linePrompt(this.locale, 'appVersion', { version }), envelope.messageId));
+    }
+    for (const { envelope } of admitted) {
       if (!permissionHintDispatches.has(envelope.messageId) || administrative.has(envelope.messageId)
         || primaryAdminLookupFailedIds.has(envelope.messageId) || this.bindings.get(binding.workerInstanceId) !== binding) continue;
       const hintKey: WritableConversationKey = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
@@ -1480,7 +1491,7 @@ export class LineService {
       for (const [chatKey, key] of chats) {
         if (this.startupMissedNotified.has(chatKey)) continue;
         this.startupMissedNotified.add(chatKey);
-        try { await send({ runId: randomUUID(), target: key, text: linePrompt(this.locale, 'startupMissed'), principalId: 'system:startup_notice' }); }
+        try { await send({ runId: randomUUID(), target: key, text: systemPrefixed(this.locale, linePrompt(this.locale, 'startupMissed')), principalId: 'system:startup_notice' }); }
         catch { /* Dropped: the text holds no message data, but a failed notice never blocks the sync. */ }
       }
     };

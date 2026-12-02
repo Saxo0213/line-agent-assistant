@@ -39,7 +39,7 @@ function harness(over: { available?: boolean; rows?: FreeModeRow[]; names?: Reco
   } satisfies FreeModeStore;
   const sent: string[] = [];
   const personaNow = { value: { description: '', liveliness: 'normal' as 'quiet' | 'normal' | 'lively' } };
-  const sendSystemText = vi.fn(async (input: { text: string }) => { sent.push(input.text); return { status: 'sent' as const }; });
+  const sendSystemText = vi.fn(async (input: { text: string }) => { expect(input.text.startsWith('[System] ')).toBe(true); sent.push(input.text.slice('[System] '.length)); return { status: 'sent' as const }; });
   const kick = vi.fn();
   const verdicts: Scripted[] = [];
   const judgeInputs: FreeModeJudgeInput[] = [];

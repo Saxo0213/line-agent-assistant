@@ -1,5 +1,5 @@
 import {execFileSync} from 'node:child_process';
-import {mkdirSync,realpathSync,readFileSync} from 'node:fs';
+import {copyFileSync,mkdirSync,realpathSync,readFileSync} from 'node:fs';
 import {isAbsolute,join,relative} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
@@ -11,6 +11,8 @@ if(!isAbsolute(compiler) || relative(systemRoot,compiler).toLowerCase()!=='micro
 }
 const output=fileURLToPath(new URL('../dist/native/',import.meta.url));
 mkdirSync(output,{recursive:true});
+// The PreToolUse hook of Codex member jobs is a plain script; it ships next to the job host.
+copyFileSync(fileURLToPath(new URL('../native/codex-permission-hook.mjs',import.meta.url)),join(output,'codex-permission-hook.mjs'));
 execFileSync(compiler,['/nologo','/target:exe','/platform:x64','/optimize+',`/out:${join(output,'JobHost.exe')}`,fileURLToPath(new URL('../native/JobHost.cs',import.meta.url))],{
   shell:false,windowsHide:true,stdio:'inherit',env:{SystemRoot:systemRoot,TEMP:process.env.TEMP,TMP:process.env.TMP},
 });

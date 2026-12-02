@@ -48,6 +48,7 @@ export const mayCodexAssist = (principalId: string): boolean =>
 
 /** The Primary Admin's LINE jobs and the desktop operator list, add and update todos. Every other principal may only add (see todoSourceChat). */
 export const mayManageTodos = (principalId: string): boolean => principalId === 'internal:ui' || principalId.startsWith('internal:primary_admin:');
+
 /** The request id of a mention Agent job of a forwarding rule (`schedule:<scheduleId>:forward:<workId>`, see agent-schedule-service). */
 const FORWARD_REQUEST_ID = /^schedule:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):forward:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 
@@ -599,6 +600,8 @@ export class McpTokenRepository {
       sharedAdminChat?: SharedAdminChat | null;
       /** Download folder tools only: the authority of the principal, re-derived in this transaction. */
       chatFolderScope?: ChatFolderScope;
+      /** Download folder tools: the effective permissions of the principal, re-derived in this transaction. */
+      permissions?: EffectivePermissions;
       /** Chat rules tools only: the group or room of the job, read from the job row. */
       ownChat?: ConversationKey;
       /** Chat notes tools only: the chat whose note the call reads or writes, derived from the job row (a chat job) or the call (Primary Admin, internal:ui). */
@@ -692,7 +695,7 @@ export class McpTokenRepository {
         const requested = input.requestedAccountId?.trim();
         if (requested && !live.includes(requested)) return this.rejectInternal(client, input.toolName, [requested], `Requested LINE account "${requested}" is unavailable or paused.`);
         const authorizedAccountIds = requested ? [requested] : live;
-        const { data, resultCount, refused } = await input.execute({ client, principalId, authorizedAccountIds, ownLineNamesOnly: false, chatFolderScope });
+        const { data, resultCount, refused } = await input.execute({ client, principalId, authorizedAccountIds, ownLineNamesOnly: false, chatFolderScope, permissions });
         await this.insertAudit(client, refused
           ? { tokenId: null, principalId, initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
             accountScopes: authorizedAccountIds, grantVersion: null, disposition: refused, resultCount: null }

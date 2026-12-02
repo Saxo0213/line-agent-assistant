@@ -39,7 +39,11 @@ function setup(options: { productRole?: 'AGENT' | 'PRIMARY_ADMIN'; update?: Upda
   const service = new UpdateCommandService({ admins, accounts, workers, update, locale: 'zh-TW' });
   return { service, workers, admins, sent, update };
 }
-const textsOf = (sent: LineWorkerCommand[]) => sent.map((command) => (command as { text?: string }).text ?? '');
+const textsOf = (sent: LineWorkerCommand[]) => sent.map((command) => {
+  const text = (command as { text?: string }).text ?? '';
+  expect(text.startsWith('[系統] ')).toBe(true);
+  return text.slice('[系統] '.length);
+});
 
 describe('UpdateCommandService', () => {
   it('runs the update flow for the Primary Admin and replies once per step', async () => {

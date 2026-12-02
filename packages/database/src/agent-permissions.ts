@@ -50,7 +50,8 @@ export function allPermissions(effect: AgentPermissionEffect): EffectivePermissi
 
 /**
  * Effective permission resolution for a whitelisted user:
- * user override, then the 所有人 rule, then the catalog default. Rows with ids outside the registry are ignored.
+ * chat rule, then user rule, then the 所有人 rule, then the global default, then the catalog default. Rows with ids outside the registry are ignored.
+ * The group admin role does not change these capabilities. It gives only the group management commands.
  * Operator and admin never reach this function; callers short-circuit them to ALLOW.
  */
 export async function resolveUserPermissions(queryable: Queryable, accountId: string, senderMid: string,
@@ -76,17 +77,8 @@ export async function resolveUserPermissions(queryable: Queryable, accountId: st
   }
   const resolved = Object.fromEntries(AGENT_PERMISSIONS.map((entry) => [entry.id,
     scoped.get(entry.id) ?? user.get(entry.id) ?? everyone.get(entry.id) ?? globalDefaults.get(entry.id) ?? entry.defaultEffect])) as EffectivePermissions;
-  // A group admin gets these permissions in the chat of the admin row only. The free-mode stand-in never has such a row.
-  if (chat && senderMid !== FREE_MODE_MEMBER_ID && await isGroupAdmin(queryable, accountId, chat.chatType, chat.chatId, senderMid)) {
-    return { ...resolved, ...Object.fromEntries(GROUP_ADMIN_ALLOWED_PERMISSIONS.map((id) => [id, 'ALLOW'])) } as EffectivePermissions;
-  }
   return resolved;
 }
-
-/** The permissions that a group admin gets in the chat of the group admin row. agent.local_tools and records.query_all_chats stay as they are. */
-export const GROUP_ADMIN_ALLOWED_PERMISSIONS: readonly AgentPermissionId[] = [
-  'records.query_current_chat', 'chat_folder.read', 'chat_folder.write', 'project_folder.read', 'project_folder.write',
-];
 
 /**
  * SQL condition (no leading keyword): an ACTIVE group admin row exists for the given chat and member, AND an ACTIVE AGENT_USE grant
@@ -133,8 +125,8 @@ export async function findPrimaryAdminUser(queryable: Queryable, accountId: stri
 }
 
 /**
- * True when the job is a free-mode LINE job and its trigger message was sent by the account's Primary Administrator,
- * or by a group admin of the job chat (an ACTIVE group admin row with a covering ACTIVE AGENT_USE grant).
+ * True when the job is a free-mode LINE job and its trigger message was sent by the account's Primary Administrator.
+ * A group admin is a normal member here.
  */
 export async function isFreeModePrimaryAdminTrigger(queryable: Queryable, jobId: string): Promise<boolean> {
   const result = await queryable.query<{ ok: boolean }>(
@@ -143,10 +135,8 @@ export async function isFreeModePrimaryAdminTrigger(queryable: Queryable, jobId:
      JOIN messages m
        ON m.account_id = j.account_id AND m.message_id = j.source_message_id
      WHERE j.job_id = $1 AND j.source_type = 'line' AND j.free_mode = true
-       AND (
-         EXISTS (SELECT 1 FROM account_administrators aa
-           WHERE aa.account_id = m.account_id AND aa.user_id = m.sender_id AND aa.role = 'PRIMARY_ADMIN')
-         OR (j.chat_type IN ('group', 'room') AND ${groupAdminExistsSql('j.account_id', 'j.chat_type', 'j.chat_id', 'm.sender_id')}))`,
+       AND EXISTS (SELECT 1 FROM account_administrators aa
+         WHERE aa.account_id = m.account_id AND aa.user_id = m.sender_id AND aa.role = 'PRIMARY_ADMIN')`,
     [jobId],
   );
   return result.rows.length > 0;
@@ -235,8 +225,8 @@ export async function resolveJobPolicy(queryable: Queryable, jobId: string): Pro
  */
 export function deriveToolPolicy(policy: Pick<JobPolicy, 'principal' | 'permissions'>, level: AgentExecutionLevel = 'workspace_write'): AgentToolPolicy {
   const { principal, permissions } = policy;
-  if (principal.kind === 'operator' || principal.kind === 'task' || principal.kind === 'admin') return { localTools: true, fileRead: true, fileWrite: level !== 'read_only', linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level, webTools: true, interactiveApproval: principal.kind === 'operator' };
-  if (principal.kind === 'unresolved') return { localTools: false, fileRead: false, fileWrite: false, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level: 'read_only', webTools: false, interactiveApproval: false };
+  if (principal.kind === 'operator' || principal.kind === 'task' || principal.kind === 'admin') return { localTools: true, fileRead: true, fileWrite: level !== 'read_only', linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level, webTools: true, interactiveApproval: principal.kind === 'operator', approvalMode: principal.kind === 'operator' ? 'operator' : 'none' };
+  if (principal.kind === 'unresolved') return { localTools: false, fileRead: false, fileWrite: false, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level: 'read_only', webTools: false, interactiveApproval: false, approvalMode: 'none' };
   return {
     localTools: permissions['agent.local_tools'] === 'ALLOW',
     fileRead: permissions['chat_folder.read'] === 'ALLOW',
@@ -247,6 +237,8 @@ export function deriveToolPolicy(policy: Pick<JobPolicy, 'principal' | 'permissi
     level,
     webTools: true,
     interactiveApproval: false,
+    // A member's permission requests are answered by the app from the current permissions (no card).
+    approvalMode: 'policy',
   };
 }
 

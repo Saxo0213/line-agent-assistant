@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentProvider } from '@line-agent/contracts';
-import type { AgentTask, AgentTaskRepository, AgentTaskWake, TaskJobRequest } from '@line-agent/database';
+import type { AgentTask, AgentTaskRepository, AgentTaskWake, AgentTaskWakeMessage, TaskJobRequest } from '@line-agent/database';
+import { taskMessageKey } from '@line-agent/database';
 import { agentTaskAskOf, agentTaskAskText } from '@line-agent/contracts';
 import type { AgentTaskAskNotice } from '@line-agent/database';
 import { agentTaskWakePrompt } from './agent-task-prompt.js';
+import { systemPrefixed } from './line-prompts.js';
 import type { AgentSchedulePrimaryAdminChat, AgentScheduleSystemSender } from './agent-schedule-service.js';
 
 export const AGENT_TASK_TICK_MS = 30_000;
@@ -13,7 +15,7 @@ export const AGENT_TASK_DEADLINE_CLOSE_NOTE = 'The deadline passed and the task 
 
 export type AgentTaskTickStore = Pick<AgentTaskRepository,
   'dueTriggers' | 'fireTrigger' | 'submittedWakes' | 'finishWake' | 'tasksPastDeadline' | 'closeTask' | 'openWakesToDispatch' | 'claimWake'
-  | 'getTask' | 'getSession' | 'listTriggers' | 'listNotes' | 'loadWakeMessages' | 'primaryAdminMid'
+  | 'getTask' | 'getSession' | 'listTriggers' | 'listNotes' | 'loadWakeMessages' | 'primaryAdminMid' | 'listRelatedInfo' | 'markJudgmentsConsumed'
   | 'pendingAskNotices' | 'claimAskNotice' | 'finishAskNotice' | 'pendingReports' | 'claimReport' | 'failReport'>;
 
 export interface AgentTaskServiceOptions {
@@ -24,6 +26,8 @@ export interface AgentTaskServiceOptions {
   workspacePath: () => Promise<string>;
   /** Sends a system text through the Agent LINE send queue (the sender of the schedule service). Without it the notices stay pending. */
   sendSystemText?: AgentScheduleSystemSender;
+  /** The app locale of the system prefix of the admin notices (default en). */
+  locale?: string;
   /** The Agent account's direct chat with the Primary Admin; null when there is none. Without it the notices stay pending. */
   primaryAdminChat?: () => Promise<AgentSchedulePrimaryAdminChat | null>;
   now?: () => Date;
@@ -93,7 +97,7 @@ export class AgentTaskService {
     if (!admin) return;
     const target = { accountId: admin.accountId, chatType: 'direct' as const, chatId: admin.chatId, title: admin.title };
     const send = async (text: string): Promise<'sent' | 'failed' | 'unknown'> => {
-      try { return (await sendSystemText({ runId: randomUUID(), target, text })).status; } catch (error) { this.report(error); return 'failed'; }
+      try { return (await sendSystemText({ runId: randomUUID(), target, text: systemPrefixed(this.options.locale ?? 'en', text) })).status; } catch (error) { this.report(error); return 'failed'; }
     };
     for (const pending of await store.pendingAskNotices()) {
       if (this.stopped) return;
@@ -155,15 +159,18 @@ export class AgentTaskService {
       if (this.stopped) return;
       let prompt: string;
       let task: AgentTask;
+      let shownInfo: number[];
       try {
         const built = await this.buildPrompt(wake);
         if (!built) continue;
-        ({ prompt, task } = built);
+        ({ prompt, task, shownInfo } = built);
       } catch (error) { this.report(error); continue; }
       const jobId = randomUUID();
       let claimed;
       try { claimed = await store.claimWake(wake.wakeId, jobId, this.now()); } catch (error) { this.report(error); continue; }
       if (!claimed.claimed) continue;
+      // The run has the information messages now: they are consumed. A failure keeps them for the next run.
+      try { await store.markJudgmentsConsumed(shownInfo); } catch (error) { this.report(error); }
       try {
         const request: TaskJobRequest = { taskId: wake.taskId, wakeId: wake.wakeId, provider: task.provider as AgentProvider, prompt, workspacePath: await this.options.workspacePath() };
         await this.options.submit(request, jobId);
@@ -175,23 +182,27 @@ export class AgentTaskService {
   }
 
   /** The prompt of one wake. Message text is read from the messages table now. Null when the task is gone or closed. */
-  private async buildPrompt(wake: AgentTaskWake): Promise<{ prompt: string; task: AgentTask } | null> {
+  private async buildPrompt(wake: AgentTaskWake): Promise<{ prompt: string; task: AgentTask; shownInfo: number[] } | null> {
     const store = this.options.store;
     const task = await store.getTask(wake.taskId);
     if (!task || task.status === 'done' || task.status === 'canceled') return null;
     const session = await store.getSession(wake.taskId);
     const items = wake.payload.filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null && !Array.isArray(item));
-    const refs = items.filter((item) => item['reason'] === 'message').map((item) => ({
-      accountId: String(item['accountId'] ?? ''), chatType: String(item['chatType'] ?? ''), chatId: String(item['chatId'] ?? ''), messageId: String(item['messageId'] ?? '') }));
+    const infoRows = await store.listRelatedInfo(wake.taskId);
+    const refs = [...items.filter((item) => item['reason'] === 'message' || item['reason'] === 'drift').map((item) => ({
+      accountId: String(item['accountId'] ?? ''), chatType: String(item['chatType'] ?? ''), chatId: String(item['chatId'] ?? ''), messageId: String(item['messageId'] ?? '') })),
+      ...infoRows.map(({ accountId, chatType, chatId, messageId }) => ({ accountId, chatType, chatId, messageId }))];
     const [messages, adminMid, triggers, notes] = await Promise.all([store.loadWakeMessages(refs), store.primaryAdminMid(), store.listTriggers(wake.taskId),
       store.listNotes(wake.taskId)]);
+    const relatedInfo = infoRows.map((row) => messages.get(taskMessageKey(row))).filter((message): message is AgentTaskWakeMessage => message !== undefined && !message.gone)
+      .sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime());
     const triggerSenders = new Map(triggers.map((trigger) => [trigger.triggerId, trigger.filter?.senders] as const));
     const prompt = agentTaskWakePrompt({
       task, wake: { reason: wake.reason, payload: wake.payload }, now: this.now(),
       // The session counts only when its provider is the task provider: a mismatch starts the session again before the run.
       hasSession: session !== null && session.externalSessionId !== null && session.provider === task.provider,
-      messages, triggerSenders, adminMid, notes });
-    return { prompt, task };
+      messages, triggerSenders, adminMid, notes, relatedInfo });
+    return { prompt, task, shownInfo: infoRows.map((row) => row.judgmentId) };
   }
 }
 

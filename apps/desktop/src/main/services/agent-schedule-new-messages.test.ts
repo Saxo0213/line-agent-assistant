@@ -105,7 +105,7 @@ describe('new_messages run', () => {
     await h.service.tick();
     expect(h.sendSystemText).toHaveBeenCalledTimes(1);
     expect(h.sendSystemText).toHaveBeenCalledWith({ runId: 'run-1', target: { accountId: 'agent', chatType: 'direct', chatId: 'u-admin', title: '管理員' },
-      text: `【群組b】${RANGE} · 1 則\n• 08:02 [小明]：午\n\n【群組a】${RANGE} · 1 則\n• 08:01 [小明]：早` });
+      text: `[System] 【群組b】${RANGE} · 1 則\n• 08:02 [小明]：午\n\n【群組a】${RANGE} · 1 則\n• 08:01 [小明]：早` });
     expect(h.submit).not.toHaveBeenCalled();
     expect(h.store.markSent).toHaveBeenCalledWith('run-1');
     expect(h.store.markNoMessages).not.toHaveBeenCalled();
@@ -117,7 +117,7 @@ describe('new_messages run', () => {
     await h.service.tick();
     expect(h.order).toEqual(['send', 'submit']);
     const sent = h.sendSystemText.mock.calls[0]![0].text;
-    expect(sent).toBe(`【群組small】${RANGE} · 1 則\n• 08:01 [小明]：小聊`);
+    expect(sent).toBe(`[System] 【群組small】${RANGE} · 1 則\n• 08:01 [小明]：小聊`);
     expect(sent).not.toContain('群組big');
     expect(sent).not.toContain('吵');
     expect(h.submit).toHaveBeenCalledTimes(1);
@@ -225,7 +225,7 @@ describe('new_messages run', () => {
       await h.service.tick();
       expect(NEW_MESSAGES_EMPTY_LINE).toBe('此時段沒有新訊息');
       expect(h.sendSystemText).toHaveBeenCalledTimes(1);
-      expect(h.sendSystemText.mock.calls[0]![0].text).toBe('此時段沒有新訊息');
+      expect(h.sendSystemText.mock.calls[0]![0].text).toBe('[System] 此時段沒有新訊息');
       expect(h.store.markSent).toHaveBeenCalledWith('run-1');
       expect(h.store.markNoMessages).not.toHaveBeenCalled();
       expect(h.submit).not.toHaveBeenCalled();
@@ -236,7 +236,7 @@ describe('new_messages run', () => {
       for (const [status, mark] of [['failed', 'markSendFailed'], ['unknown', 'markSendUnknown'], ['sent', 'markSent']] as const) {
         const h = harness([msg('a', 1)], claim(newTask({ sendWhenEmpty: true, rules })), { send: status });
         await h.service.tick();
-        expect(h.sendSystemText.mock.calls[0]![0].text).toBe('此時段沒有新訊息');
+        expect(h.sendSystemText.mock.calls[0]![0].text).toBe('[System] 此時段沒有新訊息');
         expect(h.store[mark]).toHaveBeenCalledWith('run-1');
         expect(h.submit).not.toHaveBeenCalled();
       }

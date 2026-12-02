@@ -1,4 +1,4 @@
-import type { AgentTaskJevCandidate, AgentTaskJevMessageContext, AgentTaskJevMessageInput, AgentTaskJevMessageView } from '@line-agent/database';
+import type { AgentTaskDriftTarget, AgentTaskJevCandidate, AgentTaskJevMessageContext, AgentTaskJevMessageInput, AgentTaskJevMessageView } from '@line-agent/database';
 import { formatTaipei } from './agent-schedule-prompt.js';
 import type { JevSettings } from './jev-settings.js';
 import type { JevUsageTracker } from './jev-usage.js';
@@ -36,15 +36,24 @@ export interface JevJudgeMessage {
   occurredAt: Date;
 }
 
+/** The answer of one relation question: the top choice and the probability of each choice (0 when the answer has none). */
+export interface JevRelation { taskId: string; top: JevRelationChoice; reply: number; info: number; forgot: number }
+export type JevRelationChoice = 'reply' | 'info' | 'forgot' | 'unrelated';
+/** The extra answers of the same request. `moment` is null when the answer is missing or not valid. `relations` holds only valid answers. */
+export interface JevExtras { relations: JevRelation[]; moment: { good: boolean; probability: number } | null }
+
+/** `extras` is present only when at least one extra answer is valid. */
 export type JevJudgeResult =
-  | { kind: 'task'; taskId: string; probability: number; confidence: number }
-  | { kind: 'none'; probability: number }
+  | { kind: 'task'; taskId: string; probability: number; confidence: number; extras?: JevExtras }
+  | { kind: 'none'; probability: number; extras?: JevExtras }
   | { kind: 'unavailable'; code: string };
 
 /** The reads of the judge. AgentTaskRepository implements them. */
 export interface JevJudgeStore {
   listJevCandidates(): Promise<AgentTaskJevCandidate[]>;
   jevMessageContext(input: AgentTaskJevMessageInput): Promise<AgentTaskJevMessageContext>;
+  /** The message triggers that name the chat of the message. Without it (or when it fails) the request has no extra questions. */
+  driftTargets?(chat: { accountId: string; chatType: string; chatId: string }): Promise<AgentTaskDriftTarget[]>;
 }
 
 export interface JevTaskJudgeOptions {
@@ -131,13 +140,23 @@ export class JevTaskJudge {
         ...(message.messageId ? { messageId: message.messageId } : {}), senderId: message.senderId, replyToMessageId: message.replyToMessageId,
         before: message.occurredAt, limit: RECENT_MESSAGES });
     } catch { return { kind: 'unavailable', code: 'jev_store_error' }; }
-    const body = buildJevRequest(message, context, candidates);
+    // The extra questions cover the tasks whose message trigger names this chat. A failed lookup only drops the extra questions.
+    let relationTasks: AgentTaskJevCandidate[] = [];
+    try {
+      const targets = await this.options.store.driftTargets?.({ accountId: message.accountId, chatType: message.chatType, chatId: message.chatId }) ?? [];
+      const taskIds = new Set(targets.map((target) => target.taskId));
+      relationTasks = candidates.filter((task) => taskIds.has(task.taskId));
+    } catch { relationTasks = []; }
+    const body = buildJevRequest(message, context, candidates, relationTasks);
     // No limit (null) never stops a call. The count of the Asia/Taipei day is in the stored usage record, so it survives a restart.
     if (credentials.dailyLimit !== null && (await this.options.usage.snapshot()).dayCalls >= credentials.dailyLimit) return { kind: 'unavailable', code: 'jev_daily_limit' };
     try {
       const answer = await this.post(credentials.apiKey, body);
       void this.options.usage.recordCall(inputTokensOf(answer));
-      return interpretAnswer(answer, candidates);
+      const result = interpretAnswer(answer, candidates);
+      if (result.kind === 'unavailable') return result;
+      const extras = interpretExtras(answer, relationTasks);
+      return extras ? { ...result, extras } : result;
     } catch (error) {
       return { kind: 'unavailable', code: error instanceof JevFailure ? error.jevCode : 'jev_network' };
     }
@@ -174,7 +193,8 @@ const viewLine = (view: AgentTaskJevMessageView): Record<string, string> => ({
   time: localTime(view.at), sender: view.isAgent ? 'Agent' : view.senderName || 'unknown', text: clip(view.text, MESSAGE_TEXT_MAX) });
 
 /** The exact request body of the Jev call. */
-export function buildJevRequest(message: JevJudgeMessage, context: AgentTaskJevMessageContext, candidates: readonly AgentTaskJevCandidate[]): Record<string, unknown> {
+export function buildJevRequest(message: JevJudgeMessage, context: AgentTaskJevMessageContext, candidates: readonly AgentTaskJevCandidate[],
+  relationTasks: readonly AgentTaskJevCandidate[] = []): Record<string, unknown> {
   const criteria: Record<string, string> = {};
   const tasks = candidates.map((task) => {
     const notebook = task.notes.slice(0, NOTEBOOK_ENTRIES).map((note) => `${note.key}: ${note.value}`);
@@ -199,8 +219,73 @@ export function buildJevRequest(message: JevJudgeMessage, context: AgentTaskJevM
       recent_messages: context.recent.map(viewLine),
       open_tasks: tasks,
     },
-    questions: { which_task: { type: 'choice', instructions: JEV_INSTRUCTIONS, criteria } },
+    questions: { which_task: { type: 'choice', instructions: JEV_INSTRUCTIONS, criteria }, ...extraQuestions(relationTasks) },
   };
+}
+
+/** The question name of the relation of the message to one task. */
+export const jevRelationQuestion = (number: number): string => `relation_task${number}`;
+export const JEV_MOMENT_QUESTION = 'moment';
+
+const RELATION_OPTIONS: readonly JevRelationChoice[] = ['reply', 'info', 'forgot', 'unrelated'];
+
+/** One relation question for each task and one moment question for the chat. No task: no extra question. */
+function extraQuestions(tasks: readonly AgentTaskJevCandidate[]): Record<string, unknown> {
+  if (tasks.length === 0) return {};
+  const questions: Record<string, unknown> = {};
+  for (const task of tasks) {
+    questions[jevRelationQuestion(task.number)] = {
+      type: 'choice',
+      instructions: `How does the new message relate to task #${task.number}: ${clip(task.goal, CRITERION_MAX)}? Read the message triggers of the task (chats and senders) and the Agent messages in the recent messages.`,
+      criteria: {
+        reply: 'The message replies to the Agent about this task, or answers an open question of this task.',
+        info: 'The message is not a reply, but it gives useful information for this task.',
+        forgot: 'The sender is a person that this task waits for, the sender is active in this chat, and the message shows that the sender has moved on from the open question of this task or has forgotten it.',
+        unrelated: 'None of the other choices fits.',
+      },
+    };
+  }
+  questions[JEV_MOMENT_QUESTION] = {
+    type: 'choice',
+    instructions: 'Is now a good moment for the Agent to speak in this chat? Read the recent messages, the people who write, and the time.',
+    criteria: {
+      good: 'A natural moment for the Agent to speak in this chat now: the topic paused or ended, the waited person has a free moment, the Agent does not interrupt an active exchange between other people, and the time of day fits the chat.',
+      bad: 'Speaking now would interrupt an active exchange or be out of place.',
+    },
+  };
+  return questions;
+}
+
+const probabilityOf = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1 ? value : null;
+
+/** The probability of one option: from `probabilities`, else the confidence when the choice names the option, else null. */
+function optionProbability(choice: Record<string, unknown>, option: string): number | null {
+  const probabilities = isRecord(choice['probabilities']) ? choice['probabilities'] : null;
+  const fromList = probabilityOf(probabilities?.[option]);
+  if (fromList !== null) return fromList;
+  return choice['choice'] === option ? probabilityOf(choice['confidence']) : null;
+}
+
+/** The extra answers. A missing or invalid answer is left out (no action follows from it). Null when nothing is valid. */
+function interpretExtras(answer: unknown, tasks: readonly AgentTaskJevCandidate[]): JevExtras | null {
+  if (tasks.length === 0) return null;
+  const answers = isRecord(answer) && isRecord(answer['answers']) ? answer['answers'] : null;
+  if (!answers) return null;
+  const relations: JevRelation[] = [];
+  for (const task of tasks) {
+    const choice = answers[jevRelationQuestion(task.number)];
+    if (!isRecord(choice) || typeof choice['choice'] !== 'string' || !(RELATION_OPTIONS as readonly string[]).includes(choice['choice'])) continue;
+    relations.push({ taskId: task.taskId, top: choice['choice'] as JevRelationChoice, reply: optionProbability(choice, 'reply') ?? 0,
+      info: optionProbability(choice, 'info') ?? 0, forgot: optionProbability(choice, 'forgot') ?? 0 });
+  }
+  let moment: JevExtras['moment'] = null;
+  const momentChoice = answers[JEV_MOMENT_QUESTION];
+  if (isRecord(momentChoice) && (momentChoice['choice'] === 'good' || momentChoice['choice'] === 'bad')) {
+    const good = momentChoice['choice'] === 'good';
+    const probability = optionProbability(momentChoice, 'good') ?? (optionProbability(momentChoice, 'bad') !== null ? 1 - optionProbability(momentChoice, 'bad')! : (good ? 1 : 0));
+    moment = { good, probability };
+  }
+  return relations.length > 0 || moment ? { relations, moment } : null;
 }
 
 /** Cuts the long free text parts of one task entry so that it stays near TASK_TEXT_MAX characters. */
