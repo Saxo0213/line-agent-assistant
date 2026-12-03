@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { AGENT_ROOM_KEY, AGENT_SCHEDULE_QUEUE_KEY, AGENT_TASK_QUEUE_KEY, AgentProviderSchema, isAgentScheduleQueueKey, isAgentTaskQueueKey, type AgentEvent, type AgentStoredAttachment, type AgentProvider, type AgentRoomKey, type AgentScheduleQueueKey, type AgentTaskQueueKey, type AgentRunRequest, type WritableConversationKey, type ResumeSessionValidationResult } from '@line-agent/contracts';
 import type { Pool, PoolClient } from 'pg';
-import { ensureLineageSessionRow } from './agent-lineage.js';
+import { currentRoleAccountSql, toAccountRefs } from './account-ref.js';
+import { agentSessionParams, agentSessionWhere, ensureAgentSessionRow } from './agent-sessions.js';
 import { routeKeyFor } from './pending-turn-repository.js';
 
 /**
@@ -16,6 +17,14 @@ export type SessionKey = (WritableConversationKey | AgentRoomKey) & {
   provider: AgentProvider;
   sourceType?: 'line' | 'ui';
 };
+
+/** The provider session of a LINE chat named without an account (a resident process knows its chat, not an account). */
+export interface LineChatSessionKey {
+  chatType: string;
+  chatId: string;
+  provider: AgentProvider;
+  sourceType?: 'line';
+}
 
 /** One turn of a transcript: the user's prompt or the Agent's final text. */
 export interface TranscriptEvent { role: 'user' | 'assistant'; text: string }
@@ -169,7 +178,7 @@ type Queryable = Pick<Pool, 'query'> | Pick<PoolClient, 'query'>;
  */
 export const sharedAdminChatSql = `SELECT ag.account_id, adm.chat_id AS admin_mid
   FROM line_accounts ag
-  JOIN account_administrators adm ON adm.account_id = ag.account_id AND adm.role = 'PRIMARY_ADMIN' AND adm.chat_type = 'direct'
+  JOIN account_administrators adm ON adm.agent_role = 'AGENT' AND adm.role = 'PRIMARY_ADMIN' AND adm.chat_type = 'direct'
   JOIN conversations conv ON conv.account_id = ag.account_id AND conv.chat_type = 'direct' AND conv.chat_id = adm.chat_id
   WHERE ag.product_role = 'AGENT' AND ag.own_mid IS NOT NULL AND ag.mode <> 'PAUSED'`;
 
@@ -219,7 +228,7 @@ async function ensureSessionRow(client: Queryable, key: SessionKey): Promise<voi
     await client.query("INSERT INTO agent_sessions (provider, source_type) VALUES ($1, 'ui') ON CONFLICT (provider) WHERE source_type = 'ui' DO NOTHING", [key.provider]);
     return;
   }
-  await ensureLineageSessionRow(client, { ...key, accountId: key.accountId });
+  await ensureAgentSessionRow(client, { ...key, accountId: key.accountId });
 }
 
 async function readSessionGeneration(client: Queryable, key: SessionKey, lock: boolean): Promise<number> {
@@ -227,8 +236,7 @@ async function readSessionGeneration(client: Queryable, key: SessionKey, lock: b
   const result = key.accountId === null
     ? await client.query<{ generation: number }>(`SELECT generation FROM agent_sessions WHERE provider = $1 AND source_type = 'ui'${suffix}`, [key.provider])
     : await client.query<{ generation: number }>(
-      `SELECT generation FROM agent_sessions WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3 AND provider = $4 AND source_type = $5${suffix}`,
-      [key.accountId, key.chatType, key.chatId, key.provider, key.sourceType ?? 'line']);
+      `SELECT generation FROM agent_sessions WHERE ${agentSessionWhere(1)}${suffix}`, agentSessionParams({ ...key, accountId: key.accountId }));
   const generation = result.rows[0]?.generation;
   if (generation === undefined) throw new Error('Agent session row missing');
   return generation;
@@ -255,8 +263,7 @@ export interface AppliedRoute {
 /** The WHERE of one agent_sessions row; the placeholders start at $first. */
 function sessionRowWhere(key: SessionKey, first: number): { sql: string; params: unknown[] } {
   if (key.accountId === null) return { sql: `provider = $${first} AND source_type = 'ui'`, params: [key.provider] };
-  return { sql: `account_id = $${first} AND chat_type = $${first + 1} AND chat_id = $${first + 2} AND provider = $${first + 3} AND source_type = $${first + 4}`,
-    params: [key.accountId, key.chatType, key.chatId, key.provider, key.sourceType ?? 'line'] };
+  return { sql: agentSessionWhere(first), params: agentSessionParams({ ...key, accountId: key.accountId }) };
 }
 
 /** Writes the route row. Only a switch changes the previous provider and generation. */
@@ -471,12 +478,17 @@ export class AgentRepository {
    * the run starts a brand-new provider session and writes nothing to any room or chat session.
    */
   async enqueueScheduleJob(request: ScheduleJobRequest, jobId: string = randomUUID()): Promise<{ disposition: 'inserted' | 'duplicate'; jobId: string }> {
+    // The scope holds account references (a role holder or a former Agent gives its role reference); a reference stays as it is.
+    let mcpAccountScope: string[] | null = null;
+    if (request.mcpAccountScope !== undefined && request.mcpAccountScope !== null) {
+      const refs = await toAccountRefs(this.pool, request.mcpAccountScope);
+      mcpAccountScope = [...new Set(request.mcpAccountScope.map((accountId) => refs.get(accountId) ?? accountId))];
+    }
     const inserted = await this.pool.query<{ job_id: string }>(
       `INSERT INTO agent_jobs (job_id, provider, source_type, source_request_id, prompt, workspace_path, generation, mcp_account_scope)
        VALUES ($1, $2, 'schedule', $3, $4, $5, 0, $6)
        ON CONFLICT DO NOTHING RETURNING job_id`,
-      [jobId, request.provider, request.requestId, request.prompt, request.workspacePath,
-        request.mcpAccountScope === undefined || request.mcpAccountScope === null ? null : [...new Set(request.mcpAccountScope)]]);
+      [jobId, request.provider, request.requestId, request.prompt, request.workspacePath, mcpAccountScope]);
     const existing = inserted.rows[0] ?? (await this.pool.query<{ job_id: string }>(
       "SELECT job_id FROM agent_jobs WHERE source_type = 'schedule' AND source_request_id = $1", [request.requestId])).rows[0];
     if (!existing) throw new Error('Schedule job insertion failed');
@@ -507,8 +519,8 @@ export class AgentRepository {
         [key.provider, key.workspacePath],
       )
       : await this.pool.query<{ external_session_id: string; generation: number }>(
-        'SELECT external_session_id, generation FROM agent_sessions WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3 AND provider = $4 AND source_type = $5 AND external_session_id IS NOT NULL AND workspace_path = $6',
-        [key.accountId, key.chatType, key.chatId, key.provider, key.sourceType ?? 'line', key.workspacePath],
+        `SELECT external_session_id, generation FROM agent_sessions WHERE ${agentSessionWhere(1)} AND external_session_id IS NOT NULL AND workspace_path = $6`,
+        [...agentSessionParams({ ...key, accountId: key.accountId }), key.workspacePath],
       );
     const row = result.rows[0];
     return row ? { externalSessionId: row.external_session_id, generation: row.generation } : null;
@@ -550,21 +562,22 @@ export class AgentRepository {
       if (shared) {
         result = await this.pool.query<{ workspace_path: string | null }>(
           `SELECT s.workspace_path FROM agent_jobs j JOIN agent_sessions s
-             ON s.account_id = $5 AND s.chat_type = 'direct' AND s.chat_id = $6
+             ON s.chat_type = 'direct' AND s.chat_id = $5
              AND s.provider = j.provider AND s.source_type = 'line' AND s.generation = j.generation
            WHERE j.job_id = $1 AND j.status = 'running' AND j.provider = $2 AND j.source_type = 'ui'
              AND s.external_session_id = $3 AND j.source_request_id = $4
            LIMIT 1`,
-          [request.jobId, request.provider, request.resumeSessionId, request.source.requestId, shared.accountId, shared.adminMid],
+          [request.jobId, request.provider, request.resumeSessionId, request.source.requestId, shared.adminMid],
         );
       }
     } else {
       result = await this.pool.query<{ workspace_path: string | null }>(
         `SELECT s.workspace_path FROM agent_jobs j JOIN agent_sessions s
-           ON s.account_id = j.account_id AND s.chat_type = j.chat_type AND s.chat_id = j.chat_id
+           ON s.chat_type = j.chat_type AND s.chat_id = j.chat_id
            AND s.provider = j.provider AND s.source_type = j.source_type AND s.generation = j.generation
          WHERE j.job_id = $1 AND j.status = 'running' AND j.provider = $2
            AND j.account_id = $3 AND j.chat_type = $4 AND j.chat_id = $5 AND j.source_type = 'line'
+           AND ${currentRoleAccountSql('$3', 'AGENT')}
            AND s.external_session_id = $6 AND j.source_message_id = $7
          LIMIT 1`,
         [request.jobId, request.provider, request.source.accountId, request.source.chatType, request.source.chatId,
@@ -591,12 +604,12 @@ export class AgentRepository {
       );
       return bound.rowCount === 1;
     }
-    await ensureLineageSessionRow(this.pool, binding as typeof binding & { accountId: string });
+    await ensureAgentSessionRow(this.pool, binding as typeof binding & { accountId: string });
     const result = await this.pool.query(
-      `UPDATE agent_sessions SET external_session_id = $5, workspace_path = $8, updated_at = now()
-       WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3 AND provider = $4 AND generation = $6 AND source_type = $7
+      `UPDATE agent_sessions SET external_session_id = $6, workspace_path = $7, updated_at = now()
+       WHERE ${agentSessionWhere(1)} AND generation = $8
        RETURNING generation`,
-      [binding.accountId, binding.chatType, binding.chatId, binding.provider, binding.externalSessionId, binding.generation, binding.sourceType ?? 'line', binding.workspacePath],
+      [...agentSessionParams({ ...binding, accountId: binding.accountId }), binding.externalSessionId, binding.workspacePath, binding.generation],
     );
     return result.rowCount === 1;
   }
@@ -616,9 +629,8 @@ export class AgentRepository {
           "SELECT account_source_id FROM agent_sessions WHERE provider = $1 AND source_type = 'ui' AND generation = $2 FOR UPDATE",
           [key.provider, generation])
         : await client.query<{ account_source_id: string | null }>(
-          `SELECT account_source_id FROM agent_sessions WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3 AND provider = $4
-             AND source_type = $5 AND generation = $6 FOR UPDATE`,
-          [key.accountId, key.chatType, key.chatId, key.provider, key.sourceType ?? 'line', generation]);
+          `SELECT account_source_id FROM agent_sessions WHERE ${agentSessionWhere(1)} AND generation = $6 FOR UPDATE`,
+          [...agentSessionParams({ ...key, accountId: key.accountId }), generation]);
       const stored = locked.rows[0]?.account_source_id ?? null;
       if (stored !== null) { await client.query('COMMIT'); return stored; }
       const effective = (await client.query<{ source_id: string }>(
@@ -628,9 +640,8 @@ export class AgentRepository {
           ? client.query("UPDATE agent_sessions SET account_source_id = $2, updated_at = now() WHERE provider = $1 AND source_type = 'ui' AND generation = $3",
             [key.provider, effective, generation])
           : client.query(
-            `UPDATE agent_sessions SET account_source_id = $5, updated_at = now() WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3
-               AND provider = $4 AND source_type = $6 AND generation = $7`,
-            [key.accountId, key.chatType, key.chatId, key.provider, effective, key.sourceType ?? 'line', generation]));
+            `UPDATE agent_sessions SET account_source_id = $6, updated_at = now() WHERE ${agentSessionWhere(1)} AND generation = $7`,
+            [...agentSessionParams({ ...key, accountId: key.accountId }), effective, generation]));
       }
       await client.query('COMMIT');
       return effective;
@@ -812,9 +823,9 @@ export class AgentRepository {
         }
         if (origin.direct_friend_grant_id) {
           const grant = await client.query(
-            `SELECT 1 FROM line_friend_whitelist_grants WHERE grant_id = $1 AND account_id = $2 AND target_mid = $3
-               AND version = $4 AND state = 'ACTIVE' AND (scope_kind = 'ACCOUNT' OR (scope_kind = 'CHAT' AND chat_type = $5 AND chat_id = $6)) FOR SHARE`,
-            [origin.direct_friend_grant_id, peek.account_id, origin.source_sender_id, origin.direct_friend_grant_version, peek.chat_type, peek.chat_id]);
+            `SELECT 1 FROM line_friend_whitelist_grants WHERE grant_id = $1 AND target_mid = $2
+               AND version = $3 AND state = 'ACTIVE' AND (scope_kind = 'ACCOUNT' OR (scope_kind = 'CHAT' AND chat_type = $4 AND chat_id = $5)) FOR SHARE`,
+            [origin.direct_friend_grant_id, origin.source_sender_id, origin.direct_friend_grant_version, peek.chat_type, peek.chat_id]);
           if (!grant.rowCount) { await client.query('ROLLBACK'); return null; }
         }
       }
@@ -859,19 +870,26 @@ export class AgentRepository {
    * Clears the stored provider session id of one session row. One UPDATE; it matches only when the key, the generation and the
    * expected id are all current, so a newer bound session is never cleared. Returns true when a row changed.
    */
-  async clearExternalSession(key: SessionKey, generation: number, expectedExternalSessionId: string): Promise<boolean> {
-    const result = key.accountId === null
+  async clearExternalSession(key: SessionKey | LineChatSessionKey, generation: number, expectedExternalSessionId: string): Promise<boolean> {
+    const accountId = 'accountId' in key ? key.accountId : undefined;
+    const result = accountId === null
       ? await this.pool.query(
         `UPDATE agent_sessions SET external_session_id = NULL, updated_at = now()
          WHERE provider = $1 AND generation = $2 AND source_type = 'ui' AND external_session_id = $3`,
         [key.provider, generation, expectedExternalSessionId],
       )
-      : await this.pool.query(
-        `UPDATE agent_sessions SET external_session_id = NULL, updated_at = now()
-         WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3 AND provider = $4 AND generation = $5 AND source_type = $6
-           AND external_session_id = $7`,
-        [key.accountId, key.chatType, key.chatId, key.provider, generation, key.sourceType ?? 'line', expectedExternalSessionId],
-      );
+      : accountId === undefined
+        // A resident process names its chat without an account. The generation and the expected id still have to match.
+        ? await this.pool.query(
+          `UPDATE agent_sessions SET external_session_id = NULL, updated_at = now()
+           WHERE chat_type = $1 AND chat_id = $2 AND provider = $3 AND generation = $4 AND source_type = 'line' AND external_session_id = $5`,
+          [(key as LineChatSessionKey).chatType, (key as LineChatSessionKey).chatId, key.provider, generation, expectedExternalSessionId],
+        )
+        : await this.pool.query(
+          `UPDATE agent_sessions SET external_session_id = NULL, updated_at = now()
+           WHERE ${agentSessionWhere(1)} AND generation = $6 AND external_session_id = $7`,
+          [...agentSessionParams({ ...(key as WritableConversationKey & { provider: AgentProvider; sourceType?: 'line' | 'ui' }), accountId }), generation, expectedExternalSessionId],
+        );
     return (result.rowCount ?? 0) > 0;
   }
 
@@ -896,8 +914,7 @@ export class AgentRepository {
           await ensureSessionRow(client, sharedKey);
           await client.query(
             `UPDATE agent_sessions SET generation = generation + 1, external_session_id = NULL, updated_at = now()
-             WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3 AND provider = $4 AND source_type = 'line'`,
-            [sharedKey.accountId, sharedKey.chatType, sharedKey.chatId, sharedKey.provider]);
+             WHERE ${agentSessionWhere(1)}`, agentSessionParams(sharedKey));
         }
         // Room jobs of this provider are all superseded: they were stamped with the generation of whichever session was
         // their target, so comparing generations across the two sessions would be meaningless.
@@ -911,17 +928,11 @@ export class AgentRepository {
         await client.query('COMMIT');
         return { generation: roomGeneration, cancelledJobIds: roomCancelled.map((row) => row.jobId), cancelledJobs: roomCancelled };
       }
-      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [JSON.stringify([key.accountId, key.chatType, key.chatId, key.provider, key.sourceType ?? 'line'])]);
-      await client.query(
-        `INSERT INTO agent_sessions (account_id, chat_type, chat_id, provider, source_type) VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (account_id, chat_type, chat_id, provider, source_type) DO NOTHING`,
-        [key.accountId, key.chatType, key.chatId, key.provider, key.sourceType ?? 'line'],
-      );
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [JSON.stringify([key.chatType, key.chatId, key.provider, key.sourceType ?? 'line'])]);
+      await ensureAgentSessionRow(client, key);
       const session = await client.query<{ generation: number }>(
         `UPDATE agent_sessions SET generation = generation + 1, external_session_id = NULL, updated_at = now()
-         WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3 AND provider = $4 AND source_type = $5 RETURNING generation`,
-        [key.accountId, key.chatType, key.chatId, key.provider, key.sourceType ?? 'line'],
-      );
+         WHERE ${agentSessionWhere(1)} RETURNING generation`, agentSessionParams(key));
       const generation = session.rows[0]?.generation;
       if (generation === undefined) throw new Error('Session reset failed');
       const cancelled = await transitionAgentJobStatus(client, 'cancelled',
@@ -976,16 +987,11 @@ export class AgentRepository {
       if (row.generation_applied_at) { await client.query('COMMIT'); return { result: 'already_applied', cancelledJobIds: [], cancelledJobs: [] }; }
       // A LINE chat only owns LINE sessions; the shared Agent room's UI sessions are not tied to any chat.
       for (const provider of AgentProviderSchema.options) {
-        await client.query(
-          `INSERT INTO agent_sessions (account_id, chat_type, chat_id, provider, source_type)
-           VALUES ($1,$2,$3,$4,'line') ON CONFLICT DO NOTHING`,
-          [key.accountId, key.chatType, key.chatId, provider],
-        );
+        const sessionKey = { accountId: key.accountId, chatType: key.chatType, chatId: key.chatId, provider, sourceType: 'line' as const };
+        await ensureAgentSessionRow(client, sessionKey);
         await client.query(
           `UPDATE agent_sessions SET generation = generation + 1, external_session_id = NULL, updated_at = now()
-           WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3 AND provider = $4 AND source_type = 'line'`,
-          [key.accountId, key.chatType, key.chatId, provider],
-        );
+           WHERE ${agentSessionWhere(1)}`, agentSessionParams(sessionKey));
       }
       const cancelled = await transitionAgentJobStatus(client, 'cancelled',
         "account_id = $1 AND chat_type = $2 AND chat_id = $3 AND status IN ('queued', 'running')",
@@ -1297,7 +1303,8 @@ export class AgentRepository {
     const result = await transitionAgentJobStatus(this.pool, 'queued',
       `job_id = $1 AND account_id IS NOT DISTINCT FROM $2::text AND chat_type IS NOT DISTINCT FROM $3::text
        AND chat_id IS NOT DISTINCT FROM $4::text AND source_type = $5 AND status IN ('failed', 'interrupted')
-       AND (source_type IN ('ui', 'schedule') OR EXISTS (SELECT 1 FROM agent_sessions s WHERE s.account_id IS NOT DISTINCT FROM agent_jobs.account_id
+       AND (source_type IN ('ui', 'schedule') OR EXISTS (SELECT 1 FROM agent_sessions s
+         WHERE EXISTS (SELECT 1 FROM line_accounts ra WHERE ra.account_id = agent_jobs.account_id AND ra.product_role = 'AGENT')
          AND s.chat_type IS NOT DISTINCT FROM agent_jobs.chat_type
          AND s.chat_id IS NOT DISTINCT FROM agent_jobs.chat_id AND s.provider=agent_jobs.provider AND s.source_type=agent_jobs.source_type AND s.generation=agent_jobs.generation))
        AND NOT EXISTS (SELECT 1 FROM agent_outputs o WHERE o.job_id=agent_jobs.job_id)

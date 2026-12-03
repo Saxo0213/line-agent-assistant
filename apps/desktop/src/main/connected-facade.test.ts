@@ -1780,7 +1780,7 @@ database('connected facade account login semantics', () => {
     await addStoredAccounts('monitor-route-agent','monitor-route-admin');
     await pool.query('UPDATE line_accounts SET own_mid=$2 WHERE account_id=$1',['monitor-route-agent',agentMid]);
     await pool.query('UPDATE line_accounts SET own_mid=$2 WHERE account_id=$1',['monitor-route-admin',adminMid]);
-    await pool.query("UPDATE account_administrators SET user_id=$2,chat_id=$2 WHERE account_id=$1 AND role='PRIMARY_ADMIN'",['monitor-route-agent',adminMid]);
+    await pool.query("UPDATE account_administrators SET user_id=$1,chat_id=$1 WHERE role='PRIMARY_ADMIN'",[adminMid]);
     await loginReady('monitor-route-agent',agentMid);
     const repository=new ExternalMonitorRepository(pool);
     const source=await repository.bindVerifiedExternalSource({accountId:'monitor-route-admin',ownMid:adminMid,sourceIdentity:'monitor-route-native'});
@@ -1811,8 +1811,8 @@ database('connected facade account login semantics', () => {
       if (index === 0) await pool.query("UPDATE line_accounts SET product_role='AGENT' WHERE account_id=$1", [accountId]);
       else if (index === 1) await pool.query("UPDATE line_accounts SET product_role='PRIMARY_ADMIN' WHERE account_id=$1", [accountId]);
     }
-    if (accountIds[0] && accountIds[1]) await pool.query(`INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role)
-      VALUES ($1,'direct',$2,$3,'PRIMARY_ADMIN')`, [accountIds[0], `admin-chat-${accountIds[0]}`, `own-${accountIds[1]}`]);
+    if (accountIds[0] && accountIds[1]) await pool.query(`INSERT INTO account_administrators(chat_type,chat_id,user_id,role)
+      VALUES ('direct',$1,$2,'PRIMARY_ADMIN')`, [`admin-chat-${accountIds[0]}`, `own-${accountIds[1]}`]);
   }
 
   async function accountModes() {
@@ -1822,9 +1822,9 @@ database('connected facade account login semantics', () => {
 
   async function activate(accountId: string, expectedEpoch = 1) {
     await pool.query("UPDATE line_accounts SET product_role='AGENT' WHERE account_id=$1 AND product_role IS NULL", [accountId]);
-    await pool.query(`INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role)
-      VALUES ($1,'direct',$2,$3,'PRIMARY_ADMIN') ON CONFLICT (account_id,role) DO NOTHING`,
-    [accountId, `admin-chat-${accountId}`, `admin-mid-${accountId}`]);
+    await pool.query(`INSERT INTO account_administrators(chat_type,chat_id,user_id,role)
+      VALUES ('direct',$1,$2,'PRIMARY_ADMIN') ON CONFLICT (agent_role,role) DO NOTHING`,
+    [`admin-chat-${accountId}`, `admin-mid-${accountId}`]);
     const state = await facade.controlState();
     if (!state.activeAccountId) expect((await new AccountRepository(pool).activateControl(accountId, expectedEpoch)).activated).toBe(true);
     const result = await facade.dispatch({ type: 'lineStart', requestId: `start-${accountId}`, accountId });
@@ -2060,7 +2060,7 @@ database('connected facade account login semantics', () => {
     await addStoredAccounts('account-a', 'account-b');
     await activate('account-a');
     await pool.query("UPDATE line_accounts SET own_mid='expected-admin-mid' WHERE account_id='account-b'");
-    await pool.query("UPDATE account_administrators SET user_id='expected-admin-mid' WHERE account_id='account-a'");
+    await pool.query("UPDATE account_administrators SET user_id='expected-admin-mid'");
     await facade.dispatch({ type: 'lineStart', requestId: 'start-admin', accountId: 'account-b' });
     const previous = bindings.get('account-b')!;
     secretStore.beginLogin('account-b', previous.workerInstanceId, 'stored-admin-secret');
@@ -2653,7 +2653,7 @@ database('connected facade account login semantics', () => {
     await pool.query(`INSERT INTO messages (account_id, message_id, event_id, chat_id, chat_type, sender_id, kind, ingestion_source, occurred_at, raw)
       VALUES ('room-bypass-account','bm-run','be-run','bypass-chat','group','s','text','live',now(),'{}'::jsonb),
              ('room-bypass-account','bm-fail','be-fail','bypass-chat','group','s','text','live',now(),'{}'::jsonb)`);
-    await pool.query(`INSERT INTO agent_sessions (account_id, chat_type, chat_id, provider, source_type) VALUES ('room-bypass-account','group','bypass-chat','codex','line')`);
+    await pool.query(`INSERT INTO agent_sessions (chat_type, chat_id, provider, source_type) VALUES ('group','bypass-chat','codex','line')`);
     const runningId = randomUUID(); const failedId = randomUUID();
     for (const [jobId, messageId, status] of [[runningId, 'bm-run', 'running'], [failedId, 'bm-fail', 'failed']] as const) {
       await pool.query(
@@ -3102,13 +3102,15 @@ database('connected facade account login semantics', () => {
     await new ExternalMonitorRepository(pool).bindVerifiedExternalSource({ accountId,
       ownMid: `own-${accountId}`, sourceIdentity: 'sanitized-source-profile' });
     const sendCountBeforeExternalIngress = commands.length;
+    // A grant has no account key, so the check compares the whole table before and after the external ingress.
+    const grantsBefore = (await pool.query('SELECT count(*) FROM line_friend_whitelist_grants')).rows[0]?.count;
 
     await sendBatch('external-adduser', 'adduser-after-switch', '/adduser');
     await sendBatch('external-contact', 'contact-after-switch', '', 'contact');
 
     expect(commands).toHaveLength(sendCountBeforeExternalIngress);
     expect(friendRemoteCalls).toBe(0);
-    expect((await pool.query('SELECT count(*) FROM line_friend_whitelist_grants WHERE account_id=$1', [accountId])).rows[0]?.count).toBe('0');
+    expect((await pool.query('SELECT count(*) FROM line_friend_whitelist_grants')).rows[0]?.count).toBe(grantsBefore);
     expect((await pool.query('SELECT count(*) FROM messages WHERE account_id=$1', [accountId])).rows[0]?.count).toBe('0');
     expect(commands.some((command) => command.type === 'ackBatch' && command.batchId.startsWith('external-'))).toBe(false);
   });
@@ -3377,7 +3379,7 @@ database('connected facade account login semantics', () => {
   it.runIf(PRIMARY_ADMIN_LINE_LOGIN_ENABLED)('rejects a Primary Admin MID when the Agent binding changes during QR login', async () => {
     const { binding, attempt } = await prepareAdminQrLogin();
     const saveRotation = vi.spyOn(secretStore, 'saveRotation');
-    await pool.query("UPDATE account_administrators SET user_id='changed-admin-mid' WHERE account_id='account-a'");
+    await pool.query("UPDATE account_administrators SET user_id='changed-admin-mid'");
     await workerEventHandler?.(binding.workerInstanceId, { type: 'secretRotation', ...binding, loginAttemptId: attempt,
       secrets: { token: 'stale-binding-token', qrCert: null, e2eeStorage: null } });
     await workerEventHandler?.(binding.workerInstanceId, { type: 'login', ...binding, loginAttemptId: attempt,
@@ -4379,7 +4381,7 @@ database('connected facade account login semantics', () => {
     }
     async function bindingRows() {
       return {
-        admins: (await pool.query('SELECT account_id,chat_id,user_id FROM account_administrators')).rows,
+        admins: (await pool.query('SELECT chat_id,user_id FROM account_administrators')).rows,
         slots: (await pool.query("SELECT account_id,own_mid,display_name,connection_mode,status FROM line_accounts WHERE product_role='PRIMARY_ADMIN'")).rows,
         audits: (await pool.query("SELECT actor,details FROM audit_logs WHERE action='primary_admin_bound_external_monitor'")).rows,
       };
@@ -4417,7 +4419,7 @@ database('connected facade account login semantics', () => {
       expect(await facade.dispatch({ type: 'startExternalMonitorAsAdmin', requestId: 'bind-start', mid: MID }))
         .toEqual({ type: 'startExternalMonitorAsAdmin', requestId: 'bind-start', ok: true, bound: true, started: true, message: null });
       const rows = await bindingRows();
-      expect(rows.admins).toEqual([{ account_id: 'bind-agent', chat_id: MID, user_id: MID }]);
+      expect(rows.admins).toEqual([{ chat_id: MID, user_id: MID }]);
       expect(rows.slots).toHaveLength(1);
       expect(rows.slots[0]).toMatchObject({ own_mid: MID, display_name: '王小明', connection_mode: 'EXTERNAL_MONITOR' });
       expect(rows.audits).toHaveLength(1);
@@ -4535,7 +4537,7 @@ database('connected facade account login semantics', () => {
       await addUnloggedAgent();
       expect(await agentLogin(AGENT_LOGIN_MID)).toBe(true);
       const rows = await bindingRows();
-      expect(rows.admins).toEqual([{ account_id: 'late-agent', chat_id: MID, user_id: MID }]);
+      expect(rows.admins).toEqual([{ chat_id: MID, user_id: MID }]);
       expect(rows.audits).toHaveLength(2);
       expect(JSON.stringify(rows.audits)).not.toContain(MID);
       const source = await pool.query('SELECT admin_binding_account_id,admin_binding_mid,admin_binding_version FROM line_account_sources WHERE account_id=$1', [slotId]);
@@ -4579,7 +4581,7 @@ database('connected facade account login semantics', () => {
       expect(loggedIn).toBe(true);
       expect(started.ok).toBe(true);
       const rows = await bindingRows();
-      expect(rows.admins).toEqual([{ account_id: 'late-agent', chat_id: MID, user_id: MID }]);
+      expect(rows.admins).toEqual([{ chat_id: MID, user_id: MID }]);
       expect(rows.slots).toHaveLength(1);
     });
 
@@ -4727,7 +4729,7 @@ database('connected facade account login semantics', () => {
     const state = async () => ({
       sources: (await pool.query("SELECT source_id,generation,state,admin_binding_account_id,admin_binding_mid FROM line_account_sources WHERE account_id='mismatch-admin' ORDER BY generation")).rows,
       account: (await pool.query("SELECT selected_source_id,selected_source_generation,mode_revision,own_mid,connection_mode FROM line_accounts WHERE account_id='mismatch-admin'")).rows,
-      admins: (await pool.query('SELECT account_id,chat_id,user_id FROM account_administrators')).rows,
+      admins: (await pool.query('SELECT chat_id,user_id FROM account_administrators')).rows,
     });
     const before = await state();
     // Restart: the native reader now reports another active database (official LINE on a different account).
@@ -4930,8 +4932,8 @@ database('connected facade account login semantics', () => {
     expect(sourceAfter.admin_binding_version).not.toBeNull();
     expect((await pool.query(`SELECT source_id,generation,cursor,initial_import_complete
       FROM external_source_checkpoints WHERE account_id=$1`, [adminAccountId])).rows).toEqual(checkpointBefore);
-    expect((await pool.query("SELECT account_id,chat_id,user_id FROM account_administrators WHERE role='PRIMARY_ADMIN'")).rows)
-      .toEqual([{ account_id: pendingAgentId, chat_id: adminMid, user_id: adminMid }]);
+    expect((await pool.query("SELECT chat_id,user_id FROM account_administrators WHERE role='PRIMARY_ADMIN'")).rows)
+      .toEqual([{ chat_id: adminMid, user_id: adminMid }]);
     const capability = await new AccountRepository(pool).resolveCapabilities(adminAccountId);
     await expect(new ExternalMonitorRepository(pool).readBatchFence({ accountId: adminAccountId,
       sourceId: capability!.selectedSourceId!, generation: capability!.selectedSourceGeneration! })).resolves.toBeTruthy();

@@ -280,6 +280,7 @@ export type DesktopApi = {
   listTodos(filter?: TodoListFilter): Promise<TodoPage>;
   addTodo(input: TodoAddFromAdminInput): Promise<{ created: boolean; todo: Todo }>;
   updateTodo(todoId: string, status: TodoSettableStatus): Promise<Todo>;
+  setTodoPinned(todoId: string, pinned: boolean): Promise<Todo>;
   getTodoOpenCount(): Promise<number>;
   getTodoAutoCapture(): Promise<boolean>;
   setTodoAutoCapture(enabled: boolean): Promise<boolean>;
@@ -587,6 +588,7 @@ export function createDesktopApi(transport: Transport): DesktopApi {
     async listTodos(filter) { const result = await request({ type: 'listTodos', ...(filter ?? {}) }); if (result.type !== 'listTodos') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.page; },
     async addTodo(input) { const result = await request({ type: 'addTodo', ...input }); if (result.type !== 'addTodo') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return { created: result.created, todo: result.todo }; },
     async updateTodo(todoId, status) { const result = await request({ type: 'updateTodo', todoId, status }); if (result.type !== 'updateTodo') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.todo; },
+    async setTodoPinned(todoId, pinned) { const result = await request({ type: 'setTodoPinned', todoId, pinned }); if (result.type !== 'setTodoPinned') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.todo; },
     async getTodoOpenCount() { const result = await request({ type: 'getTodoOpenCount' }); if (result.type !== 'getTodoOpenCount') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.count; },
     async getTodoAutoCapture() { const result = await request({ type: 'getTodoAutoCapture' }); if (result.type !== 'getTodoAutoCapture') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.enabled; },
     async setTodoAutoCapture(enabled) { const result = await request({ type: 'setTodoAutoCapture', enabled }); if (result.type !== 'setTodoAutoCapture') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.enabled; },

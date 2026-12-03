@@ -38,6 +38,7 @@ database('primary administrator identity', () => {
   beforeAll(async () => {
     ({ pool, close } = await createTestDatabase());
     await new AccountRepository(pool).ensureAccount('account-a');
+    await pool.query("UPDATE line_accounts SET product_role='AGENT' WHERE account_id='account-a'");
     admins = new AdminRepository(pool);
   });
   afterAll(async () => { await close?.(); });
@@ -52,19 +53,24 @@ database('primary administrator identity', () => {
     expect(await admins.isPrimaryAdministrator('account-a', 'direct-chat-b', 'user-a')).toBe(false);
     expect(await admins.getPrimaryAdministrator('account-a')).toEqual({ chatId: 'direct-chat-a', userId: 'user-a' });
     expect(await admins.getPrimaryAdministrator('missing-account')).toBeNull();
-    const stored = await pool.query('SELECT chat_type,chat_id,user_id,role FROM account_administrators WHERE account_id=$1', ['account-a']);
+    const stored = await pool.query('SELECT chat_type,chat_id,user_id,role FROM account_administrators');
     expect(stored.rows).toEqual([{ chat_type: 'direct', chat_id: 'direct-chat-a', user_id: 'user-a', role: 'PRIMARY_ADMIN' }]);
   });
 
   it('stores confirmation only for the current administrator and version', async () => {
     await new AccountRepository(pool).ensureAccount('account-confirmation');
+    // The binding belongs to the Agent role: move the role to the second account and start the binding and its version again.
+    await pool.query('DELETE FROM account_administrators');
+    await pool.query('DELETE FROM account_administrator_versions');
+    await pool.query("UPDATE line_accounts SET product_role=NULL WHERE account_id='account-a'");
+    await pool.query("UPDATE line_accounts SET product_role='AGENT' WHERE account_id='account-confirmation'");
     expect(await admins.bindPrimary('account-confirmation', 'direct-a', 'user-a')).toBe(true);
     const version = await admins.getPrimaryAdministratorVersion('account-confirmation');
     expect(version).toBe(1);
     expect(await admins.confirmPrimaryAdministratorFriendship('account-confirmation', 'user-a', version!)).toBe(true);
     expect(await admins.hasPrimaryAdministratorFriendConfirmation('account-confirmation', 'user-a', version!)).toBe(true);
 
-    await pool.query('DELETE FROM account_administrators WHERE account_id=$1', ['account-confirmation']);
+    await pool.query('DELETE FROM account_administrators');
     expect(await admins.bindPrimary('account-confirmation', 'direct-b', 'user-b')).toBe(true);
     expect(await admins.confirmPrimaryAdministratorFriendship('account-confirmation', 'user-a', version!)).toBe(false);
     expect(await admins.hasPrimaryAdministratorFriendConfirmation('account-confirmation', 'user-a', version!)).toBe(false);

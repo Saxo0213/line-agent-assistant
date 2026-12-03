@@ -68,12 +68,12 @@ database('AgentService: the Agent room shares the admin direct chat memory', () 
     throw new Error('Jobs did not settle');
   };
   const setBinding = async (bound: boolean) => {
-    await pool.query('DELETE FROM account_administrators WHERE account_id = $1', [AGENT]);
+    await pool.query('DELETE FROM account_administrators');
     if (bound) await admin.bindPrimary(AGENT, ADMIN_MID, ADMIN_MID);
   };
   const adminSession = async (provider: 'codex' | 'claude' = 'codex') => (await pool.query<{ external_session_id: string | null; generation: number }>(
-    "SELECT external_session_id, generation FROM agent_sessions WHERE account_id = $1 AND chat_id = $2 AND provider = $3 AND source_type = 'line'",
-    [AGENT, ADMIN_MID, provider])).rows[0];
+    "SELECT external_session_id, generation FROM agent_sessions WHERE chat_id = $1 AND provider = $2 AND source_type = 'line'",
+    [ADMIN_MID, provider])).rows[0];
   const roomSession = async (provider: 'codex' | 'claude' = 'codex') => (await pool.query<{ external_session_id: string | null }>(
     "SELECT external_session_id FROM agent_sessions WHERE provider = $1 AND source_type = 'ui'", [provider])).rows[0];
 
@@ -161,8 +161,8 @@ database('AgentService: the Agent room shares the admin direct chat memory', () 
     await setBinding(false);
     const queued = await agents.enqueueUiJob({ provider: 'codex', requestId: 'queued-early', prompt: 'ask', workspacePath: WORKSPACE });
     // The admin chat already has its own memory at another generation; the room job must not inherit or fail on it.
-    await pool.query("INSERT INTO agent_sessions (account_id, chat_type, chat_id, provider, source_type, generation, external_session_id, workspace_path) VALUES ($1,'direct',$2,'codex','line',3,'admin-memory',$3)",
-      [AGENT, ADMIN_MID, WORKSPACE]);
+    await pool.query("INSERT INTO agent_sessions (chat_type, chat_id, provider, source_type, generation, external_session_id, workspace_path) VALUES ('direct',$1,'codex','line',3,'admin-memory',$2)",
+      [ADMIN_MID, WORKSPACE]);
     await setBinding(true);
     const svc = service();
     svc.kick(AGENT_ROOM_KEY); await svc.idle();

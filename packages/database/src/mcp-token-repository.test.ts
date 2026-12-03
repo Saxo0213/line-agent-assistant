@@ -39,7 +39,10 @@ database('managed MCP scopes across real Agent replacement', () => {
   const replace = async () => {
     const replaced = await accounts.replaceAgentAccount(agentId, (await accounts.getControlState()).controlEpoch);
     if (!replaced.ok) throw new Error(replaced.code);
-    expect((await pool.query('SELECT count(*) FROM account_administrators WHERE account_id=$1', [agentId])).rows[0].count).toBe('0');
+    // The binding belongs to the Agent role: the replacement keeps the row and the new Agent holds it.
+    expect((await pool.query('SELECT count(*) FROM account_administrators')).rows[0].count).toBe('1');
+    expect(await new AdminRepository(pool).hasPrimary(replaced.account.accountId)).toBe(true);
+    expect(await new AdminRepository(pool).hasPrimary(agentId)).toBe(false);
     return replaced.account.accountId;
   };
 
@@ -870,7 +873,7 @@ database('MCP token & audit repository and target/time message queries', () => {
     const freeJobId = randomUUID();
     await pool.query(`INSERT INTO conversations (account_id, chat_type, chat_id, title) VALUES ('account-agent', 'group', 'group-free', 'Free') ON CONFLICT DO NOTHING`);
     await pool.query(
-      `INSERT INTO room_free_mode (account_id, chat_type, chat_id, enabled_by, expires_at) VALUES ('account-agent', 'group', 'group-free', 'mid-primary-admin', clock_timestamp() + interval '1 hour')`);
+      `INSERT INTO room_free_mode (chat_type, chat_id, enabled_by, expires_at) VALUES ('group', 'group-free', 'mid-primary-admin', clock_timestamp() + interval '1 hour')`);
     await pool.query(
       `INSERT INTO messages (account_id, message_id, event_id, chat_id, chat_type, sender_id, kind, text_content, ingestion_source, occurred_at, raw)
        VALUES ('account-agent', $1, $2, 'group-free', 'group', 'user-member', 'text', 'free', 'live', now(), '{}'::jsonb)`, [freeMessageId, `ev-${freeMessageId}`]);
@@ -897,9 +900,9 @@ database('MCP token & audit repository and target/time message queries', () => {
     // Group admin: the chat rules tools work in the group of the admin row only, and never in a free-mode job.
     await pool.query(`INSERT INTO conversations (account_id, chat_type, chat_id, title) VALUES ('account-agent', 'group', 'group-beta', 'Beta') ON CONFLICT DO NOTHING`);
     await pool.query(
-      `INSERT INTO agent_group_admins (account_id, chat_type, chat_id, member_mid, state, version, actor)
-       VALUES ('account-agent', 'group', 'group-alpha', 'user-alice', 'ACTIVE', 1, 'test'),
-              ('account-agent', 'group', 'group-free', 'user-member', 'ACTIVE', 1, 'test')`);
+      `INSERT INTO agent_group_admins (chat_type, chat_id, member_mid, state, version, actor)
+       VALUES ('group', 'group-alpha', 'user-alice', 'ACTIVE', 1, 'test'),
+              ('group', 'group-free', 'user-member', 'ACTIVE', 1, 'test')`);
     await friends.activate('account-agent', 'user-member', 'test-admin', { kind: 'CHAT', chatType: 'group', chatId: 'group-free' });
     const betaJob = await seedJob({ chatType: 'group', chatId: 'group-beta', senderId: 'user-alice', direct: aliceGrant });
     for (const toolName of ['get_chat_rules', 'set_chat_rules'] as const) {
@@ -910,7 +913,7 @@ database('MCP token & audit repository and target/time message queries', () => {
     expect((await tokens.verifyInternalAgentAccess({ context: groupCtx })).chatRules).toBe(true);
     expect((await tokens.verifyInternalAgentAccess({ context: { sourceType: 'line', jobId: betaJob } })).chatRules).toBe(false);
     expect((await tokens.verifyInternalAgentAccess({ context: memberCtx })).chatRules).toBe(false);
-    await pool.query(`UPDATE agent_group_admins SET state = 'REVOKED', revoked_at = now(), version = 2 WHERE account_id = 'account-agent'`);
+    await pool.query(`UPDATE agent_group_admins SET state = 'REVOKED', revoked_at = now(), version = 2`);
     await friends.revoke('account-agent', 'user-member', 'test-admin', { kind: 'CHAT', chatType: 'group', chatId: 'group-free' });
     expect((await tokens.verifyInternalAgentAccess({ context: groupCtx })).chatRules).toBe(false);
     const folderAudits = (await tokens.listAuditRecords(500)).filter((row) => row.toolName === 'set_chat_default_download_folder' || row.toolName === 'add_chat_download_folder');

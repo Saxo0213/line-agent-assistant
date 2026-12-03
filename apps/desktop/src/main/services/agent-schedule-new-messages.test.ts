@@ -39,7 +39,6 @@ function fakeStore(claims: AgentScheduleClaim[]) {
 
 function harness(messages: ScheduleMessage[], c: AgentScheduleClaim, options: {
   send?: 'sent' | 'failed' | 'unknown' | Error; incomplete?: boolean; admin?: typeof ADMIN | null; reader?: AgentScheduleMessageReader | null; submitError?: Error;
-  agentLineage?: () => Promise<{ currentAccountId: string | null; accountIds: string[] }>;
 } = {}) {
   const store = fakeStore([c]);
   const order: string[] = [];
@@ -58,7 +57,7 @@ function harness(messages: ScheduleMessage[], c: AgentScheduleClaim, options: {
   const publish = vi.fn();
   const service = new AgentScheduleService({
     store, submit: submit as never, sendSystemText: sendSystemText as never, ...(options.reader === null ? {} : { readMessages: options.reader ?? reader }),
-    primaryAdminChat: async () => options.admin === undefined ? ADMIN : options.admin, ...(options.agentLineage ? { agentLineage: options.agentLineage } : {}), onError, publish, now: () => SLOT,
+    primaryAdminChat: async () => options.admin === undefined ? ADMIN : options.admin, onError, publish, now: () => SLOT,
   });
   return { store, reader, sendSystemText, submit, onError, publish, order, service };
 }
@@ -134,14 +133,14 @@ describe('new_messages run', () => {
     expect(h.submit).toHaveBeenCalledWith(expect.objectContaining({ mcpAccountScope: ['agent'] }));
   });
 
-  it('uses the current Agent lineage scope for a claimed new_messages read after replacement', async () => {
+  it('passes the stored references of a claimed new_messages run to the reader and the job unchanged', async () => {
     const h = harness([msg('big', 2, { accountId: 'agent-new' })], claim(newTask({ rules: [llmWhen('big', 'llm')] }), {
-      externalAccountScope: ['agent-old'], targets: [{ accountId: 'agent-old', chatType: 'group', chatId: 'big', title: '群組big' }],
-    }), { agentLineage: async () => ({ currentAccountId: 'agent-new', accountIds: ['agent-new', 'agent-old'] }) });
+      externalAccountScope: ['role:AGENT'], targets: [{ accountId: 'role:AGENT', chatType: 'group', chatId: 'big', title: '群組big' }],
+    }));
     await h.service.tick();
-    expect(h.reader).toHaveBeenCalledWith(expect.objectContaining({ targets: [{ accountId: 'agent-new', chatType: 'group', chatId: 'big', title: '群組big' }],
-      context: { sourceType: 'schedule', accountScope: ['agent-new'] } }));
-    expect(h.submit).toHaveBeenCalledWith(expect.objectContaining({ mcpAccountScope: ['agent-new'] }));
+    expect(h.reader).toHaveBeenCalledWith(expect.objectContaining({ targets: [{ accountId: 'role:AGENT', chatType: 'group', chatId: 'big', title: '群組big' }],
+      context: { sourceType: 'schedule', accountScope: ['role:AGENT'] } }));
+    expect(h.submit).toHaveBeenCalledWith(expect.objectContaining({ mcpAccountScope: ['role:AGENT'] }));
   });
 
   it('creates a job and sends nothing when only llm chats remain', async () => {

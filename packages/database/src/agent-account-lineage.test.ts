@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Pool } from 'pg';
 import { AccountRepository } from './account-repository.js';
 import { AgentRepository } from './agent-repository.js';
-import { ensureLineageSessionRow, mergeLineageConversations, resolveAgentLineage } from './agent-lineage.js';
+import { mergeLineageConversations, resolveAgentLineage } from './agent-lineage.js';
 import { queryAgentRoomHistory } from './agent-room-history.js';
 import { AgentPermissionRepository } from './agent-permissions.js';
 import { MessageRepository } from './message-repository.js';
@@ -65,7 +65,7 @@ database('Agent account lineage', () => {
     await pool.query('INSERT INTO line_accounts(account_id,own_mid) VALUES ($1,$2)', [legacy, mid('9')]);
     await login(accounts, first, mid('a'));
     // Admin binding so the room shares the admin-direct chat across swaps.
-    await pool.query("INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role) VALUES ($1,'direct',$2,$2,'PRIMARY_ADMIN')", [first, ADMIN_MID]);
+    await pool.query("INSERT INTO account_administrators(chat_type,chat_id,user_id,role) VALUES ('direct',$1,$1,'PRIMARY_ADMIN')", [ADMIN_MID]);
     second = await retire(accounts, first);
     await login(accounts, second, mid('b'));
     third = await retire(accounts, second);
@@ -174,37 +174,27 @@ database('Agent account lineage', () => {
     expect(merged.map((item) => [item.accountId, item.chatType, item.title])).toEqual([['new', 'group', 'new title'], ['old', 'direct', 'direct']]);
   });
 
-  it('inherits the predecessor provider session for the same chat only, without touching the old row', async () => {
-    for (const [accountId, chatId] of [[first, 'gs'], [second, 'gs'], [third, 'gs'], [first, 'gt'], [third, 'gt'], [second, 'gt']] as const) {
+  it('keeps one provider session for a chat on the Agent role: a former Agent account and a non-Agent account have none', async () => {
+    // The later folder test reads these chats of the former and of the current Agent account.
+    for (const [accountId, chatId] of [[first, 'gs'], [second, 'gs'], [third, 'gs'], [third, 'gt'], [second, 'gt']] as const) {
       await pool.query("INSERT INTO conversations(account_id,chat_type,chat_id,title) VALUES ($1,'group',$2,'S') ON CONFLICT DO NOTHING", [accountId, chatId]);
     }
     const bind = (accountId: string, chatId: string, externalSessionId: string, generation = 0) => agents.bindSession({
       accountId, chatType: 'group', chatId, provider: 'codex', sourceType: 'line', externalSessionId, generation, workspacePath: WORKSPACE });
-    await bind(first, 'gs', 'ext-first');
-    await bind(second, 'gs', 'ext-second');
-    await bind(first, 'gt', 'ext-gt-first');
-
     const key = { accountId: third, chatType: 'group' as const, chatId: 'gs', provider: 'codex' as const, workspacePath: WORKSPACE };
     expect(await agents.lookupSession(key)).toBeNull();
-    await ensureLineageSessionRow(pool, { ...key, sourceType: 'line' });
-    expect(await agents.lookupSession(key)).toMatchObject({ externalSessionId: 'ext-second' });
-    // The older predecessor is used when the newer one never had this chat.
-    await ensureLineageSessionRow(pool, { accountId: third, chatType: 'group', chatId: 'gt', provider: 'codex' });
-    expect(await agents.lookupSession({ ...key, chatId: 'gt' })).toMatchObject({ externalSessionId: 'ext-gt-first' });
-    // A different provider or a chat without a predecessor row does not inherit.
-    await ensureLineageSessionRow(pool, { accountId: third, chatType: 'group', chatId: 'gs', provider: 'claude' });
-    expect(await agents.lookupSession({ ...key, provider: 'claude' })).toBeNull();
-    // Old rows are unchanged and still belong to their accounts.
-    const rows = (await pool.query("SELECT account_id,external_session_id FROM agent_sessions WHERE chat_id='gs' AND provider='codex'")).rows;
-    expect(rows.find((row) => row.account_id === first)?.external_session_id).toBe('ext-first');
-    expect(rows.find((row) => row.account_id === second)?.external_session_id).toBe('ext-second');
-    // An existing row is never overwritten; a retired account does not inherit from older accounts.
-    const generation = (await pool.query("SELECT generation FROM agent_sessions WHERE account_id=$1 AND chat_id='gs' AND provider='codex'", [third])).rows[0].generation as number;
-    await bind(third, 'gs', 'ext-third', generation);
-    await ensureLineageSessionRow(pool, { ...key, sourceType: 'line' });
+    expect(await bind(third, 'gs', 'ext-third')).toBe(true);
     expect(await agents.lookupSession(key)).toMatchObject({ externalSessionId: 'ext-third' });
-    await ensureLineageSessionRow(pool, { accountId: second, chatType: 'group', chatId: 'gt', provider: 'codex' });
-    expect(await agents.lookupSession({ ...key, accountId: second, chatId: 'gt' })).toBeNull();
+    // The row has no account. Another provider and another chat have their own rows.
+    expect(await agents.lookupSession({ ...key, provider: 'claude' })).toBeNull();
+    expect(await agents.lookupSession({ ...key, chatId: 'gt' })).toBeNull();
+    expect((await pool.query("SELECT count(*)::int AS n FROM agent_sessions WHERE chat_id='gs' AND provider='codex'")).rows[0].n).toBe(1);
+    // A former Agent account and an account without a role neither read nor write the session.
+    for (const accountId of [first, second, legacy]) {
+      expect(await agents.lookupSession({ ...key, accountId })).toBeNull();
+      expect(await bind(accountId, 'gs', 'ext-other')).toBe(false);
+    }
+    expect(await agents.lookupSession(key)).toMatchObject({ externalSessionId: 'ext-third' });
   });
 
   it('continues the shared Agent room session and history after a swap', async () => {
@@ -212,7 +202,7 @@ database('Agent account lineage', () => {
     for (const accountId of [second, third]) {
       await pool.query("INSERT INTO conversations(account_id,chat_type,chat_id,title,agent_enabled) VALUES ($1,'direct',$2,'Admin',true) ON CONFLICT DO NOTHING", [accountId, ADMIN_MID]);
     }
-    await agents.bindSession({ accountId: second, chatType: 'direct', chatId: ADMIN_MID, provider: 'codex', sourceType: 'line',
+    await agents.bindSession({ accountId: third, chatType: 'direct', chatId: ADMIN_MID, provider: 'codex', sourceType: 'line',
       externalSessionId: 'room-memory', generation: 0, workspacePath: WORKSPACE });
     const queued = await agents.enqueueUiJob({ provider: 'codex', requestId: 'lineage-room', prompt: 'continue', workspacePath: WORKSPACE });
     const claimed = (await agents.claimNext({ accountId: null, chatType: null, chatId: null } as never))!;
@@ -229,15 +219,16 @@ database('Agent account lineage', () => {
     expect(page.items.map((item) => item.prompt)).toEqual(expect.arrayContaining(['old admin ask', 'continue']));
   });
 
-  it('reuses the predecessor chat folder for the current Agent only', async () => {
+  it('keys the chat folder by the Agent role and serves the current Agent only', async () => {
     const permissions = new AgentPermissionRepository(pool);
-    const oldFolder = await permissions.ensureChatFolder(second, 'group', 'gs', 'test');
     const current = await permissions.ensureChatFolder(third, 'group', 'gs', 'test');
-    expect(current.folderId).toBe(oldFolder.folderId);
-    expect((await pool.query("SELECT count(*) FROM chat_folders WHERE chat_id='gs' AND account_id=$1", [third])).rows[0].count).toBe('0');
-    expect((await permissions.getChatFolderForConversation(third, 'group', 'gs'))?.folderId).toBe(oldFolder.folderId);
-    // A retired account never resolves through the lineage, and a chat without a predecessor folder gets its own.
+    expect((await permissions.ensureChatFolder(third, 'group', 'gs', 'test')).folderId).toBe(current.folderId);
+    expect((await pool.query("SELECT count(*) FROM chat_folders WHERE chat_id='gs' AND account_ref='role:AGENT'")).rows[0].count).toBe('1');
+    expect((await permissions.getChatFolderForConversation(third, 'group', 'gs'))?.folderId).toBe(current.folderId);
+    // A retired account has no right to the role reference, so it neither reads nor creates a folder.
     expect(await permissions.getChatFolderForConversation(first, 'group', 'gs')).toBeNull();
+    expect(await permissions.getChatFolderForConversation(second, 'group', 'gs')).toBeNull();
+    await expect(permissions.ensureChatFolder(second, 'group', 'gs', 'test')).rejects.toMatchObject({ code: 'INVALID_CHAT' });
     const fresh = await permissions.ensureChatFolder(third, 'group', 'g2', 'test');
     expect(fresh.accountId).toBe(third);
   });

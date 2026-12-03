@@ -2092,7 +2092,8 @@ export class McpService {
         const delivery = input.delivery ?? { mode: 'primary_admin' as const };
         const referencedAccounts = [...new Set([...targets.map((target) => target.accountId), ...(delivery.mode === 'line_target' ? [delivery.target.accountId] : [])])];
         const accountScope = [...authorizedAccountIds];
-        if (referencedAccounts.some((accountId) => !authorizedAccountIds.includes(accountId))) {
+        // A role reference (role:AGENT) is checked against the scope by the schedule service after it resolves the reference.
+        if (referencedAccounts.some((accountId) => !accountId.startsWith('role:') && !authorizedAccountIds.includes(accountId))) {
           return { error: { code: 'SCHEDULE_INVALID_TARGET', message: 'Schedule target is outside the authorized account scope.' } };
         }
         const schedule = await handler.createExternal({ title: input.title, prompt: input.prompt ?? '', recurrence: this.scheduleRecurrence(input.recurrence),

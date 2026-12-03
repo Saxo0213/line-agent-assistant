@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentProvider, WritableConversationKey } from '@line-agent/contracts';
 import type { Pool } from 'pg';
-import { ensureLineageSessionRow } from './agent-lineage.js';
+import { currentRoleAccountSql } from './account-ref.js';
+import { lockAgentSession } from './agent-sessions.js';
 import { lockAndCheckFreeMode } from './agent-authorization.js';
 import { FREE_MODE_MEMBER_ID } from './agent-permissions.js';
 import { ownMessageSql } from './name-resolution.js';
@@ -30,48 +31,60 @@ interface FreeModeDbRow { account_id: string; chat_type: FreeModeChatType; chat_
 const toRow = (row: FreeModeDbRow): FreeModeRow => ({ accountId: row.account_id, chatType: row.chat_type, chatId: row.chat_id,
   enabledBy: row.enabled_by, expiresAt: row.expires_at });
 
-/** Durable group free-mode state and the free-mode job insert (docs/architecture/group-free-mode.md). */
+/**
+ * Durable group free-mode state and the free-mode job insert (docs/architecture/group-free-mode.md).
+ * The free mode of a chat belongs to the Agent role (docs/design/agent-role-binding.md, migration 141): a row has the key
+ * (chat_type, chat_id) and no account id. The account id of a key only passes the gate: a read or a write applies only when that
+ * account holds the AGENT role now, so Primary Admin monitor traffic never uses a row. A row that a method returns carries the
+ * account id of the key (list: the current Agent account).
+ */
 export class RoomFreeModeRepository {
   constructor(private readonly pool: Pool) {}
 
-  /** Turns free mode on (or resets the window) until `expiresAt`. */
+  /** Turns free mode on (or resets the window) until `expiresAt`. Throws when the account does not hold the AGENT role now. */
   async activate(key: FreeModeKey, enabledBy: string, expiresAt: Date): Promise<FreeModeRow> {
-    const result = await this.pool.query<FreeModeDbRow>(
-      `INSERT INTO room_free_mode(account_id, chat_type, chat_id, enabled_by, expires_at) VALUES ($1,$2,$3,$4,$5)
-       ON CONFLICT (account_id, chat_type, chat_id)
+    const result = await this.pool.query<Omit<FreeModeDbRow, 'account_id'>>(
+      `INSERT INTO room_free_mode(chat_type, chat_id, enabled_by, expires_at)
+       SELECT $2, $3, $4, $5::timestamptz WHERE ${currentRoleAccountSql('$1', 'AGENT')}
+       ON CONFLICT (chat_type, chat_id)
        DO UPDATE SET enabled_by = EXCLUDED.enabled_by, expires_at = EXCLUDED.expires_at, updated_at = now()
-       RETURNING account_id, chat_type, chat_id, enabled_by, expires_at`,
+       RETURNING chat_type, chat_id, enabled_by, expires_at`,
       [key.accountId, key.chatType, key.chatId, enabledBy, expiresAt]);
-    return toRow(result.rows[0]!);
+    if (!result.rows[0]) throw new Error('Free mode belongs to the Agent account.');
+    return toRow({ ...result.rows[0], account_id: key.accountId });
   }
 
   /** Returns true when a row existed. */
   async deactivate(key: FreeModeKey): Promise<boolean> {
     const result = await this.pool.query(
-      'DELETE FROM room_free_mode WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3', [key.accountId, key.chatType, key.chatId]);
+      `DELETE FROM room_free_mode WHERE chat_type = $2 AND chat_id = $3 AND ${currentRoleAccountSql('$1', 'AGENT')}`,
+      [key.accountId, key.chatType, key.chatId]);
     return (result.rowCount ?? 0) > 0;
   }
 
   async get(key: FreeModeKey): Promise<FreeModeRow | null> {
-    const result = await this.pool.query<FreeModeDbRow>(
-      `SELECT account_id, chat_type, chat_id, enabled_by, expires_at FROM room_free_mode
-       WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3`, [key.accountId, key.chatType, key.chatId]);
-    return result.rows[0] ? toRow(result.rows[0]) : null;
+    const result = await this.pool.query<Omit<FreeModeDbRow, 'account_id'>>(
+      `SELECT chat_type, chat_id, enabled_by, expires_at FROM room_free_mode
+       WHERE chat_type = $2 AND chat_id = $3 AND ${currentRoleAccountSql('$1', 'AGENT')}`, [key.accountId, key.chatType, key.chatId]);
+    return result.rows[0] ? toRow({ ...result.rows[0], account_id: key.accountId }) : null;
   }
 
+  /** Every row, with the account id of the Agent account now. Without an Agent account the list is empty. */
   async list(): Promise<FreeModeRow[]> {
     const result = await this.pool.query<FreeModeDbRow>(
-      'SELECT account_id, chat_type, chat_id, enabled_by, expires_at FROM room_free_mode ORDER BY expires_at');
+      `SELECT a.account_id, r.chat_type, r.chat_id, r.enabled_by, r.expires_at
+       FROM room_free_mode r JOIN line_accounts a ON a.product_role = 'AGENT' ORDER BY r.expires_at`);
     return result.rows.map(toRow);
   }
 
   /**
    * Deletes the row only if it still ends at `expiresAt` (a reset in between keeps it). Returns true when the row was removed.
+   * No account gate: only the timer of a window that the Agent armed calls this, and it must also work after a replacement.
    */
   async expire(key: FreeModeKey, expiresAt: Date): Promise<boolean> {
     const result = await this.pool.query(
-      `DELETE FROM room_free_mode WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3 AND expires_at = $4`,
-      [key.accountId, key.chatType, key.chatId, expiresAt]);
+      `DELETE FROM room_free_mode WHERE chat_type = $1 AND chat_id = $2 AND expires_at = $3`,
+      [key.chatType, key.chatId, expiresAt]);
     return (result.rowCount ?? 0) > 0;
   }
 
@@ -105,10 +118,9 @@ export class RoomFreeModeRepository {
         await client.query('COMMIT');
         return null;
       }
-      await ensureLineageSessionRow(client, { accountId: key.accountId, chatType: key.chatType, chatId: key.chatId, provider: input.provider });
-      const session = await client.query<{ generation: number }>(
-        `SELECT generation FROM agent_sessions WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3 AND provider = $4
-          AND source_type = 'line' FOR UPDATE`, [key.accountId, key.chatType, key.chatId, input.provider]);
+      // The session belongs to the Agent role: an account that does not hold the AGENT role now has none and gets no free-mode job.
+      const sessionGeneration = await lockAgentSession(client, { accountId: key.accountId, chatType: key.chatType, chatId: key.chatId, provider: input.provider });
+      if (sessionGeneration === null) { await client.query('COMMIT'); return null; }
       const jobId = randomUUID();
       const inserted = await client.query<{ job_id: string }>(
         `INSERT INTO agent_jobs(job_id, account_id, chat_type, chat_id, provider, source_type, source_message_id, source_sender_id, prompt,
@@ -116,7 +128,7 @@ export class RoomFreeModeRepository {
          VALUES($1,$2,$3,$4,$5,'line',$6,$7,$8,$9,$10,$11,'queued',NULL,NULL,true)
          ON CONFLICT(account_id, source_message_id) WHERE source_type = 'line' AND retry_of_job_id IS NULL DO NOTHING RETURNING job_id`,
         [jobId, key.accountId, key.chatType, key.chatId, input.provider, input.sourceMessageId, FREE_MODE_MEMBER_ID, input.prompt,
-          input.workspacePath, session.rows[0]?.generation ?? 0, control.rows[0].control_epoch]);
+          input.workspacePath, sessionGeneration, control.rows[0].control_epoch]);
       await client.query('COMMIT');
       return inserted.rows[0] ? { jobId } : null;
     } catch (error) {

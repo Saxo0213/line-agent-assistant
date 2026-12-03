@@ -100,7 +100,10 @@ database('internal Agent MCP capability transport', () => {
       const account = `acct-line-${randomUUID().slice(0, 8)}`;
       const accounts = new AccountRepository(pool);
       await accounts.ensureAccount(account);
-      await pool.query("UPDATE line_accounts SET mode = 'ACTIVE_CONTROL' WHERE account_id = $1", [account]);
+      // The binding belongs to the Agent role: this account takes the role and a new binding.
+      await pool.query("UPDATE line_accounts SET product_role = NULL WHERE product_role = 'AGENT'");
+      await pool.query("UPDATE line_accounts SET mode = 'ACTIVE_CONTROL', product_role = 'AGENT' WHERE account_id = $1", [account]);
+      await pool.query('DELETE FROM account_administrators');
       await new AdminRepository(pool).bindPrimary(account, 'chat-admin', 'u-admin');
       const chatId = 'chat-admin';
       await pool.query(`INSERT INTO conversations (account_id, chat_type, chat_id, title) VALUES ($1, 'direct', $2, 'Admin') ON CONFLICT DO NOTHING`, [account, chatId]);
@@ -108,7 +111,7 @@ database('internal Agent MCP capability transport', () => {
       await pool.query(
         `INSERT INTO messages (account_id, message_id, event_id, chat_id, chat_type, sender_id, kind, text_content, ingestion_source, occurred_at, raw)
          VALUES ($1, $2, $3, $4, 'direct', 'u-admin', 'text', 'hi', 'live', now(), '{}'::jsonb)`, [account, messageId, `ev-${messageId}`, chatId]);
-      await pool.query(`INSERT INTO agent_sessions (account_id, chat_type, chat_id, provider, source_type) VALUES ($1, 'direct', $2, 'codex', 'line') ON CONFLICT DO NOTHING`, [account, chatId]);
+      await pool.query(`INSERT INTO agent_sessions (chat_type, chat_id, provider, source_type) VALUES ('direct', $1, 'codex', 'line') ON CONFLICT DO NOTHING`, [chatId]);
       const epoch = Number((await pool.query('SELECT control_epoch FROM account_control WHERE singleton = true')).rows[0].control_epoch);
       const jobId = randomUUID();
       await pool.query(
@@ -118,11 +121,12 @@ database('internal Agent MCP capability transport', () => {
       const allowed = await h.rpc(token, 'tools/call', { name: 'list_targets', arguments: {} });
       expect(allowed.status).toBe(200);
       const before = await auditCount('SCOPE_DENIED', 'list_targets');
-      await pool.query('DELETE FROM account_administrators WHERE account_id = $1', [account]);
+      await pool.query('DELETE FROM account_administrators');
       const denied = await h.rpc(token, 'tools/call', { name: 'list_targets', arguments: {} });
       expect(denied.status).toBe(403);
       expect(await auditCount('SCOPE_DENIED', 'list_targets')).toBe(before + 1);
       expect((await h.rpc(token, 'tools/list')).status).toBe(403);
+      await pool.query('UPDATE line_accounts SET product_role = NULL WHERE account_id = $1', [account]);
     } finally { await h.close(); }
   });
 

@@ -102,16 +102,16 @@ database('Agent permissions, chat folders and folder links', () => {
   const set = (subject: Parameters<AgentPermissionRepository['setPermission']>[0]['subject'], permission: AgentPermissionId, effect: 'ALLOW' | 'DENY' | 'INHERIT', expectedVersion: number, chatId = 'g1') =>
     repo.setPermission({ accountId: ACCOUNT, subject, chatType: 'group', chatId, permission, effect, expectedVersion }, 'tester');
   const seedLegacy = async (kind: 'EVERYONE' | 'USER', mid: string | null, permission: AgentPermissionId, effect: 'ALLOW' | 'DENY') => {
-    await pool.query(`INSERT INTO agent_permission_rules (account_id, subject_kind, subject_mid, permission, effect, version, updated_by)
-      VALUES ($1,$2,$3,$4,$5,1,'legacy-test')`, [ACCOUNT, kind, mid, permission, effect]);
+    await pool.query(`INSERT INTO agent_permission_rules (subject_kind, subject_mid, permission, effect, version, updated_by)
+      VALUES ($1,$2,$3,$4,1,'legacy-test')`, [kind, mid, permission, effect]);
   };
   const current = async (subject: 'EVERYONE' | string, permission: string): Promise<number> => {
     const rows = await pool.query<{ version: string }>(
-      `SELECT version FROM agent_permission_rules WHERE account_id=$1 AND permission=$2 AND subject_mid=$3 AND chat_type='group' AND chat_id='g1'`, [ACCOUNT, permission, subject]);
+      `SELECT version FROM agent_permission_rules WHERE permission=$1 AND subject_mid=$2 AND chat_type='group' AND chat_id='g1'`, [permission, subject]);
     return rows.rows[0] ? Number(rows.rows[0].version) : 0;
   };
   const clearRules = async () => {
-    await pool.query('DELETE FROM agent_permission_rules WHERE account_id = $1', [ACCOUNT]);
+    await pool.query('DELETE FROM agent_permission_rules');
     await pool.query('DELETE FROM agent_permission_global_defaults');
   };
 

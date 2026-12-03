@@ -1,5 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
-import { McpDomainError } from './mcp-token-repository.js';
+import { isCurrentRoleAccount } from './account-ref.js';
 import { CONVERSATION_TITLE_SQL } from './name-resolution.js';
 
 type Queryable = Pick<Pool, 'query'> | Pick<PoolClient, 'query'>;
@@ -12,7 +12,6 @@ export const EXTERNAL_SESSION_WATCH_HOURS = 24;
 
 export interface ExternalSessionRecord {
   sessionKey: string;
-  accountId: string;
   seq: number;
   label: string;
   createdAt: string;
@@ -52,7 +51,7 @@ export interface ExternalSessionReplyRecord {
 }
 
 interface SessionRow {
-  session_key: string; account_id: string; seq: number; label: string;
+  session_key: string; seq: number; label: string;
   created_at: Date; last_seen_at: Date; closed_at: Date | null;
 }
 interface ReplyRow {
@@ -61,11 +60,11 @@ interface ReplyRow {
   created_at: Date; delivered_at: Date | null;
 }
 
-const SESSION_COLUMNS = 'session_key, account_id, seq, label, created_at, last_seen_at, closed_at';
+const SESSION_COLUMNS = 'session_key, seq, label, created_at, last_seen_at, closed_at';
 const REPLY_COLUMNS = 'reply_id, session_key, source, inbound_message_id, text, attachment_ids, note, chat_id, sender_id, created_at, delivered_at';
 
 const sessionOf = (row: SessionRow): ExternalSessionRecord => ({
-  sessionKey: row.session_key, accountId: row.account_id, seq: row.seq, label: row.label,
+  sessionKey: row.session_key, seq: row.seq, label: row.label,
   createdAt: row.created_at.toISOString(), lastSeenAt: row.last_seen_at.toISOString(),
   closedAt: row.closed_at ? row.closed_at.toISOString() : null,
 });
@@ -85,25 +84,24 @@ export class ExternalSessionRepository {
   constructor(private readonly pool: Pool) {}
 
   /**
-   * Creates the session or renews it. A new key gets the next `seq` of the account. A known key keeps its seq and label,
-   * is reopened and gets a new last_seen_at. It must run inside a transaction (the seq lock is a transaction lock).
-   * A key that belongs to another account is refused with INVALID_INPUT.
+   * Creates the session or renews it. A new key gets the next global `seq` (the highest `seq` plus one). A known key keeps its seq
+   * and label, is reopened and gets a new last_seen_at. It must run inside a transaction (the seq lock is a transaction lock).
+   * A session belongs to the Agent role, so it has no account id.
    */
-  async upsertSession(client: Pick<PoolClient, 'query'>, input: { accountId: string; sessionKey: string; label: string }): Promise<ExternalSessionRecord> {
-    await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', ['external_sessions_seq', input.accountId]);
+  async upsertSession(client: Pick<PoolClient, 'query'>, input: { sessionKey: string; label: string }): Promise<ExternalSessionRecord> {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1), 0)', ['external_sessions_seq']);
     const known = await client.query<SessionRow>(`SELECT ${SESSION_COLUMNS} FROM external_sessions WHERE session_key = $1 FOR UPDATE`, [input.sessionKey]);
     if (known.rows[0]) {
-      if (known.rows[0].account_id !== input.accountId) throw new McpDomainError('INVALID_INPUT', 'The session key is not available.');
       const renewed = await client.query<SessionRow>(
         `UPDATE external_sessions SET last_seen_at = clock_timestamp(), closed_at = NULL WHERE session_key = $1 RETURNING ${SESSION_COLUMNS}`,
         [input.sessionKey]);
       return sessionOf(renewed.rows[0]!);
     }
     const created = await client.query<SessionRow>(
-      `INSERT INTO external_sessions (session_key, account_id, seq, label)
-       SELECT $1, $2, COALESCE(MAX(seq), 0) + 1, $3 FROM external_sessions WHERE account_id = $2
+      `INSERT INTO external_sessions (session_key, seq, label)
+       SELECT $1, COALESCE(MAX(seq), 0) + 1, $2 FROM external_sessions
        RETURNING ${SESSION_COLUMNS}`,
-      [input.sessionKey, input.accountId, input.label]);
+      [input.sessionKey, input.label]);
     return sessionOf(created.rows[0]!);
   }
 
@@ -132,60 +130,63 @@ export class ExternalSessionRepository {
    * Opens the watch of a session for one direct chat, or extends it: last_sent_at is now and the watch ends
    * EXTERNAL_SESSION_WATCH_HOURS hours later. A closed watch is reopened.
    */
-  async openOrExtendWatch(input: { sessionKey: string; accountId: string; chatId: string }, queryable: Queryable = this.pool): Promise<void> {
+  async openOrExtendWatch(input: { sessionKey: string; chatId: string }, queryable: Queryable = this.pool): Promise<void> {
     await queryable.query(
-      `INSERT INTO external_session_watches (session_key, account_id, chat_id, last_sent_at, expires_at, closed_at)
-       VALUES ($1, $2, $3, clock_timestamp(), clock_timestamp() + make_interval(hours => $4), NULL)
-       ON CONFLICT (session_key, account_id, chat_id) DO UPDATE
+      `INSERT INTO external_session_watches (session_key, chat_id, last_sent_at, expires_at, closed_at)
+       VALUES ($1, $2, clock_timestamp(), clock_timestamp() + make_interval(hours => $3), NULL)
+       ON CONFLICT (session_key, chat_id) DO UPDATE
          SET last_sent_at = EXCLUDED.last_sent_at, expires_at = EXCLUDED.expires_at, closed_at = NULL`,
-      [input.sessionKey, input.accountId, input.chatId, EXTERNAL_SESSION_WATCH_HOURS]);
+      [input.sessionKey, input.chatId, EXTERNAL_SESSION_WATCH_HOURS]);
   }
 
   /**
    * The session that gets an inbound message of a contact in a direct chat. Only an open session with an open watch for the chat
    * counts. A quoted message that was sent for such a session wins; otherwise the watch with the newest last_sent_at. Null when no
-   * watch is open. An idle session is closed first.
+   * watch is open. An idle session is closed first. `accountId` is the account of the live message. It counts only when it holds the
+   * AGENT role now; any other account (for example the Primary Admin monitor) gets null.
    */
   async findSessionForContactMessage(input: { accountId: string; chatId: string; quotedMessageId?: string | null },
     queryable: Queryable = this.pool): Promise<ExternalSessionRecord | null> {
+    if (!await isCurrentRoleAccount(queryable, input.accountId, 'AGENT')) return null;
     await this.closeIdleSessions(queryable);
     const columns = SESSION_COLUMNS.split(', ').map((column) => `s.${column}`).join(', ');
-    const open = `w.account_id = $1 AND w.chat_id = $2 AND w.closed_at IS NULL AND w.expires_at > clock_timestamp() AND s.closed_at IS NULL`;
+    const open = `w.chat_id = $1 AND w.closed_at IS NULL AND w.expires_at > clock_timestamp() AND s.closed_at IS NULL`;
     if (input.quotedMessageId) {
       const quoted = await queryable.query<SessionRow>(
         `SELECT ${columns}
          FROM external_session_messages m
          JOIN external_sessions s ON s.session_key = m.session_key
          JOIN external_session_watches w ON w.session_key = s.session_key
-         WHERE m.account_id = $1 AND m.line_message_id = $3 AND ${open}`, [input.accountId, input.chatId, input.quotedMessageId]);
+         WHERE m.account_id = $3 AND m.line_message_id = $2 AND ${open}`, [input.chatId, input.quotedMessageId, input.accountId]);
       if (quoted.rows[0]) return sessionOf(quoted.rows[0]);
     }
     const newest = await queryable.query<SessionRow>(
       `SELECT ${columns}
        FROM external_session_watches w JOIN external_sessions s ON s.session_key = w.session_key
        WHERE ${open}
-       ORDER BY w.last_sent_at DESC, s.seq DESC LIMIT 1`, [input.accountId, input.chatId]);
+       ORDER BY w.last_sent_at DESC, s.seq DESC LIMIT 1`, [input.chatId]);
     return newest.rows[0] ? sessionOf(newest.rows[0]) : null;
   }
 
-  async getSession(accountId: string, sessionKey: string, queryable: Queryable = this.pool): Promise<ExternalSessionRecord | null> {
+  async getSession(sessionKey: string, queryable: Queryable = this.pool): Promise<ExternalSessionRecord | null> {
     const result = await queryable.query<SessionRow>(
-      `SELECT ${SESSION_COLUMNS} FROM external_sessions WHERE session_key = $1 AND account_id = $2`, [sessionKey, accountId]);
+      `SELECT ${SESSION_COLUMNS} FROM external_sessions WHERE session_key = $1`, [sessionKey]);
     return result.rows[0] ? sessionOf(result.rows[0]) : null;
   }
 
-  async getSessionBySeq(accountId: string, seq: number, queryable: Queryable = this.pool): Promise<ExternalSessionRecord | null> {
+  async getSessionBySeq(seq: number, queryable: Queryable = this.pool): Promise<ExternalSessionRecord | null> {
     const result = await queryable.query<SessionRow>(
-      `SELECT ${SESSION_COLUMNS} FROM external_sessions WHERE account_id = $1 AND seq = $2`, [accountId, seq]);
+      `SELECT ${SESSION_COLUMNS} FROM external_sessions WHERE seq = $1`, [seq]);
     return result.rows[0] ? sessionOf(result.rows[0]) : null;
   }
 
   /**
-   * Open sessions of the account with activity in the last `windowHours` hours, in seq order (the WAITING_SESSION_LIST_MAX most
-   * recently active ones). `lastText` is the stored text of the last LINE message that was sent for the session, or null when the
-   * message is not stored or has no text.
+   * Open sessions with activity in the last `windowHours` hours, in seq order (the WAITING_SESSION_LIST_MAX most recently active
+   * ones). `lastText` is the stored text of the last LINE message that was sent for the session, or null when the message is not
+   * stored or has no text. `accountId` is the account of the job; it gets the list only when it holds the AGENT role now.
    */
   async listWaitingSessions(accountId: string, windowHours: number, queryable: Queryable = this.pool): Promise<WaitingSessionRecord[]> {
+    if (!await isCurrentRoleAccount(queryable, accountId, 'AGENT')) return [];
     const result = await queryable.query<{ seq: number; label: string; text_content: string | null }>(
       `SELECT s.seq, s.label, last_message.text_content
        FROM external_sessions s
@@ -197,9 +198,9 @@ export class ExternalSessionRepository {
          ORDER BY x.sent_at DESC, x.line_message_id DESC
          LIMIT 1
        ) last_message ON true
-       WHERE s.account_id = $1 AND s.closed_at IS NULL AND s.last_seen_at > clock_timestamp() - make_interval(hours => $2)
+       WHERE s.closed_at IS NULL AND s.last_seen_at > clock_timestamp() - make_interval(hours => $1)
        ORDER BY s.last_seen_at DESC, s.seq DESC
-       LIMIT $3`, [accountId, windowHours, WAITING_SESSION_LIST_MAX]);
+       LIMIT $2`, [windowHours, WAITING_SESSION_LIST_MAX]);
     return result.rows.map((row) => ({ seq: row.seq, label: row.label, lastText: row.text_content })).sort((a, b) => a.seq - b.seq);
   }
 
@@ -214,7 +215,8 @@ export class ExternalSessionRepository {
                         WHERE a.account_id = m.account_id AND a.message_id = m.message_id), '{}') AS attachment_ids
        FROM agent_jobs j
        JOIN messages m ON m.account_id = j.account_id AND m.message_id = j.source_message_id
-       JOIN account_administrators aa ON aa.account_id = m.account_id AND aa.user_id = m.sender_id AND aa.role = 'PRIMARY_ADMIN'
+       JOIN line_accounts ag ON ag.account_id = m.account_id AND ag.product_role = 'AGENT'
+       JOIN account_administrators aa ON aa.agent_role = 'AGENT' AND aa.user_id = m.sender_id AND aa.role = 'PRIMARY_ADMIN'
        WHERE (j.job_id = $1 OR j.folded_into = $1) AND j.source_type = 'line' AND j.chat_type = 'direct'
        ORDER BY m.occurred_at DESC, j.queue_position DESC
        LIMIT 1`, [jobId]);
@@ -222,11 +224,15 @@ export class ExternalSessionRepository {
     return row ? { accountId: row.account_id, messageId: row.message_id, text: row.text, attachmentIds: row.attachment_ids } : null;
   }
 
-  /** The session of a LINE message that was sent for a session (a quoted message). An idle session is closed first. */
+  /**
+   * The session of a LINE message that was sent for a session (a quoted message). An idle session is closed first. `accountId` is the
+   * account of the live message; it counts only when it holds the AGENT role now, else the result is null.
+   */
   async findByQuotedMessage(accountId: string, lineMessageId: string, queryable: Queryable = this.pool): Promise<ExternalSessionRecord | null> {
+    if (!await isCurrentRoleAccount(queryable, accountId, 'AGENT')) return null;
     await this.closeIdleSessions(queryable);
     const result = await queryable.query<SessionRow>(
-      `SELECT s.session_key, s.account_id, s.seq, s.label, s.created_at, s.last_seen_at, s.closed_at
+      `SELECT s.session_key, s.seq, s.label, s.created_at, s.last_seen_at, s.closed_at
        FROM external_session_messages m JOIN external_sessions s ON s.session_key = m.session_key
        WHERE m.account_id = $1 AND m.line_message_id = $2`, [accountId, lineMessageId]);
     return result.rows[0] ? sessionOf(result.rows[0]) : null;
@@ -238,13 +244,11 @@ export class ExternalSessionRepository {
   }
 
   /** Sets closed_at. It returns false when the session is unknown or already closed. */
-  async closeSession(accountId: string, sessionKey: string, queryable: Queryable = this.pool): Promise<boolean> {
+  async closeSession(sessionKey: string, queryable: Queryable = this.pool): Promise<boolean> {
     const result = await queryable.query(
-      'UPDATE external_sessions SET closed_at = clock_timestamp() WHERE session_key = $1 AND account_id = $2 AND closed_at IS NULL',
-      [sessionKey, accountId]);
+      'UPDATE external_sessions SET closed_at = clock_timestamp() WHERE session_key = $1 AND closed_at IS NULL', [sessionKey]);
     await queryable.query(
-      'UPDATE external_session_watches SET closed_at = clock_timestamp() WHERE session_key = $1 AND account_id = $2 AND closed_at IS NULL',
-      [sessionKey, accountId]);
+      'UPDATE external_session_watches SET closed_at = clock_timestamp() WHERE session_key = $1 AND closed_at IS NULL', [sessionKey]);
     return (result.rowCount ?? 0) > 0;
   }
 
@@ -313,12 +317,12 @@ export class ExternalSessionRepository {
     return new Map(result.rows.map((row) => [row.chat_id, { title: row.title, name: row.name }]));
   }
 
-  /** True when a reply of this account lists the attachment id; read_message_attachment of an external client needs it. */
-  async isAttachmentListed(accountId: string, attachmentId: string, queryable: Queryable = this.pool): Promise<boolean> {
+  /** True when a reply of a session lists the attachment id; read_message_attachment of an external client needs it. */
+  async isAttachmentListed(attachmentId: string, queryable: Queryable = this.pool): Promise<boolean> {
     if (!UUID_PATTERN.test(attachmentId)) return false;
     const result = await queryable.query(
       `SELECT 1 FROM external_session_replies r JOIN external_sessions s ON s.session_key = r.session_key
-       WHERE s.account_id = $1 AND $2::uuid = ANY(r.attachment_ids) LIMIT 1`, [accountId, attachmentId]);
+       WHERE $1::uuid = ANY(r.attachment_ids) LIMIT 1`, [attachmentId]);
     return (result.rowCount ?? 0) > 0;
   }
 }

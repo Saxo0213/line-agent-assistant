@@ -531,6 +531,7 @@ span.avatar-placeholder{background:#e6ecea;color:#6c817d}
 .todo-batch-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:0 0 8px}
 .todo-batch-bar .todo-select-all{display:inline-flex;flex-direction:row;align-items:center;gap:6px;margin:0}
 .todo-meta .todo-select{margin:0}
+.todo-pinned-badge{background:color-mix(in srgb,var(--primary) 18%,var(--surface));color:var(--primary);font-weight:600;white-space:nowrap}
 .tasks-badge{white-space:nowrap}
 .tasks-status-working{background:color-mix(in srgb,var(--primary) 18%,var(--surface));color:var(--primary)}
 .tasks-status-planned,.tasks-status-waiting{background:var(--subtle);color:var(--secondary)}

@@ -20,6 +20,8 @@ database('Project folder repository (real database)', () => {
   beforeAll(async () => {
     ({ pool, close } = await createTestDatabase());
     repo = new ProjectFolderRepository(pool);
+    // The folders belong to the Agent role: only the account that holds the role now can read or write them.
+    await pool.query("INSERT INTO line_accounts(account_id, product_role) VALUES ('acc', 'AGENT'), ('monitor', 'PRIMARY_ADMIN')");
   });
   afterAll(async () => { await close(); });
 
@@ -64,7 +66,19 @@ database('Project folder repository (real database)', () => {
 
   it('rejects an unknown mode at the database level', async () => {
     await expect(pool.query(
-      "INSERT INTO agent_project_folders (account_id, chat_type, chat_id, path, mode, created_by) VALUES ('acc','group','g9','D:\\x','WRITE','a')")).rejects.toThrow();
+      "INSERT INTO agent_project_folders (chat_type, chat_id, path, mode, created_by) VALUES ('group','g9','D:\\x','WRITE','a')")).rejects.toThrow();
+  });
+
+  it('keeps the folders after an Agent account replacement and hides them from a non-Agent account', async () => {
+    const monitor = { ...OTHER, accountId: 'monitor' };
+    expect(await repo.list(monitor)).toEqual([]);
+    await expect(repo.bind(monitor, 'D:\\Company\\Monitor', 'READ', 'mid-admin')).rejects.toThrow();
+    expect(await repo.unbindAll(monitor, 'mid-admin')).toEqual([]);
+    await pool.query("INSERT INTO line_accounts(account_id) VALUES ('acc-next')");
+    await pool.query("UPDATE line_accounts SET product_role = NULL WHERE account_id = 'acc'");
+    await pool.query("UPDATE line_accounts SET product_role = 'AGENT' WHERE account_id = 'acc-next'");
+    expect(await repo.list(OTHER)).toEqual([]);
+    expect((await repo.list({ ...OTHER, accountId: 'acc-next' })).map((row) => row.path)).toEqual(['D:\\Company\\Extra']);
   });
 });
 

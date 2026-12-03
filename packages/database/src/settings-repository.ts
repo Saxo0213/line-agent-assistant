@@ -1,5 +1,6 @@
-import { AGENT_PERSONA_MAX_LENGTH, AgentLivelinessSchema, AgentResidentLimitsSchema, DEFAULT_AGENT_RESIDENT_LIMITS, type AgentResidentLimits, type AgentLiveliness, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX,AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN, AgentStatusIconsSchema, DEFAULT_AGENT_STATUS_ICONS, type AgentProvider, type AgentStatusIcons, type ConversationKey, DEFAULT_DOWNLOAD_BRIDGE_INTERVALS, DownloadBridgeIntervalsSchema, type DownloadBridgeIntervals } from '@line-agent/contracts';
+import { LOCAL_AGENT_ROOM_CHAT_ID, AGENT_PERSONA_MAX_LENGTH, AgentLivelinessSchema, AgentResidentLimitsSchema, DEFAULT_AGENT_RESIDENT_LIMITS, type AgentResidentLimits, type AgentLiveliness, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX,AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN, AgentStatusIconsSchema, DEFAULT_AGENT_STATUS_ICONS, type AgentProvider, type AgentStatusIcons, type ConversationKey, DEFAULT_DOWNLOAD_BRIDGE_INTERVALS, DownloadBridgeIntervalsSchema, type DownloadBridgeIntervals } from '@line-agent/contracts';
 import type { Pool } from 'pg';
+import { currentRoleAccountSql } from './account-ref.js';
 
 /** The Claude model aliases a chat may select with /model. */
 export type ClaudeModelAlias = 'haiku' | 'sonnet' | 'opus';
@@ -326,88 +327,114 @@ export class SettingsRepository {
     } finally { client.release(); }
   }
 
-  /** `provider` is the chat's override set by the Primary Administrator's /agent command; null follows the global default. */
+  /**
+   * The per-chat Agent settings belong to the Agent role (docs/design/agent-role-binding.md, migration 141). They are stored under
+   * (chat_type, chat_id) in agent_chat_settings. The account id of the key only passes the gate: a read or a write applies only when
+   * that account holds the AGENT role now and has the conversation, so Primary Admin monitor traffic never uses these settings.
+   * `provider` is the chat's override set by the Primary Administrator's /agent command; null follows the global default.
+   * A chat without a row is off, except the local Agent room, which is on.
+   */
   async getConversationAgent(key: ConversationKey): Promise<{ enabled: boolean; provider: AgentProvider | null } | null> {
     const result = await this.pool.query<{ agent_enabled: boolean; default_provider: AgentProvider | null }>(
-      'SELECT agent_enabled, default_provider FROM conversations WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3',
-      [key.accountId, key.chatType, key.chatId],
+      `SELECT COALESCE(s.agent_enabled, c.chat_id = $4::text) AS agent_enabled, s.default_provider
+       FROM conversations c
+       LEFT JOIN agent_chat_settings s ON s.chat_type = c.chat_type AND s.chat_id = c.chat_id
+       WHERE c.account_id = $1 AND c.chat_type = $2 AND c.chat_id = $3 AND ${currentRoleAccountSql('$1', 'AGENT')}`,
+      [key.accountId, key.chatType, key.chatId, LOCAL_AGENT_ROOM_CHAT_ID],
     );
     const row = result.rows[0];
     return row ? { enabled: row.agent_enabled, provider: row.default_provider } : null;
   }
 
   async setConversationAgent(settings: ConversationKey & { enabled: boolean; provider: AgentProvider | null }): Promise<void> {
-    const result = await this.pool.query(
-      'UPDATE conversations SET agent_enabled = $4, default_provider = $5, updated_at = now() WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3',
-      [settings.accountId, settings.chatType, settings.chatId, settings.enabled, settings.provider],
-    );
-    if (result.rowCount !== 1) throw new Error(`Conversation not found: ${settings.accountId}/${settings.chatId}`);
+    const written = await this.upsertAgentChatSettings(settings, { agent_enabled: settings.enabled, default_provider: settings.provider });
+    if (!written) throw new Error(`Conversation not found: ${settings.accountId}/${settings.chatId}`);
   }
 
-  /** Sets (or with null clears) the chat's Agent override. Resolves false when the conversation row does not exist. */
+  /** Sets (or with null clears) the chat's Agent override. Resolves false when the account is not the Agent or has no such conversation. */
   async setConversationProvider(key: ConversationKey, provider: AgentProvider | null): Promise<boolean> {
-    const result = await this.pool.query(
-      'UPDATE conversations SET default_provider = $4, updated_at = now() WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3',
-      [key.accountId, key.chatType, key.chatId, provider]);
-    return result.rowCount === 1;
+    return this.upsertAgentChatSettings(key, { default_provider: provider });
   }
 
-  /** The chat's Claude model set by the Primary Administrator's /model command; null follows the bridge default (or the conversation is unknown). */
+  /** The chat's Claude model set by the Primary Administrator's /model command; null follows the bridge default (or the account is not the Agent). */
   async getConversationClaudeModel(key: ConversationKey): Promise<ClaudeModelAlias | null> {
     const result = await this.pool.query<{ claude_model: ClaudeModelAlias | null }>(
-      'SELECT claude_model FROM conversations WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3',
+      `SELECT claude_model FROM agent_chat_settings WHERE chat_type = $2 AND chat_id = $3 AND ${currentRoleAccountSql('$1', 'AGENT')}`,
       [key.accountId, key.chatType, key.chatId]);
     return result.rows[0]?.claude_model ?? null;
   }
 
-  /** Sets (or with null clears) the chat's Claude model. Resolves false when the conversation row does not exist. */
+  /** Sets (or with null clears) the chat's Claude model. Resolves false when the account is not the Agent or has no such conversation. */
   async setConversationClaudeModel(key: ConversationKey, model: ClaudeModelAlias | null): Promise<boolean> {
-    const result = await this.pool.query(
-      'UPDATE conversations SET claude_model = $4, updated_at = now() WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3',
-      [key.accountId, key.chatType, key.chatId, model]);
-    return result.rowCount === 1;
+    return this.upsertAgentChatSettings(key, { claude_model: model });
   }
 
-  /** The chat's Codex model set by the Primary Administrator's /model command; null follows the Codex default (or the conversation is unknown). */
+  /** The chat's Codex model set by the Primary Administrator's /model command; null follows the Codex default (or the account is not the Agent). */
   async getConversationCodexModel(key: ConversationKey): Promise<string | null> {
     const result = await this.pool.query<{ codex_model: string | null }>(
-      'SELECT codex_model FROM conversations WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3',
+      `SELECT codex_model FROM agent_chat_settings WHERE chat_type = $2 AND chat_id = $3 AND ${currentRoleAccountSql('$1', 'AGENT')}`,
       [key.accountId, key.chatType, key.chatId]);
     return result.rows[0]?.codex_model ?? null;
   }
 
-  /** Sets (or with null clears) the chat's Codex model. Resolves false when the conversation row does not exist. */
+  /** Sets (or with null clears) the chat's Codex model. Resolves false when the account is not the Agent or has no such conversation. */
   async setConversationCodexModel(key: ConversationKey, model: string | null): Promise<boolean> {
-    const result = await this.pool.query(
-      'UPDATE conversations SET codex_model = $4, updated_at = now() WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3',
-      [key.accountId, key.chatType, key.chatId, model]);
-    return result.rowCount === 1;
+    return this.upsertAgentChatSettings(key, { codex_model: model });
   }
 
-  /** The chat's persona overrides set by the Primary Administrator's /persona; a null field follows the global value. Null when the conversation is unknown. */
+  /** The chat's persona overrides set by the Primary Administrator's /persona; a null field follows the global value. Null when the account is not the Agent or has no such conversation. */
   async getConversationPersona(key: ConversationKey): Promise<{ description: string | null; liveliness: AgentLiveliness | null } | null> {
     const result = await this.pool.query<{ persona_description: string | null; persona_liveliness: AgentLiveliness | null }>(
-      'SELECT persona_description, persona_liveliness FROM conversations WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3',
+      `SELECT s.persona_description, s.persona_liveliness
+       FROM conversations c
+       LEFT JOIN agent_chat_settings s ON s.chat_type = c.chat_type AND s.chat_id = c.chat_id
+       WHERE c.account_id = $1 AND c.chat_type = $2 AND c.chat_id = $3 AND ${currentRoleAccountSql('$1', 'AGENT')}`,
       [key.accountId, key.chatType, key.chatId]);
     const row = result.rows[0];
     return row ? { description: row.persona_description, liveliness: row.persona_liveliness } : null;
   }
 
-  /** Sets (or with null clears) the given override fields only. Resolves false when the conversation row does not exist. */
+  /** Sets (or with null clears) the given override fields only. Resolves false when the account is not the Agent or has no such conversation. */
   async setConversationPersona(key: ConversationKey, override: { description?: string | null; liveliness?: AgentLiveliness | null }): Promise<boolean> {
-    const sets: string[] = [];
-    const values: unknown[] = [key.accountId, key.chatType, key.chatId];
+    const fields: Record<string, unknown> = {};
     if (override.description !== undefined) {
       if (override.description !== null && override.description.length > AGENT_PERSONA_MAX_LENGTH) throw new Error('Persona description is too long');
-      values.push(override.description); sets.push(`persona_description = $${values.length}`);
+      fields.persona_description = override.description;
     }
     if (override.liveliness !== undefined) {
       if (override.liveliness !== null) AgentLivelinessSchema.parse(override.liveliness);
-      values.push(override.liveliness); sets.push(`persona_liveliness = $${values.length}`);
+      fields.persona_liveliness = override.liveliness;
     }
-    if (sets.length === 0) return (await this.getConversationPersona(key)) !== null;
+    if (Object.keys(fields).length === 0) return (await this.getConversationPersona(key)) !== null;
+    return this.upsertAgentChatSettings(key, fields);
+  }
+
+  /**
+   * Writes the given columns of agent_chat_settings for the chat of the key. Nothing is written (false) unless the account holds the
+   * AGENT role now and has the conversation. A new row starts with the defaults. The column names are fixed by the callers above.
+   */
+  private async upsertAgentChatSettings(key: ConversationKey, fields: Record<string, unknown>): Promise<boolean> {
+    const names = Object.keys(fields);
+    const cast = (name: string): string => name === 'agent_enabled' ? '::boolean' : '::text';
+    const values: unknown[] = [key.accountId, key.chatType, key.chatId];
+    const columns = ['chat_type', 'chat_id'];
+    const selects = ['c.chat_type', 'c.chat_id'];
+    if (!names.includes('agent_enabled')) {
+      values.push(LOCAL_AGENT_ROOM_CHAT_ID);
+      columns.push('agent_enabled');
+      selects.push(`c.chat_id = $${values.length}::text`);
+    }
+    for (const name of names) {
+      values.push(fields[name]);
+      columns.push(name);
+      selects.push(`$${values.length}${cast(name)}`);
+    }
     const result = await this.pool.query(
-      `UPDATE conversations SET ${sets.join(', ')}, updated_at = now() WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3`, values);
+      `INSERT INTO agent_chat_settings (${columns.join(', ')})
+       SELECT ${selects.join(', ')} FROM conversations c
+       WHERE c.account_id = $1 AND c.chat_type = $2 AND c.chat_id = $3 AND ${currentRoleAccountSql('$1', 'AGENT')}
+       ON CONFLICT (chat_type, chat_id) DO UPDATE SET ${names.map((name) => `${name} = EXCLUDED.${name}`).join(', ')}, updated_at = now()`,
+      values);
     return result.rowCount === 1;
   }
 

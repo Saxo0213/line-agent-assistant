@@ -23,8 +23,8 @@ database('reply plan items and the follow-up turn (migration 137, real database)
     const grantId = randomUUID();
     const chatType = overrides.chatType ?? 'direct';
     await pool.query('INSERT INTO conversations (account_id, chat_type, chat_id) VALUES (\'account-R\', $1, $2)', [chatType, `reply-chat-${sequence}`]);
-    await pool.query(`INSERT INTO line_friend_whitelist_grants (grant_id, account_id, target_mid, capability, version, state)
-      VALUES ($1, 'account-R', $2, 'AGENT_USE', 1, 'ACTIVE')`, [grantId, senderId]);
+    await pool.query(`INSERT INTO line_friend_whitelist_grants (grant_id, target_mid, capability, version, state)
+      VALUES ($1, $2, 'AGENT_USE', 1, 'ACTIVE')`, [grantId, senderId]);
     await pool.query(
       `INSERT INTO agent_jobs (job_id, account_id, chat_type, chat_id, provider, source_type, source_message_id, source_sender_id, prompt, workspace_path,
          generation, status, creation_epoch, direct_friend_grant_id, direct_friend_grant_version, free_mode)

@@ -5,7 +5,7 @@ import { parseTodoCommand, parseTodoNumbers, TodoCommandService } from './todo-c
 const key = { accountId: 'a', chatType: 'direct' as const, chatId: 'admin' };
 const todo = (id: string, createdAt: string, text: string, status: Todo['status'] = 'open'): Todo => ({
   todoId: id, accountId: 'a', chatType: 'group', chatId: 'g', chatTitle: '專案群', sourceMessageId: id, senderId: 'u', senderName: 'Alice',
-  source: 'mention', scheduleId: null, jobId: null, text, status, judgeReason: null, createdAt, updatedAt: createdAt, closedAt: null });
+  source: 'mention', scheduleId: null, jobId: null, text, status, judgeReason: null, createdAt, updatedAt: createdAt, closedAt: null, pinnedAt: null });
 
 describe('todo command parse', () => {
   it('parses numbers separated by spaces and commas, and ranges', () => {

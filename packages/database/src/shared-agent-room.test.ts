@@ -131,7 +131,7 @@ database('shared Agent room repository', () => {
         `INSERT INTO agent_jobs (job_id, account_id, chat_type, chat_id, provider, source_type, source_message_id, prompt, workspace_path, generation, creation_epoch, status)
          VALUES ($1,'bypass-account','group','bypass-chat','codex','line',$2,'p','C:\\work',0,0,$3)`, [jobId, messageId, status]);
     }
-    await pool.query(`INSERT INTO agent_sessions (account_id, chat_type, chat_id, provider, source_type) VALUES ('bypass-account','group','bypass-chat','codex','line')`);
+    await pool.query(`INSERT INTO agent_sessions (chat_type, chat_id, provider, source_type) VALUES ('group','bypass-chat','codex','line')`);
     await agents.appendEvent(runningId, { type: 'text_delta', text: 'line secret' });
     const statuses = async () => (await pool.query('SELECT job_id, status FROM agent_jobs WHERE job_id = ANY($1) ORDER BY status', [[runningId, failedId]])).rows;
     const before = await statuses();

@@ -296,7 +296,7 @@ database('durable message forwarding schedule lifecycle', () => {
     const outcome = async (runId: string) => (await pool.query('SELECT outcome FROM agent_schedule_runs WHERE run_id=$1', [runId])).rows[0].outcome as string;
 
     beforeAll(async () => {
-      await pool.query(`INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role) VALUES ('agent','direct','u-boss','u-boss','PRIMARY_ADMIN')
+      await pool.query(`INSERT INTO account_administrators(chat_type,chat_id,user_id,role) VALUES ('direct','u-boss','u-boss','PRIMARY_ADMIN')
         ON CONFLICT DO NOTHING`);
     });
 
@@ -325,10 +325,10 @@ database('durable message forwarding schedule lifecycle', () => {
       await rule('Admin', { admin: true }, { forward: false, notify: true });
       await put('agent', 'own-1', ['u-boss'], { senderId: 'u-agent' });
       expect(await capture('agent', 'own-1')).toBe(0);
-      await pool.query("DELETE FROM account_administrators WHERE account_id='agent'");
+      await pool.query('DELETE FROM account_administrators');
       await put('agent', 'own-2', ['u-boss']);
       expect(await capture('agent', 'own-2')).toBe(0);
-      await pool.query(`INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role) VALUES ('agent','direct','u-boss','u-boss','PRIMARY_ADMIN')`);
+      await pool.query(`INSERT INTO account_administrators(chat_type,chat_id,user_id,role) VALUES ('direct','u-boss','u-boss','PRIMARY_ADMIN')`);
     });
 
     it('captures mention messages through the system login ingress path with empty targets', async () => {
@@ -407,7 +407,8 @@ database('durable message forwarding schedule lifecycle', () => {
       expect(notices[0]!.text).toHaveLength(200);
       const dispatches = await forwards.pendingAgentDispatches();
       expect(dispatches[0]).toMatchObject({ workId: w1.work_id, runId: w1.run_id, scheduleId: created.scheduleId, provider: 'claude',
-        agent: { prompt: 'Reply', target: agentTarget }, messageId: 'st-1', senderId: 'u-alice', sourceTitle: '', title: 'Both', matchMode: 'mention', externalAccountScope: null });
+        // The stored Agent target is an account reference (the 'agent' account holds the AGENT role).
+        agent: { prompt: 'Reply', target: { ...agentTarget, accountId: 'role:AGENT' } }, messageId: 'st-1', senderId: 'u-alice', sourceTitle: '', title: 'Both', matchMode: 'mention', externalAccountScope: null });
       expect(dispatches[0]!.scheduledFor).toBeInstanceOf(Date);
       expect(await forwards.forwardWorkById(created.scheduleId, w1.work_id)).toMatchObject({ workId: w1.work_id, messageId: 'st-1', senderId: 'u-alice', senderName: 'u-alice', sourceTitle: '' });
       expect(await forwards.forwardWorkById(created.scheduleId, randomUUID())).toBeNull();

@@ -22,7 +22,7 @@ import {
   type SetAgentExecutionPolicyInput,
 } from '@line-agent/contracts';
 import type { Pool, PoolClient } from 'pg';
-import { resolveAgentLineage } from './agent-lineage.js';
+import { activeAccountRef, currentRoleAccountSql, resolveAccountRef } from './account-ref.js';
 import { withBoundedTransaction } from './bounded-transaction.js';
 
 type Queryable = Pick<Pool, 'query'> | Pick<PoolClient, 'query'>;
@@ -58,7 +58,7 @@ export async function resolveUserPermissions(queryable: Queryable, accountId: st
   chat?: { chatType: ConversationKey['chatType']; chatId: string }): Promise<EffectivePermissions> {
   const rows = await queryable.query<{ subject_kind: 'EVERYONE' | 'USER'; permission: string; effect: AgentPermissionEffect; chat_type: string | null }>(
     `SELECT subject_kind, permission, effect, chat_type FROM agent_permission_rules
-     WHERE account_id = $1 AND (
+     WHERE ${currentRoleAccountSql('$1', 'AGENT')} AND (
        (subject_kind = 'EVERYONE' AND chat_type IS NULL)
        OR (subject_kind = 'USER' AND subject_mid = $2 AND chat_type IS NULL)
        OR (subject_kind = 'USER' AND subject_mid = $2 AND chat_type = $3 AND chat_id = $4))`,
@@ -88,11 +88,11 @@ export async function resolveUserPermissions(queryable: Queryable, accountId: st
 function groupAdminExistsSql(account: string, chatType: string, chatId: string, member: string): string {
   return `EXISTS (
     SELECT 1 FROM agent_group_admins ga
-    WHERE ga.account_id = ${account} AND ga.chat_type = ${chatType} AND ga.chat_id = ${chatId} AND ga.member_mid = ${member}
+    WHERE ${currentRoleAccountSql(account, 'AGENT')} AND ga.chat_type = ${chatType} AND ga.chat_id = ${chatId} AND ga.member_mid = ${member}
       AND ga.state = 'ACTIVE'
       AND EXISTS (
         SELECT 1 FROM line_friend_whitelist_grants g
-        WHERE g.account_id = ga.account_id AND g.target_mid = ga.member_mid AND g.capability = 'AGENT_USE' AND g.state = 'ACTIVE'
+        WHERE g.target_mid = ga.member_mid AND g.capability = 'AGENT_USE' AND g.state = 'ACTIVE'
           AND (g.scope_kind = 'ACCOUNT' OR (g.scope_kind = 'CHAT' AND g.chat_type = ga.chat_type AND g.chat_id = ga.chat_id))))`;
 }
 
@@ -117,8 +117,8 @@ export async function findPrimaryAdminUser(queryable: Queryable, accountId: stri
     `SELECT aa.user_id
      FROM messages m
      JOIN account_administrators aa
-       ON aa.account_id = m.account_id AND aa.user_id = m.sender_id AND aa.role = 'PRIMARY_ADMIN'
-     WHERE m.account_id = $1 AND m.message_id = $2`,
+       ON aa.agent_role = 'AGENT' AND aa.user_id = m.sender_id AND aa.role = 'PRIMARY_ADMIN'
+     WHERE m.account_id = $1 AND m.message_id = $2 AND ${currentRoleAccountSql('$1', 'AGENT')}`,
     [accountId, messageId],
   );
   return result.rows[0]?.user_id ?? null;
@@ -135,8 +135,8 @@ export async function isFreeModePrimaryAdminTrigger(queryable: Queryable, jobId:
      JOIN messages m
        ON m.account_id = j.account_id AND m.message_id = j.source_message_id
      WHERE j.job_id = $1 AND j.source_type = 'line' AND j.free_mode = true
-       AND EXISTS (SELECT 1 FROM account_administrators aa
-         WHERE aa.account_id = m.account_id AND aa.user_id = m.sender_id AND aa.role = 'PRIMARY_ADMIN')`,
+       AND EXISTS (SELECT 1 FROM account_administrators aa JOIN line_accounts ag ON ag.account_id = m.account_id AND ag.product_role = 'AGENT'
+         WHERE aa.agent_role = 'AGENT' AND aa.user_id = m.sender_id AND aa.role = 'PRIMARY_ADMIN')`,
     [jobId],
   );
   return result.rows.length > 0;
@@ -144,7 +144,8 @@ export async function isFreeModePrimaryAdminTrigger(queryable: Queryable, jobId:
 
 async function findPrimaryAdminSender(queryable: Queryable, accountId: string, senderMid: string): Promise<string | null> {
   const result = await queryable.query<{ user_id: string }>(
-    `SELECT user_id FROM account_administrators WHERE account_id=$1 AND user_id=$2 AND role='PRIMARY_ADMIN'`,
+    `SELECT user_id FROM account_administrators
+     WHERE agent_role='AGENT' AND user_id=$2 AND role='PRIMARY_ADMIN' AND ${currentRoleAccountSql('$1', 'AGENT')}`,
     [accountId, senderMid],
   );
   return result.rows[0]?.user_id ?? null;
@@ -161,7 +162,7 @@ export async function resolveLinkedChats(queryable: Queryable, accountId: string
   const rows = await queryable.query<{ folder_id: string; chat_type: 'group' | 'room'; chat_id: string }>(
     `SELECT l.folder_id, f.chat_type, f.chat_id FROM agent_folder_links l
      JOIN chat_folders f ON f.folder_id = l.folder_id
-     WHERE l.account_id = $1 AND l.subject_mid = $2 AND f.account_id = $1 AND f.chat_type IN ('group', 'room')
+     WHERE ${currentRoleAccountSql('$1', 'AGENT')} AND l.subject_mid = $2 AND f.account_ref = 'role:AGENT' AND f.chat_type IN ('group', 'room')
      ORDER BY f.created_at, f.folder_id LIMIT ${MAX_FOLDER_LINKS}`, [accountId, subjectMid]);
   return rows.rows.map((row) => ({ folderId: row.folder_id, chatType: row.chat_type, chatId: row.chat_id }));
 }
@@ -368,26 +369,28 @@ export class AgentPermissionRepository {
       `SELECT g.target_mid,
               COALESCE(NULLIF(lc.display_name, ''),
                 (SELECT NULLIF(cm.display_name, '') FROM conversation_members cm
-                  WHERE cm.account_id = g.account_id AND cm.member_id = g.target_mid AND NULLIF(cm.display_name, '') IS NOT NULL LIMIT 1)) AS display_name,
+                  WHERE cm.account_id = $1 AND cm.member_id = g.target_mid AND NULLIF(cm.display_name, '') IS NOT NULL LIMIT 1)) AS display_name,
               CASE WHEN bool_or(g.scope_kind = 'ACCOUNT') THEN 'ACCOUNT' ELSE 'CHAT' END AS scope_kind,
               COALESCE(jsonb_agg(DISTINCT jsonb_build_object('chat_type', g.chat_type, 'chat_id', g.chat_id))
                 FILTER (WHERE g.scope_kind = 'CHAT'), '[]'::jsonb) AS chat_scopes
        FROM line_friend_whitelist_grants g
-       LEFT JOIN line_contacts lc ON lc.account_id = g.account_id AND lc.mid = g.target_mid
-       WHERE g.account_id = $1 AND g.capability = 'AGENT_USE' AND g.state = 'ACTIVE'
-       GROUP BY g.account_id, g.target_mid, lc.display_name
+       LEFT JOIN line_contacts lc ON lc.account_id = $1 AND lc.mid = g.target_mid
+       WHERE g.capability = 'AGENT_USE' AND g.state = 'ACTIVE'
+       GROUP BY g.target_mid, lc.display_name
        ORDER BY 2 NULLS LAST, g.target_mid`,
       [accountId],
     );
     const rules = await this.pool.query<{ subject_kind: 'EVERYONE' | 'USER'; subject_mid: string | null; chat_type: ChatFolderChatType | null; chat_id: string | null; permission: string; effect: AgentPermissionEffect; version: string }>(
       `SELECT subject_kind, subject_mid, chat_type, chat_id, permission, effect, version FROM agent_permission_rules
-       WHERE account_id = $1 ORDER BY rule_id`, [accountId]);
+       ORDER BY rule_id`);
     const defaults = await this.getGlobalDefaults();
+    // The folders of the Agent role (the account is the current Agent). The titles come from the conversations of this account.
+    const folderRef = await activeAccountRef(this.pool, accountId);
     const folders = await this.pool.query<{ folder_id: string; chat_type: ChatFolderChatType; chat_id: string; title: string }>(
       `SELECT f.folder_id, f.chat_type, f.chat_id, ${CHAT_TITLE_SQL} AS title FROM chat_folders f
-       JOIN conversations c ON c.account_id = f.account_id AND c.chat_type = f.chat_type AND c.chat_id = f.chat_id
+       JOIN conversations c ON c.account_id = $1 AND c.chat_type = f.chat_type AND c.chat_id = f.chat_id
        ${CHAT_CONTACT_JOIN}
-       WHERE f.account_id = $1 ORDER BY f.created_at, f.folder_id`, [accountId]);
+       WHERE f.account_ref = $2 ORDER BY f.created_at, f.folder_id`, [accountId, folderRef]);
     // Every group/room of the Agent account, plus the 1:1 chats of friends whose whitelist grant covers the whole account.
     const chats = await this.pool.query<{ chat_type: ChatFolderChatType; chat_id: string; title: string }>(
       `SELECT c.chat_type, c.chat_id, ${CHAT_TITLE_SQL} AS title FROM conversations c
@@ -396,14 +399,14 @@ export class AgentPermissionRepository {
          c.chat_type IN ('group', 'room')
          OR (c.chat_type = 'direct' AND EXISTS (
             SELECT 1 FROM line_friend_whitelist_grants g
-            WHERE g.account_id = c.account_id AND g.target_mid = c.chat_id AND g.capability = 'AGENT_USE'
+            WHERE g.target_mid = c.chat_id AND g.capability = 'AGENT_USE'
               AND g.state = 'ACTIVE' AND g.scope_kind = 'ACCOUNT')))
        ORDER BY c.chat_type, 3, c.chat_id`, [accountId]);
     const links = await this.pool.query<{ subject_mid: string; folder_id: string; access: 'READ' | 'WRITE'; version: string }>(
-      'SELECT subject_mid, folder_id, access, version FROM agent_folder_links WHERE account_id = $1 ORDER BY subject_mid, folder_id', [accountId]);
+      'SELECT subject_mid, folder_id, access, version FROM agent_folder_links ORDER BY subject_mid, folder_id');
     const groupAdmins = await this.pool.query<{ member_mid: string; chat_type: 'group' | 'room'; chat_id: string; version: string }>(
       `SELECT member_mid, chat_type, chat_id, version FROM agent_group_admins
-       WHERE account_id = $1 AND state = 'ACTIVE' ORDER BY chat_type, chat_id, member_mid`, [accountId]);
+       WHERE state = 'ACTIVE' ORDER BY chat_type, chat_id, member_mid`);
     const known = new Set<string>(AGENT_PERMISSION_IDS);
     return {
       groupAdmins: groupAdmins.rows.map((row) => ({ mid: row.member_mid, chatType: row.chat_type, chatId: row.chat_id, version: Number(row.version) })),
@@ -482,16 +485,17 @@ export class AgentPermissionRepository {
            OR ($2='direct' AND c.chat_id=$4))`, [input.accountId, input.chatType, input.chatId, subjectMid]);
       if (!chat.rowCount) throw new AgentPermissionError('INVALID_CHAT', 'The selected chat is not eligible for Agent permissions.');
       const grant = await client.query(
-        `SELECT 1 FROM line_friend_whitelist_grants g WHERE g.account_id=$1 AND g.target_mid=$2 AND g.capability='AGENT_USE' AND g.state='ACTIVE'
-         AND (g.scope_kind='ACCOUNT' OR (g.scope_kind='CHAT' AND g.chat_type=$3 AND g.chat_id=$4)) LIMIT 1`,
-        [input.accountId, subjectMid, input.chatType, input.chatId]);
+        `SELECT 1 FROM line_friend_whitelist_grants g WHERE g.target_mid=$1 AND g.capability='AGENT_USE' AND g.state='ACTIVE'
+         AND (g.scope_kind='ACCOUNT' OR (g.scope_kind='CHAT' AND g.chat_type=$2 AND g.chat_id=$3)) LIMIT 1`,
+        [subjectMid, input.chatType, input.chatId]);
       if (!grant.rowCount) throw new AgentPermissionError('INVALID_CHAT', 'The selected user is no longer eligible for this chat.');
+      // The lock key has no account: a rule belongs to the Agent role.
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
-        [JSON.stringify(['agent-permission', input.accountId, subjectMid, input.chatType, input.chatId, input.permission])]);
+        [JSON.stringify(['agent-permission', subjectMid, input.chatType, input.chatId, input.permission])]);
       const current = (await client.query<{ rule_id: string; effect: AgentPermissionEffect; version: string }>(
         `SELECT rule_id, effect, version FROM agent_permission_rules
-         WHERE account_id=$1 AND subject_kind='USER' AND subject_mid=$2 AND chat_type=$3 AND chat_id=$4 AND permission=$5`,
-        [input.accountId, subjectMid, input.chatType, input.chatId, input.permission])).rows[0];
+         WHERE subject_kind='USER' AND subject_mid=$1 AND chat_type=$2 AND chat_id=$3 AND permission=$4`,
+        [subjectMid, input.chatType, input.chatId, input.permission])).rows[0];
       const actual = current ? Number(current.version) : 0;
       if (actual !== input.expectedVersion) {
         throw new AgentPermissionError('PERMISSION_VERSION_CONFLICT', 'The permission was changed elsewhere; reload and retry.');
@@ -500,11 +504,13 @@ export class AgentPermissionRepository {
         await client.query('COMMIT');
         return 0;
       }
+      // The audit keeps the real account id of each event. The version counts over the rule key on every account,
+      // so it keeps growing across Agent account replacements.
       const priorVersion = Number((await client.query<{ v: string | null }>(
         `SELECT max(new_version) AS v FROM agent_permission_audit
-         WHERE account_id=$1 AND subject_kind='USER' AND subject_mid=$2 AND chat_type=$3 AND chat_id=$4 AND permission=$5`,
-        [input.accountId, subjectMid, input.chatType, input.chatId, input.permission])).rows[0]?.v ?? 0);
-      const nextVersion = priorVersion + 1;
+         WHERE subject_kind='USER' AND subject_mid=$1 AND chat_type=$2 AND chat_id=$3 AND permission=$4`,
+        [subjectMid, input.chatType, input.chatId, input.permission])).rows[0]?.v ?? 0);
+      const nextVersion = Math.max(priorVersion, actual) + 1;
       if (input.effect === 'INHERIT') {
         await client.query('DELETE FROM agent_permission_rules WHERE rule_id = $1', [current!.rule_id]);
       } else if (current) {
@@ -512,9 +518,9 @@ export class AgentPermissionRepository {
           [current.rule_id, input.effect, nextVersion, actor]);
       } else {
         await client.query(
-          `INSERT INTO agent_permission_rules (account_id, subject_kind, subject_mid, chat_type, chat_id, permission, effect, version, updated_by)
-           VALUES ($1, 'USER', $2, $3, $4, $5, $6, $7, $8)`,
-          [input.accountId, subjectMid, input.chatType, input.chatId, input.permission, input.effect, nextVersion, actor]);
+          `INSERT INTO agent_permission_rules (subject_kind, subject_mid, chat_type, chat_id, permission, effect, version, updated_by)
+           VALUES ('USER', $1, $2, $3, $4, $5, $6, $7)`,
+          [subjectMid, input.chatType, input.chatId, input.permission, input.effect, nextVersion, actor]);
       }
       await client.query(
         `INSERT INTO agent_permission_audit (account_id, subject_kind, subject_mid, chat_type, chat_id, permission, old_effect, new_effect, new_version, actor)
@@ -549,19 +555,19 @@ export class AgentPermissionRepository {
       const chat = await client.query('SELECT 1 FROM conversations WHERE account_id=$1 AND chat_type=$2 AND chat_id=$3', [input.accountId, input.chatType, input.chatId]);
       if (!chat.rowCount) throw new AgentPermissionError('INVALID_CHAT', 'The selected chat is not a group or room of the Agent account.');
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
-        [JSON.stringify(['agent-group-admin', input.accountId, input.chatType, input.chatId, input.mid])]);
+        [JSON.stringify(['agent-group-admin', input.chatType, input.chatId, input.mid])]);
       if (input.enabled) {
         // FOR SHARE: a concurrent revoke of the grant waits for this transaction, so the row never outlives its grant by a race.
         const grant = await client.query(
-          `SELECT 1 FROM line_friend_whitelist_grants g WHERE g.account_id=$1 AND g.target_mid=$2 AND g.capability='AGENT_USE' AND g.state='ACTIVE'
-           AND (g.scope_kind='ACCOUNT' OR (g.scope_kind='CHAT' AND g.chat_type=$3 AND g.chat_id=$4)) FOR SHARE OF g`,
-          [input.accountId, input.mid, input.chatType, input.chatId]);
+          `SELECT 1 FROM line_friend_whitelist_grants g WHERE g.target_mid=$1 AND g.capability='AGENT_USE' AND g.state='ACTIVE'
+           AND (g.scope_kind='ACCOUNT' OR (g.scope_kind='CHAT' AND g.chat_type=$2 AND g.chat_id=$3)) FOR SHARE OF g`,
+          [input.mid, input.chatType, input.chatId]);
         if (!grant.rowCount) throw new AgentPermissionError('INVALID_CHAT', 'The selected user is not allowed to use the Agent in this chat.');
       }
       const current = (await client.query<{ state: 'ACTIVE' | 'REVOKED'; version: string }>(
         `SELECT state, version FROM agent_group_admins
-         WHERE account_id=$1 AND chat_type=$2 AND chat_id=$3 AND member_mid=$4 FOR UPDATE`,
-        [input.accountId, input.chatType, input.chatId, input.mid])).rows[0];
+         WHERE chat_type=$1 AND chat_id=$2 AND member_mid=$3 FOR UPDATE`,
+        [input.chatType, input.chatId, input.mid])).rows[0];
       const stored = current ? Number(current.version) : 0;
       const actual = current?.state === 'ACTIVE' ? stored : 0;
       if (actual !== input.expectedVersion) {
@@ -575,16 +581,16 @@ export class AgentPermissionRepository {
       const nextVersion = stored + 1;
       if (!current) {
         await client.query(
-          `INSERT INTO agent_group_admins (account_id, chat_type, chat_id, member_mid, state, version, actor)
-           VALUES ($1,$2,$3,$4,'ACTIVE',$5,$6)`,
-          [input.accountId, input.chatType, input.chatId, input.mid, nextVersion, actor]);
+          `INSERT INTO agent_group_admins (chat_type, chat_id, member_mid, state, version, actor)
+           VALUES ($1,$2,$3,'ACTIVE',$4,$5)`,
+          [input.chatType, input.chatId, input.mid, nextVersion, actor]);
       } else {
         await client.query(
           `UPDATE agent_group_admins
-           SET state=$5, version=$6, actor=$7, updated_at=clock_timestamp(),
-               revoked_at=CASE WHEN $5='REVOKED' THEN clock_timestamp() ELSE NULL END
-           WHERE account_id=$1 AND chat_type=$2 AND chat_id=$3 AND member_mid=$4`,
-          [input.accountId, input.chatType, input.chatId, input.mid, target, nextVersion, actor]);
+           SET state=$4, version=$5, actor=$6, updated_at=clock_timestamp(),
+               revoked_at=CASE WHEN $4='REVOKED' THEN clock_timestamp() ELSE NULL END
+           WHERE chat_type=$1 AND chat_id=$2 AND member_mid=$3`,
+          [input.chatType, input.chatId, input.mid, target, nextVersion, actor]);
       }
       await client.query(
         `INSERT INTO agent_group_admin_audit (account_id, chat_type, chat_id, member_mid, old_state, new_state, version, actor)
@@ -612,19 +618,20 @@ export class AgentPermissionRepository {
       await client.query("SET LOCAL statement_timeout = '2000ms'");
       await client.query("SET LOCAL lock_timeout = '1000ms'");
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
-        [JSON.stringify(['agent-folder-link', input.accountId, input.subjectMid, input.folderId])]);
-      const folder = (await client.query<{ chat_type: ChatFolderChatType }>(
-        'SELECT chat_type FROM chat_folders WHERE folder_id = $1 AND account_id = $2', [input.folderId, input.accountId])).rows[0];
+        [JSON.stringify(['agent-folder-link', input.subjectMid, input.folderId])]);
+      const folderRef = await activeAccountRef(client, input.accountId);
+      const folder = folderRef === null ? undefined : (await client.query<{ chat_type: ChatFolderChatType }>(
+        'SELECT chat_type FROM chat_folders WHERE folder_id = $1 AND account_ref = $2', [input.folderId, folderRef])).rows[0];
       if (!folder || folder.chat_type === 'direct') {
         throw new AgentPermissionError('INVALID_LINK', 'Only existing group or room folders can be linked.');
       }
       const whitelisted = await client.query(
-        `SELECT 1 FROM line_friend_whitelist_grants WHERE account_id = $1 AND target_mid = $2 AND capability = 'AGENT_USE' AND state = 'ACTIVE' LIMIT 1`,
-        [input.accountId, input.subjectMid]);
+        `SELECT 1 FROM line_friend_whitelist_grants WHERE target_mid = $1 AND capability = 'AGENT_USE' AND state = 'ACTIVE' LIMIT 1`,
+        [input.subjectMid]);
       if (whitelisted.rowCount === 0) throw new AgentPermissionError('INVALID_LINK', 'The subject is not a whitelisted user.');
       const current = (await client.query<{ access: 'READ' | 'WRITE'; version: string }>(
-        'SELECT access, version FROM agent_folder_links WHERE account_id = $1 AND subject_mid = $2 AND folder_id = $3',
-        [input.accountId, input.subjectMid, input.folderId])).rows[0];
+        'SELECT access, version FROM agent_folder_links WHERE subject_mid = $1 AND folder_id = $2',
+        [input.subjectMid, input.folderId])).rows[0];
       if ((current ? Number(current.version) : 0) !== input.expectedVersion) {
         throw new AgentPermissionError('PERMISSION_VERSION_CONFLICT', 'The link was changed elsewhere; reload and retry.');
       }
@@ -634,24 +641,25 @@ export class AgentPermissionRepository {
       }
       if (input.access === 'READ' && !current) {
         const count = Number((await client.query<{ n: string }>(
-          'SELECT count(*) AS n FROM agent_folder_links WHERE account_id = $1 AND subject_mid = $2', [input.accountId, input.subjectMid])).rows[0]!.n);
+          'SELECT count(*) AS n FROM agent_folder_links WHERE subject_mid = $1', [input.subjectMid])).rows[0]!.n);
         if (count >= MAX_FOLDER_LINKS) throw new AgentPermissionError('INVALID_LINK', 'Too many linked folders for this user.');
       }
+      // The audit keeps the real account id of each event. The version counts over the link key on every account.
       const priorVersion = Number((await client.query<{ v: string | null }>(
         `SELECT max(new_version) AS v FROM agent_permission_audit
-         WHERE account_id = $1 AND subject_kind = 'USER' AND subject_mid = $2 AND permission = 'folder_link' AND folder_id = $3`,
-        [input.accountId, input.subjectMid, input.folderId])).rows[0]?.v ?? 0);
-      const nextVersion = priorVersion + 1;
+         WHERE subject_kind = 'USER' AND subject_mid = $1 AND permission = 'folder_link' AND folder_id = $2`,
+        [input.subjectMid, input.folderId])).rows[0]?.v ?? 0);
+      const nextVersion = Math.max(priorVersion, current ? Number(current.version) : 0) + 1;
       if (input.access === 'NONE') {
-        await client.query('DELETE FROM agent_folder_links WHERE account_id = $1 AND subject_mid = $2 AND folder_id = $3',
-          [input.accountId, input.subjectMid, input.folderId]);
+        await client.query('DELETE FROM agent_folder_links WHERE subject_mid = $1 AND folder_id = $2',
+          [input.subjectMid, input.folderId]);
       } else {
         await client.query(
-          `INSERT INTO agent_folder_links (account_id, subject_mid, folder_id, access, version, updated_by)
-           VALUES ($1, $2, $3, $4, $5, $6)
-           ON CONFLICT (account_id, subject_mid, folder_id)
+          `INSERT INTO agent_folder_links (subject_mid, folder_id, access, version, updated_by)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (subject_mid, folder_id)
            DO UPDATE SET access = EXCLUDED.access, version = EXCLUDED.version, updated_at = clock_timestamp(), updated_by = EXCLUDED.updated_by`,
-          [input.accountId, input.subjectMid, input.folderId, input.access, nextVersion, actor]);
+          [input.subjectMid, input.folderId, input.access, nextVersion, actor]);
       }
       await client.query(
         `INSERT INTO agent_permission_audit (account_id, subject_kind, subject_mid, permission, folder_id, old_effect, new_effect, new_version, actor)
@@ -668,67 +676,53 @@ export class AgentPermissionRepository {
   }
 
   /**
-   * The folder an account uses for a chat: its own row, or for the current Agent account the most recent predecessor
-   * folder of the same chat (the directory is named by folder_id and stays where it is; memory files carry over).
+   * Idempotent: returns the existing row or creates one for an existing conversation. The row is keyed by the account reference
+   * (role:AGENT for the Agent), so a replaced Agent account keeps the folders. An account that has no right to its reference
+   * (a former Agent) gets INVALID_CHAT.
    */
-  private async lineageFolder(accountId: string, chatType: string, chatId: string): Promise<ChatFolderRow | null> {
-    const lineage = await resolveAgentLineage(this.pool);
-    if (lineage.currentAccountId !== accountId) return null;
-    const row = (await this.pool.query<{ folder_id: string; account_id: string; title: string }>(
-      `SELECT f.folder_id, f.account_id, ${CHAT_TITLE_SQL} AS title FROM chat_folders f
-       JOIN conversations c ON c.account_id = f.account_id AND c.chat_type = f.chat_type AND c.chat_id = f.chat_id
-       ${CHAT_CONTACT_JOIN}
-       WHERE f.account_id = ANY($1::text[]) AND f.chat_type = $2 AND f.chat_id = $3
-       ORDER BY array_position($1::text[], f.account_id) LIMIT 1`,
-      [lineage.accountIds.filter((id) => id !== accountId), chatType, chatId])).rows[0];
-    return row ? { folderId: row.folder_id, accountId: row.account_id, chatType: chatType as ChatFolderChatType, chatId, title: row.title } : null;
-  }
-
-  /** Idempotent: returns the existing row or creates one for an existing conversation. */
   async ensureChatFolder(accountId: string, chatType: string, chatId: string, createdBy: string): Promise<ChatFolderRow> {
     if (chatType !== 'direct' && chatType !== 'group' && chatType !== 'room') {
       throw new AgentPermissionError('INVALID_CHAT', 'Only direct, group and room chats have folders.');
     }
-    if (!await this.ownChatFolder(accountId, chatType, chatId)) {
-      const inherited = await this.lineageFolder(accountId, chatType, chatId);
-      if (inherited) return inherited;
-    }
+    const ref = await activeAccountRef(this.pool, accountId);
+    if (ref === null) throw new AgentPermissionError('INVALID_CHAT', 'The account has no chat folders.');
     await this.pool.query(
-      `INSERT INTO chat_folders (folder_id, account_id, chat_type, chat_id, created_by)
-       SELECT $1, c.account_id, c.chat_type, c.chat_id, $5 FROM conversations c
+      `INSERT INTO chat_folders (folder_id, account_ref, chat_type, chat_id, created_by)
+       SELECT $1, $5, c.chat_type, c.chat_id, $6 FROM conversations c
        WHERE c.account_id = $2 AND c.chat_type = $3 AND c.chat_id = $4
-       ON CONFLICT (account_id, chat_type, chat_id) DO NOTHING`,
-      [randomUUID(), accountId, chatType, chatId, createdBy]);
-    const row = (await this.pool.query<{ folder_id: string; title: string }>(
-      `SELECT f.folder_id, ${CHAT_TITLE_SQL} AS title FROM chat_folders f
-       JOIN conversations c ON c.account_id = f.account_id AND c.chat_type = f.chat_type AND c.chat_id = f.chat_id
-       ${CHAT_CONTACT_JOIN}
-       WHERE f.account_id = $1 AND f.chat_type = $2 AND f.chat_id = $3`, [accountId, chatType, chatId])).rows[0];
+       ON CONFLICT (account_ref, chat_type, chat_id) DO NOTHING`,
+      [randomUUID(), accountId, chatType, chatId, ref, createdBy]);
+    const row = await this.ownChatFolder(accountId, chatType, chatId);
     if (!row) throw new AgentPermissionError('INVALID_CHAT', 'The chat does not exist.');
-    return { folderId: row.folder_id, accountId, chatType, chatId, title: row.title };
+    return row;
   }
 
   /** Read-only lookup; archive queries must not create a folder row as a side effect. */
   async getChatFolderForConversation(accountId: string, chatType: string, chatId: string): Promise<ChatFolderRow | null> {
-    return await this.ownChatFolder(accountId, chatType, chatId) ?? (chatType === 'direct' || chatType === 'group' || chatType === 'room' ? await this.lineageFolder(accountId, chatType, chatId) : null);
+    return this.ownChatFolder(accountId, chatType, chatId);
   }
 
+  /** The folder of the account reference of `accountId` for the chat, with the title from the conversation of `accountId`. */
   private async ownChatFolder(accountId: string, chatType: string, chatId: string): Promise<ChatFolderRow | null> {
     if (chatType !== 'direct' && chatType !== 'group' && chatType !== 'room') return null;
+    const ref = await activeAccountRef(this.pool, accountId);
+    if (ref === null) return null;
     const row = (await this.pool.query<{ folder_id: string; title: string }>(
       `SELECT f.folder_id, ${CHAT_TITLE_SQL} AS title FROM chat_folders f
-       JOIN conversations c ON c.account_id = f.account_id AND c.chat_type = f.chat_type AND c.chat_id = f.chat_id
+       JOIN conversations c ON c.account_id = $1 AND c.chat_type = f.chat_type AND c.chat_id = f.chat_id
        ${CHAT_CONTACT_JOIN}
-       WHERE f.account_id = $1 AND f.chat_type = $2 AND f.chat_id = $3`, [accountId, chatType, chatId])).rows[0];
+       WHERE f.account_ref = $2 AND f.chat_type = $3 AND f.chat_id = $4`, [accountId, ref, chatType, chatId])).rows[0];
     return row ? { folderId: row.folder_id, accountId, chatType, chatId, title: row.title } : null;
   }
 
+  /** The folder by id. Its account reference resolves to the live account now; a reference without a live account gives null. */
   async getChatFolder(folderId: string): Promise<ChatFolderRow | null> {
-    const row = (await this.pool.query<{ account_id: string; chat_type: ChatFolderChatType; chat_id: string; title: string }>(
-      `SELECT f.account_id, f.chat_type, f.chat_id, ${CHAT_TITLE_SQL} AS title FROM chat_folders f
-       JOIN conversations c ON c.account_id = f.account_id AND c.chat_type = f.chat_type AND c.chat_id = f.chat_id
-       ${CHAT_CONTACT_JOIN}
-       WHERE f.folder_id = $1`, [folderId])).rows[0];
-    return row ? { folderId, accountId: row.account_id, chatType: row.chat_type, chatId: row.chat_id, title: row.title } : null;
+    const stored = (await this.pool.query<{ account_ref: string; chat_type: ChatFolderChatType; chat_id: string }>(
+      'SELECT account_ref, chat_type, chat_id FROM chat_folders WHERE folder_id = $1', [folderId])).rows[0];
+    if (!stored) return null;
+    const accountId = await resolveAccountRef(this.pool, stored.account_ref);
+    if (accountId === null) return null;
+    const row = await this.ownChatFolder(accountId, stored.chat_type, stored.chat_id);
+    return row && row.folderId === folderId ? row : null;
   }
 }

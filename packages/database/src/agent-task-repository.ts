@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
+import { resolveAccountRefs, toAccountRefs } from './account-ref.js';
 import { CONVERSATION_TITLE_SQL, PEER_CONTACT_JOIN, SENDER_CONTACT_JOIN, SENDER_NAME_SQL } from './name-resolution.js';
 import {
   AGENT_SCHEDULE_DEFAULT_TIMEZONE,
@@ -645,7 +646,7 @@ export class AgentTaskRepository {
       if (input.kind === 'message') {
         const parsed = AgentTaskMessageFilterSchema.safeParse(input.filter);
         if (!parsed.success) throw invalid(`Invalid filter: ${parsed.error.issues[0]?.message ?? 'unknown'}`);
-        filter = parsed.data;
+        filter = await withChatAccountRefs(client, parsed.data);
       } else if (input.kind === 'timer') {
         if (!input.dueAt) throw invalid('A timer needs dueAt.');
         if (!(input.dueAt.getTime() > now.getTime())) throw invalid('The timer time must be after now.');
@@ -965,9 +966,10 @@ export class AgentTaskRepository {
        WHERE t.kind = 'message' AND t.enabled AND k.status = ANY($1::text[]) ORDER BY t.task_id, t.created_at, t.trigger_id`,
       [[...AGENT_TASK_OPEN_STATUSES]])).rows;
     const targets: AgentTaskDriftTarget[] = [];
+    const refs = await refsResolvingTo(this.pool, rows.map((row) => row.filter), chat.accountId);
     for (const row of rows) {
       const filter = AgentTaskMessageFilterSchema.safeParse(row.filter);
-      if (!filter.success || !filter.data.chats?.some((item) => item.accountId === chat.accountId && item.chatType === chat.chatType && item.chatId === chat.chatId)) continue;
+      if (!filter.success || !filter.data.chats?.some((item) => refs.has(item.accountId) && item.chatType === chat.chatType && item.chatId === chat.chatId)) continue;
       targets.push({ taskId: row.task_id, triggerId: row.trigger_id, senders: filter.data.senders ?? null, driftState: row.drift_state });
     }
     return targets;
@@ -1091,7 +1093,12 @@ export class AgentTaskRepository {
       for (const chat of filter.data.chats ?? []) chats.set(JSON.stringify([chat.accountId, chat.chatType, chat.chatId]), chat);
       for (const sender of filter.data.senders ?? []) senderIds.add(sender);
     }
-    const chatList = [...chats.values()];
+    // A stored chat names an account reference. The title lookup uses the account that the reference resolves to now.
+    const resolved = await resolveAccountRefs(this.pool, [...chats.values()].map((chat) => chat.accountId));
+    const chatList = [...chats.values()].flatMap((chat) => {
+      const accountId = resolved.get(chat.accountId);
+      return accountId ? [{ ...chat, accountId }] : [];
+    });
     const [titleRows, nameRows] = await Promise.all([
       chatList.length === 0 ? { rows: [] as Array<{ account_id: string; chat_type: string; chat_id: string; title: string | null }> } : this.pool.query<{ account_id: string; chat_type: string; chat_id: string; title: string | null }>(
         `SELECT r.account_id, r.chat_type, r.chat_id, ${CONVERSATION_TITLE_SQL} title
@@ -1112,7 +1119,7 @@ export class AgentTaskRepository {
       notes: notes.rows.filter((note) => note.task_id === task.task_id).map((note) => ({ key: note.key, value: note.value })),
       triggers: filters.filter(({ row }) => row.task_id === task.task_id).map(({ row, filter }) => ({
         note: row.note,
-        chatTitles: filter.success ? (filter.data.chats ?? []).map((chat) => titles.get(JSON.stringify([chat.accountId, chat.chatType, chat.chatId])) || chat.chatType).slice(0, 20) : [],
+        chatTitles: filter.success ? (filter.data.chats ?? []).map((chat) => titles.get(JSON.stringify([resolved.get(chat.accountId) ?? null, chat.chatType, chat.chatId])) || chat.chatType).slice(0, 20) : [],
         senderNames: filter.success ? (filter.data.senders ?? []).map((sender) => names.get(sender) || 'unknown') : [],
       })),
     }));
@@ -1160,8 +1167,8 @@ export class AgentTaskRepository {
   /** The MID of the Primary Admin of the AGENT account, or null. */
   async primaryAdminMid(): Promise<string | null> {
     const result = await this.pool.query<{ mid: string }>(
-      `SELECT admin.user_id mid FROM account_administrators admin JOIN line_accounts ag ON ag.account_id = admin.account_id AND ag.product_role = 'AGENT'
-       WHERE admin.role = 'PRIMARY_ADMIN' LIMIT 1`);
+      `SELECT admin.user_id mid FROM account_administrators admin
+       WHERE admin.agent_role = 'AGENT' AND admin.role = 'PRIMARY_ADMIN' LIMIT 1`);
     return result.rows[0]?.mid ?? null;
   }
 
@@ -1232,6 +1239,35 @@ interface TaskTriggerMessage { accountId: string; chatType: string; chatId: stri
 
 type TaskTriggerCandidate = { trigger_id: string; task_id: string; filter: unknown; created_at: Date };
 
+/** The filter with each chat account id converted to an account reference (duplicates after the conversion are dropped). */
+async function withChatAccountRefs(db: Pick<Pool, 'query'>, filter: AgentTaskMessageFilter): Promise<AgentTaskMessageFilter> {
+  if (!filter.chats) return filter;
+  const refs = await toAccountRefs(db, filter.chats.map((chat) => chat.accountId));
+  const seen = new Set<string>();
+  const chats = filter.chats.flatMap((chat) => {
+    const item = { ...chat, accountId: refs.get(chat.accountId) ?? chat.accountId };
+    const key = JSON.stringify([item.accountId, item.chatType, item.chatId]);
+    if (seen.has(key)) return [];
+    seen.add(key);
+    return [item];
+  });
+  return { ...filter, chats };
+}
+
+/**
+ * The stored account references of the chat lists in `filters` that resolve to `accountId` now. A `role:AGENT` reference is in the
+ * set only when the account holds the AGENT role now. Use it in place of a comparison of a stored id with an account id.
+ */
+async function refsResolvingTo(db: Pick<Pool, 'query'>, filters: readonly unknown[], accountId: string): Promise<ReadonlySet<string>> {
+  const all = new Set<string>();
+  for (const value of filters) {
+    const filter = AgentTaskMessageFilterSchema.safeParse(value);
+    if (filter.success) for (const chat of filter.data.chats ?? []) all.add(chat.accountId);
+  }
+  const resolved = await resolveAccountRefs(db, [...all]);
+  return new Set([...resolved].filter(([, id]) => id === accountId).map(([ref]) => ref));
+}
+
 async function loadMessageTriggerCandidates(db: Pick<Pool, 'query'>): Promise<TaskTriggerCandidate[]> {
   return (await db.query<TaskTriggerCandidate>(
     `SELECT t.trigger_id, t.task_id, t.filter, t.created_at FROM agent_task_triggers t JOIN agent_tasks k ON k.task_id = t.task_id
@@ -1243,11 +1279,11 @@ async function loadMessageTriggerCandidates(db: Pick<Pool, 'query'>): Promise<Ta
  * The one match of message triggers, shared by the wake capture and the auto-reply check. It gives one trigger per task: the first
  * matching trigger in the stable order. A stored filter that no longer parses matches nothing.
  */
-function matchMessageTriggers(candidates: readonly TaskTriggerCandidate[], message: TaskTriggerMessage): Map<string, string> {
+function matchMessageTriggers(candidates: readonly TaskTriggerCandidate[], message: TaskTriggerMessage, accountRefs: ReadonlySet<string>): Map<string, string> {
   const mentionIds = Array.isArray(message.mentionIds) ? message.mentionIds.filter((id): id is string => typeof id === 'string') : [];
   const lowerText = message.text.toLowerCase();
   const matches = (filter: AgentTaskMessageFilter): boolean =>
-    (filter.chats === undefined || filter.chats.some((chat) => chat.accountId === message.accountId && chat.chatType === message.chatType && chat.chatId === message.chatId))
+    (filter.chats === undefined || filter.chats.some((chat) => accountRefs.has(chat.accountId) && chat.chatType === message.chatType && chat.chatId === message.chatId))
     && (filter.senders === undefined || filter.senders.includes(message.sender))
     && (filter.mentionAgent !== true || mentionIds.includes(message.agentMid))
     && (filter.replyToAgent !== true || message.repliesToAgent)
@@ -1286,7 +1322,8 @@ export async function matchOpenTaskTriggers(db: Pick<Pool, 'query'>, probe: Task
     [probe.accountId, probe.chatType, probe.chatId, probe.replyToMessageId])).rows[0];
   if (!agent || !probe.senderId || probe.senderId === agent.agent_mid) return [];
   return [...matchMessageTriggers(candidates, { accountId: probe.accountId, chatType: probe.chatType, chatId: probe.chatId, sender: probe.senderId,
-    agentMid: agent.agent_mid, mentionIds: probe.mentionIds, text: probe.text, repliesToAgent: agent.replies_to_agent })]
+    agentMid: agent.agent_mid, mentionIds: probe.mentionIds, text: probe.text, repliesToAgent: agent.replies_to_agent },
+    await refsResolvingTo(db, candidates.map((row) => row.filter), probe.accountId))]
     .map(([taskId, triggerId]) => ({ taskId, triggerId }));
 }
 
@@ -1347,7 +1384,8 @@ async function matchStoredMessage(db: Pick<Pool, 'query'>, source: TaskCaptureSo
   // With `triggerNotAfterMessage` a trigger counts only when it was created at or before the message time (the stored-message paths: startup sync, Jev fallback).
   const eligible = triggerNotAfterMessage ? candidates.filter((row) => row.created_at.getTime() <= message.occurred_at.getTime()) : candidates;
   const firstMatch = matchMessageTriggers(eligible, { accountId: source.accountId, chatType: source.chatType, chatId: source.chatId,
-    sender: message.sender, agentMid: message.agent_mid, mentionIds: message.mention_ids, text: message.text, repliesToAgent: message.replies_to_agent });
+    sender: message.sender, agentMid: message.agent_mid, mentionIds: message.mention_ids, text: message.text, repliesToAgent: message.replies_to_agent },
+    await refsResolvingTo(db, eligible.map((row) => row.filter), source.accountId));
   return { sender: message.sender, occurredAt: message.occurred_at, firstMatch };
 }
 

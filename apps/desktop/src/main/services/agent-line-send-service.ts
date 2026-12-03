@@ -315,7 +315,7 @@ export class AgentLineSendService implements AgentLineSendHandler {
     // All checks passed: create or renew the session. The tag goes in front of the first text item (or one tag-only text).
     let session: SendPlan['session'];
     if (sessionInput) {
-      const record = await this.options.sessions!.upsertSession(client, { accountId, sessionKey: sessionInput.key, label: sessionInput.label });
+      const record = await this.options.sessions!.upsertSession(client, { sessionKey: sessionInput.key, label: sessionInput.label });
       const tag = sessionTag(record.label, record.seq);
       // A contact gets the message as written: no tag in front of the text and no tag-only text.
       const firstText = contactSession ? -1 : items.findIndex((item) => item.type === 'text');
@@ -628,7 +628,7 @@ export class AgentLineSendService implements AgentLineSendHandler {
       try {
         await this.options.sessions.recordMessage({ accountId: plan.accountId, lineMessageId: sentMessageId, sessionKey: plan.session.key });
         if (plan.session.contact) {
-          await this.options.sessions.openOrExtendWatch({ sessionKey: plan.session.key, accountId: plan.accountId, chatId: plan.chatId });
+          await this.options.sessions.openOrExtendWatch({ sessionKey: plan.session.key, chatId: plan.chatId });
         }
       } catch {
         recordSendFault(this.options.audit, { accountId: plan.accountId, jobId: plan.jobId, requestId: randomUUID(), operation: 'sendText' },

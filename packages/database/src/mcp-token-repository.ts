@@ -4,6 +4,7 @@ import { lockAndCheckAgentAuthorization, lockAndCheckFreeMode } from './agent-au
 import { findSharedAdminChat, type SharedAdminChat } from './agent-repository.js';
 import { FREE_MODE_MEMBER_ID, allPermissions, findPrimaryAdminUser, isGroupAdmin, resolveLinkedChats, resolveUserPermissions } from './agent-permissions.js';
 import { parseRoleScope, type ProductRole } from './managed-mcp-scopes.js';
+import { resolveAccountRefs } from './account-ref.js';
 
 /** Fixed principal and account scopes of the token-less external local MCP client. */
 export const LOCAL_CLIENT_PRINCIPAL_ID = 'local-client';
@@ -387,8 +388,14 @@ export class McpTokenRepository {
     }
     if (context.sourceType === 'schedule') {
       // NULL is legacy/internal full operator scope; externally created schedules carry their fixed account scope.
+      // The stored scope holds account references; they resolve to the live account ids here, so a former Agent id never matches.
+      let accountIds: string[] = [];
+      if (context.accountScope !== null) {
+        const resolved = await resolveAccountRefs(client, context.accountScope);
+        accountIds = [...new Set([...resolved.values()].filter((id): id is string => id !== null))];
+      }
       return { principalId: SCHEDULE_PRINCIPAL_ID,
-        scope: context.accountScope === null ? { kind: 'full' } : { kind: 'accounts', accountIds: context.accountScope },
+        scope: context.accountScope === null ? { kind: 'full' } : { kind: 'accounts', accountIds },
         permissions: allPermissions('ALLOW'), history: { allowed: false, shared: null }, chatFolderScope: null };
     }
     if (context.sourceType === 'ui') {

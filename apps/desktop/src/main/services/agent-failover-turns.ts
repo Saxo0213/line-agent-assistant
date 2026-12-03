@@ -324,8 +324,11 @@ function sessionKeyOf(lineageKey: string, job: AgentJob): SessionKey {
   try {
     const parsed: unknown = JSON.parse(lineageKey);
     if (Array.isArray(parsed) && parsed[0] === 'ui') return { ...AGENT_ROOM_KEY, provider: job.provider, sourceType: 'ui' };
-    if (Array.isArray(parsed) && parsed[0] === 'line' && typeof parsed[1] === 'string' && typeof parsed[2] === 'string' && typeof parsed[3] === 'string') {
-      return { accountId: parsed[1], chatType: parsed[2] as 'direct' | 'group' | 'room', chatId: parsed[3], provider: job.provider, sourceType: 'line' };
+    // The key of a LINE chat is ["line",chatType,chatId]. It has no account. A LINE job gives its own account. A room job that shares the
+    // admin-direct session has none: the caller only reads the route key of this value (routeKeyFor), which ignores the account.
+    if (Array.isArray(parsed) && parsed.length === 3 && parsed[0] === 'line' && typeof parsed[1] === 'string' && typeof parsed[2] === 'string') {
+      return { accountId: job.sourceType === 'line' ? job.accountId : '', chatType: parsed[1] as 'direct' | 'group' | 'room', chatId: parsed[2],
+        provider: job.provider, sourceType: 'line' };
     }
   } catch { /* Fall back to the key of the job. */ }
   return job.sourceType === 'line'

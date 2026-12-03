@@ -1,5 +1,7 @@
 import type { ConversationKey } from '@line-agent/contracts';
 import type { PoolClient } from 'pg';
+import { currentRoleAccountSql } from './account-ref.js';
+import { grantChatLockKey, grantLockKey } from './friend-whitelist-repository.js';
 
 export type AgentAdmissionAuthorization = { directGrantId: string; directGrantVersion: number };
 
@@ -11,14 +13,16 @@ export async function lockAndCheckAgentAuthorization(
   client: PoolClient, accountId: string, chatType: ConversationKey['chatType'], chatId: string, senderId: string,
   authorization: AgentAdmissionAuthorization,
 ): Promise<boolean> {
-  const locks = [JSON.stringify([accountId, senderId, 'ACCOUNT'])];
-  if (chatType !== 'direct') locks.push(JSON.stringify([accountId, senderId, 'CHAT', chatType, chatId]));
+  // The lock keys match friend-whitelist-repository.ts: a grant of the Agent role has no account in its key.
+  const locks = [grantLockKey(senderId)];
+  if (chatType !== 'direct') locks.push(grantChatLockKey(senderId, chatType, chatId));
   for (const lock of locks.sort()) {
     await client.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))', [lock]);
   }
+  // accountId is the live account. Only the account that holds the AGENT role now can use a grant.
   const direct = await client.query<{ scope_kind: 'ACCOUNT' | 'CHAT' }>(
     `SELECT scope_kind FROM line_friend_whitelist_grants
-     WHERE account_id = $1 AND target_mid = $2 AND grant_id = $3 AND version = $4
+     WHERE ${currentRoleAccountSql('$1', 'AGENT')} AND target_mid = $2 AND grant_id = $3 AND version = $4
        AND capability = 'AGENT_USE' AND state = 'ACTIVE'
        AND ((scope_kind = 'ACCOUNT' AND chat_type IS NULL AND chat_id IS NULL)
          OR (scope_kind = 'CHAT' AND chat_type = $5 AND chat_id = $6)) FOR SHARE`,
@@ -40,7 +44,7 @@ export async function lockAndCheckFreeMode(
   if (chatType === 'direct') return false;
   const room = await client.query(
     `SELECT 1 FROM room_free_mode
-     WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3 AND expires_at > clock_timestamp() FOR SHARE`,
+     WHERE ${currentRoleAccountSql('$1', 'AGENT')} AND chat_type = $2 AND chat_id = $3 AND expires_at > clock_timestamp() FOR SHARE`,
     [accountId, chatType, chatId],
   );
   return room.rowCount === 1;

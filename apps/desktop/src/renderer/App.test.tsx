@@ -320,6 +320,7 @@ function fakeApi(): DesktopApi {
     listTodos: vi.fn(async () => ({ todos: [], openCount: 0, chats: [], senders: [] })),
     addTodo: vi.fn(),
     updateTodo: vi.fn(),
+    setTodoPinned: vi.fn(),
     getTodoOpenCount: vi.fn(async () => 0),
     getTodoAutoCapture: vi.fn(async () => true),
     setTodoAutoCapture: vi.fn(async (enabled: boolean) => enabled),

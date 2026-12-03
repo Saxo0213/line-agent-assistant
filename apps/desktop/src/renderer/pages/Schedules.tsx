@@ -3,7 +3,7 @@ import { AGENT_SCHEDULE_DEFAULT_TIMEZONE, AGENT_SCHEDULE_MAX_ENABLED, scheduleFo
 import type { DesktopApi } from '../../preload/api.js';
 import { useDesktopLocale } from '../desktop-i18n.js';
 import { scheduleTextFor, type ScheduleCopyKey } from '../../desktop-schedule-copy.js';
-import { shortWall, wallDisplay } from '../scheduleForm.js';
+import { shortWall, wallDisplay, type ScheduleAccountRoles } from '../scheduleForm.js';
 import { describeLlmRules } from '../scheduleRules.js';
 import { ScheduleForm, type ScheduleFormResult } from './ScheduleForm.js';
 
@@ -62,8 +62,10 @@ export function describeRunAt(schedule: AgentSchedule, now: Date = new Date()): 
   return { text: '—', past: false };
 }
 
-export function Schedules({ api, defaultProvider, providers, headingRef, onNotice }: {
-  api: DesktopApi; defaultProvider: 'codex' | 'claude'; providers?: readonly ProviderStatus[]; headingRef: React.RefObject<HTMLHeadingElement | null>; onNotice?: (message: string) => void;
+export function Schedules({ api, defaultProvider, providers, accounts, headingRef, onNotice }: {
+  api: DesktopApi; defaultProvider: 'codex' | 'claude'; providers?: readonly ProviderStatus[];
+  /** The accounts with their roles; a stored account reference (role:AGENT) becomes the live account id in the edit form. */
+  accounts?: ScheduleAccountRoles; headingRef: React.RefObject<HTMLHeadingElement | null>; onNotice?: (message: string) => void;
 }) {
   const locale = useDesktopLocale();
   const text: Text = useCallback((key, values) => scheduleTextFor(locale, key, values), [locale]);
@@ -257,7 +259,7 @@ export function Schedules({ api, defaultProvider, providers, headingRef, onNotic
         })}</tbody>
       </table></div>}
     </div>
-    {editing && <ScheduleForm api={api} schedule={editing === 'new' ? null : editing} defaultProvider={defaultProvider} {...(providers ? { providers } : {})} onSubmit={save} onClose={closeEditor}
+    {editing && <ScheduleForm api={api} schedule={editing === 'new' ? null : editing} defaultProvider={defaultProvider} {...(providers ? { providers } : {})} {...(accounts ? { accounts } : {})} onSubmit={save} onClose={closeEditor}
       {...(editing !== 'new' ? { onDelete: (element: HTMLElement) => { trigger.current = element; setDeleteError(''); setDeleting(editing); }, history: recentRuns(editing) } : {})} />}
     {replyView && <div className="modal-scrim" onMouseDown={(event) => { if (event.target === event.currentTarget) { setReplyView(null); restoreFocus(); } }}>
       <div className="modal job-preview-dialog" role="dialog" aria-modal="true" aria-labelledby="schedule-reply-title"

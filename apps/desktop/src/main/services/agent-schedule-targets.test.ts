@@ -46,7 +46,7 @@ database('schedule targets (real database)', () => {
 
   it('marks the administrator direct chat with role primary_admin and sorts it first', async () => {
     await pool.query("UPDATE line_accounts SET own_mid = 'u-agent-own' WHERE account_id = 'acc-agent'");
-    await pool.query("INSERT INTO account_administrators (account_id, chat_type, chat_id, user_id, role) VALUES ('acc-agent', 'direct', 'u-alice', 'u-alice', 'PRIMARY_ADMIN')");
+    await pool.query("INSERT INTO account_administrators (chat_type, chat_id, user_id, role) VALUES ('direct', 'u-alice', 'u-alice', 'PRIMARY_ADMIN')");
     try {
       for (const purpose of ['read', 'delivery'] as const) {
         const items = await service.listTargets(undefined, 50, purpose);
@@ -54,15 +54,16 @@ database('schedule targets (real database)', () => {
         expect(items.filter((item) => item.role).length).toBe(1);
       }
     } finally {
-      await pool.query("DELETE FROM account_administrators WHERE account_id = 'acc-agent'");
+      await pool.query('DELETE FROM account_administrators');
     }
   });
 
   it('accepts a valid target and refreshes its title', async () => {
     const created = await service.create({ ...base, prompt: '', task: { type: 'summary' }, targets: [group], window: { mode: 'since_last_run' },
       delivery: { mode: 'line_target', target: { ...group, chatType: 'direct', chatId: 'u-alice', title: '' } }, timezone: 'Asia/Taipei', enabled: true });
-    expect(created.targets).toEqual([{ ...group, title: 'Team Chat' }]);
-    expect(created.delivery).toEqual({ mode: 'line_target', target: { accountId: 'acc-agent', chatType: 'direct', chatId: 'u-alice', title: 'Alice' } });
+    // The stored schedule holds the account reference of the Agent role holder.
+    expect(created.targets).toEqual([{ ...group, accountId: 'role:AGENT', title: 'Team Chat' }]);
+    expect(created.delivery).toEqual({ mode: 'line_target', target: { accountId: 'role:AGENT', chatType: 'direct', chatId: 'u-alice', title: 'Alice' } });
   });
 
   it('resolves a delivery target given by a friend mid when the Agent account has that direct chat', async () => {
@@ -88,7 +89,7 @@ database('schedule targets (real database)', () => {
   it('accepts a community readable through the list_targets lookup and refreshes its title', async () => {
     const created = await service.create({ ...base, prompt: '', task: { type: 'summary' }, targets: [{ accountId: 'acc-agent', chatType: 'community', chatId: 'c-1', title: 'old' },
       { accountId: 'acc-other', chatType: 'group', chatId: 'g-other', title: '' }], window: { mode: 'since_last_run' }, delivery: { mode: 'primary_admin' }, timezone: 'Asia/Taipei', enabled: true });
-    expect(created.targets).toEqual([{ accountId: 'acc-agent', chatType: 'community', chatId: 'c-1', title: 'Community' },
+    expect(created.targets).toEqual([{ accountId: 'role:AGENT', chatType: 'community', chatId: 'c-1', title: 'Community' },
       { accountId: 'acc-other', chatType: 'group', chatId: 'g-other', title: 'Other' }]);
     expect(created.delivery).toEqual({ mode: 'primary_admin' });
     // The same chat with a wrong chat type is not that chat.

@@ -132,11 +132,12 @@ database('PendingTurnRepository (real database)', () => {
 
   it('separates the route keys of the room and of different chats', () => {
     const keys = [routeKeyFor({ accountId: null }), routeKeyFor({ accountId: 'a', chatType: 'direct', chatId: 'x' }),
-      routeKeyFor({ accountId: 'a', chatType: 'direct', chatId: 'y' }), routeKeyFor({ accountId: 'b', chatType: 'direct', chatId: 'x' }),
-      routeKeyFor({ accountId: 'a', chatType: 'group', chatId: 'x' })];
+      routeKeyFor({ accountId: 'a', chatType: 'direct', chatId: 'y' }), routeKeyFor({ accountId: 'a', chatType: 'group', chatId: 'x' })];
     expect(new Set(keys).size).toBe(keys.length);
     expect(keys[0]).toBe('["ui"]');
-    expect(keys[1]).toBe('["line","a","direct","x"]');
+    expect(keys[1]).toBe('["line","direct","x"]');
+    // The key of a LINE chat has no account: a replacement of the Agent account keeps the route.
+    expect(routeKeyFor({ accountId: 'b', chatType: 'direct', chatId: 'x' })).toBe(keys[1]);
     expect(() => routeKeyFor({ accountId: null, chatType: 'schedule' })).toThrow();
   });
 });

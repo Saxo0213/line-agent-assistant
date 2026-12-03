@@ -1,5 +1,6 @@
 import { TODO_LIST_MAX, TODO_RETENTION_DAYS, TODO_TEXT_MAX, type Todo, type TodoChat, type TodoChatType, type TodoListFilter, type TodoPage, type TodoSettableStatus, type TodoSource, type TodoStatus } from '@line-agent/contracts';
 import type { Pool, PoolClient } from 'pg';
+import { activeAccountRef } from './account-ref.js';
 import { CONVERSATION_TITLE_SQL, PEER_CONTACT_JOIN, SENDER_CONTACT_JOIN, SENDER_NAME_SQL } from './name-resolution.js';
 
 type Queryable = Pick<PoolClient, 'query'>;
@@ -7,7 +8,8 @@ type Queryable = Pick<PoolClient, 'query'>;
 /** App setting of the automatic capture. Value: {"enabled": boolean}. A missing or malformed row means true. */
 export const TODO_AUTO_CAPTURE_KEY = 'todo_auto_capture';
 
-export type TodoErrorCode = 'NO_CHAT' | 'NO_MESSAGE' | 'NOT_FOUND';
+/** PINNED: a pinned todo cannot change to `dismissed` or `archived`. */
+export type TodoErrorCode = 'NO_CHAT' | 'NO_MESSAGE' | 'NOT_FOUND' | 'PINNED';
 export class TodoError extends Error {
   constructor(public readonly code: TodoErrorCode, message: string) {
     super(message);
@@ -18,7 +20,7 @@ export class TodoError extends Error {
 interface TodoRow {
   todo_id: string; account_id: string; chat_type: TodoChatType; chat_id: string; source_message_id: string | null; sender_id: string | null;
   source: TodoSource; schedule_id: string | null; job_id: string | null; text: string; status: TodoStatus; judge_reason: string | null;
-  created_at: Date; updated_at: Date; closed_at: Date | null; chat_title: string | null; sender_name: string | null;
+  created_at: Date; updated_at: Date; closed_at: Date | null; pinned_at: Date | null; chat_title: string | null; sender_name: string | null;
 }
 
 /**
@@ -33,7 +35,7 @@ const TODO_FROM = `FROM todos t
   ${SENDER_CONTACT_JOIN}
   ${PEER_CONTACT_JOIN}`;
 const TODO_SELECT = `SELECT t.todo_id, t.account_id, t.chat_type, t.chat_id, t.source_message_id, t.sender_id, t.source, t.schedule_id, t.job_id,
-    t.text, t.status, t.judge_reason, t.created_at, t.updated_at, t.closed_at, ${CONVERSATION_TITLE_SQL} AS chat_title, ${SENDER_NAME_SQL} AS sender_name
+    t.text, t.status, t.judge_reason, t.created_at, t.updated_at, t.closed_at, t.pinned_at, ${CONVERSATION_TITLE_SQL} AS chat_title, ${SENDER_NAME_SQL} AS sender_name
   ${TODO_FROM}`;
 
 function toTodo(row: TodoRow): Todo {
@@ -42,6 +44,7 @@ function toTodo(row: TodoRow): Todo {
     sourceMessageId: row.source_message_id, senderId: row.sender_id, senderName: row.sender_name, source: row.source,
     scheduleId: row.schedule_id, jobId: row.job_id, text: row.text, status: row.status, judgeReason: row.judge_reason,
     createdAt: row.created_at.toISOString(), updatedAt: row.updated_at.toISOString(), closedAt: row.closed_at ? row.closed_at.toISOString() : null,
+    pinnedAt: row.pinned_at ? row.pinned_at.toISOString() : null,
   };
 }
 
@@ -113,8 +116,8 @@ export async function captureTodo(client: Queryable, source: TodoCaptureSource):
          AND r.message_id = m.reply_to_message_id AND r.sender_id = admin.user_id) replies_to_admin
      FROM messages m
      JOIN line_accounts la ON la.account_id = m.account_id AND la.product_role IN ('AGENT', 'PRIMARY_ADMIN')
-     JOIN LATERAL (SELECT ad.user_id FROM account_administrators ad JOIN line_accounts ag ON ag.account_id = ad.account_id AND ag.product_role = 'AGENT'
-       WHERE ad.role = 'PRIMARY_ADMIN' LIMIT 1) admin ON true
+     JOIN LATERAL (SELECT ad.user_id FROM account_administrators ad
+       WHERE ad.agent_role = 'AGENT' AND ad.role = 'PRIMARY_ADMIN' LIMIT 1) admin ON true
      WHERE m.account_id = $1 AND m.chat_type = $2 AND m.chat_id = $3 AND m.message_id = $4
        AND COALESCE(m.content->>'type', '') <> 'unsent' AND NOT (m.raw ? 'sourceDeleted')`,
     [source.accountId, source.chatType, source.chatId, source.messageId])).rows[0];
@@ -159,7 +162,8 @@ export class TodoRepository {
   constructor(private readonly pool: Pool) {}
 
   /**
-   * The todos that match the filter, newest first (at most TODO_LIST_MAX). `accountIds` limits the todos to those accounts.
+   * The todos that match the filter: the pinned todos first (newest pin first), then the others newest first (at most TODO_LIST_MAX).
+   * A pinned todo matches `since` even when it is older. `accountIds` limits the todos to those accounts.
    * `pending` is never listed. `skipped` is listed only when the filter asks for it (as `skipped` or as `history`, which is done, dismissed,
    * archived and skipped together).
    */
@@ -169,13 +173,20 @@ export class TodoRepository {
     if (filter.status === 'history') where.push("t.status IN ('done', 'dismissed', 'archived', 'skipped')");
     else if (filter.status) { values.push(filter.status); where.push(`t.status = $${values.length}`); }
     else where.push("t.status IN ('open', 'done', 'dismissed', 'archived')");
-    if (filter.since) { values.push(filter.since); where.push(`t.created_at >= $${values.length}::timestamptz`); }
+    if (filter.since) { values.push(filter.since); where.push(`(t.created_at >= $${values.length}::timestamptz OR t.pinned_at IS NOT NULL)`); }
     if (filter.chat) { values.push(filter.chat.chatType, filter.chat.chatId); where.push(`t.chat_type = $${values.length - 1} AND t.chat_id = $${values.length}`); }
     if (filter.sender) { values.push(filter.sender); where.push(`t.sender_id = $${values.length}`); }
-    if (accountIds) { values.push([...accountIds]); where.push(`t.account_id = ANY($${values.length}::text[])`); }
+    if (accountIds) {
+      // A todo keeps the account id of its LINE archive rows (that can be a former Agent account). It matches an account through the
+      // account reference: the reference of its stored id must be a reference that a listed account may use now. A `role:AGENT` todo
+      // matches only when a listed account holds the AGENT role now.
+      const refs = (await Promise.all(accountIds.map((id) => activeAccountRef(this.pool, id)))).filter((ref): ref is string => ref !== null);
+      values.push(refs);
+      where.push(`linejs_account_ref(t.account_id) = ANY($${values.length}::text[])`);
+    }
     values.push(TODO_LIST_MAX);
     const rows = (await this.pool.query<TodoRow>(
-      `${TODO_SELECT} ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY t.created_at DESC, t.todo_id DESC LIMIT $${values.length}`, values)).rows;
+      `${TODO_SELECT} ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY t.pinned_at DESC NULLS LAST, t.created_at DESC, t.todo_id DESC LIMIT $${values.length}`, values)).rows;
     return this.withMerged(rows.map(toTodo));
   }
 
@@ -286,25 +297,42 @@ export class TodoRepository {
   /**
    * Sets the status (`done`, `dismissed` and `archived` close the todo). Reopening clears `closed_at`; a change between two closed states sets it again. A `pending` todo does not change
    * (the judge owns it), a `merged` todo does not change (it follows its group) and a `skipped` todo can only move to `open`.
-   * Throws TodoError (NOT_FOUND).
+   * A pinned todo cannot change to `dismissed` or `archived`. A change to `done` clears the pin.
+   * Throws TodoError (NOT_FOUND, PINNED).
    */
   async update(todoId: string, status: TodoSettableStatus): Promise<Todo> {
     const result = await this.pool.query(
       `UPDATE todos SET status = $2::text, updated_at = clock_timestamp(),
-         closed_at = CASE WHEN $2::text = 'open' THEN NULL WHEN status = $2::text THEN closed_at ELSE clock_timestamp() END
-       WHERE todo_id = $1 AND status NOT IN ('pending', 'merged') AND (status <> 'skipped' OR $2::text = 'open')`, [todoId, status]);
-    if (result.rowCount === 0) throw new TodoError('NOT_FOUND', 'The todo does not exist or cannot change to this status.');
+         closed_at = CASE WHEN $2::text = 'open' THEN NULL WHEN status = $2::text THEN closed_at ELSE clock_timestamp() END,
+         pinned_at = CASE WHEN $2::text = 'open' THEN pinned_at ELSE NULL END
+       WHERE todo_id = $1 AND status NOT IN ('pending', 'merged') AND (status <> 'skipped' OR $2::text = 'open')
+         AND (pinned_at IS NULL OR $2::text NOT IN ('dismissed', 'archived'))`, [todoId, status]);
+    if (result.rowCount === 0) {
+      const pinned = await this.pool.query('SELECT 1 FROM todos WHERE todo_id = $1 AND pinned_at IS NOT NULL', [todoId]);
+      if (pinned.rowCount && pinned.rowCount > 0) throw new TodoError('PINNED', 'The todo is pinned. Remove the pin first, or set the status to done.');
+      throw new TodoError('NOT_FOUND', 'The todo does not exist or cannot change to this status.');
+    }
+    return (await this.get(todoId))!;
+  }
+
+  /** Pins or unpins an open todo. Pinning a todo that is pinned already keeps the first pin time. Throws TodoError (NOT_FOUND) when the todo is not open. */
+  async setPinned(todoId: string, pinned: boolean): Promise<Todo> {
+    const result = await this.pool.query(
+      `UPDATE todos SET pinned_at = CASE WHEN $2::boolean THEN COALESCE(pinned_at, clock_timestamp()) ELSE NULL END
+       WHERE todo_id = $1 AND status = 'open'`, [todoId, pinned]);
+    if (result.rowCount === 0) throw new TodoError('NOT_FOUND', 'The todo does not exist or is not open.');
     return (await this.get(todoId))!;
   }
 
   /**
    * Deletes the done and dismissed todos that were closed longer ago than the retention, and the skipped todos that are older than the
-   * retention. An archived todo is never deleted. Returns how many rows it deleted.
+   * retention. An archived todo and a pinned todo are never deleted. Returns how many rows it deleted.
    */
   async purgeClosed(retentionDays: number = TODO_RETENTION_DAYS): Promise<number> {
     const result = await this.pool.query(
-      `DELETE FROM todos WHERE (status IN ('done', 'dismissed') AND closed_at < clock_timestamp() - make_interval(days => $1::int))
-         OR (status = 'skipped' AND created_at < clock_timestamp() - make_interval(days => $1::int))`, [retentionDays]);
+      `DELETE FROM todos WHERE pinned_at IS NULL
+         AND ((status IN ('done', 'dismissed') AND closed_at < clock_timestamp() - make_interval(days => $1::int))
+           OR (status = 'skipped' AND created_at < clock_timestamp() - make_interval(days => $1::int)))`, [retentionDays]);
     return result.rowCount ?? 0;
   }
 
@@ -390,7 +418,7 @@ export class TodoRepository {
       const locked = (await client.query<{ todo_id: string; status: TodoStatus }>(
         'SELECT todo_id, status FROM todos WHERE todo_id = ANY($1::uuid[]) ORDER BY todo_id FOR UPDATE', [[candidateId, existingId]])).rows;
       if (locked.length !== 2 || locked.some((row) => row.status !== 'open')) { await client.query('ROLLBACK'); return false; }
-      await client.query("UPDATE todos SET status = 'merged', merged_into = $2, updated_at = clock_timestamp() WHERE todo_id = $1", [candidateId, existingId]);
+      await client.query("UPDATE todos SET status = 'merged', merged_into = $2, pinned_at = NULL, updated_at = clock_timestamp() WHERE todo_id = $1", [candidateId, existingId]);
       await client.query('UPDATE todos SET text = $2, updated_at = clock_timestamp() WHERE todo_id = $1', [existingId, todoText(summary)]);
       await client.query('COMMIT');
       return true;

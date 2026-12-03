@@ -12,8 +12,8 @@ const BINDING = { accountId: 'agent-x', workerInstanceId: 'agent-w', controlEpoc
 const WRITER_AUTHORITY = `SELECT a.own_mid FROM line_accounts a JOIN line_account_sources s
   ON s.account_id=a.account_id AND s.source_id=a.selected_source_id AND s.generation=a.selected_source_generation
   JOIN line_accounts agent ON agent.account_id=s.admin_binding_account_id
-  JOIN account_administrators admin ON admin.account_id=agent.account_id AND admin.role='PRIMARY_ADMIN'
-  JOIN account_administrator_versions av ON av.account_id=agent.account_id
+  JOIN account_administrators admin ON admin.agent_role='AGENT' AND admin.role='PRIMARY_ADMIN'
+  JOIN account_administrator_versions av ON av.agent_role='AGENT'
   WHERE a.account_id=$1 AND s.source_id=$2 AND s.generation=$3 FOR UPDATE OF a,s,agent,admin,av`;
 
 database('Agent login lock order against external-monitor writers', () => {
@@ -23,14 +23,14 @@ database('Agent login lock order against external-monitor writers', () => {
   beforeAll(async () => { ({ pool, close } = await createTestDatabase()); });
   afterAll(async () => close?.());
   beforeEach(async () => {
-    await pool.query('TRUNCATE line_accounts CASCADE');
+    await pool.query('TRUNCATE line_accounts, account_administrators, account_administrator_versions CASCADE');
     await pool.query(`INSERT INTO line_accounts(account_id,display_name,product_role,own_mid,worker_instance_id,worker_binding_epoch)
       VALUES ('agent-x','Agent','AGENT',$1,'agent-w',0)`, [AGENT_MID]);
     await pool.query(`INSERT INTO line_accounts(account_id,display_name,product_role,own_mid,connection_mode,status)
       VALUES ('admin-x','Admin','PRIMARY_ADMIN',$1,'EXTERNAL_MONITOR','disconnected')`, [ADMIN_MID]);
-    await pool.query(`INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role)
-      VALUES ('agent-x','direct',$1,$1,'PRIMARY_ADMIN')`, [ADMIN_MID]);
-    const version = await pool.query("SELECT version FROM account_administrator_versions WHERE account_id='agent-x'");
+    await pool.query(`INSERT INTO account_administrators(chat_type,chat_id,user_id,role)
+      VALUES ('direct',$1,$1,'PRIMARY_ADMIN')`, [ADMIN_MID]);
+    const version = await pool.query("SELECT version FROM account_administrator_versions WHERE agent_role='AGENT'");
     await pool.query(`INSERT INTO line_account_sources(source_id,account_id,source_type,generation,identity_digest,verified_account_mid,
       state,read_capability,write_capability,admin_binding_account_id,admin_binding_mid,admin_binding_version)
       VALUES ($1,'admin-x','EXTERNAL_MONITOR',1,$2,$3,'ACTIVE',true,false,'agent-x',$3,$4)`,
@@ -115,7 +115,7 @@ database('Agent login lock order against external-monitor writers', () => {
   });
 
   it('(c) a first-time Agent login that adopts the slot source does not cross a writer', async () => {
-    await pool.query("DELETE FROM account_administrators WHERE account_id='agent-x'");
+    await pool.query('DELETE FROM account_administrators');
     await pool.query("UPDATE line_account_sources SET admin_binding_account_id=NULL, admin_binding_mid=NULL, admin_binding_version=NULL");
     await pool.query("UPDATE line_accounts SET own_mid=NULL WHERE account_id='agent-x'");
     const gate = loginPausedBefore('UPDATE line_accounts SET own_mid=$3');

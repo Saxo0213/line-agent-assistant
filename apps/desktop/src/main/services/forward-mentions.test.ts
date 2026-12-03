@@ -82,7 +82,7 @@ describe('forward Agent card and run context', () => {
 function forwardSchedule(over: Partial<AgentSchedule> = {}): AgentSchedule {
   return { scheduleId: SCHEDULE_ID, title: '提及', prompt: '', provider: 'claude', recurrence: { kind: 'message' }, timezone: 'Asia/Taipei', targets: [],
     task: { type: 'message_forward', match: { mode: 'mention', admin: true, members: [], all: false },
-      actions: { forward: false, notify: false, agent: { prompt: '請整理', target: { ...agentTarget, accountId: 'acc-old' } } } },
+      actions: { forward: false, notify: false, agent: { prompt: '請整理', target: { ...agentTarget, accountId: 'role:AGENT' } } } },
     window: { mode: 'since_last_run' }, delivery: { mode: 'record_only' }, enabled: true, ...over } as never;
 }
 function scheduleStore(schedule: AgentSchedule | null) {
@@ -95,21 +95,21 @@ function scheduleStore(schedule: AgentSchedule | null) {
     updateExternalScoped: vi.fn(async (_id: string, patch: unknown) => patch as never),
   } satisfies AgentScheduleStore & { updateExternalScoped: unknown };
 }
-const lineage = async () => ({ currentAccountId: 'agent', accountIds: ['agent', 'acc-old'] });
+const resolveSendTarget = async (target: typeof agentTarget) => (target.accountId === 'role:AGENT' ? { ...target, accountId: 'agent' } : null);
 
 describe('AgentScheduleService.runContext for a forward job', () => {
   const work = { workId: WORK_ID, runId: 'run-1', accountId: 'agent', chatType: 'group', chatId: 'g1', messageId: 'm1', senderId: 'u1', senderName: '小華', sourceTitle: '家人群' };
   const message = { text: '你好', kind: 'text', occurredAt: new Date('2026-10-02T01:05:00.000Z'), attachments: [] };
   it('reads the work by id and builds the context with the current Agent account', async () => {
     const forwards = { forwardWorkById: vi.fn(async () => work), forwardMessage: vi.fn(async () => message) };
-    const service = new AgentScheduleService({ store: scheduleStore(forwardSchedule()), submit: vi.fn(), forwards, agentLineage: lineage });
+    const service = new AgentScheduleService({ store: scheduleStore(forwardSchedule()), submit: vi.fn(), forwards, resolveSendTarget: resolveSendTarget as never });
     const context = (await service.runContext(forwardRequestId(SCHEDULE_ID, WORK_ID), 'job-1'))!;
     expect(forwards.forwardWorkById).toHaveBeenCalledWith(SCHEDULE_ID, WORK_ID);
     expect(forwards.forwardMessage).toHaveBeenCalledWith(work);
     expect(context).toContain('觸發：這則訊息提及了規則指定的對象（管理員）。');
     expect(context).toContain('指示：請整理');
     expect(context).toContain('傳一次結果到 管理員（accountId=agent，chatType=direct，chatId=admin-chat）');
-    expect(context).not.toContain('acc-old');
+    expect(context).not.toContain('role:AGENT');
     await service.stop();
   });
   it('gives a short context when the work row is gone', async () => {
@@ -150,14 +150,14 @@ describe('AgentScheduleService validation of the mention shapes', () => {
     expect(targets.validateForward).toHaveBeenCalledWith(expect.objectContaining({ targets: [], delivery: { mode: 'record_only' } }));
     await service.stop();
   });
-  it('maps the Agent target through the lineage and checks it as a delivery target', async () => {
+  it('checks the Agent target as a delivery target and stores what the check returns', async () => {
     const store = scheduleStore(null);
     const targets = resolver();
-    const service = new AgentScheduleService({ store, submit: vi.fn(), targets: targets as never, agentLineage: lineage });
-    await service.create(input({ ...mention, actions: { forward: false, notify: false, agent: { prompt: 'x', target: { ...agentTarget, accountId: 'acc-old' } } } }));
-    expect(targets.resolve).toHaveBeenCalledWith([{ ...agentTarget, accountId: 'agent' }], 'delivery');
+    const service = new AgentScheduleService({ store, submit: vi.fn(), targets: targets as never });
+    await service.create(input({ ...mention, actions: { forward: false, notify: false, agent: { prompt: 'x', target: { ...agentTarget, accountId: 'role:AGENT' } } } }));
+    expect(targets.resolve).toHaveBeenCalledWith([{ ...agentTarget, accountId: 'role:AGENT' }], 'delivery');
     const created = store.create.mock.calls[0]![0] as { task: { actions: { agent: { target: { accountId: string; title: string } } } } };
-    expect(created.task.actions.agent.target).toMatchObject({ accountId: 'agent', title: '管理員!' });
+    expect(created.task.actions.agent.target).toMatchObject({ accountId: 'role:AGENT', title: '管理員!' });
     await service.stop();
   });
   it('rejects an invalid Agent target on create and on update, and never writes', async () => {
@@ -228,11 +228,10 @@ describe('ScheduleForwardService mention Agent dispatch', () => {
     await h.service.drain();
     expect(h.store.markAgentDispatch).toHaveBeenCalledWith(WORK_ID, 'submitted', 'job-old', null);
   });
-  it('copies the external scope through the lineage mapping', async () => {
-    const accountScope = vi.fn(async (scope: readonly string[] | null) => scope === null ? null : scope.map((id) => (id === 'acc-old' ? 'agent' : id)));
-    const h = harness([row({ externalAccountScope: ['acc-old', 'other'] })], { accountScope });
+  it('copies the external scope references to the job unchanged', async () => {
+    const h = harness([row({ externalAccountScope: ['role:AGENT', 'other'] })]);
     await h.service.drain();
-    expect(h.submitAgent).toHaveBeenCalledWith(expect.objectContaining({ mcpAccountScope: ['agent', 'other'] }));
+    expect(h.submitAgent).toHaveBeenCalledWith(expect.objectContaining({ mcpAccountScope: ['role:AGENT', 'other'] }));
   });
   it('marks the row failed with send_target_invalid and does not submit', async () => {
     const h = harness();

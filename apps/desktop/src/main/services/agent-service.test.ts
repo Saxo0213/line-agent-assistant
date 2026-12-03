@@ -1114,7 +1114,7 @@ database('AgentService on real PostgreSQL', () => {
     expect(await agents.resetConversationForMessage(key('new-once'), input.messageId)).toMatchObject({ result: 'applied' });
     expect(await agents.resetConversationForMessage(key('new-once'), input.messageId)).toMatchObject({ result: 'already_applied' });
     const generations = await pool.query(`SELECT generation FROM agent_sessions
-      WHERE account_id = 'a' AND chat_type = 'direct' AND chat_id = 'new-once'`);
+      WHERE chat_type = 'direct' AND chat_id = 'new-once'`);
     // A LINE chat only owns its LINE sessions (codex and claude); UI sessions belong to the shared Agent room and are no
     // longer reset per chat (agent-repository resetConversationForMessage), so exactly two rows, each reset once.
     expect(generations.rows.map((row) => row.generation)).toEqual([1, 1]);

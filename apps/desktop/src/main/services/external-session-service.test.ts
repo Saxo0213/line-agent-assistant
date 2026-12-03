@@ -7,12 +7,12 @@ const KEY = 'session-key-0001';
 
 /** In-memory stand-in for the parts of ExternalSessionRepository that the service uses. */
 class FakeSessions {
-  session: ExternalSessionRecord = { sessionKey: KEY, accountId: ACCOUNT, seq: 1, label: 'Build', createdAt: '2026-11-28T00:00:00.000Z',
+  session: ExternalSessionRecord = { sessionKey: KEY, seq: 1, label: 'Build', createdAt: '2026-11-28T00:00:00.000Z',
     lastSeenAt: '2026-11-28T00:00:00.000Z', closedAt: null };
   replies: ExternalSessionReplyRecord[] = [];
   touches = 0;
   async closeIdleSessions() { return 0; }
-  async getSession(accountId: string, sessionKey: string) { return accountId === ACCOUNT && sessionKey === KEY ? this.session : null; }
+  async getSession(sessionKey: string) { return sessionKey === KEY ? this.session : null; }
   async touchSession() { this.touches += 1; }
   async closeSession() { this.session = { ...this.session, closedAt: new Date().toISOString() }; return true; }
   async listReplies() { return this.replies; }

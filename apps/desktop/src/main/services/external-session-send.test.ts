@@ -43,10 +43,10 @@ function makeFixture() {
   };
   const stored: Array<{ accountId: string; lineMessageId: string; sessionKey: string }> = [];
   const sessions = {
-    upsertSession: vi.fn(async (_client: unknown, input: { accountId: string; sessionKey: string; label: string }) =>
-      ({ sessionKey: input.sessionKey, accountId: input.accountId, seq: 3, label: input.label, createdAt: '', lastSeenAt: '', closedAt: null })),
+    upsertSession: vi.fn(async (_client: unknown, input: { sessionKey: string; label: string }) =>
+      ({ sessionKey: input.sessionKey, seq: 3, label: input.label, createdAt: '', lastSeenAt: '', closedAt: null })),
     recordMessage: vi.fn(async (input: { accountId: string; lineMessageId: string; sessionKey: string }) => { stored.push(input); }),
-    openOrExtendWatch: vi.fn(async (_input: { sessionKey: string; accountId: string; chatId: string }) => undefined),
+    openOrExtendWatch: vi.fn(async (_input: { sessionKey: string; chatId: string }) => undefined),
   };
   const service = new AgentLineSendService({ messages: repo as unknown as AgentLineSendRepository, worker, canWriteLine: async () => true,
     attachmentRoot: 'unused', sessions: sessions as never });
@@ -67,7 +67,7 @@ describe('send_to_target with an external session', () => {
       items: [{ type: 'text', text: 'first' }, { type: 'text', text: 'second' }] });
     expect(results.map((result) => result.status)).toEqual(['sent', 'sent']);
     expect(sentTexts).toEqual(['【Build #3】\nfirst', 'second']);
-    expect(sessions.upsertSession).toHaveBeenCalledWith(expect.anything(), { accountId: ACCOUNT, sessionKey: SESSION.key, label: SESSION.label });
+    expect(sessions.upsertSession).toHaveBeenCalledWith(expect.anything(), { sessionKey: SESSION.key, label: SESSION.label });
     expect(stored).toEqual([
       { accountId: ACCOUNT, lineMessageId: 'm-1', sessionKey: SESSION.key },
       { accountId: ACCOUNT, lineMessageId: 'm-2', sessionKey: SESSION.key },
@@ -90,7 +90,7 @@ describe('send_to_target with an external session', () => {
     expect(results).toEqual([{ index: 0, status: 'sent' }]);
     expect(sentTexts).toEqual(['Please send your ID']);
     expect(stored).toEqual([{ accountId: ACCOUNT, lineMessageId: 'm-1', sessionKey: SESSION.key }]);
-    expect(sessions.openOrExtendWatch).toHaveBeenCalledWith({ sessionKey: SESSION.key, accountId: ACCOUNT, chatId: 'u-friend' });
+    expect(sessions.openOrExtendWatch).toHaveBeenCalledWith({ sessionKey: SESSION.key, chatId: 'u-friend' });
   });
 
   it('sends no tag-only text to a contact when no item is text', async () => {

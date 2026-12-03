@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { currentRoleAccountSql } from './account-ref.js';
 import { captureScheduleForward } from './schedule-forward-repository.js';
 import { captureTaskTriggersSafely } from './agent-task-repository.js';
 import { captureTodoSafely } from './todo-repository.js';
@@ -12,7 +13,8 @@ import { ATTACHMENT_BLOCK_REASONS, isAttachmentBlockReason, type AttachmentBlock
 import { bridgeLiveMessage, liveChatEventMids, messageEditMarkerFromRaw, postNotificationSubtypeFromRaw } from './content-bridge/index.js';
 import { loadChatEventNames } from './content-bridge/chat-event-names.js';
 import { nativeReactions, type MessageReaction } from './native-reactions.js';
-import { ensureLineageSessionRow, expandAgentLineage, mergeLineageConversations, resolveAgentLineage } from './agent-lineage.js';
+import { lockAgentSession } from './agent-sessions.js';
+import { expandAgentLineage, mergeLineageConversations, resolveAgentLineage } from './agent-lineage.js';
 import { promptWithContactCards } from './agent-contact-cards.js';
 import { stageSystemLoginObservation, upsertCommunityMemberNames, lockMonitorAgentReceipt, lockMonitorRouteReceipt, projectMonitorAgentReceipt, type ExternalMonitorAgentReceipt, type ExternalObservation } from './external-monitor-repository.js';
 
@@ -876,7 +878,8 @@ export class MessageRepository {
         if (priorRoute.rowCount) continue;
         const requested = decisions[index]!;
         const primaryAdminStillBound = requested.primaryAdminSenderId === undefined || (await client.query(
-          `SELECT 1 FROM account_administrators WHERE account_id=$1 AND role='PRIMARY_ADMIN' AND user_id=$2 FOR SHARE`,
+          `SELECT 1 FROM account_administrators WHERE agent_role='AGENT' AND role='PRIMARY_ADMIN' AND user_id=$2
+             AND ${currentRoleAccountSql('$1', 'AGENT')} FOR SHARE OF account_administrators`,
           [batch.accountId, requested.primaryAdminSenderId])).rowCount === 1;
         const requestedAuthorization = requested.eligible || 'workspaceFailure' in requested ? requested.authorization : undefined;
         const grantAuthorized = requestedAuthorization ? await this.lockAndCheckAgentAuthorization(client, batch.accountId,
@@ -898,10 +901,9 @@ export class MessageRepository {
           const provider = decision.eligible ? decision.provider : failure!.provider;
           const prompt = decision.eligible ? await promptWithContactCards(client, envelope, decision.prompt, batch.envelopes.slice(0, index)) : failure!.prompt;
           const workspacePath = decision.eligible ? decision.workspacePath : failure!.workspacePath ?? '';
-          await ensureLineageSessionRow(client, { accountId: batch.accountId, chatType: envelope.chatType, chatId: envelope.chatId, provider });
-          const session = await client.query<{ generation: number }>(`SELECT generation FROM agent_sessions WHERE account_id=$1
-            AND chat_type=$2 AND chat_id=$3 AND provider=$4 AND source_type='line' FOR UPDATE`,
-            [batch.accountId,envelope.chatType,envelope.chatId,provider]);
+          // The session belongs to the Agent role: an account that does not hold the AGENT role now has none and gets no Agent job.
+          const sessionGeneration = await lockAgentSession(client, { accountId: batch.accountId, chatType: envelope.chatType, chatId: envelope.chatId, provider });
+          if (sessionGeneration === null) continue;
           const jobId = randomUUID();
           const inserted = await client.query<{ job_id: string; status: 'queued'|'failed'; revision: string }>(
             `INSERT INTO agent_jobs(job_id,account_id,chat_type,chat_id,provider,source_type,source_message_id,source_sender_id,prompt,workspace_path,
@@ -909,7 +911,7 @@ export class MessageRepository {
              VALUES($1,$2,$3,$4,$5,'line',$6,$7,$8,$9,$10,$11,$12,CASE WHEN $12='failed' THEN now() ELSE NULL END,$13,$14)
              ON CONFLICT(account_id,source_message_id) WHERE source_type='line' AND retry_of_job_id IS NULL DO NOTHING
              RETURNING job_id,status,((extract(epoch FROM updated_at)*1000000)::numeric(20,0))::text revision`,
-            [jobId,batch.accountId,envelope.chatType,envelope.chatId,provider,envelope.messageId,envelope.senderId,prompt,workspacePath,session.rows[0]!.generation,
+            [jobId,batch.accountId,envelope.chatType,envelope.chatId,provider,envelope.messageId,envelope.senderId,prompt,workspacePath,sessionGeneration,
               batch.controlEpoch,failure?'failed':'queued',requestedAuthorization?.directGrantId??null,requestedAuthorization?.directGrantVersion??null]);
           job = inserted.rows[0] ?? (await client.query<{ job_id: string; status: 'queued'|'failed'; revision: string }>(
             `SELECT job_id,status,((extract(epoch FROM updated_at)*1000000)::numeric(20,0))::text revision
@@ -1345,18 +1347,17 @@ export class MessageRepository {
             `SELECT account_id FROM line_accounts WHERE account_id = $1 AND mode = 'ACTIVE_CONTROL' FOR SHARE`,
             [envelope.accountId],
           );
-          if (authority.rows[0]) {
-            await ensureLineageSessionRow(client, { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId, provider: routingDecision.provider });
-            const session = await client.query<{ generation: number }>(
-            "SELECT generation FROM agent_sessions WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3 AND provider = $4 AND source_type = 'line' FOR UPDATE",
-            [envelope.accountId, envelope.chatType, envelope.chatId, routingDecision.provider],
-            );
+          // The session belongs to the Agent role: an account that does not hold the AGENT role now has none and gets no Agent job.
+          const sessionGeneration = authority.rows[0]
+            ? await lockAgentSession(client, { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId, provider: routingDecision.provider })
+            : null;
+          if (sessionGeneration !== null) {
             jobId = randomUUID();
             const insertedJob = await client.query<{ status: 'queued'; revision: string }>(
             `INSERT INTO agent_jobs (job_id, account_id, chat_type, chat_id, provider, source_type, source_message_id, prompt, workspace_path, generation, creation_epoch)
              VALUES ($1, $2, $3, $4, $5, 'line', $6, $7, $8, $9, $10)
              RETURNING status,((extract(epoch FROM updated_at) * 1000000)::numeric(20,0))::text AS revision`,
-            [jobId, envelope.accountId, envelope.chatType, envelope.chatId, routingDecision.provider, envelope.messageId, await promptWithContactCards(client, envelope, routingDecision.prompt), routingDecision.workspacePath, session.rows[0]?.generation, control.rows[0]!.control_epoch],
+            [jobId, envelope.accountId, envelope.chatType, envelope.chatId, routingDecision.provider, envelope.messageId, await promptWithContactCards(client, envelope, routingDecision.prompt), routingDecision.workspacePath, sessionGeneration, control.rows[0]!.control_epoch],
             );
             const committedJob = insertedJob.rows[0];
             if (committedJob) jobStatus = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId,
@@ -2465,8 +2466,8 @@ export class MessageRepository {
     queryable: Pick<Pool, 'query'> | Pick<PoolClient, 'query'> = this.pool,
   ): Promise<void> {
     await queryable.query(
-      `INSERT INTO conversations(account_id, chat_type, chat_id, title, agent_enabled, unread_count, native_metadata)
-       VALUES ($1, 'direct', $2, '', false, 0, '{"midType":null,"parentChatId":null,"communityId":null}'::jsonb)
+      `INSERT INTO conversations(account_id, chat_type, chat_id, title, unread_count, native_metadata)
+       VALUES ($1, 'direct', $2, '', 0, '{"midType":null,"parentChatId":null,"communityId":null}'::jsonb)
        ON CONFLICT (account_id, chat_type, chat_id) DO NOTHING`,
       [accountId, chatId]);
     const check = await queryable.query(

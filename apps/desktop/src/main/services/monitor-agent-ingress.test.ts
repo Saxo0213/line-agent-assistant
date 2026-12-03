@@ -291,7 +291,7 @@ database('monitor Agent real ingress',()=>{
   });
   it('rejects authority changed after checkpoint and before admission',async()=>{
     const {instance}=await service(); const r=await receipt('stale');
-    await pool.query("UPDATE account_administrator_versions SET version=version+1 WHERE account_id='agent'");
+    await pool.query("UPDATE account_administrator_versions SET version=version+1 WHERE agent_role='AGENT'");
     await expect(instance.handleMonitorReceipt(r)).rejects.toThrow('Stale monitor dispatch authority');
     expect((await pool.query('SELECT count(*)::int n FROM agent_jobs WHERE source_message_id=$1',[r.messageId])).rows[0].n).toBe(0);
     expect(await monitor.listAgentMessageAliases({accountId:'admin',messageIds:[r.messageId],direction:'monitor'})).toEqual([]);

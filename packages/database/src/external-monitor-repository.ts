@@ -219,8 +219,8 @@ export async function lockMonitorAgentReceipt(client: PoolClient, receipt: Exter
     JOIN line_account_sources s ON s.account_id=admin.account_id AND s.source_id=admin.selected_source_id
       AND s.generation=admin.selected_source_generation
     JOIN line_accounts agent ON agent.account_id=r.agent_account_id
-    JOIN account_administrators aa ON aa.account_id=agent.account_id AND aa.role='PRIMARY_ADMIN'
-    JOIN account_administrator_versions av ON av.account_id=agent.account_id
+    JOIN account_administrators aa ON aa.agent_role='AGENT' AND aa.role='PRIMARY_ADMIN'
+    JOIN account_administrator_versions av ON av.agent_role='AGENT'
     JOIN account_control ctl ON ctl.singleton=true
     WHERE r.source_id=$1 AND r.generation=$2 AND r.observation_id=$3 AND r.state IN ('pending','completed')
       AND r.agent_account_id=$4 AND r.control_epoch=$5 AND r.message_id=$6
@@ -571,8 +571,8 @@ export class ExternalMonitorRepository {
        JOIN line_account_sources s ON s.account_id=admin.account_id AND s.source_id=admin.selected_source_id
          AND s.generation=admin.selected_source_generation
        JOIN line_accounts agent ON agent.account_id=r.agent_account_id
-       JOIN account_administrators aa ON aa.account_id=agent.account_id AND aa.role='PRIMARY_ADMIN'
-       JOIN account_administrator_versions av ON av.account_id=agent.account_id
+       JOIN account_administrators aa ON aa.agent_role='AGENT' AND aa.role='PRIMARY_ADMIN'
+       JOIN account_administrator_versions av ON av.agent_role='AGENT'
        JOIN account_control ctl ON ctl.singleton=true
        WHERE ${input.direction === 'monitor' ? 'r.monitored_account_id' : 'r.agent_account_id'}=$1
          AND r.message_id=ANY($2::text[]) AND r.state<>'cancelled'
@@ -601,8 +601,8 @@ export class ExternalMonitorRepository {
           SELECT 1 FROM line_accounts admin JOIN line_account_sources s
             ON s.account_id=admin.account_id AND s.source_id=admin.selected_source_id AND s.generation=admin.selected_source_generation
           JOIN line_accounts agent ON agent.account_id=s.admin_binding_account_id
-          JOIN account_administrators current_admin ON current_admin.account_id=agent.account_id AND current_admin.role='PRIMARY_ADMIN'
-          JOIN account_administrator_versions av ON av.account_id=agent.account_id
+          JOIN account_administrators current_admin ON current_admin.agent_role='AGENT' AND current_admin.role='PRIMARY_ADMIN'
+          JOIN account_administrator_versions av ON av.agent_role='AGENT'
           JOIN account_control ctl ON ctl.singleton=true
           WHERE admin.account_id=r.monitored_account_id AND s.source_id=r.source_id AND s.generation=r.generation
             AND s.state='ACTIVE' AND admin.connection_mode='EXTERNAL_MONITOR' AND admin.source_transition_state='STABLE'
@@ -731,8 +731,8 @@ export class ExternalMonitorRepository {
         ON s.account_id=a.account_id AND s.source_id=a.selected_source_id AND s.generation=a.selected_source_generation
        LEFT JOIN external_source_checkpoints c ON c.source_id=s.source_id AND c.account_id=a.account_id AND c.generation=s.generation
        JOIN line_accounts agent ON agent.account_id=s.admin_binding_account_id
-       JOIN account_administrators admin ON admin.account_id=agent.account_id AND admin.role='PRIMARY_ADMIN'
-       JOIN account_administrator_versions av ON av.account_id=agent.account_id
+       JOIN account_administrators admin ON admin.agent_role='AGENT' AND admin.role='PRIMARY_ADMIN'
+       JOIN account_administrator_versions av ON av.agent_role='AGENT'
        WHERE a.account_id=$1 AND s.source_id=$2 AND s.generation=$3 AND s.source_type='EXTERNAL_MONITOR'`,
       [input.accountId, input.sourceId, input.generation]);
     const row = result.rows[0] ?? await noAgentAuthority(client, input.accountId, input.sourceId, input.generation);
@@ -772,8 +772,8 @@ export class ExternalMonitorRepository {
       if (account.rows[0].own_mid !== input.ownMid) throw new Error('Verified LINE account identity mismatch');
       const adminBinding = await client.query<{ account_id: string; user_id: string; version: string }>(
         `SELECT agent.account_id,admin.user_id,v.version FROM line_accounts agent
-         JOIN account_administrators admin ON admin.account_id=agent.account_id AND admin.role='PRIMARY_ADMIN'
-         JOIN account_administrator_versions v ON v.account_id=agent.account_id
+         JOIN account_administrators admin ON admin.agent_role='AGENT' AND admin.role='PRIMARY_ADMIN'
+         JOIN account_administrator_versions v ON v.agent_role='AGENT'
          WHERE agent.product_role='AGENT' AND admin.user_id=$1 FOR SHARE OF agent,admin,v`, [input.ownMid]);
       // No Agent account yet: the Primary Admin slot's verified official identity is the only authority, so the source
       // records no administrator binding. Any binding to another MID is still rejected.
@@ -864,8 +864,8 @@ export class ExternalMonitorRepository {
           s.admin_binding_version,av.version AS current_admin_version,a.product_role,agent.product_role AS agent_role,s.read_capability
          FROM line_accounts a JOIN line_account_sources s ON s.account_id=a.account_id AND s.source_id=a.selected_source_id
           AND s.generation=a.selected_source_generation JOIN line_accounts agent ON agent.account_id=s.admin_binding_account_id
-         JOIN account_administrators admin ON admin.account_id=agent.account_id AND admin.role='PRIMARY_ADMIN'
-         JOIN account_administrator_versions av ON av.account_id=agent.account_id
+         JOIN account_administrators admin ON admin.agent_role='AGENT' AND admin.role='PRIMARY_ADMIN'
+         JOIN account_administrator_versions av ON av.agent_role='AGENT'
          WHERE a.account_id=$1 AND s.source_id=$2 AND s.generation=$3 FOR UPDATE OF a,s,agent,admin,av`,
         [input.accountId, input.sourceId, input.generation]);
       const row = source.rows[0] ?? await noAgentAuthority(client, input.accountId, input.sourceId, input.generation);
@@ -906,8 +906,8 @@ export class ExternalMonitorRepository {
         agent.product_role AS agent_role,s.read_capability
         FROM line_accounts a JOIN line_account_sources s ON s.account_id=a.account_id AND s.source_id=a.selected_source_id
           AND s.generation=a.selected_source_generation JOIN line_accounts agent ON agent.account_id=s.admin_binding_account_id
-        JOIN account_administrators admin ON admin.account_id=agent.account_id AND admin.role='PRIMARY_ADMIN'
-        JOIN account_administrator_versions av ON av.account_id=agent.account_id
+        JOIN account_administrators admin ON admin.agent_role='AGENT' AND admin.role='PRIMARY_ADMIN'
+        JOIN account_administrator_versions av ON av.agent_role='AGENT'
         WHERE a.account_id=$1 AND s.source_id=$2 AND s.generation=$3 AND s.source_type='EXTERNAL_MONITOR'
         FOR UPDATE OF a,s,agent,admin,av`, [input.accountId, input.sourceId, input.generation]);
       const row = authority.rows[0] ?? await noAgentAuthority(client, input.accountId, input.sourceId, input.generation);
@@ -989,8 +989,8 @@ export class ExternalMonitorRepository {
          FROM line_accounts a JOIN line_account_sources s
           ON s.account_id=a.account_id AND s.source_id=a.selected_source_id AND s.generation=a.selected_source_generation
          JOIN line_accounts agent ON agent.account_id=s.admin_binding_account_id
-         JOIN account_administrators admin ON admin.account_id=agent.account_id AND admin.role='PRIMARY_ADMIN'
-         JOIN account_administrator_versions av ON av.account_id=agent.account_id
+         JOIN account_administrators admin ON admin.agent_role='AGENT' AND admin.role='PRIMARY_ADMIN'
+         JOIN account_administrator_versions av ON av.agent_role='AGENT'
          WHERE a.account_id=$1 AND a.connection_mode='EXTERNAL_MONITOR' AND s.source_id=$2 AND s.generation=$3
           AND s.source_type='EXTERNAL_MONITOR' AND s.read_capability=true FOR UPDATE OF a,s,agent,admin,av`,
         [input.accountId, input.sourceId, input.generation]);
@@ -1190,8 +1190,8 @@ export class ExternalMonitorRepository {
           s.admin_binding_version,av.version AS current_admin_version,a.product_role,agent.product_role AS agent_role,s.read_capability
          FROM line_accounts a JOIN line_account_sources s ON s.account_id=a.account_id AND s.source_id=a.selected_source_id
           AND s.generation=a.selected_source_generation JOIN line_accounts agent ON agent.account_id=s.admin_binding_account_id
-         JOIN account_administrators admin ON admin.account_id=agent.account_id AND admin.role='PRIMARY_ADMIN'
-         JOIN account_administrator_versions av ON av.account_id=agent.account_id
+         JOIN account_administrators admin ON admin.agent_role='AGENT' AND admin.role='PRIMARY_ADMIN'
+         JOIN account_administrator_versions av ON av.agent_role='AGENT'
          WHERE a.account_id=$1 AND s.source_id=$2 AND s.generation=$3 AND s.source_type='EXTERNAL_MONITOR'
          FOR UPDATE OF a,s,agent,admin,av`, [input.accountId, input.sourceId, input.generation]);
       const row = authority.rows[0] ?? await noAgentAuthority(client, input.accountId, input.sourceId, input.generation);
@@ -1348,8 +1348,8 @@ export class ExternalMonitorRepository {
          FROM line_accounts a JOIN line_account_sources s
           ON s.account_id=a.account_id AND s.source_id=a.selected_source_id AND s.generation=a.selected_source_generation
          JOIN line_accounts agent ON agent.account_id=s.admin_binding_account_id
-         JOIN account_administrators admin ON admin.account_id=agent.account_id AND admin.role='PRIMARY_ADMIN'
-         JOIN account_administrator_versions av ON av.account_id=agent.account_id
+         JOIN account_administrators admin ON admin.agent_role='AGENT' AND admin.role='PRIMARY_ADMIN'
+         JOIN account_administrator_versions av ON av.agent_role='AGENT'
          WHERE a.account_id=$1 AND a.connection_mode='EXTERNAL_MONITOR' AND s.source_id=$2 AND s.generation=$3
           AND s.source_type='EXTERNAL_MONITOR' AND s.read_capability=true FOR UPDATE OF a,s,agent,admin,av`,
         [input.accountId, input.sourceId, input.generation]);
@@ -1825,8 +1825,8 @@ async function assertExternalSourceAuthority(client: PoolClient,
       s.admin_binding_version,av.version AS current_admin_version,a.product_role,agent.product_role AS agent_role,s.read_capability
      FROM line_accounts a JOIN line_account_sources s ON s.account_id=a.account_id AND s.source_id=a.selected_source_id
       AND s.generation=a.selected_source_generation JOIN line_accounts agent ON agent.account_id=s.admin_binding_account_id
-     JOIN account_administrators admin ON admin.account_id=agent.account_id AND admin.role='PRIMARY_ADMIN'
-     JOIN account_administrator_versions av ON av.account_id=agent.account_id
+     JOIN account_administrators admin ON admin.agent_role='AGENT' AND admin.role='PRIMARY_ADMIN'
+     JOIN account_administrator_versions av ON av.agent_role='AGENT'
      WHERE a.account_id=$1 AND s.source_id=$2 AND s.generation=$3 AND s.source_type='EXTERNAL_MONITOR'
      FOR UPDATE OF a,s,agent,admin,av`, [input.accountId, input.sourceId, input.generation]);
   const row = authority.rows[0] ?? await noAgentAuthority(client, input.accountId, input.sourceId, input.generation);

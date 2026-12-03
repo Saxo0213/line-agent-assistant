@@ -115,7 +115,34 @@ export function defaultFormState(provider: 'codex' | 'claude', now = new Date())
   };
 }
 
-export function formStateFromSchedule(schedule: AgentSchedule): ScheduleFormState {
+/** The accounts of the snapshot, with the role that each one holds now. */
+export type ScheduleAccountRoles = ReadonlyArray<{ accountId: string; productRole?: 'AGENT' | 'PRIMARY_ADMIN' | null | undefined }>;
+
+/**
+ * The live account id of a stored account reference. role:AGENT and role:PRIMARY_ADMIN give the account that holds the role now;
+ * any other value is the id of an account with no role and stays. A role with no holder stays as the reference.
+ */
+export function liveAccountIdOf(accountRef: string, accounts: ScheduleAccountRoles): string {
+  const role = accountRef === 'role:AGENT' ? 'AGENT' : accountRef === 'role:PRIMARY_ADMIN' ? 'PRIMARY_ADMIN' : null;
+  return role ? accounts.find((account) => account.productRole === role)?.accountId ?? accountRef : accountRef;
+}
+
+/** A schedule whose stored account references are live account ids, so the form compares them with the live chat lists. */
+function scheduleWithLiveAccounts(schedule: AgentSchedule, accounts: ScheduleAccountRoles): AgentSchedule {
+  if (accounts.length === 0) return schedule;
+  const live = <T extends { accountId: string }>(item: T): T => ({ ...item, accountId: liveAccountIdOf(item.accountId, accounts) });
+  let task = schedule.task;
+  if (task.type === 'message_forward') {
+    task = { ...task, ...(task.sender ? { sender: live(task.sender) } : {}),
+      ...(task.match.mode === 'mention' ? { match: { ...task.match, members: task.match.members.map(live) } } : {}),
+      ...(task.actions?.agent ? { actions: { ...task.actions, agent: { ...task.actions.agent, target: live(task.actions.agent.target) } } } : {}) };
+  }
+  return { ...schedule, task, targets: schedule.targets.map(live),
+    delivery: schedule.delivery.mode === 'line_target' ? { ...schedule.delivery, target: live(schedule.delivery.target) } : schedule.delivery };
+}
+
+export function formStateFromSchedule(stored: AgentSchedule, accounts: ScheduleAccountRoles = []): ScheduleFormState {
+  const schedule = scheduleWithLiveAccounts(stored, accounts);
   const base = defaultFormState(schedule.provider);
   const next: ScheduleFormState = {
     ...base, title: schedule.title, prompt: schedule.prompt, provider: schedule.provider, timezone: schedule.timezone,

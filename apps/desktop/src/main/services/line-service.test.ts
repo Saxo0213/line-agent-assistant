@@ -1457,9 +1457,9 @@ database('LineService transaction and worker identity', () => {
       const original = messages.admitLiveBatch.bind(messages);
       const ingest = vi.spyOn(messages, 'admitLiveBatch').mockImplementation(async (...args) => {
         if (testCase.change === 'revoke') {
-          await pool.query("DELETE FROM account_administrators WHERE account_id='a' AND role='PRIMARY_ADMIN'");
+          await pool.query("DELETE FROM account_administrators WHERE role='PRIMARY_ADMIN'");
         } else {
-          await pool.query("UPDATE account_administrators SET user_id='replacement-admin' WHERE account_id='a' AND role='PRIMARY_ADMIN'");
+          await pool.query("UPDATE account_administrators SET user_id='replacement-admin' WHERE role='PRIMARY_ADMIN'");
         }
         return original(...args);
       });
@@ -1482,7 +1482,7 @@ database('LineService transaction and worker identity', () => {
         cursorBefore = '970';
       } finally {
         ingest.mockRestore();
-        const restored = await pool.query("UPDATE account_administrators SET user_id='user' WHERE account_id='a' AND role='PRIMARY_ADMIN'");
+        const restored = await pool.query("UPDATE account_administrators SET user_id='user' WHERE role='PRIMARY_ADMIN'");
         if (!restored.rowCount) await admins.bindPrimary('a', 'c', 'user');
       }
       expect((await pool.query('SELECT action FROM message_routes WHERE account_id=$1 AND message_id=$2', ['a', messageId])).rows[0]?.action)
@@ -1522,11 +1522,9 @@ database('LineService transaction and worker identity', () => {
       .toEqual([{ action: 'new' }, { action: 'status' }, { action: 'stop' }]);
   });
 
-  it('admits direct PRIMARY_ADMIN messages as before and only active same-account whitelist members otherwise', async () => {
-    const otherAccount = `whitelist-other-${Date.now()}`;
-    await accounts.ensureAccount(otherAccount);
+  it('admits direct PRIMARY_ADMIN messages as before and only active whitelist members otherwise', async () => {
+    // A grant belongs to the Agent role, not to an account. A sender without a grant (cross-account-member) is not admitted.
     await whitelist.activate('a', 'direct-member', 'user');
-    await whitelist.activate(otherAccount, 'cross-account-member', 'admin-other');
     await settings.setConversationAgent({ accountId: 'a', chatType: 'direct', chatId: 'c', enabled: true, provider: 'codex' });
     const kicked: string[] = [];
     const service = new LineService(accounts, messages, settings, { async send() {} },
@@ -1584,7 +1582,7 @@ database('LineService transaction and worker identity', () => {
       worker_instance_id: string | null; worker_binding_epoch: string }>(
       'SELECT selected_source_id, selected_source_generation, worker_instance_id, worker_binding_epoch FROM line_accounts WHERE account_id=$1', ['a']);
     const control = await pool.query<{ control_epoch: string }>('SELECT control_epoch FROM account_control WHERE singleton=true');
-    const adminVersion = await pool.query<{ version: string }>('SELECT version FROM account_administrator_versions WHERE account_id=$1', ['a']);
+    const adminVersion = await pool.query<{ version: string }>("SELECT version FROM account_administrator_versions WHERE agent_role='AGENT'");
     const current = account.rows[0]!;
     let releaseEnrollment!: () => void;
     let signalEnrollmentLock!: () => void;

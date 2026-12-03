@@ -7,7 +7,7 @@ import { ChatCombobox, KeywordInput, type Text } from './ScheduleFields.js';
 import {
   AGENT_SCHEDULE_KEYWORDS_MAX, AGENT_SCHEDULE_KEYWORD_MAX, AGENT_SCHEDULE_MAX_TARGETS, AGENT_SCHEDULE_MESSAGE_MAX, AGENT_SCHEDULE_PROMPT_MAX, AGENT_SCHEDULE_TITLE_MAX,
   buildPreviewInput, buildScheduleInput, defaultFormState, formStateFromSchedule, formUsesLlm, isProgramTask, previewNextFire, recurrenceFromForm, shortWall, targetKeyOf, taskChangePatch,
-  type FormError, type FormErrors, type RecurrenceKind, type ScheduleFormState,
+  type FormError, type FormErrors, type RecurrenceKind, type ScheduleAccountRoles, type ScheduleFormState,
 } from '../scheduleForm.js';
 import { AGENT_ROOM_ID, AGENT_SCHEDULE_DEFAULT_TIMEZONE, AGENT_SCHEDULE_JITTER_MAX_MINUTES, AGENT_SCHEDULE_MENTION_MEMBERS_MAX, type AgentScheduleCreateInput } from '@line-agent/contracts';
 import { readAgentProvider } from '../agentProviderMemory.js';
@@ -42,8 +42,10 @@ const toSendTarget = (target: AgentScheduleTarget): AgentScheduleSendTarget => (
 export type ScheduleFormResult = { ok: true } | { ok: false; message: string };
 
 /** Create/edit dialog. `onSubmit` resolves with the localized server error, if any. */
-export function ScheduleForm({ api, schedule, defaultProvider, providers, onSubmit, onClose, onDelete, history }: {
+export function ScheduleForm({ api, schedule, defaultProvider, providers, accounts, onSubmit, onClose, onDelete, history }: {
   api: DesktopApi; schedule: AgentSchedule | null; defaultProvider: 'codex' | 'claude'; providers?: readonly ProviderStatus[];
+  /** The accounts with their roles; stored account references become live account ids in the form. */
+  accounts?: ScheduleAccountRoles;
   onSubmit: (input: AgentScheduleCreateInput) => Promise<ScheduleFormResult>; onClose: () => void;
   /** Existing schedule only: asks the page to confirm and delete it. */
   onDelete?: (element: HTMLElement) => void;
@@ -52,7 +54,7 @@ export function ScheduleForm({ api, schedule, defaultProvider, providers, onSubm
 }) {
   const locale = useDesktopLocale();
   const text: Text = (key, values) => scheduleTextFor(locale, key, values);
-  const [form, setForm] = useState<ScheduleFormState>(() => schedule ? formStateFromSchedule(schedule) : defaultFormState(roomProvider(defaultProvider, providers)));
+  const [form, setForm] = useState<ScheduleFormState>(() => schedule ? formStateFromSchedule(schedule, accounts) : defaultFormState(roomProvider(defaultProvider, providers)));
   const [pendingKeyword, setPendingKeyword] = useState('');
   const [attempted, setAttempted] = useState(false);
   const [previewTried, setPreviewTried] = useState(false);

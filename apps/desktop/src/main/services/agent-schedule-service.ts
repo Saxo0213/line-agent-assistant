@@ -16,7 +16,7 @@ import {
   type AgentScheduleTask,
   type AgentScheduleUpdatePatch,
 } from '@line-agent/contracts';
-import { AgentScheduleError, resolveCurrentAgentKey, type AgentLineage, type AgentScheduleClaim, type AgentScheduleClaimResult, type AgentScheduleRepository, type ScheduleForwardRepository } from '@line-agent/database';
+import { AgentScheduleError, type AgentScheduleClaim, type AgentScheduleClaimResult, type AgentScheduleRepository, type ScheduleForwardRepository } from '@line-agent/database';
 import { composeForwardRunContext, composeScheduleRunContext, composeScheduledPrompt, computeScheduleWindow, type ScheduleTimeWindow } from './agent-schedule-prompt.js';
 import type { AgentScheduleMessageContext, AgentScheduleMessageReader } from './agent-schedule-reader.js';
 import { systemPrefixed } from './line-prompts.js';
@@ -67,8 +67,13 @@ export interface AgentScheduleServiceOptions {
   targets?: AgentScheduleTargetResolver;
   /** Reads the captured source of a mention Agent job (request id `schedule:<id>:forward:<workId>`). */
   forwards?: Pick<ScheduleForwardRepository, 'forwardWorkById' | 'forwardMessage'>;
-  /** Resolves the Agent account lineage; stored targets of former Agent accounts are mapped to the current account at fire time. */
-  agentLineage?: () => Promise<AgentLineage>;
+  /**
+   * Resolves a stored send target (its accountId is an account reference) to the live account at the time of a send.
+   * Null when the reference has no live account or the account has no such chat. Absent = the target is used as it is.
+   */
+  resolveSendTarget?: (target: AgentScheduleSendTarget) => Promise<AgentScheduleSendTarget | null>;
+  /** Resolves an account reference to the live account id; null when there is none. Absent = the id is used as it is. */
+  resolveAccountRef?: (accountRef: string) => Promise<string | null>;
   /** Resolves the Primary Admin direct chat at fire time; null when none. A failure counts as none. */
   primaryAdminChat?: () => Promise<AgentSchedulePrimaryAdminChat | null>;
   /** The summary rules (linejs-summary) with the chat rule of each given chat; null when unavailable. Used by summary runs. */
@@ -143,17 +148,18 @@ export class AgentScheduleService {
 
   private async runPass(): Promise<void> {
     const result: AgentScheduleClaimResult = await this.options.store.claimDue(this.now());
-    for (const rawClaim of result.claims) {
-      const claim = await this.remapTargets(rawClaim);
+    for (const claim of result.claims) {
       if (claim.task.type === 'message') { await this.sendSystemMessage(claim); continue; }
       if (claim.task.type === 'new_messages') { await this.runNewMessages(claim); continue; }
       try {
         const prompt = composeScheduledPrompt({
-          title: claim.title, prompt: claim.prompt, task: claim.task, targets: claim.targets, delivery: claim.delivery,
+          title: claim.title, prompt: claim.prompt, task: claim.task, targets: await this.liveTargets(claim.targets),
+          delivery: await this.liveDelivery(claim.delivery),
           window: computeScheduleWindow({ window: claim.window, recurrence: claim.recurrence, scheduledFor: claim.scheduledFor,
             previousSubmittedFor: claim.previousSubmittedFor }),
         });
-        const accountScope = await this.currentAccountScope(claim.externalAccountScope);
+        // The scope holds account references; the MCP token resolution turns them into live accounts.
+        const accountScope = claim.externalAccountScope;
         const job = await this.options.submit({ provider: claim.provider, requestId: scheduleRequestId(claim.scheduleId, claim.scheduledFor), prompt,
           ...(accountScope != null ? { mcpAccountScope: accountScope } : {}) });
         await this.options.store.markSubmitted(claim.runId, job.jobId);
@@ -188,7 +194,7 @@ export class AgentScheduleService {
 
   /** The LINE chat a program schedule sends to: the line_target chat, or the Primary Admin's direct chat; null when there is none. */
   private async deliveryTarget(delivery: AgentSchedule['delivery']): Promise<AgentScheduleSendTarget | null> {
-    if (delivery.mode === 'line_target') return delivery.target;
+    if (delivery.mode === 'line_target') return this.liveSendTarget(delivery.target);
     if (delivery.mode === 'primary_admin') {
       const admin = await this.primaryAdminChat();
       if (admin) return { accountId: admin.accountId, chatType: 'direct', chatId: admin.chatId, title: admin.title };
@@ -231,7 +237,7 @@ export class AgentScheduleService {
     if (task.type !== 'new_messages') return;
     const window = computeScheduleWindow({ window: claim.window, recurrence: claim.recurrence, scheduledFor: claim.scheduledFor,
       previousSubmittedFor: claim.previousSubmittedFor });
-    const accountScope = await this.currentAccountScope(claim.externalAccountScope);
+    const accountScope = claim.externalAccountScope;
     let result: { evaluation: NewMessagesEvaluation; incomplete: boolean };
     try {
       result = await this.evaluateNewMessages(task, claim.targets, window, await this.ownDelivery(claim.delivery),
@@ -263,7 +269,7 @@ export class AgentScheduleService {
       }
       if (llmChats.length === 0) { await store.markSent(claim.runId); return; }
       const prompt = composeScheduledPrompt({
-        title: claim.title, prompt: claim.prompt, task, targets: claim.targets, delivery: claim.delivery, window,
+        title: claim.title, prompt: claim.prompt, task, targets: await this.liveTargets(claim.targets), delivery: await this.liveDelivery(claim.delivery), window,
         llmChats: llmChats.map((chat) => ({ accountId: chat.accountId, chatType: chat.chatType, chatId: chat.chatId, title: chat.title })),
       });
       const job = await this.options.submit({ provider: claim.provider, requestId: scheduleRequestId(claim.scheduleId, claim.scheduledFor), prompt,
@@ -289,12 +295,12 @@ export class AgentScheduleService {
     const schedule = await this.options.store.get(match[1]!);
     if (!schedule) return null;
     const previousSubmittedFor = await this.options.store.previousSubmittedFor(schedule.scheduleId, scheduledFor);
-    const mapped = await this.remapTargets(schedule);
+    const mapped = { targets: await this.liveTargets(schedule.targets), delivery: await this.liveDelivery(schedule.delivery) };
     const adminChat = schedule.delivery.mode === 'primary_admin' ? await this.primaryAdminChat() : null;
     const window = computeScheduleWindow({ window: schedule.window, recurrence: schedule.recurrence, scheduledFor, previousSubmittedFor });
     // new_messages: evaluate the rules again for this slot; the Agent reads only the chats whose rule says llm.
     const llmChats = schedule.task.type === 'new_messages'
-      ? (await this.evaluateNewMessages(schedule.task, mapped.targets, window, await this.ownDelivery(mapped.delivery), jobId
+      ? (await this.evaluateNewMessages(schedule.task, schedule.targets, window, await this.ownDelivery(schedule.delivery), jobId
         ? { sourceType: 'job', jobId, generation: 0, accountId: null }
         : { sourceType: 'schedule', accountScope: null })).evaluation.chats.filter((chat) => chat.action === 'llm')
         .map((chat) => ({ accountId: chat.accountId, chatType: chat.chatType, chatId: chat.chatId, title: chat.title }))
@@ -321,40 +327,45 @@ export class AgentScheduleService {
     const message = work ? await this.options.forwards?.forwardMessage(work) ?? null : null;
     const match = schedule.task.match;
     return composeForwardRunContext({
-      prompt: agent.prompt, agentTarget: await this.currentDeliveryTarget(agent.target), work, message,
+      prompt: agent.prompt, agentTarget: await this.liveSendTarget(agent.target) ?? agent.target, work, message,
       mention: match.mode === 'mention' ? { admin: match.admin, members: match.members, all: match.all } : null,
       imageText: match.mode === 'image_text' ? { keywords: match.keywords, near: (work?.ocrDetail ?? '').split(',').filter((keyword) => keyword.length > 0) } : null,
     });
   }
 
-  private async lineage(): Promise<AgentLineage | null> {
-    try { return await this.options.agentLineage?.() ?? null; } catch (error) { this.options.onError?.(error); return null; }
+  /** The live send target of a stored send target (accountId is a reference); null when it has no live account or chat. */
+  private async liveSendTarget(target: AgentScheduleSendTarget): Promise<AgentScheduleSendTarget | null> {
+    const resolve = this.options.resolveSendTarget;
+    return resolve ? resolve(target) : target;
   }
 
-  /** The external account scope of a rule, mapped through the Agent lineage; null for an internal rule. */
-  async currentAccountScope(accountScope: readonly string[] | null): Promise<string[] | null> {
-    if (accountScope === null) return null;
-    const lineage = await this.lineage();
-    return [...new Set(accountScope.map((accountId) => lineage?.currentAccountId && lineage.accountIds.includes(accountId)
-      ? lineage.currentAccountId : accountId))];
+  /** The stored read targets with live account ids, for a prompt. A target with no live account is left out. */
+  private async liveTargets(targets: readonly AgentScheduleTarget[]): Promise<AgentScheduleTarget[]> {
+    const resolve = this.options.resolveAccountRef;
+    if (!resolve) return [...targets];
+    const live: AgentScheduleTarget[] = [];
+    for (const target of targets) {
+      const accountId = await resolve(target.accountId);
+      if (accountId !== null) live.push({ ...target, accountId });
+    }
+    return live;
   }
 
-  /** Maps the read targets and the line_target delivery through the Agent lineage; the stored row is never rewritten. */
-  private async remapTargets<T extends { targets: AgentScheduleTarget[]; delivery: AgentSchedule['delivery'] }>(value: T): Promise<T> {
-    const lineage = await this.lineage();
-    if (!lineage) return value;
-    return { ...value, targets: value.targets.map((target) => resolveCurrentAgentKey(lineage, target)),
-      delivery: value.delivery.mode === 'line_target' ? { ...value.delivery, target: resolveCurrentAgentKey(lineage, value.delivery.target) } : value.delivery };
+  /** The delivery of a stored schedule with a live line_target account, for a prompt. A target with no live account stays as stored. */
+  private async liveDelivery(delivery: AgentSchedule['delivery']): Promise<AgentSchedule['delivery']> {
+    if (delivery.mode !== 'line_target') return delivery;
+    const target = await this.liveSendTarget(delivery.target);
+    return target ? { ...delivery, target } : delivery;
   }
 
-  /** Maps a stored Agent send target to the current Agent account and checks that it is still a valid Agent send target. Throws SCHEDULE_INVALID_TARGET if not. */
+  /**
+   * The live send target of a stored Agent send target at the time of a send (forward rules). Throws SCHEDULE_INVALID_TARGET when the
+   * reference has no live account or the account has no such chat.
+   */
   async resolveAgentSendTarget(target: AgentScheduleSendTarget): Promise<AgentScheduleSendTarget> {
-    return this.resolveSendTarget(await this.currentDeliveryTarget(target));
-  }
-
-  private async currentDeliveryTarget(target: AgentScheduleSendTarget): Promise<AgentScheduleSendTarget> {
-    const lineage = await this.lineage();
-    return lineage ? resolveCurrentAgentKey(lineage, target) : target;
+    const live = await this.liveSendTarget(target);
+    if (!live) throw new AgentScheduleError('SCHEDULE_INVALID_TARGET', `Unknown or unavailable chat: ${target.chatType}/${target.chatId}`);
+    return live;
   }
 
   private changed(): void {
@@ -370,19 +381,15 @@ export class AgentScheduleService {
   }
 
   /**
-   * Preview of a new_messages form: reads and evaluates the latest window that ends now. A delivery of the form (mapped through the Agent
-   * lineage) removes the own lists, as a real run does; with none, no message is removed as own. It never sends, never creates a job and never
+   * Preview of a new_messages form: reads and evaluates the latest window that ends now. A delivery of the form (resolved to the live account) removes the own lists, as a real run does; with none, no message is removed as own. It never sends, never creates a job and never
    * writes a run.
    */
   async previewNewMessages(input: AgentSchedulePreviewNewMessagesRequest): Promise<AgentSchedulePreviewNewMessagesOutput> {
-    const resolved = await this.resolveTargets(input.targets);
-    const lineage = await this.lineage();
-    const targets = lineage ? resolved.map((target) => resolveCurrentAgentKey(lineage, target)) : resolved;
+    const targets = await this.resolveTargets(input.targets);
     const to = this.now();
     const window = computeScheduleWindow({ window: input.window, recurrence: input.recurrence ?? { kind: 'daily', time: '00:00' }, scheduledFor: to,
       previousSubmittedFor: null });
-    const delivery = input.delivery ? (await this.remapTargets({ targets: [], delivery: input.delivery })).delivery : null;
-    const { evaluation, incomplete } = await this.evaluateNewMessages(input.task, targets, window, await this.ownDelivery(delivery));
+    const { evaluation, incomplete } = await this.evaluateNewMessages(input.task, targets, window, await this.ownDelivery(input.delivery ?? null));
     return {
       from: window.from.toISOString(), to: window.to.toISOString(),
       chats: evaluation.chats.map((chat) => ({ accountId: chat.accountId, chatType: chat.chatType, chatId: chat.chatId, title: chat.title,
@@ -401,10 +408,10 @@ export class AgentScheduleService {
     return this.options.targets.resolve(targets, purpose);
   }
 
-  /** A message_forward task with its Agent action target mapped through the lineage and checked; other tasks are returned as they are. */
+  /** A message_forward task with its Agent action target checked as an Agent send target; other tasks are returned as they are. */
   private async resolveForwardTask(task: AgentScheduleTask): Promise<AgentScheduleTask> {
     if (task.type !== 'message_forward' || !task.actions?.agent) return task;
-    return { ...task, actions: { ...task.actions, agent: { ...task.actions.agent, target: await this.resolveAgentSendTarget(task.actions.agent.target) } } };
+    return { ...task, actions: { ...task.actions, agent: { ...task.actions.agent, target: await this.resolveSendTarget(task.actions.agent.target) } } };
   }
 
   private async resolveSendTarget(target: AgentScheduleSendTarget): Promise<AgentScheduleSendTarget> {
@@ -421,7 +428,7 @@ export class AgentScheduleService {
 
   async createExternal(input: AgentScheduleCreateInput, accountScope: readonly string[], signal?: AbortSignal): Promise<AgentSchedule> {
     const scope = [...new Set(accountScope)];
-    const required = this.scheduleTargetAccounts(input.targets, input.delivery, input.task);
+    const required = await this.liveAccountIds(this.scheduleTargetAccounts(input.targets, input.delivery, input.task));
     if (input.task.type === 'message_forward' && input.targets.length === 0) throw this.emptyForwardScopeError();
     if (required.some((accountId) => !scope.includes(accountId))) {
       throw new AgentScheduleError('SCHEDULE_INVALID_TARGET', 'Schedule target is outside its authorized account scope.');
@@ -436,7 +443,7 @@ export class AgentScheduleService {
       ...input,
       task: await this.resolveForwardTask(input.task),
       targets: await this.resolveTargets(input.targets),
-      delivery: input.delivery.mode === 'line_target' ? { mode: 'line_target', target: await this.resolveSendTarget(await this.currentDeliveryTarget(input.delivery.target)) } : input.delivery,
+      delivery: input.delivery.mode === 'line_target' ? { mode: 'line_target', target: await this.resolveSendTarget(input.delivery.target) } : input.delivery,
     };
     await this.options.targets?.validateForward?.(resolved);
     if (signal?.aborted) throw signal.reason ?? new Error('Schedule request cancelled before database mutation.');
@@ -456,7 +463,7 @@ export class AgentScheduleService {
     if (patch.task) resolved.task = await this.resolveForwardTask(patch.task);
     if (patch.targets) resolved.targets = await this.resolveTargets(patch.targets);
     if (patch.delivery?.mode === 'line_target') {
-      resolved.delivery = { mode: 'line_target', target: await this.resolveSendTarget(await this.currentDeliveryTarget(patch.delivery.target)) };
+      resolved.delivery = { mode: 'line_target', target: await this.resolveSendTarget(patch.delivery.target) };
     }
     await this.options.targets?.validateForward?.({targets:resolved.targets??current.targets,task:resolved.task??current.task,delivery:resolved.delivery??current.delivery});
     const schedule = await this.options.store.update(scheduleId, resolved, this.now());
@@ -465,7 +472,7 @@ export class AgentScheduleService {
   }
 
   async updateExternal(scheduleId: string, patch: AgentScheduleUpdatePatch, allowedAccountIds: readonly string[], signal?: AbortSignal): Promise<AgentSchedule> {
-    const required = this.scheduleTargetAccounts(patch.targets, patch.delivery, patch.task);
+    const required = await this.liveAccountIds(this.scheduleTargetAccounts(patch.targets, patch.delivery, patch.task));
     if (required.some((accountId) => !allowedAccountIds.includes(accountId))) {
       throw new AgentScheduleError('SCHEDULE_INVALID_TARGET', 'Schedule target is outside its authorized account scope.');
     }
@@ -473,7 +480,7 @@ export class AgentScheduleService {
     if (patch.task) resolved.task = await this.resolveForwardTask(patch.task);
     if (patch.targets) resolved.targets = await this.resolveTargets(patch.targets);
     if (patch.delivery?.mode === 'line_target') {
-      resolved.delivery = { mode: 'line_target', target: await this.resolveSendTarget(await this.currentDeliveryTarget(patch.delivery.target)) };
+      resolved.delivery = { mode: 'line_target', target: await this.resolveSendTarget(patch.delivery.target) };
     }
     const current=await this.options.store.get(scheduleId);
     if (current && (resolved.task ?? current.task).type === 'message_forward' && (resolved.targets ?? current.targets).length === 0) throw this.emptyForwardScopeError();
@@ -501,6 +508,13 @@ export class AgentScheduleService {
   /** An external rule with no source chats would read every chat, so it needs explicit source chats inside its authorized scope. */
   private emptyForwardScopeError(): AgentScheduleError {
     return new AgentScheduleError('SCHEDULE_INVALID_TARGET', 'A forwarding rule of an external caller needs explicit source chats inside its authorized account scope.');
+  }
+
+  /** Account references or live ids of a caller become live ids for the compare with an authorized scope. A reference with no live account stays as it is. */
+  private async liveAccountIds(accountIds: readonly string[]): Promise<string[]> {
+    const resolve = this.options.resolveAccountRef;
+    if (!resolve) return [...accountIds];
+    return [...new Set(await Promise.all(accountIds.map(async (accountId) => await resolve(accountId) ?? accountId)))];
   }
 
   private scheduleTargetAccounts(targets: readonly AgentScheduleTarget[] | undefined, delivery: AgentSchedule['delivery'] | undefined, task?: AgentScheduleTask): string[] {

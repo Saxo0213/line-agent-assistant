@@ -41,7 +41,7 @@ database('AgentRepository routes and continuations (real database)', () => {
   async function sessionRow(chatId: string, provider: string) {
     return (await pool.query<{ generation: number; external_session_id: string | null; account_source_id: string | null }>(
       `SELECT generation, external_session_id, account_source_id FROM agent_sessions
-       WHERE account_id = 'account-A' AND chat_type = 'direct' AND chat_id = $1 AND provider = $2 AND source_type = 'line'`, [chatId, provider])).rows[0];
+       WHERE chat_type = 'direct' AND chat_id = $1 AND provider = $2 AND source_type = 'line'`, [chatId, provider])).rows[0];
   }
 
   beforeAll(async () => {
@@ -157,8 +157,8 @@ database('AgentRepository routes and continuations (real database)', () => {
       await chat(chatId);
       const senderId = `sender-${chatId}`;
       const grantId = randomUUID();
-      await pool.query(`INSERT INTO line_friend_whitelist_grants (grant_id, account_id, target_mid, capability, version, state)
-        VALUES ($1, 'account-A', $2, 'AGENT_USE', 1, 'ACTIVE')`, [grantId, senderId]);
+      await pool.query(`INSERT INTO line_friend_whitelist_grants (grant_id, target_mid, capability, version, state)
+        VALUES ($1, $2, 'AGENT_USE', 1, 'ACTIVE')`, [grantId, senderId]);
       await pool.query('UPDATE line_accounts SET worker_instance_id = $2, worker_binding_epoch = $3 WHERE account_id = $1', ['account-A', workerId, controlEpoch]);
       return { jobId: await lineJob(chatId, { status: 'failed', grantId, senderId, prompt: 'original work' }), grantId, senderId };
     }

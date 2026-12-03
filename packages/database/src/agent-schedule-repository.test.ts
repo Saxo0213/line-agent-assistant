@@ -71,6 +71,27 @@ database('Agent schedule repository (real database)', () => {
     expect(await repo.deleteExternalScoped(accountA.scheduleId, ['account-A'])).toBe(true);
   });
 
+  it('stores account references, so an Agent replacement needs no data rewrite and a former Agent id never matches', async () => {
+    const created = await repo.create({ ...daily('ref'), targets: [{ accountId: 'account-A', chatType: 'group', chatId: 'g-a', title: 'A' }],
+      delivery: { mode: 'line_target', target: { accountId: 'account-A', chatType: 'group', chatId: 'g-a', title: 'A' } } }, NINE, ['account-A', 'account-B']);
+    const stored = (await pool.query<{ targets: Array<{ accountId: string }>; delivery: { target: { accountId: string } }; scope: string[] }>(
+      'SELECT targets, delivery, external_account_scope AS scope FROM agent_schedules WHERE schedule_id = $1', [created.scheduleId])).rows[0]!;
+    expect(stored.targets[0]!.accountId).toBe('role:AGENT');
+    expect(stored.delivery.target.accountId).toBe('role:AGENT');
+    expect(stored.scope).toEqual(['role:AGENT', 'role:PRIMARY_ADMIN']);
+
+    // Replace the Agent account: the old holder joins the lineage and loses the role; the new account holds it.
+    await new AccountRepository(pool).ensureAccount('account-C');
+    await pool.query("INSERT INTO agent_account_lineage(account_id, sequence, became_agent_at) VALUES ('account-A', 900, now()) ON CONFLICT DO NOTHING");
+    await pool.query("UPDATE line_accounts SET product_role = NULL WHERE account_id = 'account-A'");
+    await pool.query("UPDATE line_accounts SET product_role = 'AGENT', mode = 'MONITOR_ONLY' WHERE account_id = 'account-C'");
+    expect((await repo.listExternalScoped(['account-C', 'account-B'])).map((schedule) => schedule.scheduleId)).toEqual([created.scheduleId]);
+    await expect(repo.listExternalScoped(['account-A', 'account-B'])).rejects.toMatchObject({ code: 'SCHEDULE_INVALID_TARGET' });
+    expect(await repo.deleteExternalScoped(created.scheduleId, ['account-C', 'account-B'])).toBe(true);
+    await pool.query("DELETE FROM agent_account_lineage WHERE account_id = 'account-A'");
+    await pool.query("UPDATE line_accounts SET product_role = NULL WHERE account_id = 'account-C'");
+  });
+
   it('rechecks account roles and pause state inside external schedule operations', async () => {
     await pool.query("UPDATE line_accounts SET mode='PAUSED' WHERE account_id='account-A'");
     await expect(repo.create(daily('paused external'), NINE, ['account-A'])).rejects.toMatchObject({ code: 'SCHEDULE_INVALID_TARGET' });

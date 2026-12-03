@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { SENDER_NAME_SQL, PEER_CONTACT_JOIN, SENDER_CONTACT_JOIN } from './name-resolution.js';
 import { captureRuleTodoSafely } from './todo-repository.js';
+import { resolveAccountRefs, toAccountRefs } from './account-ref.js';
 import { matchesScheduleForward, redactSensitiveString, scheduleForwardActions, type AgentScheduleForwardTask, type AgentScheduleSendTarget } from '@line-agent/contracts';
 
 type Queryable = Pick<PoolClient, 'query'>;
@@ -41,8 +42,8 @@ async function authority(client: Queryable, accountId: string): Promise<Record<s
     FROM line_accounts a JOIN line_account_sources s ON s.account_id=a.account_id AND s.source_id=a.selected_source_id
       AND s.generation=a.selected_source_generation JOIN account_control ctl ON ctl.singleton=true
     LEFT JOIN line_accounts agent ON agent.product_role='AGENT'
-    LEFT JOIN account_administrators admin ON admin.account_id=agent.account_id AND admin.role='PRIMARY_ADMIN'
-    LEFT JOIN account_administrator_versions av ON av.account_id=agent.account_id
+    LEFT JOIN account_administrators admin ON admin.agent_role='AGENT' AND agent.account_id IS NOT NULL AND admin.role='PRIMARY_ADMIN'
+    LEFT JOIN account_administrator_versions av ON av.agent_role='AGENT' AND agent.account_id IS NOT NULL
     WHERE a.account_id=$1 AND a.mode<>'PAUSED' AND a.product_role IN ('AGENT','PRIMARY_ADMIN')
       AND a.source_transition_state='STABLE' AND s.state='ACTIVE' AND a.own_mid=s.verified_account_mid
       AND (a.connection_mode='SYSTEM_LOGIN' OR (a.connection_mode='EXTERNAL_MONITOR' AND s.read_capability
@@ -82,8 +83,8 @@ export async function captureScheduleForward(client: Queryable, source: ForwardS
   const message = (await client.query<{ text: string; sender: string; own_mid: string; agent_mid: string;
     kind: string; occurred_at: Date; title: string; name: string | null; mention_ids: unknown; admin_mid: string | null }>(`SELECT COALESCE(m.text_content,'') text,m.sender_id sender,
       la.own_mid,(SELECT own_mid FROM line_accounts WHERE product_role='AGENT') agent_mid,m.kind,m.occurred_at,m.mention_ids,
-      (SELECT admin.user_id FROM account_administrators admin JOIN line_accounts ag ON ag.account_id=admin.account_id AND ag.product_role='AGENT'
-        WHERE admin.role='PRIMARY_ADMIN' LIMIT 1) admin_mid,
+      (SELECT admin.user_id FROM account_administrators admin
+        WHERE admin.agent_role='AGENT' AND admin.role='PRIMARY_ADMIN' LIMIT 1) admin_mid,
       COALESCE(c.title,'') title,${SENDER_NAME_SQL} name FROM messages m
       JOIN line_accounts la ON la.account_id=m.account_id JOIN conversations c ON c.account_id=m.account_id AND c.chat_type=m.chat_type AND c.chat_id=m.chat_id
       LEFT JOIN conversation_members cm ON cm.account_id=m.account_id AND cm.chat_type=m.chat_type AND cm.chat_id=m.chat_id AND cm.member_id=m.sender_id
@@ -108,6 +109,7 @@ export async function captureScheduleForward(client: Queryable, source: ForwardS
       WHERE account_id=$1 AND chat_type=$2 AND chat_id=$3 AND member_id=$4`,[agent.account_id,source.chatType,source.chatId,message.agent_mid])).rowCount===1;
     if(direct || group) candidates.push({accountId:agent.account_id,chatType:source.chatType,chatId:direct?message.own_mid:source.chatId});
   }
+  const candidateRefs=await toAccountRefs(client,candidates.map((candidate)=>candidate.accountId));
   const rules = await client.query<{ schedule_id: string; rule_revision: string; targets:Array<{accountId:string;chatType:string;chatId:string;title?:string}>; task: AgentScheduleForwardTask; delivery: { mode: string; target?: AgentScheduleSendTarget } }>(
     `SELECT schedule_id,rule_revision,targets,task,delivery FROM agent_schedules WHERE enabled AND task->>'type'='message_forward'
       AND receipt_baseline_at<=$1 ORDER BY schedule_id LIMIT 50 FOR UPDATE`, [message.occurred_at]);
@@ -117,12 +119,20 @@ export async function captureScheduleForward(client: Queryable, source: ForwardS
     const otherActions=actions.forward || actions.notify || actions.agent!==null;
     if(!otherActions && !actions.todo) continue;
     // Empty targets: every readable chat of the AGENT and PRIMARY_ADMIN accounts; the source chat itself is the selected source.
+    // A stored target and the sender name an account reference. A candidate holds a live id, so it is converted to its reference first.
+    const refOf=(accountId:string)=>candidateRefs.get(accountId) ?? accountId;
     const matches=(accountId:string)=>(accountId!==source.accountId || message.sender!==message.own_mid)
-      && matchesScheduleForward(rule.task,{accountId,senderId:message.sender,text:message.text,kind:message.kind,mentionIds,adminMid:message.admin_mid});
+      && matchesScheduleForward(rule.task,{accountId:refOf(accountId),senderId:message.sender,text:message.text,kind:message.kind,mentionIds,adminMid:message.admin_mid});
+    // The selected source keeps the live account id of the candidate (the work row is a LINE account layer record).
     const selected:{accountId:string;chatType:string;chatId:string;title?:string}|undefined=rule.targets.length===0
       ? (matches(candidates[0]!.accountId) ? candidates[0] : undefined)
-      : rule.targets.find((target)=>candidates.some((candidate)=>candidate.accountId===target.accountId && candidate.chatType===target.chatType && candidate.chatId===target.chatId)
-        && matches(target.accountId));
+      : (()=>{
+        for(const target of rule.targets) {
+          const candidate=candidates.find((item)=>refOf(item.accountId)===target.accountId && item.chatType===target.chatType && item.chatId===target.chatId);
+          if(candidate && matches(candidate.accountId)) return {...candidate,...(target.title===undefined?{}:{title:target.title})};
+        }
+        return undefined;
+      })();
     if(!selected) continue;
     // Group todo list: one todo for the message. Under a SAVEPOINT; the messages of the Primary Admin never become todos.
     if(actions.todo && (!message.admin_mid || message.sender!==message.admin_mid)) await captureRuleTodoSafely(client,{ accountId:source.accountId,chatType:source.chatType,
@@ -201,6 +211,7 @@ export class ScheduleForwardRepository {
   private async workValid(workId:string,accountId:string):Promise<boolean> {
     const current=await authority(this.pool,accountId);
     if(!current) return false;
+    if(!await this.scheduleReferencesLive(workId)) return false;
     return (await this.pool.query(`SELECT 1 FROM agent_schedule_forward_work w JOIN agent_schedules s USING(schedule_id)
       JOIN messages m ON m.account_id=w.account_id AND m.chat_type=w.chat_type AND m.chat_id=w.chat_id AND m.message_id=w.message_id
       WHERE w.work_id=$1 AND s.enabled AND s.rule_revision=w.revision AND w.authority=$2::jsonb
@@ -211,11 +222,25 @@ export class ScheduleForwardRepository {
             OR (w.chat_type IN ('group','room') AND EXISTS(SELECT 1 FROM conversation_members cm WHERE cm.account_id=selected.account_id
               AND cm.chat_type=w.chat_type AND cm.chat_id=w.chat_id AND cm.member_id=selected.own_mid))))))
         AND s.task->>'type'='message_forward' AND NOT(m.raw ? 'sourceDeleted') AND COALESCE(m.content->>'type','')<>'unsent'
-        AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(s.targets) t LEFT JOIN line_accounts a ON a.account_id=t->>'accountId'
-          WHERE a.account_id IS NULL OR a.mode='PAUSED' OR a.product_role NOT IN ('AGENT','PRIMARY_ADMIN'))
-        AND (s.external_account_scope IS NULL OR NOT EXISTS(SELECT 1 FROM unnest(s.external_account_scope) scope
-          LEFT JOIN line_accounts a ON a.account_id=scope WHERE a.account_id IS NULL OR a.mode='PAUSED' OR a.product_role NOT IN ('AGENT','PRIMARY_ADMIN')))`,
+`,
     [workId,JSON.stringify(current)])).rowCount===1;
+  }
+  /**
+   * True when every account reference in the targets and in the external account scope of the schedule of a work row resolves to a
+   * live account that is not paused and holds the AGENT or PRIMARY_ADMIN role now. A former Agent account never resolves.
+   */
+  private async scheduleReferencesLive(workId:string):Promise<boolean> {
+    const row=(await this.pool.query<{targets:Array<{accountId?:unknown}>;scope:string[]|null}>(`SELECT s.targets,s.external_account_scope AS scope
+      FROM agent_schedule_forward_work w JOIN agent_schedules s USING(schedule_id) WHERE w.work_id=$1`,[workId])).rows[0];
+    if(!row) return false;
+    const refs=[...row.targets.map((target)=>target.accountId),...(row.scope??[])];
+    if(refs.some((ref)=>typeof ref!=='string')) return false;
+    const resolved=await resolveAccountRefs(this.pool,refs as string[]);
+    const ids=[...new Set(resolved.values())];
+    if(ids.some((id)=>id===null)) return false;
+    if(ids.length===0) return true;
+    const live=await this.pool.query(`SELECT 1 FROM line_accounts WHERE account_id=ANY($1::text[]) AND mode<>'PAUSED' AND product_role IN ('AGENT','PRIMARY_ADMIN')`,[ids]);
+    return live.rowCount===ids.length;
   }
   /** Rows of a pending query that are still valid. An invalid row is closed at once, so it cannot fill the LIMIT window for ever. */
   private async keepValid<T extends {workId:string;accountId:string}>(rows:T[],closeInvalid:(workId:string)=>Promise<unknown>):Promise<T[]> {

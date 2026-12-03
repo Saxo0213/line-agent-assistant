@@ -1,6 +1,6 @@
 import type { Pool } from 'pg';
 import { LOCAL_AGENT_ROOM_CHAT_ID, type AgentScheduleTarget, type AgentScheduleTargetOption } from '@line-agent/contracts';
-import { AgentScheduleError, findSharedAdminChat, type MessageRepository } from '@line-agent/database';
+import { AgentScheduleError, findSharedAdminChat, resolveAccountRef, type MessageRepository } from '@line-agent/database';
 import type { AgentScheduleTargetPurpose, AgentScheduleTargetResolver } from './agent-schedule-service.js';
 
 const readableAccounts = async (pool: Pick<Pool, 'query'>): Promise<string[]> =>
@@ -45,10 +45,13 @@ export function createAgentScheduleTargetResolver(deps: {
   async function resolveRead(targets: readonly AgentScheduleTarget[]): Promise<AgentScheduleTarget[]> {
     const accountIds = await readableAccounts(deps.pool);
     const resolved: AgentScheduleTarget[] = [];
-    for (const target of targets) {
+    for (const source of targets) {
+      // A target holds a live account id or an account reference; the lookup needs the live id.
+      const liveId = await resolveAccountRef(deps.pool, source.accountId);
+      const target = { ...source, accountId: liveId ?? source.accountId };
       // The same lookup list_targets uses, restricted in SQL to exactly this conversation.
-      const found = target.chatId === LOCAL_AGENT_ROOM_CHAT_ID || !accountIds.includes(target.accountId) ? undefined
-        : (await deps.messages.listConversationTargets({ accountIds: [target.accountId], conversationScope: target, limit: 1 }))[0];
+      const found = liveId === null || target.chatId === LOCAL_AGENT_ROOM_CHAT_ID || !accountIds.includes(liveId) ? undefined
+        : (await deps.messages.listConversationTargets({ accountIds: [liveId], conversationScope: target, limit: 1 }))[0];
       if (!found || found.chatType !== target.chatType || found.chatId !== target.chatId) throw invalid(target);
       resolved.push({ accountId: found.accountId, chatType: found.chatType, chatId: found.chatId, title: (found.conversationTitle ?? target.title).slice(0, 200) });
     }
@@ -58,7 +61,9 @@ export function createAgentScheduleTargetResolver(deps: {
   async function resolveDelivery(targets: readonly AgentScheduleTarget[]): Promise<AgentScheduleTarget[]> {
     const accountId = await deps.messages.findAgentSendAccount();
     const resolved: AgentScheduleTarget[] = [];
-    for (const target of targets) {
+    for (const source of targets) {
+      // A target holds a live account id or an account reference; compare the live id.
+      const target = { ...source, accountId: await resolveAccountRef(deps.pool, source.accountId) ?? source.accountId };
       const found = accountId !== null && target.accountId === accountId
         ? await deps.messages.getSendTarget(target.accountId, target.chatType, target.chatId) : null;
       if (!found) throw invalid(target);
@@ -73,13 +78,16 @@ export function createAgentScheduleTargetResolver(deps: {
     async validateForward(shape) {
       if(shape.task.type!=='message_forward') return;
       // A rule without forwarding has no destination (record_only); empty sources mean all readable chats.
-      const target=shape.delivery.mode==='line_target' ? shape.delivery.target : null;
+      // The shape can hold account references (stored schedule) or live ids; both resolve to the live account here.
+      const live=async<T extends {accountId:string}>(item:T):Promise<T>=>({...item,accountId:await resolveAccountRef(deps.pool,item.accountId) ?? item.accountId});
+      const target=shape.delivery.mode==='line_target' ? await live(shape.delivery.target) : null;
+      const sources=await Promise.all(shape.targets.map(live));
       const accounts=(await deps.pool.query<{account_id:string;own_mid:string;product_role:string;mode:string}>(
         'SELECT account_id,own_mid,product_role,mode FROM line_accounts WHERE account_id=ANY($1::text[])',
-        [[...shape.targets.map((source)=>source.accountId),...(target ? [target.accountId] : [])]])).rows;
+        [[...sources.map((source)=>source.accountId),...(target ? [target.accountId] : [])]])).rows;
       const destination=target ? accounts.find((account)=>account.account_id===target.accountId) : undefined;
       if(target && (destination?.product_role!=='AGENT'||destination.mode==='PAUSED'||target.chatType==='room')) throw invalid(target);
-      for(const source of shape.targets) {
+      for(const source of sources) {
         const account=accounts.find((candidate)=>candidate.account_id===source.accountId);
         if(!account||!['AGENT','PRIMARY_ADMIN'].includes(account.product_role)||account.mode==='PAUSED') throw invalid(source);
         if(!target||!destination) continue;

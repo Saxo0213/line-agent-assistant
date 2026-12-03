@@ -244,8 +244,8 @@ database('AgentRepository with PostgreSQL (set TEST_DATABASE_URL to run)', () =>
        FROM generate_series(1, 2000) n`, [accountA],
     );
     await pool.query(
-      `INSERT INTO agent_sessions (account_id, chat_type, chat_id, provider, source_type)
-       SELECT $1, 'direct', 'hot-' || n::text, 'codex', 'line' FROM generate_series(1, 2000) n`, [accountA],
+      `INSERT INTO agent_sessions (chat_type, chat_id, provider, source_type)
+       SELECT 'direct', 'hot-' || n::text, 'codex', 'line' FROM generate_series(1, 2000) n`,
     );
     await pool.query(
       `INSERT INTO agent_jobs (job_id, account_id, chat_type, chat_id, provider, source_type, source_message_id, prompt, workspace_path, generation, creation_epoch)
@@ -436,6 +436,21 @@ database('AgentRepository with PostgreSQL (set TEST_DATABASE_URL to run)', () =>
     expect(await settings.getConversationPersona(key)).toEqual({ description: null, liveliness: null });
     expect(await settings.setConversationPersona({ ...key, chatId: 'missing-chat' }, { liveliness: 'quiet' })).toBe(false);
     await expect(settings.setConversationPersona(key, { description: 'x'.repeat(501) })).rejects.toThrow();
+    // The settings belong to the Agent role: a replacement keeps them, and an account without the role neither reads nor writes them.
+    await settings.setConversationClaudeModel(key, 'opus');
+    await pool.query("INSERT INTO line_accounts(account_id) VALUES ('settings-next') ON CONFLICT DO NOTHING");
+    await pool.query("INSERT INTO conversations(account_id, chat_type, chat_id) VALUES ('settings-next', $1, $2) ON CONFLICT DO NOTHING", [key.chatType, key.chatId]);
+    const next = { ...key, accountId: 'settings-next' };
+    expect(await settings.getConversationClaudeModel(next)).toBeNull();
+    expect(await settings.setConversationClaudeModel(next, 'haiku')).toBe(false);
+    const holder = (await pool.query("SELECT account_id FROM line_accounts WHERE product_role = 'AGENT'")).rows[0].account_id as string;
+    await pool.query("UPDATE line_accounts SET product_role = NULL WHERE account_id = $1", [holder]);
+    await pool.query("UPDATE line_accounts SET product_role = 'AGENT' WHERE account_id = 'settings-next'");
+    expect(await settings.getConversationClaudeModel(next)).toBe('opus');
+    expect(await settings.getConversationClaudeModel(key)).toBeNull();
+    await pool.query("UPDATE line_accounts SET product_role = NULL WHERE account_id = 'settings-next'");
+    await pool.query("UPDATE line_accounts SET product_role = 'AGENT' WHERE account_id = $1", [holder]);
+    await settings.setConversationClaudeModel(key, null);
     await settings.setAppSetting('agent_persona_description', '活潑');
     expect(await settings.getAppSetting('agent_persona_description')).toBe('活潑');
     await settings.setAppSetting('workspace_path', 'C:\\work');
@@ -449,8 +464,8 @@ database('AgentRepository with PostgreSQL (set TEST_DATABASE_URL to run)', () =>
     const original={...envelope(key.chatId),senderId,messageId:`quota-original-${++sequence}`,text:'original work'};
     await messages.ingestAndRoute(original,{eligible:false});
     const senderGrantId=randomUUID();
-    await pool.query(`INSERT INTO line_friend_whitelist_grants(grant_id,account_id,target_mid,capability,version,state)
-      VALUES($1,'account-A',$2,'AGENT_USE',1,'ACTIVE')`,[senderGrantId,senderId]);
+    await pool.query(`INSERT INTO line_friend_whitelist_grants(grant_id,target_mid,capability,version,state)
+      VALUES($1,$2,'AGENT_USE',1,'ACTIVE')`,[senderGrantId,senderId]);
     await pool.query(`UPDATE line_accounts SET worker_instance_id='quota-worker',worker_binding_epoch=$2 WHERE account_id=$1`,['account-A',controlEpoch]);
     const originalJobId=randomUUID();
     await pool.query(`INSERT INTO agent_jobs(job_id,account_id,chat_type,chat_id,provider,source_type,source_message_id,source_sender_id,

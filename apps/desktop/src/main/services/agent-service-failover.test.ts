@@ -149,7 +149,7 @@ describe('AgentService failover routing (P5 B3a)', () => {
     expect(f.requests).toEqual([]);
     expect(f.applyCalls).toEqual([]);
     expect(f.appended).toContainEqual({ type: 'failed', code: 'ALL_SOURCES_EXHAUSTED', message: ALL_SOURCES_EXHAUSTED_TEXT, retryable: true });
-    expect(f.recorded).toEqual([{ originJobId: 'job-1', lineageKey: JSON.stringify(['line', 'a', 'direct', 'c']), userText: 'hi\nmore', provider: 'claude',
+    expect(f.recorded).toEqual([{ originJobId: 'job-1', lineageKey: JSON.stringify(['line', 'direct', 'c']), userText: 'hi\nmore', provider: 'claude',
       sourceId: null, hadToolActivity: false, hadEffectiveOutput: false, error: ALL_SOURCES_EXHAUSTED_TEXT }]);
     expect(f.exhausted).toEqual(['p-new']);
     expect(f.notices).toEqual([['job-1', ALL_SOURCES_EXHAUSTED_TEXT]]);

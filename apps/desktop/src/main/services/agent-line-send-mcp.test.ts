@@ -216,7 +216,7 @@ database('send tools end to end (real database, fake worker)', () => {
     await pool.query(
       `INSERT INTO messages (account_id, message_id, event_id, chat_id, chat_type, sender_id, kind, text_content, ingestion_source, occurred_at, raw)
        VALUES ($1,$2,$3,'chat-admin','direct','u-admin','text','please send','live',now(),'{}'::jsonb)`, [accountId, messageId, `ev-${messageId}`]);
-    await pool.query("INSERT INTO agent_sessions (account_id, chat_type, chat_id, provider, source_type) VALUES ($1,'direct','chat-admin','codex','line') ON CONFLICT DO NOTHING", [accountId]);
+    await pool.query("INSERT INTO agent_sessions (chat_type, chat_id, provider, source_type) VALUES ('direct','chat-admin','codex','line') ON CONFLICT DO NOTHING");
     await pool.query("UPDATE agent_jobs SET status = 'completed' WHERE account_id = $1 AND chat_id = 'chat-admin' AND status = 'running'", [accountId]);
     const epoch = Number((await pool.query('SELECT control_epoch FROM account_control WHERE singleton = true')).rows[0].control_epoch);
     const jobId = randomUUID();

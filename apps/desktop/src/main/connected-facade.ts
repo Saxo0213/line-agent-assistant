@@ -22,7 +22,7 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { AGENT_PERMISSIONS, AGENT_ROOM_KEY, DEFAULT_AGENT_RESIDENT_LIMITS, AGENT_SCHEDULE_QUEUE_KEY, AGENT_TASK_QUEUE_KEY, DEFAULT_AGENT_STATUS_ICONS, DEFAULT_DOWNLOAD_BRIDGE_INTERVALS, NativeAttachmentDescriptorSchema, NativeStickerMetadataSchema, isLocalAgentRoom, isWritableChatType, isLineServerErrorCode, lineResultErrorMessage, relationAddServerError, talkServerError } from '@line-agent/contracts';
 import {
-  AccountRepository, AdminRepository, AgentPermissionError, AgentExtensionsRepository, AgentPermissionRepository, AGENT_RUNTIME_DEFAULTS, AgentRepository, AgentScheduleError, AgentScheduleRepository, resolveAgentLineage, resolveJobPolicy, isGroupAdmin, resolveUserPermissions, deriveToolPolicy, FREE_MODE_MEMBER_ID, AlbumNotificationTaskRepository, ChatAlbumCatalogRepository, type AlbumNotificationTaskChat, type AlbumNotificationTaskErrorCode, walkAlbumTaskMessagePages, AutoResponderRepository, ExternalMonitorRepository, FriendWhitelistRepository, McpDomainError, McpTokenRepository, MessageRepository, memberCardAddable, AttachmentStorageRepository, bridgeNativeEnvelope, nativeMessageText, ProjectFolderRepository, RoomFreeModeRepository, ExternalSessionRepository, SettingsRepository, ProviderQuotaRepository, AccountSourceRepository, PendingTurnRepository, effectiveDefaultId, normalizedFallbackOrder, migrate, parseLineStickerDescriptor,
+  AccountRepository, AdminRepository, AgentPermissionError, AgentExtensionsRepository, AgentPermissionRepository, AGENT_RUNTIME_DEFAULTS, AgentRepository, AgentScheduleError, AgentScheduleRepository, resolveAccountRef, resolveSendTarget, resolveJobPolicy, isGroupAdmin, resolveUserPermissions, deriveToolPolicy, FREE_MODE_MEMBER_ID, AlbumNotificationTaskRepository, ChatAlbumCatalogRepository, type AlbumNotificationTaskChat, type AlbumNotificationTaskErrorCode, walkAlbumTaskMessagePages, AutoResponderRepository, ExternalMonitorRepository, FriendWhitelistRepository, McpDomainError, McpTokenRepository, MessageRepository, memberCardAddable, AttachmentStorageRepository, bridgeNativeEnvelope, nativeMessageText, ProjectFolderRepository, RoomFreeModeRepository, ExternalSessionRepository, SettingsRepository, ProviderQuotaRepository, AccountSourceRepository, PendingTurnRepository, effectiveDefaultId, normalizedFallbackOrder, migrate, parseLineStickerDescriptor,
   CONVERSATION_PICTURE_SQL, NAME_RESOLUTION_GROUP_COLUMNS, nativeReactions, ownMessageSql, PEER_CONTACT_JOIN, SENDER_CONTACT_JOIN, SENDER_NAME_SQL, SENDER_PICTURE_SQL, conversationPictureSql, senderNameSql, senderPictureSql,
 } from '@line-agent/database';
 import type { Attachment, BridgeVerificationCounts, ExternalDirectPollInput, ExternalDirectPollResult, ExternalObservation } from '@line-agent/database';
@@ -1141,7 +1141,10 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   // agentService, which is built later; the service only calls it from its tick, which starts after both exist.
   const forwardStore = new ScheduleForwardRepository(options.pool);
   const agentSchedules = new AgentScheduleService({ store: new AgentScheduleRepository(options.pool), targets: scheduleTargets,
-    ...(summaryGuide ? { summaryGuide: summaryGuide.forChats } : {}), forwards: forwardStore, agentLineage: () => resolveAgentLineage(options.pool),
+    ...(summaryGuide ? { summaryGuide: summaryGuide.forChats } : {}), forwards: forwardStore,
+    // Stored targets are account references; they resolve to the live account only at the time of a read or send.
+    resolveSendTarget: async (target) => { const live = await resolveSendTarget(options.pool, target); return live ? { ...target, ...live } : null; },
+    resolveAccountRef: (accountRef) => resolveAccountRef(options.pool, accountRef),
     primaryAdminChat: async () => {
       const identity = await agents.describeJobIdentity({ sourceType: 'ui', accountId: null, chatType: null, chatId: null });
       return identity.admin ? { accountId: identity.admin.accountId, chatId: identity.admin.chatId, title: identity.admin.name ?? '' } : null;
@@ -1150,13 +1153,13 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     sendSystemText: (input) => agentLineSend.sendSystemText({ runId: input.runId, target: input.target, text: input.text }),
     locale: options.locale ?? 'en',
     // new_messages reads: Main calls the MCP tool itself with the schedule principal (internal:schedule). mcpService is built right after this service.
-    readMessages: createScheduleMessageReader((tool, context) => mcpService.callInternalTool(tool, context ?? { sourceType: 'schedule', accountScope: null })),
+    readMessages: createScheduleMessageReader((tool, context) => mcpService.callInternalTool(tool, context ?? { sourceType: 'schedule', accountScope: null }),
+      (accountRef) => resolveAccountRef(options.pool, accountRef)),
     publish: () => { options.publish?.({ type: 'agentSchedulesChanged' }); },
     onError: (error) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); } });
   const scheduleForward=new ScheduleForwardService({store:forwardStore,messages,sender:agentLineSend,
     ...(options.forwardNotify ? {notify:options.forwardNotify} : {}),
     submitAgent:(input)=>agentService.submitScheduled(input),resolveAgentTarget:(target)=>agentSchedules.resolveAgentSendTarget(target),
-    accountScope:(scope)=>agentSchedules.currentAccountScope(scope),
     publish:()=>options.publish?.({type:'agentSchedulesChanged'}),onError:(error)=>options.audit?.failure(diagnosticFailure('agent','execute',error))});
   // Photo text rules: the local Windows OCR engine reads the photos; ScheduleForwardService then sends the matches.
   const photoText=new PhotoTextService({store:forwardStore,ocr:createPhotoOcrEngine(),
@@ -4406,7 +4409,17 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         try {
           return { type: request.type, requestId, ok: true, todo: await todoRepository.update(request.todoId, request.status) };
         } catch (error) {
-          if (error instanceof TodoError) return failure(requestId, 'TODO_NOT_FOUND', '找不到這筆待辦。');
+          if (error instanceof TodoError) {
+            return error.code === 'PINNED' ? failure(requestId, 'TODO_PINNED', '這筆待辦已釘選，請先取消釘選，或改為完成。') : failure(requestId, 'TODO_NOT_FOUND', '找不到這筆待辦。');
+          }
+          throw error;
+        }
+      }
+      if (request.type === 'setTodoPinned') {
+        try {
+          return { type: request.type, requestId, ok: true, todo: await todoRepository.setPinned(request.todoId, request.pinned) };
+        } catch (error) {
+          if (error instanceof TodoError) return failure(requestId, 'TODO_NOT_FOUND', '找不到這筆待辦，或它已不是未完成。');
           throw error;
         }
       }

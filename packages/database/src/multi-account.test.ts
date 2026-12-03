@@ -3,6 +3,7 @@ import { AGENT_ROOM_KEY, type ConversationKey, type InboundEnvelope } from '@lin
 import type { Pool } from 'pg';
 import { AccountRepository } from './account-repository.js';
 import { AgentRepository } from './agent-repository.js';
+import { lockAgentSession } from './agent-sessions.js';
 import { MessageRepository } from './message-repository.js';
 import { SettingsRepository } from './settings-repository.js';
 import { createTestDatabase } from './test-database.js';
@@ -83,10 +84,12 @@ database('multi-account identity and control fencing', () => {
       attachments: [{ id: 'same-attachment', kind: 'image', name: `${index}.png`, mimeType: 'image/png', sizeBytes: index }],
     }));
     for (const input of inputs) await messages.ingestAndRoute(input, { eligible: false });
+    // The chat settings and the session belong to the Agent role, so only the account that holds the role now can use them.
+    await assignAgentRole(pool, 'iso-A');
     await settings.setConversationAgent({ ...keys[0]!, enabled: true, provider: 'codex' });
-    await settings.setConversationAgent({ ...keys[1]!, enabled: false, provider: 'claude' });
+    await expect(settings.setConversationAgent({ ...keys[1]!, enabled: false, provider: 'claude' })).rejects.toThrow();
     expect(await settings.getConversationAgent(keys[0]!)).toEqual({ enabled: true, provider: 'codex' });
-    expect(await settings.getConversationAgent(keys[1]!)).toEqual({ enabled: false, provider: 'claude' });
+    expect(await settings.getConversationAgent(keys[1]!)).toBeNull();
     expect(await agents.bindSession({ workspacePath: 'C:\\work', ...keys[0]!, provider: 'codex', externalSessionId: 'group-session', generation: 0 })).toBe(true);
     expect(await agents.bindSession({ workspacePath: 'C:\\work', ...keys[2]!, provider: 'codex', externalSessionId: 'room-session', generation: 0 })).toBe(true);
     expect(await agents.lookupSession({ workspacePath: 'C:\\work', ...keys[0]!, provider: 'codex' })).toMatchObject({ externalSessionId: 'group-session' });
@@ -101,6 +104,22 @@ database('multi-account identity and control fencing', () => {
     expect(search[0]).toMatchObject(keys[0]!);
     const recordId = await messages.createWorkRecord('isolated', [{ key: keys[0]!, messageId: inputs[0]!.messageId }]);
     expect(await messages.listWorkRecordMessages(recordId)).toEqual([{ ...keys[0]!, messageId: inputs[0]!.messageId }]);
+  });
+
+  it('gives an Agent session only to the account that holds the AGENT role now (Primary Admin monitor traffic gets none)', async () => {
+    const key = { chatType: 'direct', chatId: 'gate-chat', provider: 'codex' } as const;
+    await accounts.ensureAccount('gate-agent');
+    await accounts.ensureAccount('gate-admin');
+    await pool.query("UPDATE line_accounts SET product_role = NULL WHERE product_role = 'PRIMARY_ADMIN'");
+    await pool.query("UPDATE line_accounts SET product_role = 'PRIMARY_ADMIN' WHERE account_id = 'gate-admin'");
+    await assignAgentRole(pool, 'gate-agent');
+    expect(await lockAgentSession(pool, { ...key, accountId: 'gate-admin' })).toBeNull();
+    expect((await pool.query("SELECT count(*)::int AS n FROM agent_sessions WHERE chat_id = 'gate-chat'")).rows[0].n).toBe(0);
+    expect(await lockAgentSession(pool, { ...key, accountId: 'gate-agent' })).toBe(0);
+    // The row has no account: the admin account still neither reads nor changes it.
+    expect(await lockAgentSession(pool, { ...key, accountId: 'gate-admin' })).toBeNull();
+    await expect(agents.resetGeneration({ ...key, accountId: 'gate-admin' })).rejects.toThrow('Session reset failed');
+    expect((await pool.query("SELECT generation FROM agent_sessions WHERE chat_id = 'gate-chat'")).rows[0].generation).toBe(0);
   });
 
   it('claims the shared Agent room FIFO, one at a time, with no LINE account and no effect on LINE chats', async () => {

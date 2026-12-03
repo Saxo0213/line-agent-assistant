@@ -28,16 +28,16 @@ const CLOSED_KEY = 'session-key-0002';
 /** In-memory stand-in for the parts of ExternalSessionRepository that forward_to_session uses. */
 class FakeSessions {
   sessions: ExternalSessionRecord[] = [
-    { sessionKey: KEY, accountId: ACCOUNT, seq: 1, label: 'Build', createdAt: '2026-11-28T00:00:00.000Z', lastSeenAt: '2026-11-28T00:00:00.000Z', closedAt: null },
-    { sessionKey: CLOSED_KEY, accountId: ACCOUNT, seq: 2, label: 'Old', createdAt: '2026-11-28T00:00:00.000Z', lastSeenAt: '2026-11-28T00:00:00.000Z', closedAt: '2026-11-28T01:00:00.000Z' },
+    { sessionKey: KEY, seq: 1, label: 'Build', createdAt: '2026-11-28T00:00:00.000Z', lastSeenAt: '2026-11-28T00:00:00.000Z', closedAt: null },
+    { sessionKey: CLOSED_KEY, seq: 2, label: 'Old', createdAt: '2026-11-28T00:00:00.000Z', lastSeenAt: '2026-11-28T00:00:00.000Z', closedAt: '2026-11-28T01:00:00.000Z' },
   ];
   replies: ExternalSessionReplyRecord[] = [];
   trigger: { accountId: string; messageId: string; text: string; attachmentIds: string[] } | null =
     { accountId: ACCOUNT, messageId: 'msg-admin-1', text: 'Use the staging server.', attachmentIds: ['11111111-1111-4111-8111-111111111111'] };
   async findAdminTriggerMessage() { return this.trigger; }
   async closeIdleSessions() { return 0; }
-  async getSessionBySeq(accountId: string, seq: number) { return this.sessions.find((session) => session.accountId === accountId && session.seq === seq) ?? null; }
-  async getSession(accountId: string, sessionKey: string) { return this.sessions.find((session) => session.accountId === accountId && session.sessionKey === sessionKey) ?? null; }
+  async getSessionBySeq(seq: number) { return this.sessions.find((session) => session.seq === seq) ?? null; }
+  async getSession(sessionKey: string) { return this.sessions.find((session) => session.sessionKey === sessionKey) ?? null; }
   async touchSession() { /* not used here */ }
   async insertReply(input: { sessionKey: string; source: 'quote' | 'agent'; inboundMessageId: string; text: string; attachmentIds: readonly string[]; note?: string | null }) {
     const existing = this.replies.find((reply) => reply.inboundMessageId === input.inboundMessageId);
@@ -167,7 +167,7 @@ database('forward_to_session and the waiting-session list (real database)', () =
     try {
       await client.query('BEGIN');
       for (const [sessionKey, label] of [[openKey, 'Build'], [closedKey, 'Old'], [staleKey, 'Stale'], [blindKey, 'Blind']] as const) {
-        await repo.upsertSession(client, { accountId, sessionKey, label });
+        await repo.upsertSession(client, { sessionKey, label });
       }
       await client.query('COMMIT');
     } finally { client.release(); }
@@ -202,7 +202,7 @@ database('forward_to_session and the waiting-session list (real database)', () =
   }
   async function lineJob(chatType: 'direct' | 'group', messageId: string, status: 'running' | 'queued' = 'running', foldedInto: string | null = null) {
     const chatId = chatType === 'direct' ? 'chat-admin' : 'g-team';
-    await pool.query("INSERT INTO agent_sessions (account_id, chat_type, chat_id, provider, source_type) VALUES ($1,$2,$3,'codex','line') ON CONFLICT DO NOTHING", [accountId, chatType, chatId]);
+    await pool.query("INSERT INTO agent_sessions (chat_type, chat_id, provider, source_type) VALUES ($1,$2,'codex','line') ON CONFLICT DO NOTHING", [chatType, chatId]);
     if (status === 'running') await pool.query("UPDATE agent_jobs SET status = 'completed' WHERE account_id = $1 AND chat_id = $2 AND status = 'running'", [accountId, chatId]);
     const epoch = Number((await pool.query('SELECT control_epoch FROM account_control WHERE singleton = true')).rows[0].control_epoch);
     const jobId = randomUUID();

@@ -417,8 +417,8 @@ database('McpService, McpHttpServer loopback transport, ConnectedFacade IPC, and
 
       // A linked folder adds only the listed chat.
       const folderId = randomUUID();
-      await pool.query("INSERT INTO chat_folders(folder_id, account_id, chat_type, chat_id) VALUES ($1, 'account-agent', 'group', 'all-g2')", [folderId]);
-      await pool.query("INSERT INTO agent_folder_links(account_id, subject_mid, folder_id, access, version) VALUES ('account-agent', $1, $2, 'READ', 1)", [friendMid, folderId]);
+      await pool.query("INSERT INTO chat_folders(folder_id, account_ref, chat_type, chat_id) VALUES ($1, 'role:AGENT', 'group', 'all-g2')", [folderId]);
+      await pool.query("INSERT INTO agent_folder_links(subject_mid, folder_id, access, version) VALUES ($1, $2, 'READ', 1)", [friendMid, folderId]);
       expect((await pageAll({ ...win, limit: 2 }, job)).rows.map((row) => row.messageId)).toEqual(['x02', 'x04', 'x06', 'x09']);
 
       // Account filter on the external path; the external path stays read-only, rate limited and audited.
@@ -695,8 +695,8 @@ database('McpService, McpHttpServer loopback transport, ConnectedFacade IPC, and
         [friendMsgId, `ev-${friendMsgId}`],
       );
       await pool.query(
-        `INSERT INTO agent_sessions (account_id, chat_type, chat_id, provider, source_type)
-         VALUES ('account-agent', 'direct', 'chat-friend', 'claude', 'line')
+        `INSERT INTO agent_sessions (chat_type, chat_id, provider, source_type)
+         VALUES ('direct', 'chat-friend', 'claude', 'line')
          ON CONFLICT DO NOTHING`,
       );
       // Real ACTIVE whitelist grant: MCP revalidates it at call time (a fake grant id would be denied).

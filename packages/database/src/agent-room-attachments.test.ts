@@ -47,7 +47,7 @@ database('migration 041: Agent room attachments', () => {
     await pool.query(
       `INSERT INTO messages (account_id, message_id, event_id, chat_id, chat_type, sender_id, kind, text_content, ingestion_source, occurred_at, raw)
        VALUES ('att-A','line-msg','line-event','g1','group','sender','text','hi','live',now(),'{}'::jsonb)`);
-    await pool.query(`INSERT INTO agent_sessions (account_id, chat_type, chat_id, provider, source_type, generation) VALUES ('att-A','group','g1','codex','line',0)`);
+    await pool.query(`INSERT INTO agent_sessions (chat_type, chat_id, provider, source_type, generation) VALUES ('group','g1','codex','line',0)`);
     const insert = (attachments: unknown, messageId: string) => pool.query(
       `INSERT INTO agent_jobs (job_id, account_id, chat_type, chat_id, provider, source_type, source_message_id, prompt, workspace_path, generation, creation_epoch, attachments)
        VALUES ($1,'att-A','group','g1','codex','line',$2,'p','C:\\w',0,0,$3::jsonb)`, [randomUUID(), messageId, JSON.stringify(attachments)]);

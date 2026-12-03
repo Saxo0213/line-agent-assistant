@@ -22,7 +22,7 @@ database('agent job folding', () => {
     ({ pool, close } = await createTestDatabase());
     agents = new AgentRepository(pool);
     await new AccountRepository(pool).ensureAccount(accountId);
-    await pool.query("UPDATE line_accounts SET mode = 'ACTIVE_CONTROL' WHERE account_id = $1", [accountId]);
+    await pool.query("UPDATE line_accounts SET mode = 'ACTIVE_CONTROL', product_role = 'AGENT' WHERE account_id = $1", [accountId]);
     epoch = Number((await pool.query('SELECT control_epoch FROM account_control WHERE singleton = true')).rows[0].control_epoch);
   });
   afterAll(async () => { await close?.(); });
@@ -31,7 +31,7 @@ database('agent job folding', () => {
   async function chat(): Promise<string> {
     const chatId = `chat-${++counter}-${randomUUID()}`;
     await pool.query('INSERT INTO conversations (account_id, chat_type, chat_id, title) VALUES ($1,$2,$3,$4)', [accountId, 'direct', chatId, 'Fold']);
-    await pool.query("INSERT INTO agent_sessions (account_id, chat_type, chat_id, provider, source_type) VALUES ($1,'direct',$2,'claude','line')", [accountId, chatId]);
+    await pool.query("INSERT INTO agent_sessions (chat_type, chat_id, provider, source_type) VALUES ('direct',$1,'claude','line')", [chatId]);
     return chatId;
   }
   async function job(chatId: string, input: { prompt: string; sender?: string; created: number; status?: string; completed?: number; provider?: string; generation?: number }): Promise<string> {

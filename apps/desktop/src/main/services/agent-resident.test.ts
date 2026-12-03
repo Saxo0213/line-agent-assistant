@@ -18,14 +18,17 @@ const groupIdentity: JobIdentityView = { agent: { accountId: 'a', name: 'Bot' },
 describe('resident key', () => {
   it('round-trips a LINE key and the room key', () => {
     const line = residentKey(residentIdentity({ accountId: 'a', chatType: 'direct', chatId: 'c' }), 4, 'claude');
-    expect(line).toBe('["claude",["line","a","direct","c"],4,"claude"]');
-    expect(parseResidentKey(line)).toEqual({ identity: ['line', 'a', 'direct', 'c'], generation: 4, sourceId: 'claude' });
+    // The identity of a LINE chat has no account.
+    expect(line).toBe('["claude",["line","direct","c"],4,"claude"]');
+    expect(parseResidentKey(line)).toEqual({ identity: ['line', 'direct', 'c'], generation: 4, sourceId: 'claude' });
+    expect(residentKey(residentIdentity({ accountId: 'b', chatType: 'direct', chatId: 'c' }), 4, 'claude')).toBe(line);
     const room = residentKey(residentIdentity({ accountId: null, chatType: null, chatId: null }), 1, 'acct-0123456789');
     expect(room).toBe('["claude",["ui"],1,"acct-0123456789"]');
     expect(parseResidentKey(room)).toEqual({ identity: ['ui'], generation: 1, sourceId: 'acct-0123456789' });
     expect(parseResidentKey('not json')).toBeNull();
     expect(parseResidentKey('["codex",["ui"],1,"codex"]')).toBeNull();
     expect(parseResidentKey('["claude",["line","a"],1,"claude"]')).toBeNull();
+    expect(parseResidentKey('["claude",["line","a","direct","c"],1,"claude"]')).toBeNull();
     expect(parseResidentKey('["claude",["ui"],1]')).toBeNull();
     expect(parseResidentKey('["claude",["ui"],1,"bad id"]')).toBeNull();
   });
@@ -99,7 +102,7 @@ function serviceFixture(provider: 'claude' | 'codex', sourceType: 'line' | 'sche
   };
   const this_keys: Array<{ key: string; hit: boolean }> = [
     { key: residentKey(residentIdentity(key), 3, 'claude'), hit: false }, { key: residentKey(['ui'], 3, 'claude'), hit: false },
-    { key: residentKey(['line', 'a', 'direct', 'other'], 3, 'claude'), hit: false }];
+    { key: residentKey(['line', 'direct', 'other'], 3, 'claude'), hit: false }];
   const launcher: InternalMcpLauncher = { mint: () => null, release: () => undefined, skill: async () => 'SKILL', endpoint: () => 'http://127.0.0.1:1/mcp',
     bindResident: (input) => (input.fresh ? { endpoint: 'http://127.0.0.1:1/mcp', token: 'tok' } : { endpoint: 'http://127.0.0.1:1/mcp', rebound: true }) };
   const runs: AgentRunRequest[] = [];

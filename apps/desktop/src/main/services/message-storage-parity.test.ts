@@ -32,8 +32,8 @@ database('live and native writers store the same message text', () => {
     await accounts.setOwnMid('parity-agent', 'parity-agent-mid');
     await pool.query("UPDATE line_accounts SET product_role='AGENT' WHERE account_id='parity-agent'");
     await pool.query("UPDATE line_accounts SET product_role='PRIMARY_ADMIN' WHERE account_id=$1", [accountId]);
-    await pool.query(`INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role)
-      VALUES ('parity-agent','direct','parity-admin-chat','parity-mid','PRIMARY_ADMIN')`);
+    await pool.query(`INSERT INTO account_administrators(chat_type,chat_id,user_id,role)
+      VALUES ('direct','parity-admin-chat','parity-mid','PRIMARY_ADMIN')`);
     source = await repository.bindVerifiedExternalSource({ accountId, ownMid: 'parity-mid', sourceIdentity: 'parity-source' });
   });
   afterAll(async () => { await close?.(); });

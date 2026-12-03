@@ -156,13 +156,13 @@ export class ExternalSessionService implements ExternalSessionRouting {
     const trigger = await sessions.findAdminTriggerMessage(input.jobId, client);
     if (!trigger) throw new McpDomainError('INVALID_INPUT', 'This job has no message of the Primary Admin to forward.');
     await sessions.closeIdleSessions(client);
-    const session = await sessions.getSessionBySeq(trigger.accountId, parsed.data.seq, client);
+    const session = await sessions.getSessionBySeq(parsed.data.seq, client);
     if (!session) throw new McpDomainError('INVALID_INPUT', `No session has the number ${parsed.data.seq}.`);
     if (session.closedAt !== null) throw new McpDomainError('INVALID_INPUT', 'The session is closed.');
     const { reply } = await sessions.insertReply({ sessionKey: session.sessionKey, source: 'agent', inboundMessageId: trigger.messageId,
       text: trigger.text, attachmentIds: trigger.attachmentIds, note: parsed.data.note ?? null }, client);
     // A repeated call for the same message keeps the first reply, which can belong to another session than `seq`.
-    const target = reply.sessionKey === session.sessionKey ? session : await sessions.getSession(trigger.accountId, reply.sessionKey, client) ?? session;
+    const target = reply.sessionKey === session.sessionKey ? session : await sessions.getSession(reply.sessionKey, client) ?? session;
     return { output: { forwarded: true, replyId: reply.replyId, session: sessionTag(target.label, target.seq) }, sessionKey: reply.sessionKey };
   }
 
@@ -197,13 +197,13 @@ export class ExternalSessionService implements ExternalSessionRouting {
     const sessions = this.options.sessions;
     await sessions.closeIdleSessions(client);
     const { sessionKey } = parsed.data;
-    const session: ExternalSessionRecord | null = await sessions.getSession(accountId, sessionKey, client);
+    const session: ExternalSessionRecord | null = await sessions.getSession(sessionKey, client);
     if (!session) {
       return { kind: 'done', resultCount: 0,
         output: { error: { code: 'SESSION_NOT_FOUND', message: 'No session with this key exists. Send a message with this session key first.' } } };
     }
     if (input.toolName === CLOSE_SESSION_TOOL_NAME) {
-      await sessions.closeSession(accountId, sessionKey, client);
+      await sessions.closeSession(sessionKey, client);
       return { kind: 'done', resultCount: 1, output: { toolName: CLOSE_SESSION_TOOL_NAME, sessionKey, closed: true } };
     }
     await sessions.touchSession(sessionKey, client);
@@ -238,7 +238,7 @@ export class ExternalSessionService implements ExternalSessionRouting {
           await sessions.touchSession(sessionKey);
           return output(await this.toReplies(accountId, taken), false);
         }
-        const session = await sessions.getSession(accountId, sessionKey);
+        const session = await sessions.getSession(sessionKey);
         if (!session || session.closedAt !== null) return output([], true);
         const remaining = deadline - Date.now();
         if (remaining <= 0) return output([], false);
@@ -263,8 +263,8 @@ export class ExternalSessionService implements ExternalSessionRouting {
   async authorizeAttachment(client: Queryable, input: { rawInput: unknown; accountScope: readonly string[] }): Promise<{ attachmentId: string; displayName: string | null }> {
     const parsed = McpReadMessageAttachmentInputSchema.safeParse(input.rawInput);
     if (!parsed.success) throw new McpDomainError('INVALID_INPUT', parsed.error.issues[0]?.message ?? 'Invalid read_message_attachment arguments.');
-    const accountId = await this.agentAccount(client, input.accountScope);
-    if (!await this.options.sessions.isAttachmentListed(accountId, parsed.data.attachmentId, client)) {
+    await this.agentAccount(client, input.accountScope);
+    if (!await this.options.sessions.isAttachmentListed(parsed.data.attachmentId, client)) {
       throw new McpDomainError('SCOPE_DENIED', 'The requested attachment is unavailable.');
     }
     const attachment = await this.options.sessions.describeAttachments([parsed.data.attachmentId], client);

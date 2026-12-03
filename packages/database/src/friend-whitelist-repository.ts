@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { WorkerBinding } from '@line-agent/contracts';
+import { currentRoleAccountSql } from './account-ref.js';
 
 export type EnrollmentActivation = WorkerBinding & {
   selectedSourceId: string | null; selectedSourceGeneration: number | null;
@@ -31,7 +32,6 @@ export interface FriendWhitelistAuthorization {
 
 interface GrantRow {
   grant_id: string;
-  account_id: string;
   target_mid: string;
   capability: 'AGENT_USE';
   scope_kind: 'ACCOUNT' | 'CHAT';
@@ -41,24 +41,30 @@ interface GrantRow {
   version: string;
 }
 
-function fromRow(row: GrantRow): FriendWhitelistAuthorization {
-  return { grantId: row.grant_id, accountId: row.account_id, targetMid: row.target_mid,
+/** A grant belongs to the Agent role, not to an account. accountId is the live account that the caller acted on. */
+function fromRow(row: GrantRow, accountId: string): FriendWhitelistAuthorization {
+  return { grantId: row.grant_id, accountId, targetMid: row.target_mid,
     capability: row.capability, scopeKind: row.scope_kind, chatType: row.chat_type, chatId: row.chat_id,
     state: row.state, version: Number(row.version) };
 }
 
-async function lockScope(client: PoolClient, accountId: string, targetMid: string, scope: FriendWhitelistScope): Promise<void> {
-  const accountKey = JSON.stringify([accountId, targetMid, 'ACCOUNT']);
+/** The lock key has no account: a grant of the Agent role has the same scope key on every account. */
+export const grantLockKey = (targetMid: string): string => JSON.stringify([targetMid, 'ACCOUNT']);
+export const grantChatLockKey = (targetMid: string, chatType: string, chatId: string): string =>
+  JSON.stringify([targetMid, 'CHAT', chatType, chatId]);
+
+async function lockScope(client: PoolClient, targetMid: string, scope: FriendWhitelistScope): Promise<void> {
+  const accountKey = grantLockKey(targetMid);
   if (scope.kind === 'ACCOUNT') {
     await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [accountKey]);
     return;
   }
-  const chatKey = JSON.stringify([accountId, targetMid, 'CHAT', scope.chatType, scope.chatId]);
+  const chatKey = grantChatLockKey(targetMid, scope.chatType, scope.chatId);
   await client.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))', [accountKey]);
   await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [chatKey]);
 }
 
-const columns = 'grant_id, account_id, target_mid, capability, scope_kind, chat_type, chat_id, state, version';
+const columns = 'grant_id, target_mid, capability, scope_kind, chat_type, chat_id, state, version';
 
 function scopePredicate(scope: FriendWhitelistScope, start = 1): { sql: string; values: unknown[] } {
   return scope.kind === 'ACCOUNT'
@@ -103,7 +109,7 @@ export class FriendWhitelistRepository {
         throw new Error('EXTERNAL_MONITOR_READ_ONLY');
       }
       // Match admission's account-row -> ACCOUNT advisory -> CHAT advisory order.
-      await lockScope(client, accountId, targetMid, scope);
+      await lockScope(client, targetMid, scope);
       if (enrollment) {
         if (currentAccount.mode !== 'ACTIVE_CONTROL' || currentAccount.worker_instance_id !== enrollment.workerInstanceId
           || Number(currentAccount.worker_binding_epoch) !== enrollment.controlEpoch
@@ -117,46 +123,48 @@ export class FriendWhitelistRepository {
           // the chat for that member. FOR SHARE blocks a concurrent revoke until this transaction ends.
           const groupAdmin = await client.query(
             `SELECT 1 FROM agent_group_admins ga
-             WHERE ga.account_id=$1 AND ga.chat_type=$2 AND ga.chat_id=$3 AND ga.member_mid=$4 AND ga.state='ACTIVE'
+             WHERE ${currentRoleAccountSql('$1', 'AGENT')} AND ga.chat_type=$2 AND ga.chat_id=$3 AND ga.member_mid=$4 AND ga.state='ACTIVE'
                AND EXISTS (SELECT 1 FROM line_friend_whitelist_grants g
-                 WHERE g.account_id=ga.account_id AND g.target_mid=ga.member_mid AND g.capability='AGENT_USE' AND g.state='ACTIVE'
+                 WHERE g.target_mid=ga.member_mid AND g.capability='AGENT_USE' AND g.state='ACTIVE'
                    AND (g.scope_kind='ACCOUNT' OR (g.scope_kind='CHAT' AND g.chat_type=ga.chat_type AND g.chat_id=ga.chat_id)))
              FOR SHARE OF ga`,
             [accountId, scope.chatType, scope.chatId, enrollment.adminUserId]);
           if (groupAdmin.rowCount !== 1) throw new Error('ENROLLMENT_AUTHORITY_CHANGED');
         } else {
           const version = await client.query<{ version: string }>(
-            'SELECT version FROM account_administrator_versions WHERE account_id=$1 FOR SHARE', [accountId]);
+            `SELECT version FROM account_administrator_versions WHERE agent_role='AGENT' AND ${currentRoleAccountSql('$1', 'AGENT')} FOR SHARE`,
+            [accountId]);
           if (!version.rows[0] || Number(version.rows[0].version) !== enrollment.adminVersion) throw new Error('ENROLLMENT_AUTHORITY_CHANGED');
           const admin = await client.query(
-            `SELECT 1 FROM account_administrators WHERE account_id=$1 AND chat_type='direct'
+            `SELECT 1 FROM account_administrators WHERE ${currentRoleAccountSql('$1', 'AGENT')} AND agent_role='AGENT' AND chat_type='direct'
              AND chat_id=$2 AND user_id=$3 AND role='PRIMARY_ADMIN'`, [accountId, enrollment.adminChatId, enrollment.adminUserId]);
           if (admin.rowCount !== 1) throw new Error('ENROLLMENT_AUTHORITY_CHANGED');
         }
       }
-      const predicate = scopePredicate(scope, 3);
+      const predicate = scopePredicate(scope, 2);
       const current = await client.query<GrantRow>(
         `SELECT ${columns} FROM line_friend_whitelist_grants
-         WHERE account_id = $1 AND target_mid = $2 AND ${predicate.sql} AND state = 'ACTIVE' FOR UPDATE`,
-        [accountId, targetMid, ...predicate.values],
+         WHERE target_mid = $1 AND ${predicate.sql} AND state = 'ACTIVE' FOR UPDATE`,
+        [targetMid, ...predicate.values],
       );
       if (current.rows[0]) {
         await client.query('COMMIT');
-        return fromRow(current.rows[0]);
+        return fromRow(current.rows[0], accountId);
       }
+      // The version counts over the scope key, so it keeps growing across Agent account replacements.
       const latest = await client.query<{ version: string }>(
         `SELECT COALESCE(MAX(version), 0)::text AS version FROM line_friend_whitelist_grants
-         WHERE account_id = $1 AND target_mid = $2 AND ${predicate.sql}`,
-        [accountId, targetMid, ...predicate.values],
+         WHERE target_mid = $1 AND ${predicate.sql}`,
+        [targetMid, ...predicate.values],
       );
       const version = Number(latest.rows[0]?.version ?? 0) + 1;
       const grantId = randomUUID();
       const created = await client.query<GrantRow>(
         `INSERT INTO line_friend_whitelist_grants
-           (grant_id, account_id, target_mid, capability, scope_kind, chat_type, chat_id, version, state)
-         VALUES ($1, $2, $3, 'AGENT_USE', $4, $5, $6, $7, 'ACTIVE')
+           (grant_id, target_mid, capability, scope_kind, chat_type, chat_id, version, state)
+         VALUES ($1, $2, 'AGENT_USE', $3, $4, $5, $6, 'ACTIVE')
          RETURNING ${columns}`,
-        [grantId, accountId, targetMid, scope.kind, scope.kind === 'CHAT' ? scope.chatType : null,
+        [grantId, targetMid, scope.kind, scope.kind === 'CHAT' ? scope.chatType : null,
           scope.kind === 'CHAT' ? scope.chatId : null, version],
       );
       await client.query(
@@ -167,7 +175,7 @@ export class FriendWhitelistRepository {
           scope.kind === 'CHAT' ? scope.chatId : null, actorId, version],
       );
       await client.query('COMMIT');
-      return fromRow(created.rows[0]!);
+      return fromRow(created.rows[0]!, accountId);
     } catch (error) {
       await client.query('ROLLBACK');
       throw error;
@@ -181,12 +189,12 @@ export class FriendWhitelistRepository {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      await lockScope(client, accountId, targetMid, scope);
-      const predicate = scopePredicate(scope, 3);
+      await lockScope(client, targetMid, scope);
+      const predicate = scopePredicate(scope, 2);
       const current = await client.query<GrantRow>(
         `SELECT ${columns} FROM line_friend_whitelist_grants
-         WHERE account_id = $1 AND target_mid = $2 AND ${predicate.sql} AND state = 'ACTIVE' FOR UPDATE`,
-        [accountId, targetMid, ...predicate.values],
+         WHERE target_mid = $1 AND ${predicate.sql} AND state = 'ACTIVE' FOR UPDATE`,
+        [targetMid, ...predicate.values],
       );
       const grant = current.rows[0];
       if (!grant) {
@@ -222,14 +230,13 @@ export class FriendWhitelistRepository {
       await client.query("SET LOCAL lock_timeout = '1000ms'");
       // Chat activation takes a shared lock on this account/user key, so the exclusive lock fences new scopes
       // while this transaction revokes the complete active set.
-      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
-        [JSON.stringify([accountId, targetMid, 'ACCOUNT'])]);
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [grantLockKey(targetMid)]);
       const revoked = await client.query<GrantRow>(
         `UPDATE line_friend_whitelist_grants
          SET state='REVOKED', version=version+1, revoked_at=clock_timestamp()
-         WHERE account_id=$1 AND target_mid=$2 AND capability='AGENT_USE' AND state='ACTIVE'
+         WHERE target_mid=$1 AND capability='AGENT_USE' AND state='ACTIVE'
          RETURNING ${columns}`,
-        [accountId, targetMid]);
+        [targetMid]);
       for (const grant of revoked.rows) {
         await client.query(
           `INSERT INTO line_friend_whitelist_audit
@@ -247,25 +254,30 @@ export class FriendWhitelistRepository {
     }
   }
 
+  /**
+   * The active grant for a sender on a live account. A grant belongs to the Agent role, so a live account that does not hold
+   * the AGENT role now (for example the Primary Admin account) never gets one.
+   */
   async getActiveAuthorization(accountId: string, targetMid: string,
     scope: FriendWhitelistScope = { kind: 'ACCOUNT' }): Promise<FriendWhitelistAuthorization | null> {
+    const gate = currentRoleAccountSql('$1', 'AGENT');
     if (scope.kind === 'CHAT') {
       const chat = await this.pool.query<GrantRow>(
         `SELECT ${columns} FROM line_friend_whitelist_grants
-         WHERE account_id = $1 AND target_mid = $2 AND scope_kind = 'CHAT' AND chat_type = $3 AND chat_id = $4 AND state = 'ACTIVE'`,
+         WHERE ${gate} AND target_mid = $2 AND scope_kind = 'CHAT' AND chat_type = $3 AND chat_id = $4 AND state = 'ACTIVE'`,
         [accountId, targetMid, scope.chatType, scope.chatId]);
-      if (chat.rows[0]) return fromRow(chat.rows[0]);
+      if (chat.rows[0]) return fromRow(chat.rows[0], accountId);
       const account = await this.pool.query<GrantRow>(
         `SELECT ${columns} FROM line_friend_whitelist_grants
-         WHERE account_id = $1 AND target_mid = $2 AND scope_kind = 'ACCOUNT' AND state = 'ACTIVE'`, [accountId, targetMid]);
-      if (account.rows[0]) return fromRow(account.rows[0]);
+         WHERE ${gate} AND target_mid = $2 AND scope_kind = 'ACCOUNT' AND state = 'ACTIVE'`, [accountId, targetMid]);
+      if (account.rows[0]) return fromRow(account.rows[0], accountId);
     }
     const predicate = scopePredicate(scope, 3);
     const result = await this.pool.query<GrantRow>(
       `SELECT ${columns} FROM line_friend_whitelist_grants
-       WHERE account_id = $1 AND target_mid = $2 AND ${predicate.sql} AND state = 'ACTIVE'`,
+       WHERE ${gate} AND target_mid = $2 AND ${predicate.sql} AND state = 'ACTIVE'`,
       [accountId, targetMid, ...predicate.values],
     );
-    return result.rows[0] ? fromRow(result.rows[0]) : null;
+    return result.rows[0] ? fromRow(result.rows[0], accountId) : null;
   }
 }

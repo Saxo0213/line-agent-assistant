@@ -1,7 +1,10 @@
 import { AGENT_ROOM_HISTORY_HINT, formatAskerLine, formatIdentityBlock, outputChannelLine, withIdentityBlock, withMcpSkill, type JobIdentityView } from './mcp-skill.js';
 
-/** Identity of one resident session: the Agent room session, or the session of one LINE chat. */
-export type ResidentIdentity = readonly ['ui'] | readonly ['line', string, string, string];
+/**
+ * Identity of one resident session: the Agent room session, or the session of one LINE chat. The identity of a LINE chat has no
+ * account: the session belongs to the Agent role, so a replacement of the Agent account keeps the resident process.
+ */
+export type ResidentIdentity = readonly ['ui'] | readonly ['line', string, string];
 
 /** The session key of a job, reduced to the fields that name the session. */
 export interface ResidentSessionKey {
@@ -10,10 +13,10 @@ export interface ResidentSessionKey {
   chatId: string | null;
 }
 
-/** Resident identity of a session or chat key. An account-less key is the Agent room. */
+/** Resident identity of a session or chat key. An account-less key is the Agent room. The account of a LINE key is not part of the identity. */
 export function residentIdentity(key: ResidentSessionKey): ResidentIdentity {
   if (key.accountId === null || key.chatType === null || key.chatId === null) return ['ui'];
-  return ['line', key.accountId, key.chatType, key.chatId];
+  return ['line', key.chatType, key.chatId];
 }
 
 /** Resident key = JSON of ["claude", identity, generation, sourceId]. The key has no arguments hash. */
@@ -31,18 +34,18 @@ export function parseResidentKey(key: string): { identity: ResidentIdentity; gen
   if (typeof sourceId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(sourceId)) return null;
   if (!Array.isArray(identity)) return null;
   if (identity.length === 1 && identity[0] === 'ui') return { identity: ['ui'], generation, sourceId };
-  if (identity.length === 4 && identity[0] === 'line' && identity.slice(1).every((part) => typeof part === 'string')) {
-    return { identity: ['line', identity[1] as string, identity[2] as string, identity[3] as string], generation, sourceId };
+  if (identity.length === 3 && identity[0] === 'line' && identity.slice(1).every((part) => typeof part === 'string')) {
+    return { identity: ['line', identity[1] as string, identity[2] as string], generation, sourceId };
   }
   return null;
 }
 
-/** The provider session key of a resident identity, as the pump builds it (Claude only). */
+/** The provider session key of a resident identity, as the pump builds it (Claude only). A LINE chat key has no account. */
 export function residentSessionKey(identity: ResidentIdentity):
   { accountId: null; chatType: null; chatId: null; provider: 'claude'; sourceType: 'ui' }
-  | { accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string; provider: 'claude'; sourceType: 'line' } {
+  | { chatType: string; chatId: string; provider: 'claude'; sourceType: 'line' } {
   if (identity[0] === 'ui') return { accountId: null, chatType: null, chatId: null, provider: 'claude', sourceType: 'ui' };
-  return { accountId: identity[1], chatType: identity[2] as 'direct' | 'group' | 'room', chatId: identity[3], provider: 'claude', sourceType: 'line' };
+  return { chatType: identity[1], chatId: identity[2], provider: 'claude', sourceType: 'line' };
 }
 
 export interface ResidentPromptInput {

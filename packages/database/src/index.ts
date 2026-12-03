@@ -37,5 +37,6 @@ export * from './todo-repository.js';
 export * from './conversation-reply-items-repository.js';
 export * from './agent-room-history.js';
 export * from './agent-lineage.js';
+export * from './account-ref.js';
 export * from './schedule-forward-repository.js';
 export * from './external-session-repository.js';

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { AgentJob, AgentJobStatusProjection, PendingTurn, RouteDecision } from '@line-agent/database';
 import { AgentFailoverTurns, CLAIM_LOST_TEXT } from './agent-failover-turns.js';
 
-const lineage = JSON.stringify(['line', 'a', 'direct', 'c']);
+const lineage = JSON.stringify(['line', 'direct', 'c']);
 const lineJob = { jobId: 'job-1', sourceType: 'line', accountId: 'a', chatType: 'direct', chatId: 'c', provider: 'claude', generation: 2 } as unknown as AgentJob;
 
 function fixture(input: { enabled?: boolean; decision?: RouteDecision; enqueueRefused?: boolean; job?: AgentJob | null; rows?: Array<Partial<PendingTurn>>; shuttingDown?: boolean } = {}) {

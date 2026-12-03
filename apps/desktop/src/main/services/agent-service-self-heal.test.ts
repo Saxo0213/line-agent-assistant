@@ -37,7 +37,7 @@ function fixture(attempts: AgentEvent[][], residentOptions: AgentServiceResident
   const bridge: AgentRunner = {
     async *run() { yield { type: 'completed', finalText: 'one-shot' }; },
     async *runResident(request) { requests.push(request); yield* (attempts[requests.length - 1] ?? []); },
-    resetResidents(predicate) { resets.push(predicate('["claude",["line","a","direct","c"],3,"claude"]') ? 'own' : 'other'); return 1; },
+    resetResidents(predicate) { resets.push(predicate('["claude",["line","direct","c"],3,"claude"]') ? 'own' : 'other'); return 1; },
     async cancel() {},
   };
   const launcher: InternalMcpLauncher = { mint: () => null, release: () => undefined, skill: async () => 'SKILL', endpoint: () => 'http://127.0.0.1:1/mcp',

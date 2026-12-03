@@ -12,7 +12,7 @@ afterEach(() => cleanup());
 const todo = (id: string, status: Todo['status'], text: string): Todo => ({ todoId: `00000000-0000-4000-8000-00000000000${id}`, accountId: 'agent', chatType: 'group', chatId: 'g1',
   chatTitle: 'Project group', sourceMessageId: 'm1', senderId: 'u1', senderName: 'Alice', source: 'mention', scheduleId: null, jobId: null, text, status,
   judgeReason: status === 'skipped' ? 'Banter' : null,
-  createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z', closedAt: status === 'open' || status === 'skipped' ? null : '2026-12-01T01:00:00.000Z' });
+  createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z', closedAt: status === 'open' || status === 'skipped' ? null : '2026-12-01T01:00:00.000Z', pinnedAt: null });
 const page = (todos: Todo[]): TodoPage => ({ todos, openCount: todos.filter((item) => item.status === 'open').length, chats: [{ chatType: 'group', chatId: 'g1', chatTitle: 'Project group' }],
   senders: [{ senderId: 'u1', senderName: 'Alice' }, { senderId: 'u2', senderName: null }] });
 

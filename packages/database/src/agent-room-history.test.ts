@@ -231,7 +231,7 @@ database('Agent room history (real database)', () => {
 
   it('drops the admin-direct rows and denies the admin-direct job when the shared condition no longer holds', async () => {
     await setStatus(['adm1', 'r4'], 'running');
-    const saved = await pool.query('SELECT account_id, chat_type, chat_id, user_id, role FROM account_administrators');
+    const saved = await pool.query('SELECT chat_type, chat_id, user_id, role FROM account_administrators');
     try {
       await pool.query('DELETE FROM account_administrators');
       expect(await shared()).toBeNull();
@@ -240,14 +240,14 @@ database('Agent room history (real database)', () => {
       expect(roomOnly.items.every((item) => item.origin === 'agent_room')).toBe(true);
       await expect(call(jobContext('adm1'))).rejects.toMatchObject({ code: expect.stringMatching(/SCOPE_DENIED|PERMISSION_DENIED/) });
       // A different bound administrator chat also drops the old admin-direct rows.
-      await pool.query("INSERT INTO account_administrators (account_id, chat_type, chat_id, user_id, role) VALUES ('acc-agent','direct','chat-friend','mid-friend','PRIMARY_ADMIN')");
+      await pool.query("INSERT INTO account_administrators (chat_type, chat_id, user_id, role) VALUES ('direct','chat-friend','mid-friend','PRIMARY_ADMIN')");
       expect((await call({ sourceType: 'ui' }, { query: 'line hello' })).items).toEqual([]);
       await expect(call(jobContext('adm1'))).rejects.toMatchObject({ code: expect.stringMatching(/SCOPE_DENIED|PERMISSION_DENIED/) });
     } finally {
       await pool.query('DELETE FROM account_administrators');
       for (const row of saved.rows) {
-        await pool.query('INSERT INTO account_administrators (account_id, chat_type, chat_id, user_id, role) VALUES ($1,$2,$3,$4,$5)',
-          [row.account_id, row.chat_type, row.chat_id, row.user_id, row.role]);
+        await pool.query('INSERT INTO account_administrators (chat_type, chat_id, user_id, role) VALUES ($1,$2,$3,$4)',
+          [row.chat_type, row.chat_id, row.user_id, row.role]);
       }
       await setStatus(['adm1', 'r4'], 'completed');
     }
@@ -261,15 +261,15 @@ database('Agent room history (real database)', () => {
     expect(await agents.sharesAgentRoomHistory(direct)).toBe(true);
     expect(await agents.sharesAgentRoomHistory({ ...direct, chatType: 'group', chatId: 'g1' })).toBe(false);
     expect(await agents.sharesAgentRoomHistory({ ...direct, chatId: 'chat-friend' })).toBe(false);
-    const saved = await pool.query('SELECT account_id, chat_type, chat_id, user_id, role FROM account_administrators');
+    const saved = await pool.query('SELECT chat_type, chat_id, user_id, role FROM account_administrators');
     try {
       await pool.query('DELETE FROM account_administrators');
       expect(await agents.sharesAgentRoomHistory(direct)).toBe(false);
       expect(await agents.sharesAgentRoomHistory({ sourceType: 'ui', accountId: null, chatType: null, chatId: null })).toBe(true);
     } finally {
       for (const row of saved.rows) {
-        await pool.query('INSERT INTO account_administrators (account_id, chat_type, chat_id, user_id, role) VALUES ($1,$2,$3,$4,$5)',
-          [row.account_id, row.chat_type, row.chat_id, row.user_id, row.role]);
+        await pool.query('INSERT INTO account_administrators (chat_type, chat_id, user_id, role) VALUES ($1,$2,$3,$4)',
+          [row.chat_type, row.chat_id, row.user_id, row.role]);
       }
     }
   });

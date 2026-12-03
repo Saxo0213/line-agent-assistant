@@ -33,7 +33,7 @@ database('Agent room jobs in the snapshot: admin LINE direct turns', () => {
     return result.jobId;
   };
   const setBinding = async (bound: boolean) => {
-    await pool.query('DELETE FROM account_administrators WHERE account_id = $1', [AGENT]);
+    await pool.query('DELETE FROM account_administrators');
     if (bound) await admin.bindPrimary(AGENT, ADMIN_MID, ADMIN_MID);
   };
   const originOf = async (jobId: string) => (await health.snapshot()).jobs.find((job) => job.jobId === jobId)?.origin;

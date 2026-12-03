@@ -27,6 +27,6 @@ export const IPC_ACTION_CODES = [
   'listAgentMcpImportCandidates', 'importAgentMcpServers',
   'getChatWorkNotes', 'getChatWorkNoteVersion', 'saveChatWorkNote',
   'listAgentTasks', 'getAgentTask',
-  'listTodos', 'addTodo', 'updateTodo', 'getTodoOpenCount', 'getTodoAutoCapture', 'setTodoAutoCapture',
+  'listTodos', 'addTodo', 'updateTodo', 'setTodoPinned', 'getTodoOpenCount', 'getTodoAutoCapture', 'setTodoAutoCapture',
   'getJevSettings', 'setJevApiKey', 'disableJev', 'setJevDailyLimit',
 ] as const;

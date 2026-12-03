@@ -49,6 +49,17 @@ database('Group free mode repository (real database)', () => {
     expect([table.rowCount, column.rowCount]).toEqual([1, 1]);
   });
 
+  it('gives the free mode to the Agent role only', async () => {
+    await pool.query("INSERT INTO line_accounts(account_id, product_role) VALUES ('monitor', 'PRIMARY_ADMIN')");
+    const monitor = { ...KEY, accountId: 'monitor' };
+    await expect(repo.activate(monitor, 'mid-admin', new Date(Date.now() + 60_000))).rejects.toThrow();
+    await repo.activate(KEY, 'mid-admin', new Date(Date.now() + 60_000));
+    expect(await repo.get(monitor)).toBeNull();
+    expect(await repo.deactivate(monitor)).toBe(false);
+    expect(await repo.get(KEY)).not.toBeNull();
+    expect(await repo.deactivate(KEY)).toBe(true);
+  });
+
   it('activates, resets, lists, expires only the matching window and deactivates', async () => {
     const first = new Date(Date.now() + 5 * 60_000);
     const row = await repo.activate(KEY, 'mid-admin', first);

@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { normalizeNativePicturePath } from '@line-agent/contracts';
 import { transitionAgentJobStatus, type AgentJobStatusProjection } from './agent-repository.js';
+import { currentRoleAccountSql } from './account-ref.js';
 import { appendAgentLineage, retireAgentLineage } from './agent-lineage.js';
 import { withBoundedTransaction } from './bounded-transaction.js';
 import { lockAccountForAdministratorChange, replacePrimaryAdministratorRow } from './room-activation-repository.js';
@@ -84,14 +85,14 @@ export class AccountRepository {
         "SELECT own_mid FROM line_accounts WHERE account_id=$1 AND product_role='AGENT' FOR UPDATE", [accountId])).rows[0];
       if (!agent?.own_mid || agent.own_mid === userId) { await client.query('ROLLBACK'); return false; }
       const existing = (await client.query<{ chat_id: string; user_id: string }>(
-        "SELECT chat_id,user_id FROM account_administrators WHERE account_id=$1 AND role='PRIMARY_ADMIN' FOR UPDATE", [accountId])).rows[0];
+        "SELECT chat_id,user_id FROM account_administrators WHERE agent_role='AGENT' AND role='PRIMARY_ADMIN' FOR UPDATE")).rows[0];
       if (existing && (existing.chat_id !== chatId || existing.user_id !== userId)) {
         await client.query('ROLLBACK'); return false;
       }
       await this.ensurePrimaryAdminHolder(client, userId);
       if (!existing) await client.query(
-        `INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role)
-         VALUES($1,'direct',$2,$3,'PRIMARY_ADMIN')`, [accountId, chatId, userId]);
+        `INSERT INTO account_administrators(agent_role,chat_type,chat_id,user_id,role)
+         VALUES('AGENT','direct',$1,$2,'PRIMARY_ADMIN')`, [chatId, userId]);
       await client.query('COMMIT');
       return true;
     } catch (error) { await client.query('ROLLBACK').catch(() => undefined); throw error; }
@@ -113,8 +114,8 @@ export class AccountRepository {
       `INSERT INTO line_accounts(account_id,display_name,product_role,own_mid,connection_mode)
        VALUES($1,$3,'PRIMARY_ADMIN',$2,'OFFLINE')`, [accountId, mid, displayName]);
     await client.query(
-      `INSERT INTO conversations(account_id,chat_type,chat_id,title,agent_enabled)
-       VALUES($1,'direct',$2,$3,true)`, [accountId, LOCAL_AGENT_ROOM_CHAT_ID, LOCAL_AGENT_ROOM_TITLE]);
+      `INSERT INTO conversations(account_id,chat_type,chat_id,title)
+       VALUES($1,'direct',$2,$3)`, [accountId, LOCAL_AGENT_ROOM_CHAT_ID, LOCAL_AGENT_ROOM_TITLE]);
   }
 
   /**
@@ -141,7 +142,7 @@ export class AccountRepository {
       const agent = (await client.query<{ own_mid: string | null }>(
         "SELECT own_mid FROM line_accounts WHERE account_id=$1 AND product_role='AGENT' FOR UPDATE", [agentAccountId])).rows[0];
       const binding = (await client.query<{ chat_id: string; user_id: string }>(
-        "SELECT chat_id,user_id FROM account_administrators WHERE account_id=$1 AND role='PRIMARY_ADMIN' FOR UPDATE", [agentAccountId])).rows[0];
+        "SELECT chat_id,user_id FROM account_administrators WHERE agent_role='AGENT' AND role='PRIMARY_ADMIN' FOR UPDATE")).rows[0];
       if (!agent?.own_mid || !binding || binding.user_id !== input.expectedOldUserId || binding.chat_id !== binding.user_id
         || (oldAdmin?.own_mid && oldAdmin.own_mid !== binding.user_id)) {
         await client.query('ROLLBACK'); return { ok: false, code: 'ADMIN_CHANGE_STALE' };
@@ -163,15 +164,6 @@ export class AccountRepository {
       // The old holder has no role now, so the single PRIMARY_ADMIN slot is free for the new holder.
       await this.ensurePrimaryAdminHolder(client, newUserId, displayName);
       const created = (await client.query<{ account_id: string }>("SELECT account_id FROM line_accounts WHERE product_role='PRIMARY_ADMIN'")).rows[0]!;
-      if (oldAdmin) {
-        // Schedule and job scopes that named the old holder follow the role to the new holder.
-        await client.query(`UPDATE agent_schedules SET external_account_scope = ARRAY(
-            SELECT DISTINCT scoped_id FROM unnest(array_replace(external_account_scope, $1::text, $2::text)) AS scoped_id ORDER BY scoped_id)
-          WHERE external_account_scope @> ARRAY[$1::text]`, [oldAdmin.account_id, created.account_id]);
-        await client.query(`UPDATE agent_jobs SET mcp_account_scope = ARRAY(
-            SELECT DISTINCT scoped_id FROM unnest(array_replace(mcp_account_scope, $1::text, $2::text)) AS scoped_id ORDER BY scoped_id)
-          WHERE mcp_account_scope @> ARRAY[$1::text]`, [oldAdmin.account_id, created.account_id]);
-      }
       await client.query(
         `INSERT INTO audit_logs(action, actor, details, created_at) VALUES ('primary_admin_changed','user',$1::jsonb,now())`,
         [JSON.stringify({ correlation_id: input.correlationId, phase: 'succeeded', account_id: created.account_id,
@@ -213,8 +205,9 @@ export class AccountRepository {
       const verifiedAdmin = await client.query<{ chat_type: 'direct'; chat_id: string; user_id: string }>(
         `SELECT admin_auth.chat_type,admin_auth.chat_id,admin_auth.user_id
          FROM account_administrators admin_auth
-         WHERE admin_auth.account_id=$1 AND admin_auth.role='PRIMARY_ADMIN'
+         WHERE admin_auth.agent_role='AGENT' AND admin_auth.role='PRIMARY_ADMIN'
            AND admin_auth.chat_type='direct' AND admin_auth.chat_id=admin_auth.user_id
+           AND ${currentRoleAccountSql('$1', 'AGENT')}
          FOR UPDATE OF admin_auth`, [accountId]);
       const agent = await client.query<{ account_id: string; mode: AccountMode; own_mid: string | null; status: string;
         worker_instance_id: string | null; worker_binding_epoch: string | null }>(
@@ -264,25 +257,15 @@ export class AccountRepository {
         `INSERT INTO line_accounts(account_id,display_name,product_role) VALUES($1,'LINE Agent','AGENT')
          RETURNING account_id,mode,own_mid`, [nextId]);
       await appendAgentLineage(client, nextId);
-      // The Agent role, and every schedule scope that authorized its former holder, move together atomically.
-      await client.query(`UPDATE agent_schedules SET external_account_scope = ARRAY(
-          SELECT DISTINCT scoped_id FROM unnest(array_replace(external_account_scope, $1::text, $2::text)) AS scoped_id ORDER BY scoped_id)
-        WHERE external_account_scope @> ARRAY[$1::text]`, [accountId, nextId]);
-      await client.query(`UPDATE agent_jobs SET mcp_account_scope = ARRAY(
-          SELECT DISTINCT scoped_id FROM unnest(array_replace(mcp_account_scope, $1::text, $2::text)) AS scoped_id ORDER BY scoped_id)
-        WHERE mcp_account_scope @> ARRAY[$1::text]`, [accountId, nextId]);
       await client.query(
-        `INSERT INTO conversations(account_id,chat_type,chat_id,title,agent_enabled)
-         VALUES($1,'direct',$2,$3,true) ON CONFLICT(account_id,chat_type,chat_id) DO NOTHING`,
+        `INSERT INTO conversations(account_id,chat_type,chat_id,title)
+         VALUES($1,'direct',$2,$3) ON CONFLICT(account_id,chat_type,chat_id) DO NOTHING`,
         [nextId, LOCAL_AGENT_ROOM_CHAT_ID, LOCAL_AGENT_ROOM_TITLE]);
       if (adminBinding) {
-        await client.query(`DELETE FROM account_administrators WHERE account_id=$1 AND role='PRIMARY_ADMIN'
-          AND chat_type=$2 AND chat_id=$3 AND user_id=$4`,
-        [accountId, adminBinding.chat_type, adminBinding.chat_id, adminBinding.user_id]);
-        await client.query(`INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role)
-          VALUES($1,$2,$3,$4,'PRIMARY_ADMIN')`, [nextId, adminBinding.chat_type, adminBinding.chat_id, adminBinding.user_id]);
+        // The binding row belongs to the Agent role, so it stays as it is. Only the External Monitor source keeps the id of the
+        // Agent account it was verified against (a fact of the LINE account layer), so that id moves to the new Agent account.
         const version = await client.query<{ version: string }>(
-          'SELECT version FROM account_administrator_versions WHERE account_id=$1', [nextId]);
+          "SELECT version FROM account_administrator_versions WHERE agent_role='AGENT'");
         await client.query(`UPDATE line_account_sources SET admin_binding_account_id=$1,admin_binding_version=$2
           WHERE source_type='EXTERNAL_MONITOR' AND state='ACTIVE' AND admin_binding_account_id=$3
             AND admin_binding_mid=$4 AND verified_account_mid=$4`,
@@ -321,7 +304,7 @@ export class AccountRepository {
         role = 'AGENT';
       } else if (agent?.own_mid && !admin) {
         const binding = await client.query(
-          `SELECT 1 FROM account_administrators WHERE account_id=$1 AND role='PRIMARY_ADMIN'`, [agent.account_id]);
+          `SELECT 1 FROM account_administrators WHERE agent_role='AGENT' AND role='PRIMARY_ADMIN'`);
         if (!binding.rowCount) throw new Error('A verified primary admin binding is required before reserving the Admin slot');
         role = 'PRIMARY_ADMIN';
       }
@@ -333,8 +316,8 @@ export class AccountRepository {
         [accountId, role === 'AGENT' ? 'LINE Agent' : 'Primary Admin', role]);
       if (role === 'AGENT') await appendAgentLineage(client, accountId);
       await client.query(
-        `INSERT INTO conversations (account_id,chat_type,chat_id,title,agent_enabled)
-         VALUES ($1,'direct',$2,$3,true) ON CONFLICT (account_id,chat_type,chat_id) DO NOTHING`,
+        `INSERT INTO conversations (account_id,chat_type,chat_id,title)
+         VALUES ($1,'direct',$2,$3) ON CONFLICT (account_id,chat_type,chat_id) DO NOTHING`,
         [accountId, LOCAL_AGENT_ROOM_CHAT_ID, LOCAL_AGENT_ROOM_TITLE]);
       await client.query('COMMIT');
       const row = inserted.rows[0]!;
@@ -374,7 +357,7 @@ export class AccountRepository {
       let bindingWritten = false;
       if (agent?.own_mid) {
         const existing = await client.query<{ user_id: string }>(
-          `SELECT user_id FROM account_administrators WHERE account_id=$1 AND role='PRIMARY_ADMIN' FOR UPDATE`, [agent.account_id]);
+          `SELECT user_id FROM account_administrators WHERE agent_role='AGENT' AND role='PRIMARY_ADMIN' FOR UPDATE`);
         if (existing.rowCount) {
           // A pairing-made administrator: its own row may start monitoring, only for the same official identity,
           // and only while that row is not monitoring yet.
@@ -387,9 +370,9 @@ export class AccountRepository {
             await client.query('ROLLBACK'); return { ok: false, code: 'ADMIN_SLOT_CONFLICT' };
           }
           const bound = await client.query(
-            `INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role)
-             VALUES($1,'direct',$2,$2,'PRIMARY_ADMIN') ON CONFLICT (account_id,role) DO NOTHING RETURNING account_id`,
-            [agent.account_id, input.mid]);
+            `INSERT INTO account_administrators(agent_role,chat_type,chat_id,user_id,role)
+             VALUES('AGENT','direct',$1,$1,'PRIMARY_ADMIN') ON CONFLICT (agent_role,role) DO NOTHING RETURNING agent_role`,
+            [input.mid]);
           if (bound.rowCount !== 1) { await client.query('ROLLBACK'); return { ok: false, code: 'PRIMARY_ADMIN_ALREADY_BOUND' }; }
           bindingWritten = true;
         }
@@ -414,8 +397,8 @@ export class AccountRepository {
           `INSERT INTO line_accounts (account_id,display_name,product_role,own_mid,connection_mode,status,picture_path)
            VALUES ($1,COALESCE($2,'Primary Admin'),'PRIMARY_ADMIN',$3,'EXTERNAL_MONITOR','disconnected',$4)`, [accountId, displayName, input.mid, picturePath]);
         await client.query(
-          `INSERT INTO conversations (account_id,chat_type,chat_id,title,agent_enabled)
-           VALUES ($1,'direct',$2,$3,true) ON CONFLICT (account_id,chat_type,chat_id) DO NOTHING`,
+          `INSERT INTO conversations (account_id,chat_type,chat_id,title)
+           VALUES ($1,'direct',$2,$3) ON CONFLICT (account_id,chat_type,chat_id) DO NOTHING`,
           [accountId, LOCAL_AGENT_ROOM_CHAT_ID, LOCAL_AGENT_ROOM_TITLE]);
       }
       await client.query(
@@ -441,14 +424,14 @@ export class AccountRepository {
     if (!slotMid) return true;
     if (slotMid === agentMid) return false;
     const existing = await client.query(
-      `SELECT 1 FROM account_administrators WHERE account_id=$1 AND role='PRIMARY_ADMIN' FOR UPDATE`, [agentAccountId]);
+      `SELECT 1 FROM account_administrators WHERE agent_role='AGENT' AND role='PRIMARY_ADMIN' FOR UPDATE`);
     if (existing.rowCount) return true;
     await client.query(
-      `INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role)
-       VALUES($1,'direct',$2,$2,'PRIMARY_ADMIN') ON CONFLICT (account_id,role) DO NOTHING`, [agentAccountId, slotMid]);
+      `INSERT INTO account_administrators(agent_role,chat_type,chat_id,user_id,role)
+       VALUES('AGENT','direct',$1,$1,'PRIMARY_ADMIN') ON CONFLICT (agent_role,role) DO NOTHING`, [slotMid]);
     await client.query(
       `UPDATE line_account_sources SET admin_binding_account_id=$1, admin_binding_mid=$2,
-         admin_binding_version=(SELECT version FROM account_administrator_versions WHERE account_id=$1)
+         admin_binding_version=(SELECT version FROM account_administrator_versions WHERE agent_role='AGENT')
        WHERE account_id=$3 AND source_type='EXTERNAL_MONITOR' AND state='ACTIVE' AND admin_binding_account_id IS NULL
          AND verified_account_mid=$2`, [agentAccountId, slotMid, slot!.account_id]);
     await client.query(
@@ -500,10 +483,9 @@ export class AccountRepository {
       if (role.rows[0]!.product_role === 'PRIMARY_ADMIN') {
         const primaryAgent = await client.query<{ account_id: string }>("SELECT account_id FROM line_accounts WHERE product_role='AGENT'");
         if (primaryAgent.rowCount !== 1) { await client.query('ROLLBACK'); return false; }
-        await client.query('SELECT version FROM account_administrator_versions WHERE account_id=$1 FOR SHARE', [primaryAgent.rows[0]!.account_id]);
+        await client.query("SELECT version FROM account_administrator_versions WHERE agent_role='AGENT' FOR SHARE");
         const linked = await client.query(
-          `SELECT 1 FROM account_administrators WHERE account_id=$1 AND role='PRIMARY_ADMIN' AND user_id=$2`,
-          [primaryAgent.rows[0]!.account_id, ownMid]);
+          `SELECT 1 FROM account_administrators WHERE agent_role='AGENT' AND role='PRIMARY_ADMIN' AND user_id=$1`, [ownMid]);
         if (!linked.rowCount) { await client.query('ROLLBACK'); return false; }
       }
       const result = await client.query(
@@ -686,10 +668,10 @@ export class AccountRepository {
         [accountId, displayName],
       );
       await client.query(
-        `INSERT INTO conversations (account_id, chat_type, chat_id, title, agent_enabled)
-         VALUES ($1, 'direct', $2, $3, true)
+        `INSERT INTO conversations (account_id, chat_type, chat_id, title)
+         VALUES ($1, 'direct', $2, $3)
          ON CONFLICT (account_id, chat_type, chat_id) DO UPDATE
-         SET title=EXCLUDED.title, agent_enabled=true, updated_at=now()`,
+         SET title=EXCLUDED.title, updated_at=now()`,
         [accountId, LOCAL_AGENT_ROOM_CHAT_ID, LOCAL_AGENT_ROOM_TITLE],
       );
       await client.query('COMMIT');

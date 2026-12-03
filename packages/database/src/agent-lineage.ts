@@ -56,27 +56,6 @@ export function mergeLineageConversations<T extends LineageConversationLike>(ite
 }
 
 /**
- * Creates the LINE session row for (account, chat, provider, sourceType) when missing. For the current Agent account the
- * new row adopts the provider session id and workspace path of the most recent predecessor row for the same chat, so
- * Agent memory survives an account swap. The predecessor row is only read. An existing row is never changed, so a later
- * "new conversation" on the current account stays in force.
- */
-export async function ensureLineageSessionRow(queryable: Queryable, key: {
-  accountId: string; chatType: string; chatId: string; provider: string; sourceType?: 'line' | 'ui' }): Promise<void> {
-  const lineage = await resolveAgentLineage(queryable);
-  const predecessors = lineage.currentAccountId === key.accountId ? lineage.accountIds.filter((id) => id !== key.accountId) : [];
-  await queryable.query(
-    `INSERT INTO agent_sessions (account_id,chat_type,chat_id,provider,source_type,external_session_id,workspace_path)
-     SELECT $1,$2,$3,$4,$5,p.external_session_id,p.workspace_path
-     FROM (SELECT 1) one LEFT JOIN LATERAL (
-       SELECT s.external_session_id,s.workspace_path FROM agent_sessions s
-       WHERE s.account_id=ANY($6::text[]) AND s.chat_type=$2 AND s.chat_id=$3 AND s.provider=$4 AND s.source_type=$5
-       ORDER BY array_position($6::text[],s.account_id) LIMIT 1) p ON true
-     ON CONFLICT DO NOTHING`,
-    [key.accountId, key.chatType, key.chatId, key.provider, key.sourceType ?? 'line', predecessors]);
-}
-
-/**
  * Read-side expansion for the authorized account list: when the current Agent account is authorized, every lineage
  * account is read with it. `order` ranks accounts for dedupe (empty when no lineage account is involved), and
  * `scopeAccountIds` is the account set a conversation scope on the current Agent account covers (null without a scope).
@@ -89,14 +68,4 @@ export async function expandAgentLineage(queryable: Queryable, authorized: reado
   const scopeAccountIds = scopeAccountId == null ? null
     : expands && scopeAccountId === lineage.currentAccountId ? lineage.accountIds : [scopeAccountId];
   return { accountIds, order: expands ? lineage.accountIds : [], scopeAccountIds };
-}
-
-/**
- * Maps a stored conversation key to the current Agent account: a key of any lineage account (current or former) is returned
- * with `accountId` set to the current Agent account; chatType, chatId and other fields are kept. Any other key, or any key when
- * no Agent exists, is returned unchanged.
- */
-export function resolveCurrentAgentKey<T extends { accountId: string; chatType: string; chatId: string }>(lineage: AgentLineage, key: T): T {
-  if (lineage.currentAccountId === null || key.accountId === lineage.currentAccountId || !lineage.accountIds.includes(key.accountId)) return key;
-  return { ...key, accountId: lineage.currentAccountId };
 }

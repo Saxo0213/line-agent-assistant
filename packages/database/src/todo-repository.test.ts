@@ -26,7 +26,7 @@ database('todo repository', () => {
     await pool.query("INSERT INTO line_accounts(account_id) VALUES ('agent'), ('admin')");
     await pool.query("UPDATE line_accounts SET product_role='AGENT', own_mid=$1 WHERE account_id='agent'", [AGENT]);
     await pool.query("UPDATE line_accounts SET product_role='PRIMARY_ADMIN', own_mid=$1 WHERE account_id='admin'", [ADMIN]);
-    await pool.query("INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role) VALUES ('agent','direct',$1,$1,'PRIMARY_ADMIN')", [ADMIN]);
+    await pool.query("INSERT INTO account_administrators(chat_type,chat_id,user_id,role) VALUES ('direct',$1,$1,'PRIMARY_ADMIN')", [ADMIN]);
     for (const accountId of ['agent', 'admin']) {
       await pool.query("INSERT INTO conversations(account_id,chat_type,chat_id,title) VALUES ($1,'group','g1','Group One'), ($1,'direct','d1','Direct')", [accountId]);
     }

@@ -35,10 +35,8 @@ export class ScheduleForwardService {
     notify?:ForwardNotify;
     /** Creates the isolated Agent job of a mention rule (AgentService.submitScheduled). Called outside any database transaction. */
     submitAgent?:(input:AgentScheduleSubmission)=>Promise<{disposition?:'inserted'|'duplicate';jobId:string}>;
-    /** Maps an Agent target through the Agent lineage and checks it as an Agent send target; throws AgentScheduleError SCHEDULE_INVALID_TARGET if it is not valid. */
-    resolveAgentTarget?:(target:AgentScheduleSendTarget)=>Promise<AgentScheduleSendTarget>;
-    /** The external account scope of a rule mapped through the Agent lineage (null stays null). */
-    accountScope?:(scope:readonly string[]|null)=>Promise<string[]|null>}) {}
+    /** Resolves a stored send target (its accountId is an account reference) to the live account and checks that the account has the chat; throws AgentScheduleError SCHEDULE_INVALID_TARGET if it does not. */
+    resolveAgentTarget?:(target:AgentScheduleSendTarget)=>Promise<AgentScheduleSendTarget>}) {}
   async start():Promise<void> {
     await this.options.store.recover();
     this.timer=setInterval(()=>this.wake(),1000); this.timer.unref(); this.wake();
@@ -64,7 +62,7 @@ export class ScheduleForwardService {
             continue;
           }
         }
-        // The stored target can name a former Agent account. Map it to the current one before the send; the stored rule is not changed.
+        // The stored target is an account reference. Resolve it to the live account before the send; the stored rule is not changed.
         let target=part.target;
         if(this.options.resolveAgentTarget) {
           try { target=await this.options.resolveAgentTarget(part.target); }
@@ -116,7 +114,7 @@ export class ScheduleForwardService {
   }
   /** One mention Agent job. A failure ends this row only; the error code that is stored is a safe code, the raw error goes to onError. */
   private async dispatchAgent(row:ForwardAgentDispatch):Promise<void> {
-    const {store,submitAgent,resolveAgentTarget,accountScope}=this.options;
+    const {store,submitAgent,resolveAgentTarget}=this.options;
     let target:AgentScheduleSendTarget;
     let job:{jobId:string};
     try {
@@ -129,7 +127,8 @@ export class ScheduleForwardService {
         return;
       }
       if(await store.queuedAgentJobs(row.scheduleId)>=FORWARD_AGENT_QUEUE_LIMIT) { await store.markAgentDispatch(row.workId,'skipped',null,'agent_queue_full'); return; }
-      const scope=row.externalAccountScope===null ? null : await (accountScope ? accountScope(row.externalAccountScope) : Promise.resolve([...row.externalAccountScope]));
+      // The scope holds account references; the MCP token resolution turns them into live accounts.
+      const scope=row.externalAccountScope===null ? null : [...row.externalAccountScope];
       // The visible card has no ids and no times; the hidden context is built from the request id when the job starts.
       const prompt=composeScheduledPrompt({title:row.title,prompt:row.agent.prompt,task:{type:'message_forward',match:{mode:'sender'}},targets:[],delivery:{mode:'record_only'},
         window:{from:row.scheduledFor,to:row.scheduledFor},forward:{sourceTitle:row.sourceTitle,agentTarget:target,mention:row.matchMode==='mention'}});

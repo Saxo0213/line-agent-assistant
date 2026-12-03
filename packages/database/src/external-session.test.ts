@@ -14,10 +14,11 @@ database('External session replies (real database)', () => {
   beforeAll(async () => {
     ({ pool, close } = await createTestDatabase());
     repo = new ExternalSessionRepository(pool);
+    await pool.query("INSERT INTO line_accounts(account_id, product_role) VALUES ('acc-agent', 'AGENT')");
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      await repo.upsertSession(client, { accountId: 'acc-agent', sessionKey: KEY, label: 'Build' });
+      await repo.upsertSession(client, { sessionKey: KEY, label: 'Build' });
       await client.query('COMMIT');
     } finally { client.release(); }
   });
@@ -27,8 +28,8 @@ database('External session replies (real database)', () => {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      const second = await repo.upsertSession(client, { accountId: 'acc-agent', sessionKey: 'session-key-0002', label: 'Other' });
-      const again = await repo.upsertSession(client, { accountId: 'acc-agent', sessionKey: KEY, label: 'Renamed' });
+      const second = await repo.upsertSession(client, { sessionKey: 'session-key-0002', label: 'Other' });
+      const again = await repo.upsertSession(client, { sessionKey: KEY, label: 'Renamed' });
       await client.query('COMMIT');
       expect(second.seq).toBe(2);
       expect(again).toMatchObject({ seq: 1, label: 'Build' });
@@ -66,7 +67,7 @@ database('External session replies (real database)', () => {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        const session = await repo.upsertSession(client, { accountId: ACCOUNT, sessionKey: key, label });
+        const session = await repo.upsertSession(client, { sessionKey: key, label });
         await client.query('COMMIT');
         return session;
       } finally { client.release(); }
@@ -76,31 +77,31 @@ database('External session replies (real database)', () => {
     it('picks the quoted session first, else the watch with the newest last send, and ignores a chat without a watch', async () => {
       await open('watch-key-0001', 'One');
       await open('watch-key-0002', 'Two');
-      await repo.openOrExtendWatch({ sessionKey: 'watch-key-0001', accountId: ACCOUNT, chatId: 'u-c1' });
-      await repo.openOrExtendWatch({ sessionKey: 'watch-key-0002', accountId: ACCOUNT, chatId: 'u-c1' });
+      await repo.openOrExtendWatch({ sessionKey: 'watch-key-0001', chatId: 'u-c1' });
+      await repo.openOrExtendWatch({ sessionKey: 'watch-key-0002', chatId: 'u-c1' });
       await repo.recordMessage({ accountId: ACCOUNT, lineMessageId: 'out-w1', sessionKey: 'watch-key-0001' });
       expect((await find('u-c1'))?.sessionKey).toBe('watch-key-0002');
       expect((await find('u-c1', 'out-w1'))?.sessionKey).toBe('watch-key-0001');
       // Extending the first watch makes it the newest.
-      await repo.openOrExtendWatch({ sessionKey: 'watch-key-0001', accountId: ACCOUNT, chatId: 'u-c1' });
+      await repo.openOrExtendWatch({ sessionKey: 'watch-key-0001', chatId: 'u-c1' });
       expect((await find('u-c1'))?.sessionKey).toBe('watch-key-0001');
       expect(await find('u-other')).toBeNull();
     });
 
     it('ends a watch at expiry, on close_session and on the idle close of the session', async () => {
       await open('watch-key-0003', 'Three');
-      await repo.openOrExtendWatch({ sessionKey: 'watch-key-0003', accountId: ACCOUNT, chatId: 'u-c3' });
+      await repo.openOrExtendWatch({ sessionKey: 'watch-key-0003', chatId: 'u-c3' });
       await pool.query("UPDATE external_session_watches SET expires_at = clock_timestamp() - interval '1 second' WHERE chat_id = 'u-c3'");
       expect(await find('u-c3')).toBeNull();
-      await repo.openOrExtendWatch({ sessionKey: 'watch-key-0003', accountId: ACCOUNT, chatId: 'u-c3' });
+      await repo.openOrExtendWatch({ sessionKey: 'watch-key-0003', chatId: 'u-c3' });
       expect((await find('u-c3'))?.sessionKey).toBe('watch-key-0003');
-      await repo.closeSession(ACCOUNT, 'watch-key-0003');
+      await repo.closeSession('watch-key-0003');
       expect(await find('u-c3')).toBeNull();
       const closed = await pool.query('SELECT closed_at FROM external_session_watches WHERE chat_id = $1', ['u-c3']);
       expect(closed.rows[0]!.closed_at).not.toBeNull();
 
       await open('watch-key-0004', 'Four');
-      await repo.openOrExtendWatch({ sessionKey: 'watch-key-0004', accountId: ACCOUNT, chatId: 'u-c4' });
+      await repo.openOrExtendWatch({ sessionKey: 'watch-key-0004', chatId: 'u-c4' });
       await pool.query("UPDATE external_sessions SET last_seen_at = clock_timestamp() - interval '8 days' WHERE session_key = 'watch-key-0004'");
       expect(await find('u-c4')).toBeNull();
       const idle = await pool.query('SELECT closed_at FROM external_session_watches WHERE chat_id = $1', ['u-c4']);

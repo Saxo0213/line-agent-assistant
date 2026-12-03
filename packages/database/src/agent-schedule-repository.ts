@@ -6,6 +6,7 @@ import {
   agentScheduleShapeError,
   nextFireAfter,
   scheduleExecutionKind,
+  scheduleTargetKey,
   scheduleMayUseLlm,
   type AgentProvider,
   type AgentSchedule,
@@ -20,6 +21,8 @@ import {
   type AgentScheduleUpdatePatch,
 } from '@line-agent/contracts';
 
+import { toAccountRefs } from './account-ref.js';
+
 export type AgentScheduleErrorCode = 'SCHEDULE_NOT_FOUND' | 'SCHEDULE_LIMIT' | 'SCHEDULE_NO_FUTURE_TIME' | 'SCHEDULE_INVALID' | 'SCHEDULE_INVALID_TARGET';
 
 /** Message of an external update or delete that names a schedule created in the app. */
@@ -30,6 +33,62 @@ export class AgentScheduleError extends Error {
     super(message);
     this.name = 'AgentScheduleError';
   }
+}
+
+/**
+ * An account id in a stored schedule is an account reference (docs/design/agent-role-binding.md). A caller can give a live account id;
+ * the repository stores its reference. A reference is not a row of line_accounts, so it stays as it is and the conversion can run again.
+ */
+type ScheduleAccountShape = { targets?: AgentScheduleTarget[] | undefined; task?: AgentScheduleTask | undefined; delivery?: AgentScheduleDelivery | undefined };
+type ForwardTask = Extract<AgentScheduleTask, { type: 'message_forward' }>;
+
+function scheduleAccountIds(shape: ScheduleAccountShape): string[] {
+  const ids = (shape.targets ?? []).map((target) => target.accountId);
+  if (shape.delivery?.mode === 'line_target') ids.push(shape.delivery.target.accountId);
+  const task = shape.task;
+  if (task?.type === 'message_forward') {
+    if (task.actions?.agent) ids.push(task.actions.agent.target.accountId);
+    if (task.sender) ids.push(task.sender.accountId);
+    if (task.match.mode === 'mention') ids.push(...task.match.members.map((member) => member.accountId));
+  }
+  return ids;
+}
+
+function forwardTaskWithRefs(task: ForwardTask, ref: (accountId: string) => string): ForwardTask {
+  let out = task;
+  if (task.actions?.agent) {
+    out = { ...out, actions: { ...task.actions, agent: { ...task.actions.agent, target: { ...task.actions.agent.target, accountId: ref(task.actions.agent.target.accountId) } } } };
+  }
+  if (task.sender) out = { ...out, sender: { ...task.sender, accountId: ref(task.sender.accountId) } };
+  if (task.match.mode === 'mention') {
+    const seen = new Set<string>();
+    const members = task.match.members.map((member) => ({ ...member, accountId: ref(member.accountId) }))
+      .filter((member) => (seen.has(member.mid) ? false : (seen.add(member.mid), true)));
+    out = { ...out, match: { ...task.match, members } };
+  }
+  return out;
+}
+
+async function withAccountRefs<S extends ScheduleAccountShape>(client: Pick<PoolClient, 'query'>, shape: S): Promise<S> {
+  const refs = await toAccountRefs(client, scheduleAccountIds(shape));
+  const ref = (accountId: string): string => refs.get(accountId) ?? accountId;
+  const out: S = { ...shape };
+  if (shape.targets) {
+    const seen = new Set<string>();
+    out.targets = shape.targets.map((target) => ({ ...target, accountId: ref(target.accountId) }))
+      .filter((target) => (seen.has(scheduleTargetKey(target)) ? false : (seen.add(scheduleTargetKey(target)), true)));
+  }
+  if (shape.delivery?.mode === 'line_target') {
+    out.delivery = { ...shape.delivery, target: { ...shape.delivery.target, accountId: ref(shape.delivery.target.accountId) } };
+  }
+  if (shape.task?.type === 'message_forward') out.task = forwardTaskWithRefs(shape.task, ref);
+  return out;
+}
+
+/** The references of live account ids, without duplicates, in input order. */
+async function scopeRefs(client: Pick<PoolClient, 'query'>, accountIds: readonly string[]): Promise<string[]> {
+  const refs = await toAccountRefs(client, accountIds);
+  return [...new Set(accountIds.map((accountId) => refs.get(accountId) ?? accountId))];
 }
 
 export const AGENT_SCHEDULE_CLAIM_GRACE_MS = 60_000;
@@ -142,7 +201,9 @@ export class AgentScheduleRepository {
 
   async listExternalScoped(accountIds: readonly string[]): Promise<AgentSchedule[]> {
     return this.transaction(async (client) => {
-      const allowed = await this.assertExternalAccountAuthority(client, accountIds);
+      // The stored scope and targets are account references. The allowed live ids are converted to references before the compare,
+      // so a former Agent account id never matches.
+      const allowed = await scopeRefs(client, await this.assertExternalAccountAuthority(client, accountIds));
       // An external schedule is listed when its scope is inside the allowed accounts.
       // An app schedule (scope NULL) is listed when its targets, delivery and Agent action use only the allowed accounts.
       const result = await client.query<ScheduleRow>(`SELECT ${COLUMNS} FROM agent_schedules
@@ -182,20 +243,22 @@ export class AgentScheduleRepository {
     }
   }
 
-  async create(input: AgentScheduleCreateInput, now: Date = new Date(), externalAccountScope: readonly string[] | null = null): Promise<AgentSchedule> {
-    const invalid = agentScheduleShapeError(input);
+  async create(rawInput: AgentScheduleCreateInput, now: Date = new Date(), externalAccountScope: readonly string[] | null = null): Promise<AgentSchedule> {
+    const invalid = agentScheduleShapeError(rawInput);
     if (invalid) throw new AgentScheduleError('SCHEDULE_INVALID', invalid);
-    const next = input.enabled ? planNextFire(input.recurrence, input.timezone, now, input.jitterMinutes, () => this.random()) : null;
-    if (input.enabled && next === null && input.recurrence.kind !== 'message') throw new AgentScheduleError('SCHEDULE_NO_FUTURE_TIME', 'The schedule has no future fire time.');
+    const next = rawInput.enabled ? planNextFire(rawInput.recurrence, rawInput.timezone, now, rawInput.jitterMinutes, () => this.random()) : null;
+    if (rawInput.enabled && next === null && rawInput.recurrence.kind !== 'message') throw new AgentScheduleError('SCHEDULE_NO_FUTURE_TIME', 'The schedule has no future fire time.');
     return this.transaction(async (client) => {
       if (externalAccountScope !== null) await this.assertExternalAccountAuthority(client, externalAccountScope);
-      if (input.enabled) await this.assertEnabledRoom(client, null);
+      if (rawInput.enabled) await this.assertEnabledRoom(client, null);
+      // Store account references, never live account ids.
+      const input = await withAccountRefs(client, rawInput);
       const result = await client.query<ScheduleRow>(
         `INSERT INTO agent_schedules (title, prompt, provider, recurrence_kind, recurrence, timezone, targets, task, task_window, delivery, enabled, next_fire_at, next_nominal_at, jitter_minutes, external_account_scope)
          VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7::jsonb, $8::jsonb, $9::jsonb, $10::jsonb, $11, $12, $13, $14, $15) RETURNING ${COLUMNS}`,
         [input.title, input.prompt, input.provider, input.recurrence.kind, JSON.stringify(input.recurrence), input.timezone,
           JSON.stringify(input.targets), JSON.stringify(input.task), JSON.stringify(input.window), JSON.stringify(input.delivery), input.enabled, next?.fireAt ?? null, next?.nominal ?? null, input.jitterMinutes,
-          externalAccountScope === null ? null : [...new Set(externalAccountScope)]]);
+          externalAccountScope === null ? null : await scopeRefs(client, externalAccountScope)]);
       return toSchedule(result.rows[0]!);
     });
   }
@@ -208,8 +271,11 @@ export class AgentScheduleRepository {
     });
   }
 
-  private async updateRow(client: PoolClient, scheduleId: string, patch: AgentScheduleUpdatePatch, now: Date,
-    externalAccountScope: readonly string[] | null, current: ScheduleRow): Promise<AgentSchedule> {
+  private async updateRow(client: PoolClient, scheduleId: string, rawPatch: AgentScheduleUpdatePatch, now: Date,
+    rawExternalAccountScope: readonly string[] | null, current: ScheduleRow): Promise<AgentSchedule> {
+    // The stored row holds account references. A patch can hold live account ids; they become references first.
+    const patch = await withAccountRefs(client, rawPatch);
+    const externalAccountScope = rawExternalAccountScope === null ? null : await scopeRefs(client, rawExternalAccountScope);
     const recurrence = patch.recurrence ?? current.recurrence;
     const invalid = agentScheduleShapeError({ prompt: patch.prompt ?? current.prompt, targets: patch.targets ?? current.targets,
       task: patch.task ?? current.task, delivery: patch.delivery ?? current.delivery, recurrence });
@@ -245,18 +311,21 @@ export class AgentScheduleRepository {
 
   async updateExternalScoped(scheduleId: string, patch: AgentScheduleUpdatePatch, allowedAccountIds: readonly string[], requiredAccountIds: readonly string[], now: Date = new Date()): Promise<AgentSchedule> {
     return this.transaction(async (client) => {
-      const currentAuthority = await this.assertExternalAccountAuthority(client, allowedAccountIds);
+      // The stored scope is a list of account references; the allowed and required live ids are converted before the compare.
+      const currentAuthority = await scopeRefs(client, await this.assertExternalAccountAuthority(client, allowedAccountIds));
       const current = (await client.query<ScheduleRow>(`SELECT ${COLUMNS} FROM agent_schedules WHERE schedule_id = $1 FOR UPDATE`, [scheduleId])).rows[0];
       const scope = current?.external_account_scope;
       if (current && scope === null) throw new AgentScheduleError('SCHEDULE_NOT_FOUND', APP_SCHEDULE_MESSAGE);
-      if (!current || scope === undefined || scope === null || scope.some((accountId) => !currentAuthority.includes(accountId))) {
+      if (!current || scope === undefined || scope === null || scope.some((accountRef) => !currentAuthority.includes(accountRef))) {
         throw new AgentScheduleError('SCHEDULE_NOT_FOUND', 'Schedule not found.');
       }
-      if (requiredAccountIds.some((accountId) => !scope.includes(accountId))) {
+      const requiredRefs = await scopeRefs(client, requiredAccountIds);
+      if (requiredRefs.some((accountRef) => !scope.includes(accountRef))) {
         throw new AgentScheduleError('SCHEDULE_INVALID_TARGET', 'Schedule target is outside its authorized account scope.');
       }
-      const invalid = agentScheduleShapeError({ prompt: patch.prompt ?? current.prompt, targets: patch.targets ?? current.targets,
-        task: patch.task ?? current.task, delivery: patch.delivery ?? current.delivery });
+      const refPatch = await withAccountRefs(client, patch);
+      const invalid = agentScheduleShapeError({ prompt: refPatch.prompt ?? current.prompt, targets: refPatch.targets ?? current.targets,
+        task: refPatch.task ?? current.task, delivery: refPatch.delivery ?? current.delivery });
       if (invalid) throw new AgentScheduleError('SCHEDULE_INVALID', invalid);
       // Reuse the existing schedule update rules while keeping this row locked; retain the original scope.
       return this.updateRow(client, scheduleId, patch, now, scope, current);
@@ -265,7 +334,7 @@ export class AgentScheduleRepository {
 
   async deleteExternalScoped(scheduleId: string, allowedAccountIds: readonly string[]): Promise<boolean> {
     return this.transaction(async (client) => {
-      const currentAuthority = await this.assertExternalAccountAuthority(client, allowedAccountIds);
+      const currentAuthority = await scopeRefs(client, await this.assertExternalAccountAuthority(client, allowedAccountIds));
       const app = await client.query('SELECT 1 FROM agent_schedules WHERE schedule_id = $1 AND external_account_scope IS NULL', [scheduleId]);
       if ((app.rowCount ?? 0) > 0) throw new AgentScheduleError('SCHEDULE_NOT_FOUND', APP_SCHEDULE_MESSAGE);
       const result = await client.query(`DELETE FROM agent_schedules WHERE schedule_id = $1 AND external_account_scope IS NOT NULL

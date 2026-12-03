@@ -172,10 +172,11 @@ export class ProviderQuotaRepository {
         AND j.creation_epoch=$4 AND c.singleton=true AND c.control_epoch=$4
         AND a.mode='ACTIVE_CONTROL' AND a.connection_mode='SYSTEM_LOGIN' AND a.worker_instance_id=$3 AND a.worker_binding_epoch=$4
         AND (j.direct_friend_grant_id IS NULL OR EXISTS(SELECT 1 FROM line_friend_whitelist_grants f
-          WHERE f.grant_id=j.direct_friend_grant_id AND f.account_id=j.account_id AND f.target_mid=j.source_sender_id
+          WHERE f.grant_id=j.direct_friend_grant_id AND f.target_mid=j.source_sender_id
             AND f.version=j.direct_friend_grant_version AND f.state='ACTIVE'))
         AND ((j.direct_friend_grant_id IS NOT NULL OR j.free_mode)
-          OR EXISTS(SELECT 1 FROM account_administrators aa WHERE aa.account_id=j.account_id AND aa.user_id=j.source_sender_id AND aa.role='PRIMARY_ADMIN'))`,
+          OR EXISTS(SELECT 1 FROM account_administrators aa WHERE aa.agent_role='AGENT' AND a.product_role='AGENT'
+            AND aa.user_id=j.source_sender_id AND aa.role='PRIMARY_ADMIN'))`,
       [input.jobId,input.accountId,input.workerInstanceId,input.controlEpoch]);
     return result.rowCount===1;
   }

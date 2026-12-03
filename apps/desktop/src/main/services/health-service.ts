@@ -2,7 +2,7 @@ import { CONVERSATION_PICTURE_SQL, CONVERSATION_TITLE_SQL, PEER_CONTACT_JOIN, ow
 import type { Pool } from 'pg';
 import { boundedSticonRawSql, previewWithSticons, projectSticons } from '../sticon-projection.js';
 import { effectiveDefaultProvider, noteProviderInstallStatus } from './default-provider.js';
-import { isAttachmentBlockReason, isLocalOnlyConversation, type AgentJobSearchQuery, type AgentJobSummary, type AgentProvider, type AppSnapshot, type ComponentHealth, type ControlSnapshot,
+import { LOCAL_AGENT_ROOM_CHAT_ID, isAttachmentBlockReason, isLocalOnlyConversation, type AgentJobSearchQuery, type AgentJobSummary, type AgentProvider, type AppSnapshot, type ComponentHealth, type ControlSnapshot,
   type ConversationKey, type ConversationSummary, type GeneratedPreview, type MessageContent, type ProviderStatus } from '@line-agent/contracts';
 
 interface LineWorkerProbe {
@@ -169,13 +169,15 @@ latestMessageAt: row.latest_occurred_at?.toISOString() ?? null,
 }
 
 const conversationSelect = `SELECT c.account_id, c.chat_type, c.chat_id, COALESCE(${CONVERSATION_TITLE_SQL}, '') AS title,
-    CASE WHEN c.chat_type IN ('group','room') THEN COALESCE(la.product_role = 'AGENT', false) ELSE c.agent_enabled END AS agent_enabled,
-    COALESCE(c.default_provider, CASE WHEN (SELECT value #>> '{}' FROM app_settings WHERE key = 'default_provider') = 'codex' THEN 'codex' ELSE 'claude' END) AS default_provider,
+    CASE WHEN c.chat_type IN ('group','room') THEN COALESCE(la.product_role = 'AGENT', false)
+      ELSE COALESCE(acs.agent_enabled, c.chat_id = '${LOCAL_AGENT_ROOM_CHAT_ID}') END AS agent_enabled,
+    COALESCE(acs.default_provider, CASE WHEN (SELECT value #>> '{}' FROM app_settings WHERE key = 'default_provider') = 'codex' THEN 'codex' ELSE 'claude' END) AS default_provider,
     c.unread_count, ${CONVERSATION_PICTURE_SQL} picture_path, latest.message_id latest_message_id, latest.sticon_raw latest_sticon_raw, latest.text_content latest_text, latest.content latest_content, latest.is_own latest_is_own, latest.source_deleted latest_source_deleted, latest.kind latest_kind, latest.notification_projection latest_notification_projection, latest.occurred_at latest_occurred_at,
     latest.attachment_name latest_attachment_name, latest.attachment_kind latest_attachment_kind,
     latest.attachment_status latest_attachment_status, latest.attachment_error latest_attachment_error
   FROM conversations c
   JOIN line_accounts la ON la.account_id=c.account_id
+  LEFT JOIN agent_chat_settings acs ON la.product_role = 'AGENT' AND acs.chat_type = c.chat_type AND acs.chat_id = c.chat_id
   ${PEER_CONTACT_JOIN}
   LEFT JOIN LATERAL (
     SELECT m.message_id, m.text_content, ${boundedSticonRawSql('m.raw')} AS sticon_raw, m.content, ${ownMessageSql('m', 'la')} AS is_own, (m.raw ? 'sourceDeleted') AS source_deleted, m.kind,
@@ -241,7 +243,7 @@ export class HealthService {
          CASE WHEN la.product_role='PRIMARY_ADMIN' AND la.connection_mode='EXTERNAL_MONITOR'
            THEN monitor_checkpoint.updated_at ELSE la.last_synced_at END AS last_synced_at,
          la.mode,la.picture_path,la.product_role,la.auto_login_on_startup,
-         EXISTS(SELECT 1 FROM account_administrators aa WHERE aa.account_id=la.account_id AND aa.role='PRIMARY_ADMIN') has_primary_admin
+         (la.product_role IS NOT DISTINCT FROM 'AGENT' AND EXISTS(SELECT 1 FROM account_administrators aa WHERE aa.agent_role='AGENT' AND aa.role='PRIMARY_ADMIN')) has_primary_admin
          FROM line_accounts la
          LEFT JOIN LATERAL (
            SELECT c.updated_at FROM line_account_sources s

@@ -229,41 +229,48 @@ describe('AgentScheduleService', () => {
     await service.stop();
   });
 
-  describe('Agent lineage', () => {
-    const lineage = async () => ({ currentAccountId: 'acc-new', accountIds: ['acc-new', 'acc-old'] });
+  describe('account references', () => {
+    const resolveAccountRef = async (ref: string) => (ref === 'role:AGENT' ? 'acc-new' : ref);
+    const resolveSendTarget = vi.fn(async (target: { accountId: string }) => (target.accountId === 'role:AGENT' ? { ...target, accountId: 'acc-new' } : null));
+    const refs = { resolveAccountRef, resolveSendTarget: resolveSendTarget as never };
 
-    it('shows the current account in the run context for delivery and read targets', async () => {
+    it('shows the live account in the run context for delivery and read targets', async () => {
       const store = fakeStore([[]]);
       store.get.mockResolvedValue({ scheduleId: SCHEDULE_ID, title: '群組', prompt: '', provider: 'claude', recurrence: { kind: 'daily', time: '09:00' }, timezone: 'Asia/Taipei',
-        targets: [{ accountId: 'acc-old', chatType: 'group', chatId: 'g1', title: '家人' }], task: { type: 'summary' }, window: { mode: 'since_last_run' },
-        delivery: { mode: 'line_target', target: { accountId: 'acc-old', chatType: 'direct', chatId: 'u1', title: '甲' } }, enabled: true } as never);
-      const service = new AgentScheduleService({ store, submit: async () => ({ jobId: 'j' }), agentLineage: lineage });
+        targets: [{ accountId: 'role:AGENT', chatType: 'group', chatId: 'g1', title: '家人' }], task: { type: 'summary' }, window: { mode: 'since_last_run' },
+        delivery: { mode: 'line_target', target: { accountId: 'role:AGENT', chatType: 'direct', chatId: 'u1', title: '甲' } }, enabled: true } as never);
+      const service = new AgentScheduleService({ store, submit: async () => ({ jobId: 'j' }), ...refs });
       const context = (await service.runContext(`schedule:${SCHEDULE_ID}:2026-10-02T01:00:00.000Z`))!;
       expect(context).toContain('accountId=acc-new，chatType=group，chatId=g1');
       expect(context).toContain('accountId=acc-new，chatType=direct，chatId=u1');
-      expect(context).not.toContain('acc-old');
+      expect(context).not.toContain('role:AGENT');
       await service.stop();
     });
 
-    it('sends a message schedule through the current account when line_target holds a former account', async () => {
-      const target = { accountId: 'acc-old', chatType: 'group' as const, chatId: 'g1', title: '家人' };
+    it('sends a message schedule through the live account of a role reference, and fails when the reference does not resolve', async () => {
+      const target = { accountId: 'role:AGENT', chatType: 'group' as const, chatId: 'g1', title: '家人' };
       const store = fakeStore([[claim({ runId: 'run-l', prompt: '', task: { type: 'message', text: '通知' }, delivery: { mode: 'line_target', target } })]]);
       const sendSystemText = vi.fn(async () => ({ status: 'sent' as const }));
-      await new AgentScheduleService({ store, submit: vi.fn(), sendSystemText, agentLineage: lineage }).tick();
+      await new AgentScheduleService({ store, submit: vi.fn(), sendSystemText, ...refs }).tick();
       expect(sendSystemText).toHaveBeenCalledWith({ runId: 'run-l', text: '通知', target: { ...target, accountId: 'acc-new' } });
+      const lost = fakeStore([[claim({ runId: 'run-x', prompt: '', task: { type: 'message', text: '通知' }, delivery: { mode: 'line_target', target: { ...target, accountId: 'role:PRIMARY_ADMIN' } } })]]);
+      const send = vi.fn(async () => ({ status: 'sent' as const }));
+      await new AgentScheduleService({ store: lost, submit: vi.fn(), sendSystemText: send, ...refs }).tick();
+      expect(send).not.toHaveBeenCalled();
+      expect(lost.markSendFailed).toHaveBeenCalledWith('run-x');
     });
 
-    it('remaps an Agent claim and validates an edited old delivery against the current account', async () => {
-      const target = { accountId: 'acc-old', chatType: 'group' as const, chatId: 'g1', title: '家人' };
+    it('gives an Agent claim live accounts in the prompt and passes a delivery reference to the target check unchanged', async () => {
+      const target = { accountId: 'role:AGENT', chatType: 'group' as const, chatId: 'g1', title: '家人' };
       const store = fakeStore([[claim({ task: { type: 'summary' }, targets: [target], delivery: { mode: 'line_target', target } })]]);
       const submit = vi.fn(async () => ({ jobId: 'job' }));
       const resolve = vi.fn(async (targets: readonly never[]) => [...targets]);
-      const service = new AgentScheduleService({ store, submit, agentLineage: lineage, targets: { resolve, list: vi.fn() } as never });
+      const service = new AgentScheduleService({ store, submit, ...refs, targets: { resolve, list: vi.fn() } as never });
       await service.tick();
-      expect(JSON.stringify(submit.mock.calls)).not.toContain('acc-old');
+      expect(JSON.stringify(submit.mock.calls)).not.toContain('role:AGENT');
       await service.create({ title: 'x', prompt: 'p', provider: 'claude', recurrence: { kind: 'daily', time: '09:00' }, targets: [], task: { type: 'custom' },
         window: { mode: 'since_last_run' }, delivery: { mode: 'line_target', target }, enabled: true } as never);
-      expect(resolve).toHaveBeenCalledWith([{ ...target, accountId: 'acc-new' }], 'delivery');
+      expect(resolve).toHaveBeenCalledWith([target], 'delivery');
       await service.stop();
     });
   });

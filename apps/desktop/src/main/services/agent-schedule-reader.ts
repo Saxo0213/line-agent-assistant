@@ -17,13 +17,20 @@ const PAGE_LIMIT = 200;
  * Reads the messages of a window for a new_messages schedule through the same MCP tool, scope, redaction and audit as a scheduled
  * Agent run: query_target_messages_by_time, paged until hasMore is false. With no targets it makes one query without a selector
  * (every readable chat); with targets it queries each target. It stops at the run cap and then reports the result as incomplete.
- * `callTool` is McpService.callInternalTool with the schedule context.
+ * `callTool` is McpService.callInternalTool with the schedule context. Targets are account references; `resolveAccountRef` turns each into a
+ * live account id before the read. When every target is skipped, nothing is read (an empty selector list is not "every chat").
  */
-export function createScheduleMessageReader(callTool: (tool: McpToolInputUnion, context?: AgentScheduleMessageContext) => Promise<McpToolOutputUnion>): AgentScheduleMessageReader {
+export function createScheduleMessageReader(callTool: (tool: McpToolInputUnion, context?: AgentScheduleMessageContext) => Promise<McpToolOutputUnion>,
+  resolveAccountRef?: (accountRef: string) => Promise<string | null>): AgentScheduleMessageReader {
   return async ({ from, to, targets, context }) => {
     const messages: ScheduleMessage[] = [];
-    const selectors: Array<Pick<AgentScheduleTarget, 'accountId' | 'chatType' | 'chatId'> | null> =
-      targets.length > 0 ? targets.map((target) => ({ accountId: target.accountId, chatType: target.chatType, chatId: target.chatId })) : [null];
+    // A stored target holds an account reference. It resolves to the live account now; a target with no live account is skipped.
+    const selectors: Array<Pick<AgentScheduleTarget, 'accountId' | 'chatType' | 'chatId'> | null> = [];
+    if (targets.length === 0) selectors.push(null);
+    for (const target of targets) {
+      const accountId = resolveAccountRef ? await resolveAccountRef(target.accountId) : target.accountId;
+      if (accountId !== null) selectors.push({ accountId, chatType: target.chatType, chatId: target.chatId });
+    }
     for (const selector of selectors) {
       let cursor: string | undefined;
       for (;;) {

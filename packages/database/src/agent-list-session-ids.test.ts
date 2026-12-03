@@ -23,7 +23,7 @@ database('AgentRepository.listExternalSessionIds (real database)', () => {
 
   it('lists each non-null provider session ID once and changes nothing', async () => {
     await pool.query("INSERT INTO agent_sessions (provider, source_type, external_session_id) VALUES ('claude','ui','ext-ui')");
-    await pool.query("INSERT INTO agent_sessions (provider, source_type, external_session_id, account_id, chat_type, chat_id) VALUES ('codex','line','ext-line','account-L','direct','c1'), ('claude','line',NULL,'account-L','direct','c2')");
+    await pool.query("INSERT INTO agent_sessions (provider, source_type, external_session_id, chat_type, chat_id) VALUES ('codex','line','ext-line','direct','c1'), ('claude','line',NULL,'direct','c2')");
     const before = (await pool.query('SELECT count(*)::int AS n, max(updated_at) AS u FROM agent_sessions')).rows[0];
     expect((await agents.listExternalSessionIds()).sort()).toEqual(['ext-line', 'ext-ui']);
     expect((await pool.query('SELECT count(*)::int AS n, max(updated_at) AS u FROM agent_sessions')).rows[0]).toEqual(before);

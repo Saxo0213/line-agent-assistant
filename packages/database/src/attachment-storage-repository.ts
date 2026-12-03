@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import type { ConversationKey, WritableConversationKey } from '@line-agent/contracts';
 import type { Pool, PoolClient } from 'pg';
+import { activeAccountRef } from './account-ref.js';
 
 export type AttachmentStorageKey = WritableConversationKey;
 /** The most extra folders of one chat. */
@@ -67,8 +68,9 @@ function decodeCursor(value: string | null): Cursor | null {
 }
 function encodeCursor(cursor: Cursor): string { return Buffer.from(JSON.stringify(cursor)).toString('base64url'); }
 const lockName = (key: AttachmentStorageKey) => JSON.stringify(['attachment-storage', key.accountId, key.chatType, key.chatId]);
-type FolderRow = { folder_id: string; account_id: string; chat_type: AttachmentStorageKey['chatType']; chat_id: string; root: string; description: string; kind: AttachmentStorageFolderKind };
-const toFolder = (row: FolderRow): AttachmentStorageFolder => ({ folderId: row.folder_id, accountId: row.account_id, chatType: row.chat_type, chatId: row.chat_id,
+/** The folder rows hold an account reference (role:AGENT for the Agent). `accountId` of a folder is the live account of the lookup. */
+type FolderRow = { folder_id: string; chat_type: AttachmentStorageKey['chatType']; chat_id: string; root: string; description: string; kind: AttachmentStorageFolderKind };
+const toFolder = (row: FolderRow, accountId: string): AttachmentStorageFolder => ({ folderId: row.folder_id, accountId, chatType: row.chat_type, chatId: row.chat_id,
   root: row.root, description: row.description, kind: row.kind });
 const samePathText = (a: string, b: string) => a.replace(/[\\/]+$/, '').toLowerCase() === b.replace(/[\\/]+$/, '').toLowerCase();
 /** The base name of a folder path (Windows or POSIX separators). */
@@ -84,10 +86,13 @@ export class AttachmentStorageRepository {
   }
 
   private async listFoldersOn(client: Pool | PoolClient, key: AttachmentStorageKey): Promise<AttachmentStorageFolder[]> {
+    // An account without the right to its reference (a former Agent) has no folders.
+    const ref = await activeAccountRef(client, key.accountId);
+    if (ref === null) return [];
     const result = await client.query<FolderRow>(
-      `SELECT folder_id,account_id,chat_type,chat_id,root,description,kind FROM attachment_storage_folders
-       WHERE account_id=$1 AND chat_type=$2 AND chat_id=$3 ORDER BY created_at,folder_id`, [key.accountId, key.chatType, key.chatId]);
-    return result.rows.map(toFolder);
+      `SELECT folder_id,chat_type,chat_id,root,description,kind FROM attachment_storage_folders
+       WHERE account_ref=$1 AND chat_type=$2 AND chat_id=$3 ORDER BY created_at,folder_id`, [ref, key.chatType, key.chatId]);
+    return result.rows.map((row) => toFolder(row, key.accountId));
   }
 
   private async locked<T>(key: AttachmentStorageKey, work: (client: PoolClient) => Promise<T>): Promise<T> {
@@ -111,11 +116,13 @@ export class AttachmentStorageRepository {
       const existing = await this.listFoldersOn(client, key);
       if (existing.filter((folder) => folder.kind === 'classified').length >= ATTACHMENT_STORAGE_FOLDER_LIMIT) throw new AttachmentStorageFolderError('LIMIT_REACHED');
       if (existing.some((folder) => samePathText(folder.root, root))) throw new AttachmentStorageFolderError('DUPLICATE_FOLDER');
+      const ref = await activeAccountRef(client, key.accountId);
+      if (ref === null) throw new AttachmentStorageFolderError('NOT_FOUND');
       const result = await client.query<FolderRow>(
-        `INSERT INTO attachment_storage_folders (account_id,chat_type,chat_id,root,description,kind) VALUES ($1,$2,$3,$4,$5,'classified')
-         RETURNING folder_id,account_id,chat_type,chat_id,root,description,kind`,
-        [key.accountId, key.chatType, key.chatId, root, description.slice(0, ATTACHMENT_STORAGE_DESCRIPTION_MAX)]);
-      const folder = toFolder(result.rows[0]!);
+        `INSERT INTO attachment_storage_folders (account_ref,chat_type,chat_id,root,description,kind) VALUES ($1,$2,$3,$4,$5,'classified')
+         RETURNING folder_id,chat_type,chat_id,root,description,kind`,
+        [ref, key.chatType, key.chatId, root, description.slice(0, ATTACHMENT_STORAGE_DESCRIPTION_MAX)]);
+      const folder = toFolder(result.rows[0]!, key.accountId);
       return { folder, folders: [...existing, folder] };
     });
   }
@@ -134,10 +141,12 @@ export class AttachmentStorageRepository {
         await this.supersedeJobsOf(client, current.folderId);
         await client.query('DELETE FROM attachment_storage_folders WHERE folder_id=$1', [current.folderId]);
       }
+      const ref = await activeAccountRef(client, key.accountId);
+      if (ref === null) throw new AttachmentStorageFolderError('NOT_FOUND');
       const result = await client.query<FolderRow>(
-        `INSERT INTO attachment_storage_folders (account_id,chat_type,chat_id,root,description,kind) VALUES ($1,$2,$3,$4,'','default')
-         RETURNING folder_id,account_id,chat_type,chat_id,root,description,kind`, [key.accountId, key.chatType, key.chatId, root]);
-      const folder = toFolder(result.rows[0]!);
+        `INSERT INTO attachment_storage_folders (account_ref,chat_type,chat_id,root,description,kind) VALUES ($1,$2,$3,$4,'','default')
+         RETURNING folder_id,chat_type,chat_id,root,description,kind`, [ref, key.chatType, key.chatId, root]);
+      const folder = toFolder(result.rows[0]!, key.accountId);
       return { folder, folders: [...existing.filter((entry) => entry.folderId !== current?.folderId), folder] };
     });
   }
@@ -160,38 +169,43 @@ export class AttachmentStorageRepository {
 
   /** Change the description of a classification folder. The default folder has none. */
   async setFolderDescription(key: AttachmentStorageKey, folderId: string, description: string): Promise<boolean> {
+    const ref = await activeAccountRef(this.pool, key.accountId);
+    if (ref === null) return false;
     const result = await this.pool.query(`UPDATE attachment_storage_folders SET description=$5,updated_at=clock_timestamp()
-      WHERE folder_id=$4 AND account_id=$1 AND chat_type=$2 AND chat_id=$3 AND kind='classified'`,
-      [key.accountId, key.chatType, key.chatId, folderId, description.slice(0, ATTACHMENT_STORAGE_DESCRIPTION_MAX)]);
+      WHERE folder_id=$4 AND account_ref=$1 AND chat_type=$2 AND chat_id=$3 AND kind='classified'`,
+      [ref, key.chatType, key.chatId, folderId, description.slice(0, ATTACHMENT_STORAGE_DESCRIPTION_MAX)]);
     return (result.rowCount ?? 0) > 0;
   }
 
   /** Queue one secondary copy of a ready attachment to one folder of its chat. A job for another folder, or a finished job, is queued again. */
   async admitReadyAttachment(key: AttachmentStorageKey, attachmentId: string, folderId: string, client: Pool | PoolClient = this.pool): Promise<boolean> {
+    const ref = await activeAccountRef(client, key.accountId);
+    if (ref === null) return false;
     const result = await client.query(
       `INSERT INTO attachment_storage_jobs (account_id,chat_type,chat_id,attachment_id,target_kind,generation,status,folder_id)
        SELECT a.account_id,a.chat_type,a.chat_id,a.attachment_id,'secondary',0,'queued',f.folder_id
        FROM attachments a JOIN messages m ON m.account_id=a.account_id AND m.message_id=a.message_id
-       JOIN attachment_storage_folders f ON f.folder_id=$5::uuid AND f.account_id=a.account_id AND f.chat_type=a.chat_type AND f.chat_id=m.chat_id
+       JOIN attachment_storage_folders f ON f.folder_id=$5::uuid AND f.account_ref=$6 AND f.chat_type=a.chat_type AND f.chat_id=m.chat_id
          WHERE a.attachment_id=$4 AND a.status='ready' AND a.relative_path IS NOT NULL
          AND a.account_id=$1 AND m.chat_type=$2 AND m.chat_id=$3
        ON CONFLICT (attachment_id,target_kind) DO UPDATE SET folder_id=EXCLUDED.folder_id,status='queued',available_at=clock_timestamp(),
          claim_token=NULL,claimed_at=NULL,safe_error_code=NULL,updated_at=clock_timestamp()
        WHERE attachment_storage_jobs.folder_id IS DISTINCT FROM EXCLUDED.folder_id OR attachment_storage_jobs.status IN ('failed','completed')
-       RETURNING job_id`, [key.accountId, key.chatType, key.chatId, attachmentId, folderId]);
+       RETURNING job_id`, [key.accountId, key.chatType, key.chatId, attachmentId, folderId, ref]);
     return (result.rowCount ?? 0) > 0;
   }
 
   /** One page of the history back-fill. `folderId` is the target folder of a secondary page and null for a reclassify page. */
   async admitReadyPage(key: AttachmentStorageKey, folderId: string | null, targetKind: 'secondary' | 'reclassify', afterAttachmentId: string | null, limit = 100): Promise<{ selected: number; lastAttachmentId: string | null }> {
     const bounded = Math.max(1, Math.min(200, Math.trunc(limit)));
+    const ref = await activeAccountRef(this.pool, key.accountId);
     const result = await this.pool.query<{ selected_count: string; last_attachment_id: string | null }>(
       `WITH picked AS (
          SELECT a.account_id,a.chat_type,m.chat_id,a.attachment_id FROM attachments a JOIN messages m ON m.account_id=a.account_id AND m.message_id=a.message_id
          WHERE a.account_id=$1 AND m.chat_type=$2 AND m.chat_id=$3 AND a.status='ready' AND a.relative_path IS NOT NULL
            AND ($5::uuid IS NULL OR a.attachment_id>$5::uuid)
            AND (($4='secondary' AND EXISTS (SELECT 1 FROM attachment_storage_folders f WHERE f.folder_id=$6::uuid
-               AND f.account_id=a.account_id AND f.chat_type=a.chat_type AND f.chat_id=m.chat_id))
+               AND f.account_ref=$8::text AND f.chat_type=a.chat_type AND f.chat_id=m.chat_id))
              OR ($4='reclassify' AND a.chat_type IN ('group','room') AND a.relative_path ~ '/(19|20)[0-9]{2}/[0-9]{2}/'))
          ORDER BY a.attachment_id LIMIT $7
        ), inserted AS (
@@ -204,7 +218,7 @@ export class AttachmentStorageRepository {
        ) SELECT (SELECT count(*) FROM picked)::text AS selected_count,
          (SELECT attachment_id FROM picked ORDER BY attachment_id DESC LIMIT 1) AS last_attachment_id,
          (SELECT count(*) FROM inserted) AS inserted_count`,
-      [key.accountId,key.chatType,key.chatId,targetKind,afterAttachmentId,folderId,bounded]);
+      [key.accountId,key.chatType,key.chatId,targetKind,afterAttachmentId,folderId,bounded,ref]);
     const row = result.rows[0]!;
     return { selected: Number(row.selected_count), lastAttachmentId: row.last_attachment_id };
   }
@@ -233,7 +247,10 @@ export class AttachmentStorageRepository {
 
   async listRecoveryChats(): Promise<AttachmentStorageKey[]> {
     const result = await this.pool.query<{ account_id: string; chat_type: AttachmentStorageKey['chatType']; chat_id: string }>(
-      `SELECT DISTINCT account_id,chat_type,chat_id FROM attachment_storage_folders
+      // A folder row names an account reference. It gives the chat of the account that holds the reference now (a role reference
+      // resolves to the holder of the role; a raw id gives itself).
+      `SELECT DISTINCT la.account_id,f.chat_type,f.chat_id FROM attachment_storage_folders f
+       JOIN line_accounts la ON la.account_id=f.account_ref OR f.account_ref='role:'||la.product_role
        UNION SELECT DISTINCT a.account_id,m.chat_type,m.chat_id FROM attachments a JOIN messages m ON m.account_id=a.account_id AND m.message_id=a.message_id
        WHERE a.status='ready' AND a.relative_path ~ '/(19|20)[0-9]{2}/[0-9]{2}/' AND m.chat_type IN ('group','room')`);
     return result.rows.map((row)=>({accountId:row.account_id,chatType:row.chat_type,chatId:row.chat_id}));
@@ -283,8 +300,8 @@ export class AttachmentStorageRepository {
         : await client.query(
         `SELECT 1 FROM attachments a WHERE a.attachment_id=$1 AND a.account_id=$2 AND a.status='ready' AND a.relative_path=$3
            AND EXISTS (SELECT 1 FROM messages m WHERE m.account_id=a.account_id AND m.message_id=a.message_id AND m.chat_type=$4 AND m.chat_id=$5)
-           AND EXISTS (SELECT 1 FROM attachment_storage_folders f WHERE f.folder_id=$6::uuid AND f.account_id=$2 AND f.chat_type=$4 AND f.chat_id=$5)`,
-        [job.attachmentId,job.accountId,expectedRelativePath,job.chatType,job.chatId,job.folderId]);
+           AND EXISTS (SELECT 1 FROM attachment_storage_folders f WHERE f.folder_id=$6::uuid AND f.account_ref=$7::text AND f.chat_type=$4 AND f.chat_id=$5)`,
+        [job.attachmentId,job.accountId,expectedRelativePath,job.chatType,job.chatId,job.folderId,await activeAccountRef(client,job.accountId)]);
       if (update.rowCount !== 1) { await client.query('ROLLBACK'); return false; }
       const done = await client.query(`UPDATE attachment_storage_jobs SET status='completed',target_relative_path=$3,claim_token=NULL,claimed_at=NULL,
         safe_error_code=NULL,updated_at=clock_timestamp() WHERE job_id=$1 AND claim_token=$2::uuid AND status='claimed'`,

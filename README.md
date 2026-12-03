@@ -26,7 +26,7 @@
 </tr>
 </table>
 
-v1.0.477 fixes group Letter Sealing (E2EE) decryption with `@evex/linejs` 3.6.13, adds the LINE /待辦 (/todo) command, to-do batch actions, archive and history, a person filter and merge of the same matter, and point-by-point direct chat replies. Since v1.0.395 the app updates itself: a new version downloads in the background and installs when the app is idle, then the app reopens. Older versions update once with the app's **Check for updates**. See the [v1.0.464 → v1.0.477 release notes](docs/releases/v1.0.477.md) for the changes, and the [v1.0.464 release notes](docs/releases/v1.0.464.md) for the previous version.
+v1.0.479 moves grants, schedules, sessions, chat settings, task triggers, chat folders and the Primary Admin binding to the Agent role, so they stay when you replace the Agent LINE account. It also adds to-do pinning and fixes the system status when a former Agent account exists. Since v1.0.395 the app updates itself: a new version downloads in the background and installs when the app is idle, then the app reopens. Older versions update once with the app's **Check for updates**. See the [v1.0.477 → v1.0.479 release notes](docs/releases/v1.0.479.md) for the changes, and the [v1.0.477 release notes](docs/releases/v1.0.477.md) for the previous version.
 
 ## Installation
 

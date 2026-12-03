@@ -54,7 +54,7 @@ database('AgentRepository.describeJobIdentity (real database)', () => {
   });
 
   it('describes the administrator chat for room jobs and the current chat for LINE jobs', async () => {
-    await pool.query("INSERT INTO account_administrators (account_id, chat_type, chat_id, user_id, role) VALUES ('acc-agent','direct','u-admin','u-admin','PRIMARY_ADMIN')");
+    await pool.query("INSERT INTO account_administrators (chat_type, chat_id, user_id, role) VALUES ('direct','u-admin','u-admin','PRIMARY_ADMIN')");
     const admin = { accountId: 'acc-agent', chatId: 'u-admin', name: '林曉安' };
     expect(await agents.describeJobIdentity({ sourceType: 'ui', accountId: null, chatType: null, chatId: null })).toMatchObject({ admin, current: null });
     expect(await agents.describeJobIdentity({ sourceType: 'line', accountId: 'acc-agent', chatType: 'direct', chatId: 'u-admin' }))

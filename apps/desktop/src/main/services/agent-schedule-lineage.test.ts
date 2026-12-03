@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Pool } from 'pg';
-import { AccountRepository, AgentRepository, AgentScheduleRepository, MessageRepository, resolveAgentLineage } from '@line-agent/database';
+import { AccountRepository, AgentRepository, AgentScheduleRepository, MessageRepository, resolveAccountRef, resolveSendTarget } from '@line-agent/database';
 import { createTestDatabase } from '../../../../../packages/database/src/test-database.js';
 import { AgentLineSendService, type AgentLineSendWorker } from './agent-line-send-service.js';
 import { AgentScheduleService } from './agent-schedule-service.js';
@@ -50,7 +50,7 @@ database('schedule targets after an Agent account swap (real database)', () => {
   afterAll(async () => { await close?.(); });
 
   it('fires a line_target system message to the same chat through the new account and audits the new account', async () => {
-    expect((await resolveAgentLineage(pool)).currentAccountId).toBe(newId);
+    expect(await resolveAccountRef(pool, 'role:AGENT')).toBe(newId);
     const store = new AgentScheduleRepository(pool);
     const created = await store.create({ title: '提醒', prompt: '', provider: 'claude', recurrence: { kind: 'daily', time: '09:00' }, timezone: 'Asia/Taipei', targets: [],
       task: { type: 'message', text: '固定通知' }, window: { mode: 'since_last_run' }, jitterMinutes: 0, enabled: true,
@@ -66,7 +66,8 @@ database('schedule targets after an Agent account swap (real database)', () => {
       }) as never,
     };
     const send = new AgentLineSendService({ messages: new MessageRepository(pool), worker, canWriteLine: async () => true, attachmentRoot: process.cwd() });
-    const service = new AgentScheduleService({ store, submit: vi.fn(), agentLineage: () => resolveAgentLineage(pool),
+    const service = new AgentScheduleService({ store, submit: vi.fn(),
+      resolveSendTarget: async (target) => { const live = await resolveSendTarget(pool, target); return live ? { ...target, ...live } : null; },
       sendSystemText: (input) => send.sendSystemText(input), now: () => new Date('2026-10-01T01:00:05Z') });
     await service.tick();
     await service.stop();
@@ -74,13 +75,13 @@ database('schedule targets after an Agent account swap (real database)', () => {
     expect(sent[0]).toMatchObject({ accountId: newId, chatType: 'group', chatId: 'g1', text: '固定通知' });
     const audit = (await pool.query('SELECT account_id,status,principal_id FROM agent_line_sends')).rows;
     expect(audit).toEqual([{ account_id: newId, status: 'sent', principal_id: 'system:schedule' }]);
-    expect((await store.get(created.scheduleId))?.delivery).toMatchObject({ mode: 'line_target', target: { accountId: oldId } });
+    expect((await store.get(created.scheduleId))?.delivery).toMatchObject({ mode: 'line_target', target: { accountId: 'role:AGENT' } });
     expect((await store.listRuns(created.scheduleId, 5)).map((run) => run.outcome)).toEqual(['sent']);
   });
 
-  it('moves persisted external schedule and queued job scopes with Agent replacement', async () => {
-    expect((await pool.query('SELECT external_account_scope FROM agent_schedules WHERE schedule_id = $1', [scopedScheduleId])).rows[0]?.external_account_scope).toEqual([newId]);
-    expect((await pool.query('SELECT mcp_account_scope FROM agent_jobs WHERE job_id = $1', [scopedJobId])).rows[0]?.mcp_account_scope).toEqual([newId]);
+  it('keeps persisted external schedule and queued job scopes as role references across Agent replacement', async () => {
+    expect((await pool.query('SELECT external_account_scope FROM agent_schedules WHERE schedule_id = $1', [scopedScheduleId])).rows[0]?.external_account_scope).toEqual(['role:AGENT']);
+    expect((await pool.query('SELECT mcp_account_scope FROM agent_jobs WHERE job_id = $1', [scopedJobId])).rows[0]?.mcp_account_scope).toEqual(['role:AGENT']);
     const schedules = new AgentScheduleRepository(pool);
     expect((await schedules.listExternalScoped([newId])).map((schedule) => schedule.scheduleId)).toContain(scopedScheduleId);
     await expect(schedules.updateExternalScoped(scopedScheduleId, { enabled: false }, [newId], [], new Date())).resolves.toMatchObject({ scheduleId: scopedScheduleId });

@@ -23,7 +23,7 @@ database('todo capture on the live ingress path', () => {
     await accounts.activateControl('agent', 1);
     await accounts.bindWorker({ accountId: 'agent', workerInstanceId: 'w1', controlEpoch: 1 });
     await accounts.applyWorkerLogin({ accountId: 'agent', workerInstanceId: 'w1', controlEpoch: 1 }, 'u-agent', 'Agent');
-    await pool.query("INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role) VALUES ('agent','direct',$1,$1,'PRIMARY_ADMIN')", [ADMIN]);
+    await pool.query("INSERT INTO account_administrators(chat_type,chat_id,user_id,role) VALUES ('direct',$1,$1,'PRIMARY_ADMIN')", [ADMIN]);
   });
   afterAll(async () => { await close?.(); });
 

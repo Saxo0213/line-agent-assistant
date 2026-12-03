@@ -44,10 +44,10 @@ database('Agent room shares conversation memory with the admin direct chat', () 
   const drain = async () => {
     await pool.query("UPDATE agent_jobs SET status = 'cancelled' WHERE status IN ('queued', 'running')");
   };
-  const sessionRows = async () => (await pool.query<{ account_id: string | null; chat_id: string | null; provider: string; source_type: string; external_session_id: string | null; generation: number }>(
-    'SELECT account_id, chat_id, provider, source_type, external_session_id, generation FROM agent_sessions ORDER BY source_type, account_id NULLS FIRST, chat_id, provider')).rows;
+  const sessionRows = async () => (await pool.query<{ chat_id: string | null; provider: string; source_type: string; external_session_id: string | null; generation: number }>(
+    'SELECT chat_id, provider, source_type, external_session_id, generation FROM agent_sessions ORDER BY source_type, chat_id NULLS FIRST, provider')).rows;
   const setBinding = async (bound: boolean) => {
-    await pool.query("DELETE FROM account_administrators WHERE account_id = $1", [AGENT]);
+    await pool.query('DELETE FROM account_administrators');
     if (bound) await admin.bindPrimary(AGENT, ADMIN_MID, ADMIN_MID);
   };
 
@@ -159,8 +159,8 @@ database('Agent room shares conversation memory with the admin direct chat', () 
     await pool.query('DELETE FROM agent_sessions');
     await setBinding(false);
     const queued = await agents.enqueueUiJob(request('codex')); // stamped with the room-own generation
-    await pool.query("INSERT INTO agent_sessions (account_id, chat_type, chat_id, provider, source_type, generation, external_session_id, workspace_path) VALUES ($1,'direct',$2,'codex','line',4,'admin-memory',$3)",
-      [AGENT, ADMIN_MID, WORKSPACE]);
+    await pool.query("INSERT INTO agent_sessions (chat_type, chat_id, provider, source_type, generation, external_session_id, workspace_path) VALUES ('direct',$1,'codex','line',4,'admin-memory',$2)",
+      [ADMIN_MID, WORKSPACE]);
     await setBinding(true);
     const claimed = (await agents.claimNext(AGENT_ROOM_KEY))!;
     expect(claimed.jobId).toBe(queued.jobId);
@@ -390,7 +390,7 @@ database('Agent room shares conversation memory with the admin direct chat', () 
     expect(lastSessionUpdate.length).toBeGreaterThanOrEqual(2);
     expect(firstJobUpdate).toBeGreaterThan(Math.max(...lastSessionUpdate));
     // The admin-direct (line) session UPDATE is among those preceding the first job update.
-    expect(statements.slice(0, firstJobUpdate).some((sql) => /UPDATE agent_sessions/.test(sql) && /source_type = 'line'/.test(sql))).toBe(true);
+    expect(statements.slice(0, firstJobUpdate).some((sql) => /UPDATE agent_sessions/.test(sql) && /chat_type = \$2/.test(sql))).toBe(true);
   });
 
   it('keeps the room claim lock order free of account row locks (no FOR UPDATE/SHARE on line_accounts in the new paths)', async () => {

@@ -333,9 +333,9 @@ describe('native SQLite3MC reader on generated fixture data', () => {
       await pool.query("UPDATE line_accounts SET product_role=NULL WHERE product_role='PRIMARY_ADMIN'");
       await pool.query("UPDATE line_accounts SET product_role='AGENT' WHERE account_id=$1", [agentAccountId]);
       await pool.query("UPDATE line_accounts SET product_role='PRIMARY_ADMIN' WHERE account_id=$1", [accountId]);
-      await pool.query("DELETE FROM account_administrators WHERE account_id=$1 AND role='PRIMARY_ADMIN'", [agentAccountId]);
-      await pool.query(`INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role)
-        VALUES ($1,'direct',$2,$3,'PRIMARY_ADMIN')`, [agentAccountId, `fixture-admin-chat-${suffix}`, ownMid]);
+      await pool.query("DELETE FROM account_administrators WHERE role='PRIMARY_ADMIN'");
+      await pool.query(`INSERT INTO account_administrators(chat_type,chat_id,user_id,role)
+        VALUES ('direct',$1,$2,'PRIMARY_ADMIN')`, [`fixture-admin-chat-${suffix}`, ownMid]);
       const source = await repository.bindVerifiedExternalSource({ accountId, ownMid, sourceIdentity: `synthetic-fixture-${suffix}` });
       const observations = observationsFromNativeFixture(decodedNativeFixtureRows.length > 0 ? decodedNativeFixtureRows : await captureNativeFixtureRows());
       const firstCursor = { history: { sourceRows: observations.length }, highWater: { sourceRows: observations.length } };

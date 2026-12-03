@@ -14,7 +14,7 @@ export const isTodoToolName = (name: string): name is TodoToolName => (TODO_TOOL
 
 /** Text limit of one todo, in characters. */
 export const TODO_TEXT_MAX = 500;
-/** A todo that was closed (done or dismissed) longer ago than this is deleted. An archived todo is never deleted. */
+/** A todo that was closed (done or dismissed) longer ago than this is deleted. An archived todo and a pinned todo are never deleted. */
 export const TODO_RETENTION_DAYS = 90;
 /** Most todos that one list call returns. */
 export const TODO_LIST_MAX = 200;
@@ -85,6 +85,8 @@ export const TodoSchema = z.strictObject({
   createdAt: z.iso.datetime({ offset: true }),
   updatedAt: z.iso.datetime({ offset: true }),
   closedAt: z.iso.datetime({ offset: true }).nullable(),
+  /** The time of the pin; null when the todo is not pinned. Only an open todo is pinned. */
+  pinnedAt: z.iso.datetime({ offset: true }).nullable(),
   /** Only on a todo that other todos merged into: all its messages (its own first), oldest first. */
   merged: z.array(TodoMergedMessageSchema).optional(),
 });

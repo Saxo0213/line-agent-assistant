@@ -30,9 +30,9 @@ database('external monitor foundation', () => {
     await pool.query("UPDATE line_accounts SET product_role=NULL WHERE product_role='PRIMARY_ADMIN'");
     await pool.query("UPDATE line_accounts SET product_role='AGENT' WHERE account_id=$1", [agentAccountId]);
     await pool.query("UPDATE line_accounts SET product_role='PRIMARY_ADMIN' WHERE account_id=$1", [accountId]);
-    await pool.query("DELETE FROM account_administrators WHERE account_id=$1 AND role='PRIMARY_ADMIN'", [agentAccountId]);
-    await pool.query(`INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role)
-      VALUES ($1,'direct','external-admin-chat',$2,'PRIMARY_ADMIN')`, [agentAccountId, `verified-mid-${accountId}`]);
+    await pool.query("DELETE FROM account_administrators WHERE role='PRIMARY_ADMIN'");
+    await pool.query(`INSERT INTO account_administrators(chat_type,chat_id,user_id,role)
+      VALUES ('direct','external-admin-chat',$1,'PRIMARY_ADMIN')`, [`verified-mid-${accountId}`]);
     const binding = await repository.bindVerifiedExternalSource({
       accountId, ownMid: `verified-mid-${accountId}`, sourceIdentity: `official-db-profile-${accountId}`,
       ...(initialImport ? { initialImport } : {}),
@@ -1272,10 +1272,10 @@ database('external monitor foundation', () => {
     const { sourceId, generation } = await createSource(accountId);
     const observation = { observationId: 'admin-row', canonicalMessageId: 'native-admin', chatType: 'direct' as const,
       chatId: 'chat', senderId: 'person', kind: 'text', text: 'must not project', occurredAt: '2026-10-17T00:00:00Z' };
-    await pool.query("UPDATE account_administrators SET chat_id='replacement-admin-chat' WHERE account_id='external-test-agent' AND role='PRIMARY_ADMIN'");
+    await pool.query("UPDATE account_administrators SET chat_id='replacement-admin-chat' WHERE role='PRIMARY_ADMIN'");
     await expect(stageBatch({ accountId, sourceId, generation, expectedCheckpoint: null, batchId: 'admin-version-changed', cursor: { head: 1 },
       observations: [observation] })).rejects.toThrow('External administrator binding is stale');
-    await pool.query("UPDATE account_administrators SET user_id='replacement-admin-mid' WHERE account_id='external-test-agent' AND role='PRIMARY_ADMIN'");
+    await pool.query("UPDATE account_administrators SET user_id='replacement-admin-mid' WHERE role='PRIMARY_ADMIN'");
     await expect(stageBatch({ accountId, sourceId, generation, expectedCheckpoint: null, batchId: 'admin-mid-changed', cursor: { head: 1 },
       observations: [observation] }))
       .rejects.toThrow('External administrator binding is stale');
@@ -1876,12 +1876,11 @@ database('external monitor foundation', () => {
     expect((await pool.query('SELECT count(*) FROM messages WHERE account_id=$1 AND message_id=$2', [firstAccount, accountBId])).rows[0]?.count).toBe('1');
     expect((await pool.query('SELECT count(*) FROM messages WHERE account_id=$1 AND message_id=$2', [secondAccount, accountBId])).rows[0]?.count).toBe('1');
 
-    const agentAccountId = 'external-test-agent';
     await pool.query("UPDATE line_accounts SET product_role=NULL WHERE account_id=$1", [secondAccount]);
     await pool.query("UPDATE line_accounts SET product_role='PRIMARY_ADMIN' WHERE account_id=$1", [firstAccount]);
-    await pool.query("DELETE FROM account_administrators WHERE account_id=$1 AND role='PRIMARY_ADMIN'", [agentAccountId]);
-    await pool.query(`INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role)
-      VALUES ($1,'direct','external-admin-chat',$2,'PRIMARY_ADMIN')`, [agentAccountId, `verified-mid-${firstAccount}`]);
+    await pool.query("DELETE FROM account_administrators WHERE role='PRIMARY_ADMIN'");
+    await pool.query(`INSERT INTO account_administrators(chat_type,chat_id,user_id,role)
+      VALUES ('direct','external-admin-chat',$1,'PRIMARY_ADMIN')`, [`verified-mid-${firstAccount}`]);
     const reselected = await repository.bindVerifiedExternalSource({
       accountId: firstAccount, ownMid: `verified-mid-${firstAccount}`, sourceIdentity: 'official-db-profile-a-reselected',
     });

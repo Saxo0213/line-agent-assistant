@@ -1,5 +1,6 @@
 import type { ConversationKey } from '@line-agent/contracts';
 import type { Pool, PoolClient } from 'pg';
+import { currentRoleAccountSql } from './account-ref.js';
 import { conversationTitleSql, PEER_CONTACT_JOIN } from './name-resolution.js';
 
 export interface RoomActivationScope extends ConversationKey {
@@ -28,18 +29,22 @@ export async function replacePrimaryAdministratorRow(client: PoolClient, account
   expectedVersion: number | null): Promise<number | null> {
   await lock(client, `room-activation-admin:${accountId}`);
   const current = await client.query<{ version: string }>(
-    'SELECT version FROM account_administrator_versions WHERE account_id = $1 FOR UPDATE', [accountId],
+    `SELECT version FROM account_administrator_versions WHERE agent_role = 'AGENT' AND ${currentRoleAccountSql('$1', 'AGENT')} FOR UPDATE`, [accountId],
   );
   if (expectedVersion === null ? current.rowCount !== 0 : Number(current.rows[0]?.version) !== expectedVersion) return null;
-  if (current.rowCount) await client.query('DELETE FROM account_administrators WHERE account_id = $1 AND role = $2', [accountId, 'PRIMARY_ADMIN']);
-  await client.query(
-    `INSERT INTO account_administrators(account_id, chat_type, chat_id, user_id, role)
-     VALUES ($1, 'direct', $2, $3, 'PRIMARY_ADMIN')`, [accountId, chatId, userId],
+  if (current.rowCount) await client.query(
+    `DELETE FROM account_administrators WHERE agent_role = 'AGENT' AND role = $2 AND ${currentRoleAccountSql('$1', 'AGENT')}`,
+    [accountId, 'PRIMARY_ADMIN']);
+  const inserted = await client.query(
+    `INSERT INTO account_administrators(agent_role, chat_type, chat_id, user_id, role)
+     SELECT 'AGENT', 'direct', $2, $3, 'PRIMARY_ADMIN' WHERE ${currentRoleAccountSql('$1', 'AGENT')}`, [accountId, chatId, userId],
   );
-  // Free mode belongs to the former administrator: it stops with the change.
-  await client.query('DELETE FROM room_free_mode WHERE account_id = $1', [accountId]);
+  if (!inserted.rowCount) return null;
+  // Free mode belongs to the former administrator: it stops with the change. The rows belong to the Agent role, so the delete applies
+  // when the account holds the AGENT role now.
+  await client.query(`DELETE FROM room_free_mode WHERE ${currentRoleAccountSql('$1', 'AGENT')}`, [accountId]);
   const updated = await client.query<{ version: string }>(
-    'SELECT version FROM account_administrator_versions WHERE account_id = $1', [accountId],
+    "SELECT version FROM account_administrator_versions WHERE agent_role = 'AGENT'",
   );
   return Number(updated.rows[0]?.version);
 }

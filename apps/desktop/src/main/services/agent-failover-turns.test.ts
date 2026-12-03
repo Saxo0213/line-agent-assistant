@@ -6,7 +6,7 @@ import { AgentFailoverTurns, ALL_SOURCES_EXHAUSTED_TEXT, ATTEMPT_CAP_TEXT, QUOTA
 
 type FailedEvent = Extract<AgentEvent, { type: 'failed' }>;
 const sessionKey = { accountId: 'a', chatType: 'direct', chatId: 'c', provider: 'claude', sourceType: 'line' } as SessionKey;
-const lineage = JSON.stringify(['line', 'a', 'direct', 'c']);
+const lineage = JSON.stringify(['line', 'direct', 'c']);
 const queueKey = { accountId: 'a', chatType: 'direct', chatId: 'c' } as const;
 
 const failed = (code: string, extra: Partial<FailedEvent> = {}): FailedEvent => ({ type: 'failed', code, message: `${code} message`, retryable: true, ...extra });

@@ -96,8 +96,18 @@ export function Todos({ api, accounts, conversations, headingRef, revision, onCo
     finally { setBusyId(null); }
   }
 
+  async function togglePin(todo: Todo) {
+    if (busyId) return;
+    setBusyId(todo.todoId);
+    try { await api.setTodoPinned(todo.todoId, todo.pinnedAt === null); await load(); }
+    catch (failure) { setError(safeErrorText(failure, text('todoActionFailed'))); }
+    finally { setBusyId(null); }
+  }
+
   const selectable = useMemo(() => tab === 'open' ? (page?.todos ?? []).filter((todo) => todo.status === 'open') : [], [page, tab]);
   const selectedCount = selectable.filter((todo) => selected.has(todo.todoId)).length;
+  /** A pinned todo cannot be dismissed or archived, so these bulk actions skip it. */
+  const selectedUnpinnedCount = selectable.filter((todo) => selected.has(todo.todoId) && todo.pinnedAt === null).length;
   const allSelected = selectable.length > 0 && selectedCount === selectable.length;
   const actionBusy = busyId !== null;
   useEffect(() => { setSelected(new Set()); }, [range, customSince, tab, historyType, chat, sender]);
@@ -122,7 +132,7 @@ export function Todos({ api, accounts, conversations, headingRef, revision, onCo
 
   async function changeSelected(next: TodoSettableStatus) {
     if (busyId) return;
-    const targets = selectable.filter((todo) => selected.has(todo.todoId));
+    const targets = selectable.filter((todo) => selected.has(todo.todoId) && (next === 'done' || todo.pinnedAt === null));
     if (targets.length === 0) return;
     setBusyId('batch');
     let failed = 0;
@@ -198,8 +208,8 @@ export function Todos({ api, accounts, conversations, headingRef, revision, onCo
         onChange={(event) => setSelected(event.target.checked ? new Set(selectable.map((todo) => todo.todoId)) : new Set())} />{text('todoSelectAll')}</label>
       <span className="muted">{text('todoSelectedCount', { arg0: selectedCount })}</span>
       <button type="button" disabled={actionBusy || selectedCount === 0} onClick={() => void changeSelected('done')}>{text('todoBatchDone')}</button>
-      <button type="button" disabled={actionBusy || selectedCount === 0} onClick={() => void changeSelected('dismissed')}>{text('todoBatchDismiss')}</button>
-      <button type="button" disabled={actionBusy || selectedCount === 0} onClick={() => void changeSelected('archived')}>{text('todoBatchArchive')}</button>
+      <button type="button" disabled={actionBusy || selectedUnpinnedCount === 0} onClick={() => void changeSelected('dismissed')}>{text('todoBatchDismiss')}</button>
+      <button type="button" disabled={actionBusy || selectedUnpinnedCount === 0} onClick={() => void changeSelected('archived')}>{text('todoBatchArchive')}</button>
     </div>}
     <ul className="todo-list">{(page?.todos ?? []).map((todo) => <li className="todo-row" key={todo.todoId} data-status={todo.status}>
       <div className="todo-meta">
@@ -208,6 +218,7 @@ export function Todos({ api, accounts, conversations, headingRef, revision, onCo
         <strong>{todo.chatTitle || text('todoUnknownChat')}</strong>
         <span className="todo-sender">{senderOf(todo.senderName, todo.senderId)}</span>
         <span className="badge">{sourceLabel(todo.source)}</span>
+        {todo.pinnedAt !== null && <span className="badge todo-pinned-badge">{text('todoPinned')}</span>}
         {todo.status !== 'open' && <span className="badge">{statusLabel(todo.status)}</span>}
         <time className="muted" dateTime={todo.createdAt}>{formatTime(todo.createdAt)}</time>
         {todo.closedAt && <span className="muted todo-closed-at">{text('todoClosedAt', { arg0: formatTime(todo.closedAt) })}</span>}
@@ -224,8 +235,10 @@ export function Todos({ api, accounts, conversations, headingRef, revision, onCo
       <div className="button-row">
         {todo.status === 'open'
           ? <><button type="button" disabled={busyId !== null} onClick={() => void change(todo, 'done')}>{text('todoActionDone')}</button>
-            <button type="button" disabled={busyId !== null} onClick={() => void change(todo, 'dismissed')}>{text('todoActionDismiss')}</button>
-            <button type="button" disabled={busyId !== null} onClick={() => void change(todo, 'archived')}>{text('todoActionArchive')}</button></>
+            <button type="button" disabled={busyId !== null || todo.pinnedAt !== null} onClick={() => void change(todo, 'dismissed')}>{text('todoActionDismiss')}</button>
+            <button type="button" disabled={busyId !== null || todo.pinnedAt !== null} onClick={() => void change(todo, 'archived')}>{text('todoActionArchive')}</button>
+            <button type="button" aria-pressed={todo.pinnedAt !== null} disabled={busyId !== null} onClick={() => void togglePin(todo)}>
+              {todo.pinnedAt !== null ? text('todoActionUnpin') : text('todoActionPin')}</button></>
           : todo.status === 'skipped'
             ? <button type="button" disabled={busyId !== null} onClick={() => void change(todo, 'open')}>{text('todoActionAddTodo')}</button>
             : <button type="button" disabled={busyId !== null} onClick={() => void change(todo, 'open')}>{text('todoActionReopen')}</button>}

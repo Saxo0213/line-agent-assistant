@@ -53,7 +53,8 @@ export interface PendingFailureInput {
 }
 
 /**
- * The route key text of a session or queue key: JSON `["ui"]` or `["line",accountId,chatType,chatId]`.
+ * The route key text of a session or queue key: JSON `["ui"]` or `["line",chatType,chatId]`. The key of a LINE chat has no account:
+ * the route belongs to the Agent role, so a replacement of the Agent account keeps it (migration 140).
  * The Agent room key gives `["ui"]`. The scheduled-run queue key has no route and is refused.
  */
 export function routeKeyFor(key: { accountId: string | null; chatType?: string | null; chatId?: string | null }): string {
@@ -61,7 +62,7 @@ export function routeKeyFor(key: { accountId: string | null; chatType?: string |
     if (key.chatType === 'schedule') throw new Error('A scheduled-run queue key has no route key');
     return JSON.stringify(['ui']);
   }
-  return JSON.stringify(['line', key.accountId, key.chatType ?? null, key.chatId ?? null]);
+  return JSON.stringify(['line', key.chatType ?? null, key.chatId ?? null]);
 }
 
 /** CTA normalized (pending_failover.rs:103): split on whitespace and join with one space. */

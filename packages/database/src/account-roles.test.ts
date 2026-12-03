@@ -38,7 +38,7 @@ database('fixed account role slots', () => {
     accounts = new AccountRepository(pool);
   });
   beforeEach(async () => {
-    await pool.query('TRUNCATE line_accounts CASCADE');
+    await pool.query('TRUNCATE line_accounts, account_administrators, account_administrator_versions CASCADE');
     await pool.query('UPDATE account_control SET control_epoch=1 WHERE singleton=true');
   });
   afterAll(async () => { await close?.(); });
@@ -70,8 +70,8 @@ database('fixed account role slots', () => {
     await pool.query(`INSERT INTO attachments(attachment_id,external_attachment_id,account_id,message_id,chat_type,chat_id,kind,name,mime_type,size_bytes,status,relative_path,sha256)
       VALUES ('00000000-0000-4000-8000-000000000001','old-external',$1,'old-message','direct','old-chat','file','archive.txt','text/plain',12,'ready','old/archive.txt',repeat('a',64))`, [old.accountId]);
     const adminMid = `u${'d'.repeat(32)}`;
-    await pool.query(`INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role)
-      VALUES ($1,'direct',$2,$2,'PRIMARY_ADMIN')`, [old.accountId, adminMid]);
+    await pool.query(`INSERT INTO account_administrators(chat_type,chat_id,user_id,role)
+      VALUES ('direct',$1,$1,'PRIMARY_ADMIN')`, [adminMid]);
     const epoch = await accounts.getControlState();
     await accounts.revokeControl(epoch.controlEpoch);
     await accounts.clearStoppedWorkerBinding({ accountId: old.accountId, workerInstanceId: 'old-worker', controlEpoch: 0 });
@@ -98,8 +98,9 @@ database('fixed account role slots', () => {
       .toEqual([{ attachment_id: '00000000-0000-4000-8000-000000000001', relative_path: 'old/archive.txt', sha256: 'a'.repeat(64) }]);
     expect(await accounts.resolveCapabilities(old.accountId)).toMatchObject({ productRole: null, connectionMode: 'OFFLINE', canWriteLine: false });
     expect(await accounts.applyWorkerLogin({ accountId: old.accountId, workerInstanceId: 'old-worker', controlEpoch: stoppedEpoch.controlEpoch }, mid, 'Old Agent')).toBe(false);
-    expect((await pool.query('SELECT account_id FROM account_administrators WHERE account_id=ANY($1)', [[old.accountId, replaced.account.accountId]])).rows)
-      .toEqual([{ account_id: replaced.account.accountId }]);
+    // The binding belongs to the Agent role: the replacement does not rewrite the row.
+    expect((await pool.query('SELECT chat_id,user_id FROM account_administrators')).rows)
+      .toEqual([{ chat_id: adminMid, user_id: adminMid }]);
     const repairedAdmin = (await pool.query(`SELECT account_id,own_mid,connection_mode,status,auto_login_on_startup,
       worker_instance_id,selected_source_id FROM line_accounts WHERE product_role='PRIMARY_ADMIN'`)).rows[0];
     expect(repairedAdmin).toMatchObject({ own_mid: adminMid, connection_mode: 'OFFLINE', status: 'disconnected',
@@ -119,12 +120,12 @@ database('fixed account role slots', () => {
     expect(holder).toMatchObject({ own_mid: mid, status: 'disconnected', connection_mode: 'OFFLINE',
       auto_login_on_startup: false, worker_instance_id: null, worker_binding_epoch: null,
       selected_source_id: null, selected_source_generation: null });
-    const version = (await pool.query('SELECT version FROM account_administrator_versions WHERE account_id=$1', [agent.accountId])).rows[0].version;
+    const version = (await pool.query("SELECT version FROM account_administrator_versions WHERE agent_role='AGENT'")).rows[0].version;
     expect(await accounts.bindPrimaryAdministrator(agent.accountId, mid, mid)).toBe(true);
     expect((await pool.query("SELECT account_id FROM line_accounts WHERE product_role='PRIMARY_ADMIN'")).rows).toEqual([{ account_id: holder.account_id }]);
-    expect((await pool.query('SELECT account_id,chat_id,user_id FROM account_administrators')).rows)
-      .toEqual([{ account_id: agent.accountId, chat_id: mid, user_id: mid }]);
-    expect((await pool.query('SELECT version FROM account_administrator_versions WHERE account_id=$1', [agent.accountId])).rows[0].version).toBe(version);
+    expect((await pool.query('SELECT chat_id,user_id FROM account_administrators')).rows)
+      .toEqual([{ chat_id: mid, user_id: mid }]);
+    expect((await pool.query("SELECT version FROM account_administrator_versions WHERE agent_role='AGENT'")).rows[0].version).toBe(version);
     expect((await pool.query('SELECT count(*) FROM line_account_sources')).rows[0].count).toBe('0');
   });
 
@@ -133,7 +134,7 @@ database('fixed account role slots', () => {
     await accounts.setOwnMid(agent.accountId, `u${'a'.repeat(32)}`);
     const existingMid = `u${'b'.repeat(32)}`;
     await accounts.bindPrimaryAdminFromExternalMonitor({ mid: existingMid, correlationId: 'existing-admin' });
-    await pool.query('DELETE FROM account_administrators WHERE account_id=$1', [agent.accountId]);
+    await pool.query('DELETE FROM account_administrators');
     const differentMid = `u${'c'.repeat(32)}`;
     await expect(accounts.bindPrimaryAdministrator(agent.accountId, differentMid, differentMid)).rejects.toThrow('PRIMARY_ADMIN_IDENTITY_CONFLICT');
     expect((await pool.query('SELECT count(*) FROM account_administrators')).rows[0].count).toBe('0');
@@ -202,13 +203,13 @@ database('fixed account role slots', () => {
     const holderMid = `u${'b'.repeat(32)}`;
     await accounts.bindPrimaryAdminFromExternalMonitor({ mid: holderMid, correlationId: 'conflicting-admin' });
     const bindingMid = `u${'c'.repeat(32)}`;
-    await pool.query('UPDATE account_administrators SET chat_id=$2,user_id=$2 WHERE account_id=$1', [agent.accountId, bindingMid]);
+    await pool.query('UPDATE account_administrators SET chat_id=$1,user_id=$1', [bindingMid]);
     const control = await accounts.getControlState();
     await expect(accounts.replaceAgentAccount(agent.accountId, control.controlEpoch)).rejects.toThrow('PRIMARY_ADMIN_IDENTITY_CONFLICT');
     expect(await accounts.getAccount(agent.accountId)).toMatchObject({ productRole: 'AGENT', ownMid: `u${'a'.repeat(32)}` });
     expect(await accounts.getControlState()).toEqual(control);
     expect((await pool.query('SELECT count(*) FROM line_accounts')).rows[0].count).toBe('2');
-    expect((await pool.query('SELECT user_id FROM account_administrators WHERE account_id=$1', [agent.accountId])).rows).toEqual([{ user_id: bindingMid }]);
+    expect((await pool.query('SELECT user_id FROM account_administrators')).rows).toEqual([{ user_id: bindingMid }]);
   });
 
   it('does not retire the old Agent or create a second slot on a failed or duplicate replacement', async () => {
@@ -253,7 +254,7 @@ database('fixed account role slots', () => {
     await accounts.reserveAccountSlot();
     await pool.query("UPDATE line_accounts SET own_mid='agent-mid' WHERE product_role='AGENT'");
     await expect(accounts.reserveAccountSlot()).rejects.toThrow(/verified primary admin binding/i);
-    await pool.query("INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role) VALUES ((SELECT account_id FROM line_accounts WHERE product_role='AGENT'),'direct','admin-chat','admin-mid','PRIMARY_ADMIN')");
+    await pool.query("INSERT INTO account_administrators(chat_type,chat_id,user_id,role) VALUES ('direct','admin-chat','admin-mid','PRIMARY_ADMIN')");
     const admin = await accounts.reserveAccountSlot();
     expect(admin.productRole).toBe('PRIMARY_ADMIN');
     await pool.query("UPDATE line_accounts SET own_mid='admin-mid' WHERE product_role='PRIMARY_ADMIN'");
@@ -264,24 +265,33 @@ database('fixed account role slots', () => {
   it('backfills roles only for the exact verified binding pair, regardless of connection status', async () => {
     const migration = (await loadMigrations()).find(({ name }) => name === '026_fixed_account_roles.sql')!;
     const backfill = migration.sql.slice(0, migration.sql.indexOf('CREATE UNIQUE INDEX'));
-    await pool.query('TRUNCATE line_accounts CASCADE');
+    // The backfill reads the legacy shape (account_id); migration 144 moved the binding to the Agent role. Swap in a legacy table.
+    await pool.query('ALTER TABLE account_administrators RENAME TO account_administrators_agent_role');
+    await pool.query(`CREATE TABLE account_administrators (account_id text NOT NULL REFERENCES line_accounts(account_id) ON DELETE CASCADE,
+      chat_type text NOT NULL, chat_id text NOT NULL, user_id text NOT NULL, role text NOT NULL)`);
+    try {
+    await pool.query('TRUNCATE line_accounts, account_administrators, account_administrator_versions CASCADE');
     await pool.query(backfill);
     expect((await pool.query('SELECT count(*) FROM line_accounts WHERE product_role IS NOT NULL')).rows[0].count).toBe('0');
     await pool.query("INSERT INTO line_accounts(account_id,own_mid) VALUES ('legacy-agent','agent-mid')");
     await pool.query("INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role) VALUES ('legacy-agent','direct','admin-chat','admin-mid','PRIMARY_ADMIN')");
     await pool.query(backfill);
     expect((await pool.query('SELECT count(*) FROM line_accounts WHERE product_role IS NOT NULL')).rows[0].count).toBe('0');
-    await pool.query('TRUNCATE line_accounts CASCADE');
+    await pool.query('TRUNCATE line_accounts, account_administrators, account_administrator_versions CASCADE');
     await pool.query("INSERT INTO line_accounts(account_id,own_mid) VALUES ('legacy-agent','agent-mid'),('legacy-admin','admin-mid'),('ambiguous','other-mid')");
     await pool.query("INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role) VALUES ('legacy-agent','direct','admin-chat','admin-mid','PRIMARY_ADMIN')");
     await pool.query(backfill);
     expect((await pool.query('SELECT count(*) FROM line_accounts WHERE product_role IS NOT NULL')).rows[0].count).toBe('0');
-    await pool.query('TRUNCATE line_accounts CASCADE');
+    await pool.query('TRUNCATE line_accounts, account_administrators, account_administrator_versions CASCADE');
     await pool.query("INSERT INTO line_accounts(account_id,own_mid,status) VALUES ('legacy-agent','agent-mid','disconnected'),('legacy-admin','admin-mid','reauth_required')");
     await pool.query("INSERT INTO account_administrators(account_id,chat_type,chat_id,user_id,role) VALUES ('legacy-agent','direct','admin-chat','admin-mid','PRIMARY_ADMIN')");
     await pool.query(backfill);
     expect((await pool.query("SELECT account_id,product_role FROM line_accounts WHERE account_id LIKE 'legacy-%' ORDER BY account_id")).rows)
       .toEqual([{ account_id: 'legacy-admin', product_role: 'PRIMARY_ADMIN' }, { account_id: 'legacy-agent', product_role: 'AGENT' }]);
+    } finally {
+      await pool.query('DROP TABLE account_administrators');
+      await pool.query('ALTER TABLE account_administrators_agent_role RENAME TO account_administrators');
+    }
   });
 });
 
@@ -297,7 +307,7 @@ database('External Monitor primary admin display name', () => {
   afterAll(async () => { await close?.(); });
 
   it('uses the supplied name for a new slot, preserves or updates an existing name, and excludes names from audit details', async () => {
-    await pool.query('TRUNCATE line_accounts CASCADE');
+    await pool.query('TRUNCATE line_accounts, account_administrators, account_administrator_versions CASCADE');
     const created = await accounts.bindPrimaryAdminFromExternalMonitor({ mid, correlationId: 'name-create', displayName: '  Admin LINE  ', picturePath: '/admin-photo' });
     expect(created.ok).toBe(true);
     let row = (await pool.query("SELECT display_name,picture_path FROM line_accounts WHERE product_role='PRIMARY_ADMIN'")).rows[0];
@@ -305,18 +315,18 @@ database('External Monitor primary admin display name', () => {
     expect(JSON.stringify((await pool.query("SELECT details FROM audit_logs WHERE action='primary_admin_bound_external_monitor'")).rows))
       .not.toContain('Admin LINE');
 
-    await pool.query('TRUNCATE line_accounts CASCADE');
+    await pool.query('TRUNCATE line_accounts, account_administrators, account_administrator_versions CASCADE');
     await accounts.bindPrimaryAdminFromExternalMonitor({ mid, correlationId: 'name-default', displayName: null });
     row = (await pool.query("SELECT display_name FROM line_accounts WHERE product_role='PRIMARY_ADMIN'")).rows[0];
     expect(row.display_name).toBe('Primary Admin');
 
-    await pool.query('TRUNCATE line_accounts CASCADE');
+    await pool.query('TRUNCATE line_accounts, account_administrators, account_administrator_versions CASCADE');
     await pool.query("INSERT INTO line_accounts(account_id,display_name,product_role,picture_path) VALUES ('existing-admin','Existing Name','PRIMARY_ADMIN','https://profile.line-scdn.net/existing')");
     await accounts.bindPrimaryAdminFromExternalMonitor({ mid, correlationId: 'name-preserve', displayName: null });
     row = (await pool.query("SELECT display_name,picture_path FROM line_accounts WHERE product_role='PRIMARY_ADMIN'")).rows[0];
     expect(row).toEqual({ display_name: 'Existing Name', picture_path: 'https://profile.line-scdn.net/existing' });
 
-    await pool.query('TRUNCATE line_accounts CASCADE');
+    await pool.query('TRUNCATE line_accounts, account_administrators, account_administrator_versions CASCADE');
     await pool.query("INSERT INTO line_accounts(account_id,display_name,product_role) VALUES ('existing-admin','Existing Name','PRIMARY_ADMIN')");
     await accounts.bindPrimaryAdminFromExternalMonitor({ mid, correlationId: 'name-update', displayName: 'New Name' });
     row = (await pool.query("SELECT display_name FROM line_accounts WHERE product_role='PRIMARY_ADMIN'")).rows[0];
