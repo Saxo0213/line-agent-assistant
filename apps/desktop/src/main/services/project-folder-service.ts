@@ -25,7 +25,7 @@ export const PROJECT_FOLDER_TEXT = {
   notFound: '請提供已存在的資料夾路徑',
   notAbsolute: '請提供完整的絕對路徑，例如 D:\\公司\\專案',
   forbidden: '此路徑受系統保護，請改選其他資料夾。',
-  unsupportedChars: '路徑請避開這些字元：( ) [ ] { } * ? ! ^ # " ` < > |',
+  unsupportedChars: '路徑含有 Windows 不允許的字元：< > " | ? *',
   usage: '用法：/folder <絕對路徑>（唯讀）、/folder rw <絕對路徑>（讀寫）、/folder（列出）、/folder off [絕對路徑]（解除）',
   failed: '專案資料夾設定失敗，請稍後再試',
 } as const;

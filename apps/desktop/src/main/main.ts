@@ -377,6 +377,8 @@ async function initializeServices(): Promise<void> {
       },
       pendingNotice: () => updateCheck?.pendingLineNotice() ?? null,
       clearNotice: async () => { await updateCheck?.clearLineNotice(); },
+      pendingAdminNotice: () => updateCheck?.pendingAdminNotice() ?? null,
+      clearAdminNotice: async () => { await updateCheck?.clearAdminNotice(); },
     },
     mcpLocalClientAppPath: app.getAppPath(), mcpLocalClientPackaged: app.isPackaged,
     previewCacheRoot: path.join(app.getPath('userData'), 'cache', 'line-image-previews'),
@@ -553,7 +555,7 @@ async function createWindow(setupOnly = false) {
     return localeRequest({ senderId: event.sender.id, url: event.senderFrame?.url ?? '' }, payload);
   });
   updateCheck ??= createUpdateCheckService({ currentVersion: app.getVersion(), fetch: (url, init) => net.fetch(url, init),
-    canAutoInstall: app.isPackaged, getUpdater: loadAppUpdater, prepareInstall: () => lifecycle.prepareExit(),
+    canAutoInstall: app.isPackaged, packaged: app.isPackaged, getUpdater: loadAppUpdater, prepareInstall: () => lifecycle.prepareExit(),
     // No connected service means no Agent job and no LINE send exist, so the app counts as idle.
     isIdle: async () => connectedService?.isIdle ? connectedService.isIdle() : { idle: true, reason: null },
     onAutoInstall: reportAutoInstallEvent,

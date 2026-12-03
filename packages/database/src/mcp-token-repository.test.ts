@@ -848,6 +848,22 @@ database('MCP token & audit repository and target/time message queries', () => {
     expect((await tokens.verifyInternalAgentAccess({ context: friendCtx })).todoTools).toEqual([]);
     expect((await tokens.listAuditRecords(30)).some((row) => row.toolName === 'todo_update' && row.action === 'AUTH_REJECTED' && row.disposition === 'PERMISSION_DENIED')).toBe(true);
 
+    // Reply tools: only a LINE job in a direct chat (the Primary Admin or a granted friend). The chat comes from the job row. A group job
+    // and the UI never get them.
+    const replyCall = (context: Parameters<McpTokenRepository['executeForInternalAgent']>[0]['context'], toolName: 'reply_plan' | 'reply_item' | 'reply_item_skip') =>
+      tokens.executeForInternalAgent({ context, toolName, execute: async ({ ownChat }) => ({ data: ownChat, resultCount: 1 }) });
+    for (const toolName of ['reply_plan', 'reply_item', 'reply_item_skip'] as const) {
+      expect(await replyCall(adminDirectCtx, toolName)).toEqual({ accountId: 'account-agent', chatType: 'direct', chatId: 'chat-admin-direct' });
+      expect(await replyCall(friendCtx, toolName)).toMatchObject({ chatType: 'direct', chatId: 'chat-friend-direct' });
+      await expect(replyCall(groupCtx, toolName)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      await expect(replyCall({ sourceType: 'line', jobId: adminGroupJob }, toolName)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      await expect(replyCall({ sourceType: 'ui' }, toolName)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+    }
+    expect((await tokens.verifyInternalAgentAccess({ context: adminDirectCtx })).replyTools).toBe(true);
+    expect((await tokens.verifyInternalAgentAccess({ context: friendCtx })).replyTools).toBe(true);
+    expect((await tokens.verifyInternalAgentAccess({ context: groupCtx })).replyTools).toBe(false);
+    expect((await tokens.verifyInternalAgentAccess({ context: { sourceType: 'ui' } })).replyTools).toBe(false);
+
     // Download folder tools: full for the Primary Admin and the UI, own chat only for a whitelisted user (direct or group), none for a
     // room member (free mode). Re-derived on every call; the default folder tool is refused for the whitelisted user and audited.
     const freeMessageId = `msg-free-${randomUUID()}`;

@@ -261,6 +261,8 @@ describe('agentTaskWakePrompt', () => {
     expect(prompt).toMatch(/<<<<\n[\s\S]*Thursday works[\s\S]*\n>>>>/);
     expect(prompt).not.toContain('secret');
     expect(prompt.match(/no longer available/g)).toHaveLength(2);
+    expect(prompt.match(/Follow the Interaction rules of the linejs-mcp skill/g)).toHaveLength(1);
+    expect(prompt).toContain('do not repeat the question');
     const admin = agentTaskWakePrompt(input({ hasSession: true, adminMid: 'u-wu', messages, wake: { reason: 'message', payload: [{ reason: 'message', ...ref }] } }));
     expect(admin).toContain('[LINEJS: this came from your admin.]');
   });

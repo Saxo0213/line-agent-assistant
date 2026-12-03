@@ -271,6 +271,39 @@ describe('ScheduleForwardService mention Agent dispatch', () => {
   });
 });
 
+describe('ScheduleForwardService text part target', () => {
+  const part = { workId: WORK_ID, runId: 'run-1', partIndex: 0, kind: 'text', text: 'hello', attachmentId: null, filename: null, state: 'pending',
+    accountId: 'agent', chatType: 'group', chatId: 'g1', messageId: 'm1', target: { ...agentTarget, accountId: 'acc-old' } };
+  function harness(resolveAgentTarget?: (target: typeof agentTarget) => Promise<typeof agentTarget>) {
+    let served = false;
+    const store = {
+      recover: vi.fn(async () => undefined), settle: vi.fn(async () => undefined), valid: vi.fn(async () => true), mark: vi.fn(async () => true),
+      pending: vi.fn(async () => { if (served) return []; served = true; return [part]; }),
+      pendingNotifications: vi.fn(async () => []), markNotification: vi.fn(async () => true),
+      pendingAgentDispatches: vi.fn(async () => []), markAgentDispatch: vi.fn(async () => true), queuedAgentJobs: vi.fn(async () => 0),
+    };
+    const sender = { sendSystemText: vi.fn(async (_input: unknown) => ({ status: 'sent' as const })) };
+    const onError = vi.fn();
+    const service = new ScheduleForwardService({ store, messages: {} as never, sender, publish: vi.fn(), onError,
+      ...(resolveAgentTarget ? { resolveAgentTarget } : {}) } as never);
+    return { store, sender, onError, service };
+  }
+
+  it('sends to the current Agent account when the stored target names a former one', async () => {
+    const h = harness(async (target) => ({ ...target, accountId: 'agent' }));
+    await h.service.drain();
+    expect(h.sender.sendSystemText).toHaveBeenCalledWith(expect.objectContaining({ target: { ...agentTarget, accountId: 'agent' } }));
+    expect(h.store.mark).toHaveBeenCalledWith(part, 'sent', null, true);
+  });
+  it('marks the part failed with send_target_invalid and does not send when the target does not resolve', async () => {
+    const h = harness(async () => { throw new AgentScheduleError('SCHEDULE_INVALID_TARGET', 'gone'); });
+    await h.service.drain();
+    expect(h.sender.sendSystemText).not.toHaveBeenCalled();
+    expect(h.store.mark).toHaveBeenCalledWith(part, 'failed', 'send_target_invalid');
+    expect(h.store.mark).not.toHaveBeenCalledWith(part, 'sending');
+  });
+});
+
 describe('ScheduleForwardService notifications', () => {
   const notification = (index: number, over: Partial<ForwardNotification> = {}): ForwardNotification => ({
     workId: `work-${index}`, runId: `run-${index}`, scheduleId: SCHEDULE_ID, title: '提及我', accountId: 'agent', chatType: 'group', chatId: 'g1', messageId: `m${index}`,

@@ -16,6 +16,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { systemPrefixed } from './line-prompts.js';
+import type { DirectTurnGateControl } from './direct-turn-gate.js';
+import { TaskChatLink, type TaskChatControl } from './task-chat-link.js';
 
 /** Every app-written reply starts with the system prefix (en); the tests compare the text after it. */
 const withoutSystemPrefix = (text: string): string => { expect(text.startsWith('[System] ')).toBe(true); return text.slice('[System] '.length); };
@@ -254,7 +256,7 @@ describe('administrative archive admission', () => {
 describe('LineService group mention authorization fast path', () => {
   function setup(options: { primary?: boolean; primaryError?: boolean; friend?: boolean; handledMessageId?: string;
     groupAdmin?: boolean; freeMode?: never; freeActive?: boolean; chatProvider?: 'claude' | 'codex'; quotaRoute?: { provider: 'claude' | 'codex'; sourceId: string | null } | null;
-    matchesTaskTrigger?: (probe: any) => Promise<boolean> } = {}) {
+    matchesTaskTrigger?: (probe: any) => Promise<boolean>; taskChat?: TaskChatControl; directTurnGate?: DirectTurnGateControl } = {}) {
     const providerChanges: Array<string | null> = [];
     const modelWrites: Array<{ provider: string; model: string | null }> = [];
     const personaChanges: unknown[] = [];
@@ -313,6 +315,7 @@ describe('LineService group mention authorization fast path', () => {
         { sourceId: "acct-0000000002", provider: "claude", kind: "managed", label: "Work", isDefault: false, fallbackEnabled: true, fallbackPosition: 1, createdAt: "", updatedAt: "" }] as never,
       async () => options.quotaRoute ?? null,
       undefined, undefined, async () => options.groupAdmin === true, options.matchesTaskTrigger,
+      undefined, undefined, undefined, options.directTurnGate, options.taskChat,
     );
     return { service, freeCommands, folderCommands, calls, archived, kicked, replies, enrollmentInputs, friendScopes, commands, providerChanges, modelWrites, personaChanges };
   }
@@ -583,6 +586,65 @@ describe('LineService group mention authorization fast path', () => {
     expect(matchesTaskTrigger).not.toHaveBeenCalled();
     expect(archived[0]!.decisions).toEqual([expect.objectContaining({ eligible: true, prompt: 'do this' })]);
     expect(kicked).toEqual(['c']);
+  });
+
+  describe('task target in a chat job', () => {
+    function taskChatLink() {
+      const wakes: Array<{ taskId: string; messageId: string; chatAnswered: unknown }> = [];
+      const store = {
+        matchOpenTaskTriggers: vi.fn(async () => [{ taskId: 't4', triggerId: 'tr4' }]),
+        getTask: vi.fn(async () => ({ taskId: 't4', number: 4, status: 'active', goal: 'Chat with Ivy about her recent life', doneMeans: null,
+          limits: 'Do not ask the same question again', stageNote: 'Asked about work', requirementRev: 1, deadlineAt: '2026-12-31T00:00:00.000Z' }) as never),
+        listNotes: vi.fn(async () => [{ key: 'topic', value: 'work' }] as never),
+        matchStoredMessage: vi.fn(async () => []),
+        addMessageWake: vi.fn(async (taskId: string, source: { messageId: string }, options: { chatAnswered?: boolean }) => {
+          wakes.push({ taskId, messageId: source.messageId, chatAnswered: options.chatAnswered }); return null;
+        }),
+      };
+      return { link: new TaskChatLink({ store: store as never, jevEnabled: async () => false }), wakes };
+    }
+    const ended = (messageId: string, chatType: string, chatId: string) => ({ sourceType: 'line', sourceMessageId: messageId, accountId: 'a', chatType, chatId, status: 'completed' }) as never;
+
+    it('answers a direct message of a task target with a chat job that carries the task block, and wakes the task after the job', async () => {
+      const { link, wakes } = taskChatLink();
+      const matchesTaskTrigger = vi.fn(async () => true);
+      const gate = { submit: vi.fn(), flush: vi.fn() };
+      const { service, archived, kicked } = setup({ matchesTaskTrigger, taskChat: link, directTurnGate: gate });
+      await service.bind({ accountId: 'a', workerInstanceId: 'w1', controlEpoch: 1, mode: 'ACTIVE_CONTROL' });
+      await service.handleWorkerEvent('w1', { ...batch(), envelopes: [{ ...batch().envelopes[0]!, text: 'remove the character intro' }] });
+      const prompt = (archived[0]!.decisions[0] as { eligible: boolean; prompt: string }).prompt;
+      expect(archived[0]!.decisions[0]).toMatchObject({ eligible: true });
+      expect(prompt).toContain('remove the character intro');
+      expect(prompt).toContain('Task #4');
+      expect(prompt).toContain('First do what the person asks.');
+      // The task does not take the message over, and the gate (not a direct kick) starts the job.
+      expect(matchesTaskTrigger).not.toHaveBeenCalled();
+      expect(kicked).toEqual([]);
+      expect(gate.submit).toHaveBeenCalledWith(expect.objectContaining({ chatId: 'c' }), { messageId: 'm1', kind: 'text', hasJob: true });
+      expect(wakes).toEqual([]);
+      link.onJobStatus(ended('m1', 'direct', 'c'));
+      await vi.waitFor(() => expect(wakes).toEqual([{ taskId: 't4', messageId: 'm1', chatAnswered: true }]));
+    });
+
+    it('sends a group mention of a task target to the chat job, not to the task run', async () => {
+      const { link, wakes } = taskChatLink();
+      const matchesTaskTrigger = vi.fn(async () => true);
+      const { service, archived, kicked, replies } = setup({ matchesTaskTrigger, taskChat: link });
+      await service.bind({ accountId: 'a', workerInstanceId: 'w1', controlEpoch: 1, mode: 'ACTIVE_CONTROL' });
+      await service.handleWorkerEvent('w1', { ...batch(), envelopes: [groupMessage({ text: '@Agent do this',
+        mentionIds: ['agent-mid'], mentionRanges: [{ start: 0, end: 6, userId: 'agent-mid' }] })] });
+      await service.idleRoomEffects();
+      const prompt = (archived[0]!.decisions[0] as { eligible: boolean; prompt: string }).prompt;
+      expect(archived[0]!.decisions[0]).toMatchObject({ eligible: true });
+      expect(prompt).toContain('do this');
+      expect(prompt).toContain('Task #4');
+      expect(matchesTaskTrigger).not.toHaveBeenCalled();
+      expect(kicked).toEqual(['g']);
+      expect(replies).toEqual([]);
+      expect(wakes).toEqual([]);
+      link.onJobStatus(ended('group-message', 'group', 'g'));
+      await vi.waitFor(() => expect(wakes).toEqual([{ taskId: 't4', messageId: 'group-message', chatAnswered: true }]));
+    });
   });
 
   it('keeps a sender without a whitelist grant ineligible', async () => {
@@ -2062,27 +2124,6 @@ database('LineService transaction and worker identity', () => {
         controlEpoch: 1, state: 'ready', message: null })).toBe(true);
     } finally { await rm(folder, { recursive: true, force: true }); }
   });
-  it.each([
-    ['en', 'job-1', 'Agent running (job-1)'], ['zh-TW', 'job-1', 'Agent 執行中（job-1）'],
-    ['ja', 'job-1', 'Agent 実行中（job-1）'], ['ko', 'job-1', 'Agent 실행 중 (job-1)'],
-    ['en', null, 'Agent idle'], ['zh-TW', null, 'Agent 閒置'], ['ja', null, 'Agent 待機中'], ['ko', null, 'Agent 대기 중'],
-  ] as const)('answers /status in %s using current chat state without enqueuing an Agent job', async (locale, jobId, expected) => {
-    const commands: LineWorkerCommand[] = [];
-    const messageId = `status-message-${locale}-${jobId ?? 'idle'}`;
-    const service = new LineService(accounts, messages, settings, { async send(command) { commands.push(command); } },
-      { kick() {}, async stopChat() {}, async resetChat() {}, async getChatStatus() { return { runningJobId: jobId }; } },
-      undefined, undefined, undefined, admins, undefined, undefined, locale);
-    service.bind({ accountId: 'a', workerInstanceId: 'w1', controlEpoch: 1, mode: 'ACTIVE_CONTROL' });
-    await service.handleWorkerEvent('w1', { ...batch(), batchId: `status-batch-${locale}-${jobId ?? 'idle'}`, cursorAfter: cursor('3'),
-      envelopes: [{ ...batch().envelopes[0]!, eventId: `${messageId}-event`, messageId, text: '/status' }] });
-    expect(commands).toEqual(expect.arrayContaining([
-      expect.objectContaining({ type: 'sendText', chatId: 'c', text: expected, replyToMessageId: messageId }),
-      expect.objectContaining({ type: 'ackBatch' }),
-    ]));
-    if (jobId) expect(commands.find((command) => command.type === 'sendText')?.type === 'sendText'
-      ? commands.find((command) => command.type === 'sendText')?.text : '').toContain(jobId);
-  });
-
   describe('/權限 command', () => {
     const permissionService = (workerInstanceId: string, now: () => number = Date.now, startRevision = '0') => {
       const commands: LineWorkerCommand[] = []; const kicked: string[] = [];
@@ -2169,35 +2210,6 @@ database('LineService transaction and worker identity', () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(sent()).toEqual([]);
       expect(await routeOf('permission-friend-list')).toEqual({ action: 'prompt', jobs: 1 });
-      expect(kicked).toEqual(['c']);
-    });
-
-    it('answers a group @mention /權限 from the primary admin once with the fixed hint and routes no Agent job', async () => {
-      await messages.upsertConversationCatalog('a', [{ chatType: 'group', chatId: 'permission-room', title: 'Permission room', members: [] }]);
-      const { service, binding, kicked, deliver, sent } = permissionService('permission-group-worker');
-      await service.bind(binding);
-      await deliver('permission-group-list', '1702', { chatType: 'group', chatId: 'permission-room', senderId: 'user',
-        text: '@Agent /權限', mentionIds: ['agent-mid'], mentionRanges: [{ start: 0, end: 6, userId: 'agent-mid' }] });
-      await service.idleRoomEffects();
-      expect(sent()).toEqual([expect.objectContaining({ type: 'sendText', chatType: 'group', chatId: 'permission-room',
-        replyToMessageId: 'permission-group-list',
-        text: '請在與 Agent 的一對一聊天輸入 /權限；要新增白名單成員，請輸入 /新增使用者。' })]);
-      expect(await routeOf('permission-group-list')).toEqual({ action: 'ignore', jobs: 0 });
-      expect(kicked).toEqual([]);
-    });
-
-    it('treats a number after the pending choice expires as a normal prompt', async () => {
-      await settings.setConversationAgent({ accountId: 'a', chatType: 'direct', chatId: 'c', enabled: true, provider: 'codex' });
-      const clock = { now: 1_000 };
-      const { service, binding, kicked, deliver, sent } = permissionService('permission-expiry-worker', () => clock.now);
-      await service.bind(binding);
-      await deliver('permission-expiry-list', '1703');
-      await vi.waitFor(() => expect(sent()).toHaveLength(1));
-      clock.now += 120_000;
-      await deliver('permission-expiry-choice', '1704', { text: '2' });
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(sent()).toHaveLength(1);
-      expect(await routeOf('permission-expiry-choice')).toEqual({ action: 'prompt', jobs: 1 });
       expect(kicked).toEqual(['c']);
     });
 

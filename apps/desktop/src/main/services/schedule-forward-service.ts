@@ -64,8 +64,19 @@ export class ScheduleForwardService {
             continue;
           }
         }
+        // The stored target can name a former Agent account. Map it to the current one before the send; the stored rule is not changed.
+        let target=part.target;
+        if(this.options.resolveAgentTarget) {
+          try { target=await this.options.resolveAgentTarget(part.target); }
+          catch(error) {
+            const invalid=error instanceof AgentScheduleError && error.code==='SCHEDULE_INVALID_TARGET';
+            if(!invalid) this.options.onError(error);
+            await store.mark(part,'failed',invalid ? 'send_target_invalid' : 'send_target_check_failed');
+            continue;
+          }
+        }
         if(!await store.mark(part,'sending')) continue;
-        const common={runId:part.runId,target:part.target,principalId:SYSTEM_FORWARD_PRINCIPAL as typeof SYSTEM_FORWARD_PRINCIPAL,
+        const common={runId:part.runId,target,principalId:SYSTEM_FORWARD_PRINCIPAL as typeof SYSTEM_FORWARD_PRINCIPAL,
           signal:this.controller.signal,validateBeforeSend:()=>store.valid(part)};
         try {
           const result=part.kind==='text' ? await sender.sendSystemText({...common,text:part.text!,physicalPart:true})

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { AgentTaskRepository, ChatNotesError, ChatNotesRepository, ScheduleForwardRepository, TodoError, TodoRepository } from '@line-agent/database';
+import { AgentTaskRepository, ChatNotesError, ChatNotesRepository, ConversationReplyItemsRepository, ScheduleForwardRepository, TodoError, TodoRepository } from '@line-agent/database';
+import { ReplyPlanService } from './services/reply-plan-service.js';
 import { ChatNotesService } from './services/chat-notes-service.js';
 import { ScheduleForwardService } from './services/schedule-forward-service.js';
 import { PhotoTextService } from './services/photo-text-service.js';
@@ -40,6 +41,11 @@ import { AgentScheduleService } from './services/agent-schedule-service.js';
 import { AgentTaskService } from './services/agent-task-service.js';
 import { FreeModeService } from './services/free-mode-service.js';
 import { TodoJudgeService } from './services/todo-judge-service.js';
+import { JevTodoJudge } from './services/jev-todo-judge.js';
+import { JevTurnJudge } from './services/jev-turn-judge.js';
+import { DirectTurnGate, type TurnJudgment, type TurnVerdict } from './services/direct-turn-gate.js';
+import { TaskChatLink } from './services/task-chat-link.js';
+import { TodoCommandService } from './services/todo-command.js';
 import { CodexAssistService } from './services/codex-assist-service.js';
 import { createReplyContextResolver } from './services/agent-reply-context.js';
 import { PERSONA_DESCRIPTION_SETTING, PERSONA_LIVELINESS_SETTING, readGlobalPersona, resolveEffectivePersona } from './services/agent-persona.js';
@@ -83,7 +89,7 @@ import { BRIDGE_VERIFY_RESULT_CODES, bridgeGateThreshold, isBridgeGateOpen, type
 import { createBridgeAttachmentStore } from './services/official-download-bridge/bridge-attachment-store.js';
 import { FriendEnrollmentService } from './services/friend-enrollment-service.js';
 import { OwnQrService } from './services/own-qr-service.js';
-import { UpdateCommandService, type UpdateControl } from './services/update-command-service.js';
+import { UpdateCommandService, adminNoticeCoveredByCommand, type UpdateControl } from './services/update-command-service.js';
 import { RoomAutomationService, type RoomAutomationTransport } from './services/room-automation.js';
 import { McpService } from './services/mcp-service.js';
 import { AgentApprovalBroker, AgentApprovalBrokerError } from './services/agent-approval-broker.js';
@@ -94,7 +100,7 @@ import { DpapiUserSecretBackend, type SecretBackend, type SecretStore } from './
 import { JevSettings } from './services/jev-settings.js';
 import { JevUsageTracker } from './services/jev-usage.js';
 import { JevTaskJudge, type JevJudgeResult } from './services/jev-task-judge.js';
-import { applyJevExtras } from './services/task-drift.js';
+import { applyJevExtras, wakeRulesMatchedTasks } from './services/task-drift.js';
 import { AttachmentPreviewService, createRepositoryPreviewAuthority, type PreviewPresenter } from './attachment-preview.js';
 import { createAttachmentIntegrity } from './attachment-integrity.js';
 import { AttachmentOpenService, resolveStoredAttachmentFolder } from './attachment-open.js';
@@ -789,6 +795,9 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     onUnavailable: (code) => { options.audit?.failure({ operation: 'agent', stage: 'response', category: code === 'jev_timeout' ? 'timeout' : 'unavailable', recovery: 'retry', detail: code }); } }) : undefined;
   const judgeTaskMessage = async (message: Parameters<JevTaskJudge['judge']>[0]): Promise<JevJudgeResult> =>
     jevJudge ? jevJudge.judge(message) : { kind: 'unavailable', code: 'jev_not_configured' };
+  // Link between the normal chat job and the open Agent tasks: a task target gets the chat job, and the task wakes after the job.
+  const taskChatLink = new TaskChatLink({ store: taskRepository, jevEnabled: () => settings.getJevEnabled().catch(() => false),
+    onError: (error) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); } });
   // Toggle of the automatic bridge download for new messages. Default false. Loaded once here and updated on each set.
   let externalBridgeAutoDownload = await settings.getExternalBridgeAutoDownload().catch(() => false);
   // Switch of the add friend from a chat. Default off (a missing row means off); a read error counts as off. Loaded once here and updated on each set; the admission reads the stored value.
@@ -1044,6 +1053,13 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   const chatNotes = new ChatNotesService({ notes: new ChatNotesRepository(options.pool), folders: permissionRepository });
   // Group todo list: the 待辦 page and the todo tools share this repository. A closed todo is deleted 90 days later (at startup, then daily).
   const todoRepository = new TodoRepository(options.pool);
+  // Reply plan of a direct-chat Agent job: the reply tools and AgentService share this one service. The send path (delivery) and the
+  // job rows (agents) are read only when a tool runs or a job ends, after both exist.
+  const replyPlan = new ReplyPlanService({ items: new ConversationReplyItemsRepository(options.pool),
+    getJob: (jobId) => agents.getJob(jobId),
+    sendInterim: (jobId, text, firstOfRun) => delivery.sendInterim(jobId, text, firstOfRun),
+    appendEvent: (jobId, event) => agents.appendEvent(jobId, event),
+    report: (error, jobId) => options.audit?.failure(diagnosticFailure('agent', 'execute', error), { jobId }) });
   // Read-only Agent task view (the 任務 page).
   const agentTaskView = new AgentTaskRepository(options.pool);
   const purgeTodos = () => { void todoRepository.purgeClosed().catch(() => undefined); };
@@ -1053,7 +1069,10 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   startupCleanup.add(() => clearInterval(todoPurgeTimer));
   // Todo judge: decides the pending candidates of the automatic capture one at a time (a fast, tool-less judge turn in the empty judge folder,
   // on the default provider and its default account). It runs once at startup and after each stored message. A failure leaves the todo open.
+  // The Jev judge decides first (same settings, daily limit and usage count as the task judge); the CLI judge is the fallback.
   const todoJudge = new TodoJudgeService({ store: todoRepository,
+    ...(jevSettings ? { jev: new JevTodoJudge({ settings: jevSettings, usage: jevUsage,
+      onUnavailable: (code) => { options.audit?.failure({ operation: 'agent', stage: 'response', category: code === 'jev_timeout' ? 'timeout' : 'unavailable', recovery: 'retry', detail: code }); } }) } : {}),
     ...(options.agent.judge && options.freeModeJudgeDirectory ? { judge: async ({ prompt, systemPrompt, timeoutMs }) => {
       const provider = await resolveDefaultProvider(settings);
       const account = await quotaAccount(provider);
@@ -1167,6 +1186,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     chatRules: { read: (key) => chatRules.read(key), change: (key, change) => chatRules.change(key, change) },
     chatNotes,
     todos: todoRepository,
+    replyPlan,
     onDiagnostic: (diagnostic, identity) => options.audit?.failure(diagnostic, identity),
     ...(chatResourceStore ? { chatResources: createMcpChatResourceArchiveReader(chatResources, diagnostics ? (record) => diagnostics.record(record) : undefined) } : {}),
     getLiveLoginBinding: getMcpLiveLoginBinding,
@@ -1348,6 +1368,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   });
   if (unsubscribeBuildTrust) startupCleanup.add(unsubscribeBuildTrust);
   function publishAgentJobStatus(projection: AgentJobStatusProjection): void {
+    // A chat job that ended wakes the tasks that wait for it (the chat already answered). It never fails the status publish.
+    try { taskChatLink.onJobStatus(projection); } catch { /* The link keeps its own state. */ }
     // Only LINE jobs have a message status marker; the shared Agent room's jobs ride the snapshot.
     if (projection.sourceType === 'line' && projection.sourceMessageId) options.publish?.({ type: 'agentJobStatusChanged',
       accountId: projection.accountId, chatType: projection.chatType, chatId: projection.chatId, sourceMessageId: projection.sourceMessageId,
@@ -1523,6 +1545,11 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     { accountSources, failover, tasks: new AgentTaskRepository(options.pool), ...(options.agentUpgradeNotice ? { upgradeNotice: options.agentUpgradeNotice } : {}), residentTurnTimeoutMs: agentRuntime.turnTimeoutSeconds * 1000, residentStallMs: agentRuntime.turnStallSeconds * 1000,
       // Decision D1: a job with a committed LINE send is never replayed by the self-heal.
       committedLineSends: (jobId) => messages.countJobLineSends(jobId),
+      // An interim segment (the text of a step before a tool call) goes out at once through the delivery path of the final reply.
+      sendInterimText: (input) => delivery.sendInterim(input.jobId, input.text, input.firstOfRun),
+      isFreeModeJob: (jobId) => freeModeStore.isFreeModeJob(jobId),
+      // The reply plan: a job that sent a reply_item answer is never replayed; the check at the end queues one follow-up turn.
+      replyPlan,
       // The waiting external sessions in the prompt of the Primary Admin's direct-chat job (forward_to_session).
       waitingSessionsSection: (accountId) => externalSessionService.waitingSessionsSection(accountId),
       // The work note of the chat of a LINE job, as a data block after the prompt.
@@ -1882,11 +1909,17 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     canUseProvider: async (key, provider) => provider !== 'codex' || deriveToolPolicy({ principal: { kind: 'user', senderMid: FREE_MODE_MEMBER_ID },
       permissions: await resolveUserPermissions(options.pool, key.accountId, FREE_MODE_MEMBER_ID, { chatType: key.chatType, chatId: key.chatId }) }).localTools,
     interruptJob: (key, jobId) => agentService.stopJob(key, jobId),
+    recentConversation: (key, limit) => freeModeStore.recentConversation(key, limit),
     audit: (event) => {
       const identity = { initiator: 'system' as const, accountId: event.key.accountId };
       if (event.type === 'judge_failed') options.audit?.failure(diagnosticFailure('agent', 'execute', event.error));
-      else if (event.type === 'judge') options.audit?.observed('free_mode_judge', { ...identity,
-        resultCode: event.verdict.reply ? 'free_mode_judge_reply' : 'free_mode_judge_no_reply' });
+      else if (event.type === 'judge') {
+        // Local main-process log only: the verdict, no message text and no MID. The operational audit keeps safe codes.
+        console.info(`[free-mode] judge reply=${event.verdict.reply} urgency=${event.verdict.urgency} held=${event.held} reason=${
+          event.verdict.reason.replace(/\s+/g, ' ').replace(/\bu[0-9a-f]{32}\b/g, '[mid]').trim().slice(0, 200)}`);
+        options.audit?.observed('free_mode_judge', { ...identity,
+          resultCode: event.replying ? 'free_mode_judge_reply' : 'free_mode_judge_no_reply' });
+      }
       else if (event.type === 'interrupt') options.audit?.observed('free_mode_interrupt', { ...identity, jobId: event.jobId, resultCode: 'free_mode_interrupted' });
       else options.audit?.observed('free_mode_interrupt', { ...identity, jobId: event.jobId,
         resultCode: `free_mode_interrupt_refused_${event.reason}` as const });
@@ -1901,6 +1934,29 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       workspace: async () => { const inspection = await workspace.inspect(); return inspection.status === 'available' ? inspection.path : inspection.configuredPath; } }),
     secondaryStorage: attachmentStorageService,
     onError: (error) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); } });
+  // Turn gate of the direct chat: the queued chat jobs of the chat stay held until the person finished the turn (Jev question, else a fixed quiet window).
+  const jevTurnJudge = jevSettings ? new JevTurnJudge({ settings: jevSettings, usage: jevUsage,
+    onUnavailable: (code) => { options.audit?.failure({ operation: 'agent', stage: 'response', category: code === 'jev_timeout' ? 'timeout' : 'unavailable', recovery: 'retry', detail: code }); } }) : undefined;
+  const directTurnGate = new DirectTurnGate({
+    judge: async (key, turnContext): Promise<TurnVerdict | TurnJudgment> => {
+      if (!jevTurnJudge) return 'unavailable';
+      try {
+        const ownMid = (await accounts.getAccount(key.accountId))?.ownMid ?? null;
+        const recent = await messages.listRecentChatMessages({ accountId: key.accountId, chatType: key.chatType, chatId: key.chatId,
+          beforeOccurredAt: new Date(Date.now() + 60_000).toISOString(), excludeMessageId: '', windowMinutes: 30, limit: 12 });
+        if (recent.length === 0) return 'unavailable';
+        const result = await jevTurnJudge.judge(recent.map((row) => ({ occurredAt: new Date(row.occurredAt),
+          sender: ownMid !== null && row.senderId === ownMid ? 'Agent' : row.senderDisplayName || 'person', kind: row.kind, text: row.text ?? '' })), turnContext.silenceSeconds);
+        return result.kind === 'decided' ? { verdict: result.verdict, probability: result.probability } : 'unavailable';
+      } catch { return 'unavailable'; }
+    },
+    // Local main-process log only: no message text, no MID, no chat id.
+    log: (line) => console.info(line),
+    hold: (key) => agentService.holdQueue(key),
+    release: (key, releaseOptions) => agentService.releaseQueue(key, releaseOptions),
+    onTurn: (key, turnMessages) => taskChatLink.settleTurn(key, turnMessages),
+    onError: (error) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); } });
+  startupCleanup.add(() => directTurnGate.dispose());
   lineService = new LineService(accounts, messages, settings,
     { send: async (command) => { await sendLineCommand(command); } }, agentService, options.secretStore, attachmentService,
     async (envelope, secretCandidate, ownMid, capturedBinding) => {
@@ -1966,6 +2022,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       // Jev mode (the flag of jev_settings): the judge decides. Unavailable (or no judge) keeps the rules result. Rules mode: the rules result.
       if (!await settings.getJevEnabled().catch(() => false)) return taskRepository.matchesOpenTaskTrigger(probe);
       if (!await taskRepository.isAgentAccount(probe.accountId)) return false;
+      // A message that matches a message trigger by the rules always belongs to the task, also when Jev chose another task or none.
+      if (await taskRepository.matchesOpenTaskTrigger(probe)) return true;
       const judged = await judgeTaskMessage({ accountId: probe.accountId, chatType: probe.chatType, chatId: probe.chatId,
         ...(probe.messageId ? { messageId: probe.messageId } : {}), senderId: probe.senderId, text: probe.text, ...(probe.kind ? { kind: probe.kind } : {}),
         replyToMessageId: probe.replyToMessageId, occurredAt: new Date() });
@@ -1983,9 +2041,11 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       const judged = await judgeTaskMessage(message);
       if (judged.kind === 'task') await taskRepository.addMessageWake(judged.taskId, source, { judge: { by: 'jev', probability: judged.probability }, triggerNotAfterMessage: message.startup === true });
       if (judged.kind !== 'unavailable') {
+        // A message that matches a message trigger by the rules wakes that task, also when Jev chose another task or none.
+        const rulesWoken = await wakeRulesMatchedTasks(taskRepository, source, judged, message.startup === true);
         // Drift and related information (a startup message is old: no drift or information action). A failure here never changes the wake above.
         if (message.startup !== true) {
-          try { await applyJevExtras(taskRepository, { ...source, senderId: message.senderId }, judged, judged.kind === 'task' ? judged.taskId : null); }
+          try { await applyJevExtras(taskRepository, { ...source, senderId: message.senderId }, judged, judged.kind === 'task' ? judged.taskId : null, rulesWoken); }
           catch (error) { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); }
         }
         return;
@@ -1994,7 +2054,9 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       for (const match of await taskRepository.matchStoredMessage(source, { triggerNotAfterMessage: message.startup === true })) {
         await taskRepository.addMessageWake(match.taskId, source, { triggerId: match.triggerId, judge: { by: 'rules', fallback: judged.code }, triggerNotAfterMessage: message.startup === true });
       }
-    }, options.appVersion);
+    }, options.appVersion,
+    new TodoCommandService({ store: todoRepository, onChanged: () => { if (!closing) options.publish?.({ type: 'todosChanged' }); } }),
+    directTurnGate, taskChatLink);
   lineServiceReady = true;
   delivery = new DeliveryService(agents, {
     binding: (accountId) => options.workers.binding(accountId),
@@ -2376,7 +2438,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     if ((await accounts.getAccount(binding.accountId))?.productRole !== 'AGENT') return;
     if (signal?.aborted || closing || !lineService.isAuthenticatedReady(current)
       || !options.workers.isCurrentActiveControlBinding(current)) return;
-    await sendUpdatedNotice(current);
+    const commandReplyChatId = await sendUpdatedNotice(current);
+    await sendAdminUpdatedNotice(current, commandReplyChatId);
     const archiveBinding = asChatResourceBinding(current);
     if (archiveBinding) albumDispatcher.recover(binding.accountId, archiveBinding);
   }
@@ -2385,19 +2448,43 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
    * After a restart that the LINE `/更新` command started: one "updated" reply to the Primary Admin direct chat.
    * The flag is cleared before the send, so a failed send is never retried and two ready events never send twice.
    */
-  async function sendUpdatedNotice(binding: Bound): Promise<void> {
+  async function sendUpdatedNotice(binding: Bound): Promise<string | null> {
     const control = options.updateControl;
     const notice = control?.pendingNotice();
-    if (!control || !notice || notice.accountId !== binding.accountId || closing) return;
-    try { await control.clearNotice(); } catch { return; }
+    if (!control || !notice || notice.accountId !== binding.accountId || closing) return null;
+    try { await control.clearNotice(); } catch { return null; }
     try {
-      if (!await admins.isPrimaryAdministrator(notice.accountId, notice.chatId, notice.chatId)) return;
+      if (!await admins.isPrimaryAdministrator(notice.accountId, notice.chatId, notice.chatId)) return null;
       await assertLineWriteAllowed(notice.accountId);
-      if (closing || !options.workers.isCurrentActiveControlBinding(binding)) return;
+      if (closing || !options.workers.isCurrentActiveControlBinding(binding)) return null;
       await sendLineCommand({ type: 'sendText', ...binding, accountId: notice.accountId, requestId: randomUUID(),
         chatType: 'direct', chatId: notice.chatId,
         text: systemPrefixed(options.locale ?? 'en', linePrompt(options.locale ?? 'en', 'updateDone', { version: notice.version })), replyToMessageId: null });
-    } catch { console.warn('[update-command] updated notice send failed'); }
+      return notice.chatId;
+    } catch { console.warn('[update-command] updated notice send failed'); return null; }
+  }
+
+  /**
+   * After a restart that finished any update: one "updated" message to the Primary Admin direct chat of the Agent account.
+   * It runs after the worker is authenticated and holds the current ACTIVE_CONTROL binding (the caller checks both).
+   * The stored flag is cleared before the send, so a failed send is never retried and two ready events never send twice.
+   * `commandReplyChatId` is the chat that the `/更新` reply already went to; a reply to the Primary Admin chat covers this notice.
+   */
+  async function sendAdminUpdatedNotice(binding: Bound, commandReplyChatId: string | null): Promise<void> {
+    const control = options.updateControl;
+    const notice = control?.pendingAdminNotice?.();
+    if (!control || !notice || closing) return;
+    try { await control.clearAdminNotice?.(); } catch { return; }
+    try {
+      const primary = await admins.getPrimaryAdministrator(binding.accountId);
+      if (!primary || adminNoticeCoveredByCommand(commandReplyChatId, primary.chatId)) return;
+      if (!await admins.isPrimaryAdministrator(binding.accountId, primary.chatId, primary.userId)) return;
+      await assertLineWriteAllowed(binding.accountId);
+      if (closing || !options.workers.isCurrentActiveControlBinding(binding)) return;
+      await sendLineCommand({ type: 'sendText', ...binding, accountId: binding.accountId, requestId: randomUUID(),
+        chatType: 'direct', chatId: primary.chatId,
+        text: systemPrefixed(options.locale ?? 'en', linePrompt(options.locale ?? 'en', 'updateDone', { version: notice.version })), replyToMessageId: null });
+    } catch (error) { console.warn('[update-notice] admin updated notice send failed', error instanceof Error ? error.message : 'unknown'); }
   }
 
   async function startStoredAccount(account: Awaited<ReturnType<AccountRepository['getAccount']>> & {}): Promise<Bound> {

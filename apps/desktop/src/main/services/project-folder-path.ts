@@ -19,8 +19,8 @@ export interface ProjectPathPolicy {
 export type ProjectPathReason = 'not_absolute' | 'unsupported_chars' | 'not_found' | 'forbidden';
 export type ProjectPathCheck = { ok: true; path: string } | { ok: false; reason: ProjectPathReason };
 
-/** Characters that are glob / rule syntax in a Claude permission rule; a folder containing one cannot be protected reliably. */
-export const PROJECT_PATH_UNSUPPORTED = /[()[\]{}*?!^#"`<>|\0\r\n]/;
+/** Characters that Windows does not allow in a path name: < > " | ? * and the control characters U+0000 to U+001F. */
+export const PROJECT_PATH_UNSUPPORTED = /[<>"|?*\u0000-\u001F]/;
 const DRIVE_PATH = /^[A-Za-z]:[\\/]/;
 const UNC_PATH = /^[\\/]{2}[^\\/?.][^\\/]*[\\/]+[^\\/]+/;
 

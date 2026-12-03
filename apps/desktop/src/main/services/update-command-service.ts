@@ -21,9 +21,17 @@ export type UpdateControl = {
   /** The "updated" reply that the command still owes after a restart, or null. */
   pendingNotice(): UpdateLineNotice | null;
   clearNotice(): Promise<void>;
+  /** The finished update that the Primary Admin has not been told about, or null. */
+  pendingAdminNotice?(): { version: string } | null;
+  clearAdminNotice?(): Promise<void>;
 };
 
-const ERROR_CODE = /^[A-Z0-9_]{1,64}$/;
+/** True when the `/更新` "updated" reply already went to the Primary Admin chat, so the admin notice would repeat it. */
+export function adminNoticeCoveredByCommand(commandReplyChatId: string | null, adminChatId: string): boolean {
+  return commandReplyChatId !== null && commandReplyChatId === adminChatId;
+}
+
+const ERROR_CODE =/^[A-Z0-9_]{1,64}$/;
 
 function complete(binding: AnyBinding | null): binding is ActiveBinding {
   return !!binding && binding.mode === 'ACTIVE_CONTROL' && typeof binding.transportOwnerId === 'string'

@@ -3,8 +3,9 @@ import { diagnosticFailure, toolApprovalMode, type SafeDiagnostic } from '@line-
 import { AGENT_ROOM_KEY, AGENT_SCHEDULE_QUEUE_KEY, AGENT_TASK_QUEUE_KEY, isAgentScheduleQueueKey, isAgentTaskQueueKey, type AgentTaskStatus, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN, AgentProviderSchema, type AgentAttachmentUpload, type AgentEvent, type AgentProvider, type AgentRunRequest, type WritableConversationKey } from '@line-agent/contracts';
 import { AgentAttachmentError, DEFAULT_ATTACHMENT_PROMPT, attachmentPromptSection, removeJobAttachments, resolveStoredAttachments, storeAttachments, validateUploads, type ResolvedAttachment } from './agent-attachments.js';
 import { projectFolderPromptSection } from './project-folder-prompt.js';
+import type { AgentReplyPlanPort } from './reply-plan-service.js';
 import { AGENT_TASK_SESSION_LOST_LINE } from './agent-task-prompt.js';
-import { routeKeyFor, type AgentRepository, type AgentTaskSession, type TaskJobRequest, type AgentJob, type AgentJobStatusProjection, type ClaimedAgentJob, type AgentQueueKey, type PendingFailureInput, type PendingTurn, type RouteDecision, type SessionKey } from '@line-agent/database';
+import { FREE_MODE_NO_REPLY, routeKeyFor, type AgentRepository, type AgentTaskSession, type TaskJobRequest, type AgentJob, type AgentJobStatusProjection, type ClaimedAgentJob, type AgentQueueKey, type PendingFailureInput, type PendingTurn, type RouteDecision, type SessionKey } from '@line-agent/database';
 import type { WorkspaceAuthority } from './workspace-authority.js';
 import { splitDeliveryText } from './delivery-service.js';
 import { personaPromptSection } from './agent-persona.js';
@@ -62,6 +63,8 @@ export const MCP_STATUS_MESSAGES = {
   not_loaded: 'MCP 未載入',
 } as const;
 export const MCP_OBSERVATION_TIMEOUT_MS = 10_000;
+/** The system line before the messages of a job that the turn gate released with the mark `stalled`. */
+export const STALLED_TURN_LINE = '[LINEJS: the person stopped in the middle and is silent. Answer the clear parts now. Ask in one short line for the missing part. Keep the reply short.]';
 
 /** The CLI account source that a run uses (the `account` field of the run request). */
 export type AgentAccountRef = NonNullable<AgentRunRequest['account']>;
@@ -171,6 +174,54 @@ export interface AgentServiceResidentOptions {
    * when the chat has no note. A throw adds nothing. A task, schedule or Agent room job never takes it.
    */
   chatNotesSection?: (chat: { accountId: string; chatType: string; chatId: string }) => Promise<string>;
+  /**
+   * Sends the text of one step of a running LINE job at once as its own message (an interim segment). True only when LINE confirmed
+   * the send. It never throws into the job. Without it no interim segment is sent.
+   */
+  sendInterimText?: (input: { jobId: string; text: string; firstOfRun: boolean }) => Promise<boolean>;
+  /** True when the job is a free-mode job. A free-mode job sends no interim segment. A throw counts as true. */
+  isFreeModeJob?: (jobId: string) => Promise<boolean>;
+  /**
+   * The reply plan of a direct-chat LINE job (reply_plan, reply_item). A job that sent an answer with reply_item has a LINE side effect:
+   * it is never replayed (self-heal and failover). At the end of a completed job the answers that were sent are taken out of the final
+   * text and the open points go into one follow-up turn. After a plan exists the job sends no interim segment.
+   */
+  replyPlan?: AgentReplyPlanPort;
+}
+
+/** The most interim segments of one run and the most characters of one segment. */
+export const INTERIM_MAX_SEGMENTS = 3;
+export const INTERIM_MAX_CHARS = 1000;
+interface InterimState {
+  /** The number of segments that were handed to the send (sent or not). It blocks the self-heal replay. */
+  tried: number;
+  /** The text of each segment that LINE confirmed, in order. */
+  sent: string[];
+  free: boolean | undefined;
+}
+
+/**
+ * The text to send as an interim segment, or undefined when there is nothing to send: empty, only whitespace, or the NO_REPLY marker.
+ * A longer text is cut at the last line end inside the limit (at the limit when no line end exists).
+ */
+export function interimSegmentText(text: string): string | undefined {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed === FREE_MODE_NO_REPLY) return undefined;
+  if (trimmed.length <= INTERIM_MAX_CHARS) return trimmed;
+  let head = trimmed.slice(0, INTERIM_MAX_CHARS);
+  if (/[\uD800-\uDBFF]/.test(head.at(-1)!)) head = head.slice(0, -1);
+  const lineEnd = head.lastIndexOf('\n');
+  return (lineEnd > 0 ? head.slice(0, lineEnd) : head).trimEnd();
+}
+
+/** The final text without the segments that were already sent. A segment is removed only where the final text starts with it. */
+export function withoutInterimSegments(finalText: string, sent: readonly string[]): string {
+  let rest = finalText.trimStart();
+  for (const segment of sent) {
+    const head = segment.trim();
+    if (head && rest.startsWith(head)) rest = rest.slice(head.length).trimStart();
+  }
+  return rest.trim();
 }
 export const RESIDENT_TURN_TIMEOUT_MS = 900_000;
 export const RESIDENT_STALL_MS = 120_000;
@@ -251,6 +302,10 @@ export class AgentService {
   private refillPending = false;
   private readonly stopping = new Map<string, number>();
   private readonly stoppingJobs = new Map<string, number>();
+  /** Chats whose next claim folds all queued followers of the lead (the direct turn gate released a held turn). */
+  private readonly foldNextClaim = new Set<string>();
+  /** Chats whose next claim gets the stalled line (the direct turn gate released a turn where the person stopped in the middle). */
+  private readonly stalledNextClaim = new Set<string>();
   private readonly shutdownAbortController = new AbortController();
   private shuttingDown = false;
   /** Per resident key: the last completed LINE job that ran on it. An autonomous reply goes to the chat of this job. A room job never sets it. */
@@ -259,6 +314,8 @@ export class AgentService {
   /** Per-account lane for reactions of jobs that have no active execution; entries exist only while non-empty. */
   /** The turn lifecycle after a quota, logout or rate-limit failure; set only when the failover has a turn store. */
   private readonly failoverTurns: AgentFailoverTurns | undefined;
+  /** The LINE send count of a job for the replay rules: committedLineSends plus the answers of reply_item. */
+  private readonly committedSends: ((jobId: string) => Promise<number>) | undefined;
   private readonly detachedReactions = new Map<string, { active: boolean;
     queue: Array<{ jobId: string; key: WritableConversationKey; messageId: string; reaction: AgentReaction; phase: AgentReactionPhase }> }>();
   constructor(
@@ -288,6 +345,10 @@ export class AgentService {
     private readonly resolveReplyContext?: ReplyContextResolver,
     private readonly residentOptions: AgentServiceResidentOptions = {},
   ) {
+    // The count of LINE sends of a job: the sends of the tools plus the answers of reply_item (sent or maybe sent).
+    const baseSends = residentOptions.committedLineSends;
+    const replyPlan = residentOptions.replyPlan;
+    this.committedSends = baseSends ? async (jobId) => (await baseSends(jobId)) + (replyPlan ? await replyPlan.triedCount(jobId) : 0) : undefined;
     const failover = residentOptions.failover;
     if (failover?.turns) {
       this.failoverTurns = new AgentFailoverTurns({
@@ -301,7 +362,7 @@ export class AgentService {
         publish: (projection) => this.publishLifecycle(projection),
         kick: (queueKey) => this.kick(queueKey),
         isShuttingDown: () => this.shuttingDown,
-        ...(residentOptions.committedLineSends ? { committedLineSends: residentOptions.committedLineSends } : {}),
+        ...(this.committedSends ? { committedLineSends: this.committedSends } : {}),
         report: (error, jobId) => this.reportFailure('execute', error, jobId),
       });
     }
@@ -315,6 +376,50 @@ export class AgentService {
     const send = this.residentOptions.failover?.sendNotice;
     if (!send) return;
     void Promise.resolve().then(() => send(job, text)).catch((error: unknown) => this.reportFailure('publish', error, job.jobId));
+  }
+
+  /**
+   * An interim segment: the text of a step that a tool call follows, sent at once to the chat of a LINE job as its own message.
+   * Only a LINE job that is not a free-mode job takes part; a task, schedule or Agent room job never sends one. At most
+   * INTERIM_MAX_SEGMENTS per run. The send checks that the job still runs. A failure never fails the job. A confirmed segment is
+   * stored in the event log of the job and in the run state, so the final reply does not repeat it and the stored output holds it.
+   */
+  private async sendInterimSegment(job: ClaimedAgentJob, rawText: string, state: InterimState): Promise<void> {
+    const send = this.residentOptions.sendInterimText;
+    if (!send || job.sourceType !== 'line' || state.tried >= INTERIM_MAX_SEGMENTS || this.shuttingDown) return;
+    const text = interimSegmentText(rawText);
+    if (text === undefined) return;
+    try {
+      if (state.free === undefined) state.free = await (this.residentOptions.isFreeModeJob?.(job.jobId) ?? Promise.resolve(false)).catch(() => true);
+      if (state.free) return;
+      // After a plan exists each answer goes out with reply_item; a text before a tool call is not sent a second time.
+      if (await this.residentOptions.replyPlan?.hasPlan(job.jobId)) return;
+      state.tried++;
+      if (!await send({ jobId: job.jobId, text, firstOfRun: state.tried === 1 })) return;
+      state.sent.push(text);
+      const event: AgentEvent = { type: 'interim_text', text };
+      await this.agents.appendEvent(job.jobId, event);
+      await this.onEvent?.(job.jobId, event);
+    } catch (error) { this.reportFailure('execute', error, job.jobId); }
+  }
+
+  /**
+   * The check at the end of a completed LINE job that has a reply plan. A point without an answer goes into ONE follow-up turn for the
+   * same chat: a continuation row of this job (same sender, same grants). A follow-up turn never makes another one. A failure here never
+   * changes the completed job.
+   */
+  private async checkReplyPlan(job: ClaimedAgentJob, queueKey: AgentQueueKey): Promise<void> {
+    const plan = this.residentOptions.replyPlan;
+    if (!plan || job.sourceType !== 'line') return;
+    try {
+      await plan.finish(job.jobId, async (prompt) => {
+        const queued = await this.agents.enqueueContinuation({ originJobId: job.jobId, prompt, followUp: true });
+        if (!queued) return false;
+        this.publishLifecycle(queued);
+        this.kick(queueKey);
+        return true;
+      });
+    } catch (error) { this.reportFailure('execute', error, job.jobId); }
   }
 
   private reportFailure(stage: SafeDiagnostic['stage'], error?: unknown, jobId?: string): void {
@@ -358,9 +463,9 @@ export class AgentService {
   private async shouldSelfHeal(jobId: string, failure: FailedAgentEvent, deadlineExceeded: boolean): Promise<boolean> {
     let committedLineSends: SelfHealContext['committedLineSends'];
     if (deadlineExceeded || !needsLineSendCheck(failure)) committedLineSends = undefined;
-    else if (!this.residentOptions.committedLineSends) committedLineSends = undefined;
+    else if (!this.committedSends) committedLineSends = undefined;
     else {
-      try { committedLineSends = await this.residentOptions.committedLineSends(jobId); }
+      try { committedLineSends = await this.committedSends(jobId); }
       catch (error) { committedLineSends = 'error'; this.reportFailure('execute', error, jobId); }
     }
     return decideSelfHeal(failure, { deadlineExceeded, committedLineSends }).heal;
@@ -736,6 +841,18 @@ export class AgentService {
 
   private holdStarts(id: string): void { this.stopping.set(id, (this.stopping.get(id) ?? 0) + 1); }
 
+  /** Holds the start of the queued jobs of one chat (the direct turn gate). Each call needs one `releaseQueue`. */
+  holdQueue(key: AgentQueueKey): void { this.holdStarts(identity(key)); }
+
+  /** Ends one `holdQueue`. With `foldQueued` the next claim of the chat folds all queued followers of the lead into its run. */
+  releaseQueue(key: AgentQueueKey, options: { foldQueued?: boolean; stalled?: boolean } = {}): void {
+    const id = identity(key);
+    if (options.foldQueued === true) this.foldNextClaim.add(id);
+    // The mark is for the next claim of the chat only: that job gets the stalled line in its run prompt.
+    if (options.stalled === true) this.stalledNextClaim.add(id); else this.stalledNextClaim.delete(id);
+    this.releaseStarts(id, key);
+  }
+
   private holdJobStart(fence: string): void {
     this.stoppingJobs.set(fence, (this.stoppingJobs.get(fence) ?? 0) + 1);
   }
@@ -779,12 +896,14 @@ export class AgentService {
       if (!scheduledQueue) this.reservedProviderSlots += 1;
       this.reservedAccountSlots.set(slotOf(key), (this.reservedAccountSlots.get(slotOf(key)) ?? 0) + 1);
       let job;
-      try { job = await this.agents.claimNext(key); }
+      try { job = await (this.foldNextClaim.has(id) ? this.agents.claimNext(key, { foldQueued: true }) : this.agents.claimNext(key)); }
       catch (error) {
         releaseProviderReservation();
         this.releaseAccountReservation(slotOf(key));
         throw error;
       }
+      this.foldNextClaim.delete(id);
+      const stalledTurn = this.stalledNextClaim.delete(id) && job?.sourceType === 'line';
       if (!job) {
         releaseProviderReservation();
         this.releaseAccountReservation(slotOf(key));
@@ -886,6 +1005,8 @@ export class AgentService {
         }
         // CliTalkAgent discord.rs parts.join("\n"): the lead prompt and each folded prompt form ONE message of ONE turn.
         if (foldedJobs.length > 0) effectivePrompt = [effectivePrompt, ...foldedJobs.map((folded) => folded.prompt)].join('\n');
+        // The person stopped in the middle: one system line before the messages, in the run request only.
+        if (stalledTurn) effectivePrompt = `${STALLED_TURN_LINE}\n${effectivePrompt}`;
         // Workspace and provider tools are decided here from the job row and handed to the runner as data.
         let prepared: AgentJobPlan;
         try { prepared = await this.environment.prepare(job.jobId, job.workspacePath); }
@@ -1261,6 +1382,8 @@ ${scheduleContext}` : request.prompt;
         let healed = false;
         let attemptRequest = runRequest;
         let heldFailure: FailedAgentEvent | undefined;
+        // Interim segments of this run (the text of a step that a tool call follows). Kept across the attempts of the run.
+        const interim: InterimState = { tried: 0, sent: [], free: undefined };
         do {
         heldFailure = undefined;
         pendingSession = undefined;
@@ -1268,8 +1391,10 @@ ${scheduleContext}` : request.prompt;
           : this.bridge.run(attemptRequest, ...(codexTimeoutMs !== undefined ? [{ timeoutMs: codexTimeoutMs }] : []));
         for await (let event of events) {
           if (execution.deadlineExceeded) break;
-          if (residentTurn && isBlankCompletion(event)) event = emptyReplyFailure();
-          if (event.type === 'failed' && residentTurn && attempt === 1
+          // A blank final text is valid for a job that sent at least one answer with reply_item: the answers are the reply.
+          if (residentTurn && isBlankCompletion(event) && !(this.residentOptions.replyPlan?.sentTexts(job.jobId).length)) event = emptyReplyFailure();
+          // A segment that was sent (or tried) already is a LINE side effect: the run is never replayed, so no segment is sent twice.
+          if (event.type === 'failed' && residentTurn && attempt === 1 && interim.tried === 0
             && (await this.agents.getJob(job.jobId))?.status === 'running'
             && await this.shouldSelfHeal(job.jobId, event, execution.deadlineExceeded)) { heldFailure = event; break; }
           // CliTalkAgent should_retry_without_resume (decision D7): a Codex thread that is gone gets ONE more attempt without resume, under the D1 send rule.
@@ -1289,6 +1414,10 @@ ${scheduleContext}` : request.prompt;
           }
           if (event.type === 'completed' || event.type === 'failed' || event.type === 'cancelled') { execution.terminalPending = true; this.releaseMcp(job.jobId); }
           if ((await this.agents.getJob(job.jobId))?.status !== 'running') continue;
+          if (event.type === 'interim_text') {
+            await this.sendInterimSegment(job, event.text, interim);
+            continue;
+          }
           await this.agents.appendEvent(job.jobId, event);
           if (event.type === 'started') {
             if (event.workspacePath) pendingSession = { externalSessionId: event.externalSessionId, workspacePath: event.workspacePath };
@@ -1301,7 +1430,12 @@ ${scheduleContext}` : request.prompt;
             else if (pendingSession && tasks && taskId !== null && taskSession) {
               await tasks.bindSession(taskId, job.provider, pendingSession.externalSessionId, taskSession.generation);
             }
-            const projection = await this.agents.completeJob(job.jobId, event.finalText, splitDeliveryText(event.finalText), job.creationEpoch ?? 0);
+            // The segments sent during the run are not sent again. The stored output holds the whole reply, so the transcript shows all of it.
+            // The answers of reply_item are segments too: they come after the text sent before the plan, in send order.
+            const sentSegments = [...interim.sent, ...(this.residentOptions.replyPlan?.sentTexts(job.jobId) ?? [])];
+            const remainder = sentSegments.length > 0 ? withoutInterimSegments(event.finalText, sentSegments) : event.finalText;
+            const output = sentSegments.length > 0 ? [...sentSegments, remainder].filter(Boolean).join('\n\n') : event.finalText;
+            const projection = await this.agents.completeJob(job.jobId, output, splitDeliveryText(remainder), job.creationEpoch ?? 0);
             if (projection) {
               execution.terminal = true;
               if (residentTurn && job.sourceType === 'line') this.relayAnchors.set(residentTurn.key, job.jobId);
@@ -1309,6 +1443,7 @@ ${scheduleContext}` : request.prompt;
               this.sendReaction(execution, 'LOVE', 'completed');
               await this.onEvent?.(job.jobId, event);
               await this.onCompleted?.(job.jobId);
+              await this.checkReplyPlan(job, key);
               if (this.failoverTurns && turnContext) await this.failoverTurns.afterCompleted(turnContext);
             }
           } else if (event.type === 'failed') {
@@ -1430,6 +1565,7 @@ ${scheduleContext}` : request.prompt;
         }
         if (foldedJobs.length > 0) await this.settleFoldedJobs(job.jobId, foldedJobs, foldWorkspace);
         this.releaseMcp(job.jobId);
+        this.residentOptions.replyPlan?.discard(job.jobId);
         if (execution.deadlineCancellation) await execution.deadlineCancellation.catch(() => undefined);
         this.executions.delete(job.jobId);
         if (this.executions.size === 0) this.stopScheduler();

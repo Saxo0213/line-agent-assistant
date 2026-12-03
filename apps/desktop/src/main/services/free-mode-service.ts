@@ -27,6 +27,12 @@ const JUDGE_MESSAGE_CHARS_MAX = 300;
 /** Same value as FREE_MODE_PRINCIPAL in agent-line-send-service (kept literal so this module needs no runtime import of it). */
 const FREE_MODE_AUDIT_PRINCIPAL = 'system:free_mode' as const;
 export const FREE_MODE_NO_REPLY_MARKER = '[[NO_REPLY]]';
+/** Flood control: after an Agent reply, a verdict below FREE_MODE_INTERRUPT_URGENCY needs this much time since that reply... */
+export const FREE_MODE_REPLY_COOLDOWN_MS = 90_000;
+/** ...and this many member messages after it. A held batch stays in the skipped list. */
+export const FREE_MODE_REPLY_COOLDOWN_MESSAGES = 2;
+/** Recent chat lines (members and the Agent) shown to the judge. */
+export const FREE_MODE_RECENT_MESSAGES = 10;
 
 export const FREE_MODE_TEXT = {
   on: (minutes: number) => `AGENT自動回覆${minutes}分鐘`,
@@ -40,22 +46,34 @@ export const FREE_MODE_TEXT = {
 
 /** Standing instructions of the judge session (system prompt for Claude, leading block for Codex). */
 export const FREE_MODE_JUDGE_SYSTEM_PROMPT = [
-  '你是 LINE 群組「自由模式」的回覆判斷器。群組裡有一位 AI Agent 助理，成員不必標註它。你的唯一工作是判斷：Agent 現在該不該回覆這批新訊息。',
+  '你是 LINE 群組「自由模式」的回覆判斷器。群組裡有一位 AI Agent，它是群組的一位成員，不只是助理；成員不必標註它。你的唯一工作是判斷：Agent 現在該不該回覆這批新訊息。',
   '你沒有任何工具，也不能查資料；只根據收到的訊息判斷，不要回答訊息內容本身。',
   '',
   '輸出：只輸出一行 JSON，不要加說明、程式碼區塊或其他文字：',
   '{"reply": true 或 false, "urgency": 0 到 100 的整數, "reason": "一句簡短理由"}',
   '',
-  'reply 判斷準則：',
-  '- 該回覆（true）：成員直接向 Agent 或「大家／有沒有人」提問、請求協助、指名 Agent、要求查詢或整理、對 Agent 先前的回覆追問或表達不滿、需要立即處理的事項。',
-  '- 不回覆（false）：成員彼此閒聊或對話、單純貼圖或表情、與 Agent 無關的私人話題、已經有人回答完的問題、不需要回應的陳述或問候。',
-  '- 「先前判斷不回覆的訊息」只是脈絡；若新訊息讓這些內容變得需要回覆，可以判為 true。',
+  '[最近對話（含 Agent 自己的回覆）] 區塊列出群組最近的訊息，標示 [Agent] 的是 Agent 自己說的話；用它看出誰在跟誰說話、Agent 是不是最後一個發言。',
+  '',
+  'reply 判斷準則：像群組成員一樣，有東西可以接就加入話題，沒有就安靜。',
+  '- 該回覆（true）：',
+  '  - 成員直接向 Agent 或「大家／有沒有人」提問或請求協助、指名 Agent、要求查詢或整理、對 Agent 先前的回覆追問或表達不滿。',
+  '  - 成員分享連結、作品、影集、遊戲、新聞、地點或話題，Agent 能補充事實、說出看法、開個玩笑或問一個讓話題繼續的問題。',
+  '  - 話題告一段落、停頓，此時簡短插一句很自然。',
+  '  - 有人提出開放式問題，但沒有人回答。',
+  '- 不回覆（false）：',
+  '  - 兩位成員正在快速一來一往（互相回覆、引用對方），Agent 插話會打斷。',
+  '  - 成員之間的私人或情緒話題。',
+  '  - 只有貼圖或表情。',
+  '  - Agent 是最後發言者，而且還沒有人回應它。',
+  '  - 訊息沒有 Agent 能接的內容。',
+  '- 寧可加入話題，也不要一律沉默；但不要每則訊息都回。',
+  '- 「先前判斷不回覆的訊息」只是脈絡；若新訊息讓這些內容變得值得回覆，可以判為 true。',
   '- 若 Agent 已在回覆中，只有新訊息確實需要另外回應，或改變了先前回覆的方向時才判為 true。',
   '',
   'urgency 是急迫度／情緒值（reply 為 false 時通常 0 到 30）：',
   '- 80 到 100：成員直接問 Agent 問題或點名 Agent、明顯不滿或生氣、緊急事項（出事、時限將到）、新訊息推翻或更正先前要 Agent 做的事。',
-  '- 40 到 79：一般請求、需要 Agent 回覆但不趕時間、情緒中性偏負面。',
-  '- 0 到 39：閒聊、貼圖、成員彼此對話、補充資訊、可有可無的回應。',
+  '- 40 到 79：Agent 可以加入的話題、一般請求、需要 Agent 回覆但不趕時間。',
+  '- 0 到 39：價值低、可有可無的回應。',
   '分數要能區分輕重：不確定時偏低，不要全部給高分。',
 ].join('\n');
 
@@ -75,7 +93,8 @@ export interface FreeModeJudgeOutput { text: string; sessionId: string }
 export interface FreeModeJudgeVerdict { reply: boolean; urgency: number; reason: string }
 
 export type FreeModeAuditEvent =
-  | { type: 'judge'; key: FreeModeKey; verdict: FreeModeJudgeVerdict; replying: boolean }
+  /** `held` is true when flood control kept back a reply verdict (`replying` is then false). */
+  | { type: 'judge'; key: FreeModeKey; verdict: FreeModeJudgeVerdict; replying: boolean; held: boolean }
   | { type: 'judge_failed'; key: FreeModeKey; error: unknown }
   | { type: 'interrupt'; key: FreeModeKey; jobId: string; interrupts: number }
   | { type: 'interrupt_refused'; key: FreeModeKey; jobId: string; reason: 'limit' | 'urgency' | 'not_running' };
@@ -97,6 +116,8 @@ export interface FreeModeServiceOptions {
   canUseProvider?(key: FreeModeKey, provider: AgentProvider): Promise<boolean>;
   /** The Agent workspace path, or null when none is available. */
   workspacePath(): Promise<string | null>;
+  /** The newest chat lines (oldest first), including the Agent's own, for the judge. Absent or failing: the judge gets none. */
+  recentConversation?(key: FreeModeKey, limit: number): Promise<FreeModeRecentLine[]>;
   /** One fast, tool-less judge turn. Absent: nothing is ever judged to need a reply. */
   judge?(input: FreeModeJudgeInput): Promise<FreeModeJudgeOutput>;
   /** Cancels a free-mode job that has not completed. Resolves true when this call cancelled it (nothing it produced is sent). */
@@ -128,6 +149,9 @@ interface ChatState {
   judgeSession: { provider: AgentProvider; id: string; persona: string } | undefined;
   /** Bumped when the window ends, so a judge answer that arrives afterwards is dropped. */
   windowEpoch: number;
+  /** When the Agent's last free-mode reply job started (ms; 0 = none in this window) and the member messages that came after it. */
+  lastReplyAt: number;
+  membersSinceReply: number;
   /** Recent reply job ids (newest last) so a late failure event still finds its chat. */
   recentJobs: string[];
   /** Jobs we cancelled ourselves: their end is not a failure. */
@@ -149,9 +173,10 @@ export function formatTaipeiTime(date: Date): string {
 }
 
 export interface FreeModeBatchMessage { senderName: string | null; senderId: string; text: string; occurredAt: Date }
+export interface FreeModeRecentLine extends FreeModeBatchMessage { fromAgent: boolean }
 
-const messageLines = (messages: readonly FreeModeBatchMessage[], maxChars = Infinity): string[] => messages.map((message) => {
-  const name = message.senderName ?? `成員 ${message.senderId.slice(-4)}`;
+const messageLines = (messages: readonly (FreeModeBatchMessage & { fromAgent?: boolean })[], maxChars = Infinity): string[] => messages.map((message) => {
+  const name = message.fromAgent ? 'Agent' : message.senderName ?? `成員 ${message.senderId.slice(-4)}`;
   const text = message.text.length > maxChars ? `${message.text.slice(0, maxChars)}…` : message.text;
   return `[${name}] ${formatTaipeiTime(message.occurredAt)} ${text}`;
 });
@@ -160,7 +185,13 @@ const messageLines = (messages: readonly FreeModeBatchMessage[], maxChars = Infi
 export function composeFreeModePrompt(messages: readonly FreeModeBatchMessage[], options: { interrupted?: boolean } = {}): string {
   return [
     '[群組自由模式] 目前群組開啟自由模式：成員不必標註你，群組內的新訊息都會交給你。',
-    '判斷已決定需要回覆以下訊息（其中可能含先前未回覆的訊息）。請以自然的語氣回覆這段對話；需要時可先用讀取工具查看近期聊天記錄；需要即時資訊（天氣、新聞、價格等）時，可用網路搜尋工具查詢。',
+    '判斷已決定需要回覆以下訊息（其中可能含先前未回覆的訊息）。需要時可先用讀取工具查看近期聊天記錄；需要即時資訊（天氣、新聞、價格等）時，可用網路搜尋工具查詢。',
+    '回覆風格：你是這個群組的一位成員，像成員一樣說話。',
+    '- 簡短：多數情況一到三句話。',
+    '- 配合群組當下的語氣與用詞。',
+    '- 遵循 linejs-mcp skill 的 Interaction 互動規則。',
+    '- 不重複成員剛說過的話，不以摘要或複述開頭。',
+    `- 想了之後覺得沒有什麼有用的可說，就只輸出 ${FREE_MODE_NO_REPLY_MARKER}（不會送出任何訊息）。`,
     ...(options.interrupted ? ['你先前的回覆已被新訊息打斷（尚未送出），請把先前與新的訊息一併回覆。'] : []),
     '',
     '訊息（時間為台北時間）：',
@@ -170,13 +201,16 @@ export function composeFreeModePrompt(messages: readonly FreeModeBatchMessage[],
 
 /** The judge turn: the reply state, earlier skipped messages and the new batch. */
 export function composeFreeModeJudgePrompt(input: { inflight: readonly FreeModeBatchMessage[] | null;
-  skipped: readonly FreeModeBatchMessage[]; batch: readonly FreeModeBatchMessage[] }): string {
+  skipped: readonly FreeModeBatchMessage[]; batch: readonly FreeModeBatchMessage[]; recent?: readonly FreeModeRecentLine[] }): string {
   return [
     '[目前回覆狀態]',
     ...(input.inflight ? ['Agent 正在回覆（尚未送出），觸發訊息：', ...messageLines(input.inflight.slice(-5), JUDGE_MESSAGE_CHARS_MAX)] : ['沒有進行中的回覆。']),
     '',
     '[先前判斷不回覆的訊息]',
     ...(input.skipped.length ? messageLines(input.skipped, JUDGE_MESSAGE_CHARS_MAX) : ['（無）']),
+    '',
+    '[最近對話（含 Agent 自己的回覆）]',
+    ...(input.recent?.length ? messageLines(input.recent.slice(-FREE_MODE_RECENT_MESSAGES), JUDGE_MESSAGE_CHARS_MAX) : ['（無）']),
     '',
     '[新訊息（台北時間）]',
     ...messageLines(input.batch, JUDGE_MESSAGE_CHARS_MAX),
@@ -271,6 +305,7 @@ export class FreeModeService {
     const at = this.now().getTime();
     if (state.pending.length === 0) state.firstAt = at;
     state.lastAt = at;
+    state.membersSinceReply += 1;
     state.pending.push({ messageId: envelope.messageId, senderId: envelope.senderId,
       text: envelope.text.slice(0, FREE_MODE_MESSAGE_CHARS_MAX), occurredAt: new Date(envelope.occurredAt) });
     state.pending = capMessages(state.pending);
@@ -291,7 +326,7 @@ export class FreeModeService {
     if (!state) {
       state = { key: { accountId: key.accountId, chatType: key.chatType, chatId: key.chatId }, expiresAt: null, expiryTimer: undefined,
         pending: [], firstAt: 0, lastAt: 0, flushTimer: undefined, unanswered: [], deferredReply: false, inflight: undefined,
-        interrupts: 0, judgeSession: undefined, windowEpoch: 0, recentJobs: [], interruptedJobs: new Set(), failureNotified: false, busy: false, lane: Promise.resolve() };
+        interrupts: 0, judgeSession: undefined, windowEpoch: 0, lastReplyAt: 0, membersSinceReply: 0, recentJobs: [], interruptedJobs: new Set(), failureNotified: false, busy: false, lane: Promise.resolve() };
       this.chats.set(id, state);
     }
     return state;
@@ -334,6 +369,8 @@ export class FreeModeService {
     state.deferredReply = false;
     state.judgeSession = undefined;
     state.windowEpoch += 1;
+    state.lastReplyAt = 0;
+    state.membersSinceReply = 0;
     state.failureNotified = false;
     if (!state.inflight && !state.busy) this.chats.delete(keyOf(key));
   }
@@ -411,8 +448,11 @@ export class FreeModeService {
     const verdict = await this.askJudge(state, batch);
     if (state.windowEpoch !== epoch || !state.expiresAt) return; // the window ended while judging
     const inflight = state.inflight;
-    if (verdict) this.options.audit?.({ type: 'judge', key, verdict, replying: verdict.reply });
-    if (!verdict?.reply) {
+    // Flood control: after an Agent reply, a non-urgent reply verdict needs the cooldown time and enough member messages.
+    const held = !!verdict?.reply && verdict.urgency < FREE_MODE_INTERRUPT_URGENCY && state.lastReplyAt > 0
+      && (this.now().getTime() - state.lastReplyAt < FREE_MODE_REPLY_COOLDOWN_MS || state.membersSinceReply < FREE_MODE_REPLY_COOLDOWN_MESSAGES);
+    if (verdict) this.options.audit?.({ type: 'judge', key, verdict, replying: verdict.reply && !held, held });
+    if (!verdict?.reply || held) {
       state.unanswered = capMessages([...state.unanswered, ...batch]);
       return;
     }
@@ -450,9 +490,17 @@ export class FreeModeService {
     try {
       const provider = await this.effectiveProvider(key);
       const names = await this.names(key, [...(state.inflight?.messages ?? []), ...state.unanswered, ...batch]);
+      const recent = await this.options.recentConversation?.(key, FREE_MODE_RECENT_MESSAGES).catch(() => []) ?? [];
+      // The newest Agent line is the real send time of its last reply (the job start is only a lower bound).
+      let lastAgentIndex = recent.length - 1;
+      while (lastAgentIndex >= 0 && !recent[lastAgentIndex]!.fromAgent) lastAgentIndex -= 1;
+      if (lastAgentIndex >= 0 && recent[lastAgentIndex]!.occurredAt.getTime() > state.lastReplyAt) {
+        state.lastReplyAt = recent[lastAgentIndex]!.occurredAt.getTime();
+        state.membersSinceReply = recent.length - 1 - lastAgentIndex;
+      }
       const prompt = composeFreeModeJudgePrompt({
         inflight: state.inflight ? this.batchMessages(state.inflight.messages, names) : null,
-        skipped: this.batchMessages(state.unanswered, names), batch: this.batchMessages(batch, names) });
+        skipped: this.batchMessages(state.unanswered, names), batch: this.batchMessages(batch, names), recent });
       // The judge's standing instructions carry the liveliness and persona; a resumed session would keep the old ones.
       const persona = await this.options.persona?.(key).catch(() => null) ?? { description: '', liveliness: 'normal' as const };
       const fingerprint = personaFingerprint(persona);
@@ -484,6 +532,8 @@ export class FreeModeService {
     const job = await this.options.store.enqueueJob({ key, sourceMessageId: messages.at(-1)!.messageId, provider, prompt,
       workspacePath });
     if (!job) { state.unanswered = capMessages([...messages, ...state.unanswered]); return; }
+    state.lastReplyAt = this.now().getTime();
+    state.membersSinceReply = 0;
     state.inflight = { jobId: job.jobId, messages };
     state.recentJobs = [...state.recentJobs.slice(-9), job.jobId];
     this.options.kick(key);

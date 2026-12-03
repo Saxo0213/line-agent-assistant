@@ -69,17 +69,40 @@ export interface JevTaskJudgeOptions {
 }
 
 const clip = (text: string, max: number): string => text.length > max ? `${text.slice(0, max)}...` : text;
-const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+export const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 /** `usage.input_tokens` of the Jev answer. 0 when it is missing or not a whole number. */
-const inputTokensOf = (answer: unknown): number => {
+export const inputTokensOf = (answer: unknown): number => {
   const usage = isRecord(answer) ? answer['usage'] : undefined;
   const tokens = isRecord(usage) ? usage['input_tokens'] : undefined;
   return typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens >= 0 ? tokens : 0;
 };
 const localTime = (date: Date): string => `${formatTaipei(date)} (Asia/Taipei)`;
 
-class JevFailure extends Error {
+export class JevFailure extends Error {
   constructor(readonly jevCode: string) { super(jevCode); this.name = 'JevFailure'; }
+}
+
+/** One request to the Jev endpoint. The key goes only into the Authorization header. A failure is a JevFailure that carries a code and nothing else. */
+export async function postJev(fetchImpl: typeof fetch | undefined, apiKey: string, body: unknown): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), JEV_TIMEOUT_MS);
+  try {
+    let response: Response;
+    try {
+      response = await (fetchImpl ?? fetch)(JEV_ENDPOINT, { method: 'POST', signal: controller.signal,
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    } catch (error) {
+      throw new JevFailure(controller.signal.aborted || (isRecord(error) && error['name'] === 'AbortError') ? 'jev_timeout' : 'jev_network');
+    }
+    if (!response.ok) {
+      if (response.status === 402) throw new JevFailure('jev_no_credit');
+      let noFunds = false;
+      try { noFunds = (await response.text()).toLowerCase().includes('out of funds'); } catch { /* The code comes from the status. */ }
+      throw new JevFailure(noFunds ? 'jev_no_credit' : `jev_http_${response.status}`);
+    }
+    try { return await response.json(); }
+    catch (error) { throw new JevFailure(controller.signal.aborted || (isRecord(error) && error['name'] === 'AbortError') ? 'jev_timeout' : 'jev_bad_response'); }
+  } finally { clearTimeout(timer); }
 }
 
 export class JevTaskJudge {
@@ -163,26 +186,8 @@ export class JevTaskJudge {
   }
 
   /** One request. The key goes only into the Authorization header. A failure carries a code and nothing else. */
-  private async post(apiKey: string, body: unknown): Promise<unknown> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), JEV_TIMEOUT_MS);
-    try {
-      let response: Response;
-      try {
-        response = await (this.options.fetch ?? fetch)(JEV_ENDPOINT, { method: 'POST', signal: controller.signal,
-          headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-      } catch (error) {
-        throw new JevFailure(controller.signal.aborted || (isRecord(error) && error['name'] === 'AbortError') ? 'jev_timeout' : 'jev_network');
-      }
-      if (!response.ok) {
-        if (response.status === 402) throw new JevFailure('jev_no_credit');
-        let noFunds = false;
-        try { noFunds = (await response.text()).toLowerCase().includes('out of funds'); } catch { /* The code comes from the status. */ }
-        throw new JevFailure(noFunds ? 'jev_no_credit' : `jev_http_${response.status}`);
-      }
-      try { return await response.json(); }
-      catch (error) { throw new JevFailure(controller.signal.aborted || (isRecord(error) && error['name'] === 'AbortError') ? 'jev_timeout' : 'jev_bad_response'); }
-    } finally { clearTimeout(timer); }
+  private post(apiKey: string, body: unknown): Promise<unknown> {
+    return postJev(this.options.fetch, apiKey, body);
   }
 }
 
@@ -259,7 +264,7 @@ function extraQuestions(tasks: readonly AgentTaskJevCandidate[]): Record<string,
 const probabilityOf = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1 ? value : null;
 
 /** The probability of one option: from `probabilities`, else the confidence when the choice names the option, else null. */
-function optionProbability(choice: Record<string, unknown>, option: string): number | null {
+export function optionProbability(choice: Record<string, unknown>, option: string): number | null {
   const probabilities = isRecord(choice['probabilities']) ? choice['probabilities'] : null;
   const fromList = probabilityOf(probabilities?.[option]);
   if (fromList !== null) return fromList;

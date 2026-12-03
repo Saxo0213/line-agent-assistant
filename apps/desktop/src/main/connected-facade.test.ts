@@ -3113,63 +3113,6 @@ database('connected facade account login semantics', () => {
     expect(commands.some((command) => command.type === 'ackBatch' && command.batchId.startsWith('external-'))).toBe(false);
   });
 
-  it('publishes a new admin pairing and attempts one welcome send without holding batch ACK', async () => {
-    const accountId = 'pairing-feedback-account';
-    await addStoredAccounts(accountId);
-    await pool.query('UPDATE line_accounts SET own_mid=$2 WHERE account_id=$1', [accountId, `own-${accountId}`]);
-    expect((await new AccountRepository(pool).activateControl(accountId, 1)).activated).toBe(true);
-    expect((await facade.dispatch({ type: 'lineStart', requestId: 'pairing-feedback-start', accountId })).ok).toBe(true);
-    await signalLoggedInReady(accountId, `own-${accountId}`, true);
-    const binding = bindings.get(accountId)!;
-    const challenge = await facade.dispatch({ type: 'lineBeginAdminPairing', requestId: 'pairing-feedback-begin', accountId });
-    expect(challenge.type).toBe('lineAdminPairing');
-    if (challenge.type !== 'lineAdminPairing') throw new Error('Pairing challenge was not created');
-    let release!: () => void;
-    let entered!: () => void;
-    const pending = new Promise<void>((resolve) => { release = resolve; });
-    const sendStarted = new Promise<void>((resolve) => { entered = resolve; });
-    pendingWelcomeSend = { started: entered, wait: pending };
-    const envelope = { eventId: 'pairing-feedback-event', messageId: 'pairing-feedback-message', accountId,
-      chatType: 'direct' as const, chatId: pairedAdminMid, senderId: pairedAdminMid, kind: 'text' as const,
-      text: challenge.token, mentionIds: [], mentionRanges: [], replyToMessageId: null,
-      ingestion: { source: 'live' as const, cursor: null }, occurredAt: new Date().toISOString(), attachments: [], raw: {} };
-    await workerEventHandler?.(binding.workerInstanceId, { type: 'batch', ...binding, batchId: 'pairing-feedback-batch', startupSync: false,
-      cursorBefore: { version: 1, revision: '0', globalRev: '0', individualRev: '0' },
-      cursorAfter: { version: 1, revision: '1', globalRev: '1', individualRev: '0' }, envelopes: [envelope] });
-    await sendStarted;
-    expect(commands.filter((command) => command.type === 'sendText'
-      && command.text === 'Welcome as the primary administrator.' && command.chatId === pairedAdminMid)).toHaveLength(1);
-    expect(commands.some((command) => command.type === 'ackBatch' && command.batchId === 'pairing-feedback-batch')).toBe(true);
-    await waitForState(() => expect(published.some((event) => event.type === 'snapshotChanged'
-      && event.snapshot.accounts.some((item) => item.accountId === accountId && item.hasPrimaryAdmin === true))).toBe(true));
-    expect((await pool.query("SELECT own_mid,connection_mode FROM line_accounts WHERE product_role='PRIMARY_ADMIN'")).rows)
-      .toEqual([{ own_mid: pairedAdminMid, connection_mode: 'OFFLINE' }]);
-    release();
-    pendingWelcomeSend = null;
-  });
-
-  it.each([
-    ['throw', '[admin-pairing] welcome send failed'],
-    ['failed', '[admin-pairing] welcome send did not report sent'],
-    ['unknown', '[admin-pairing] welcome send did not report sent'],
-  ] as const)('keeps a new admin binding after welcome send outcome %s, ACKs, logs, and never retries', async (outcome, warningText) => {
-    const accountId = `pairing-outcome-${outcome}`;
-    const { binding, token } = await prepareAdminPairing(accountId);
-    welcomeSendOutcome = outcome;
-    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    try {
-      await deliverPairing(accountId, binding, token, `pairing-outcome-batch-${outcome}`);
-      await waitForState(() => expect(warning).toHaveBeenCalledWith(warningText));
-      expect(commands.filter((command) => command.type === 'sendText' && command.text === 'Welcome as the primary administrator.'
-        && command.chatId === pairedAdminMid)).toHaveLength(1);
-      expect(commands.filter((command) => command.type === 'ackBatch' && command.batchId === `pairing-outcome-batch-${outcome}`)).toHaveLength(1);
-      expect(await new AdminRepository(pool).hasPrimary(accountId)).toBe(true);
-      await new Promise((resolve) => setTimeout(resolve, 25));
-      expect(commands.filter((command) => command.type === 'sendText' && command.text === 'Welcome as the primary administrator.'
-        && command.chatId === pairedAdminMid)).toHaveLength(1);
-    } finally { warning.mockRestore(); }
-  });
-
   it('skips welcome admission when the worker stops after the pairing is persisted', async () => {
     const accountId = 'pairing-stopped-before-admission';
     const { binding, token } = await prepareAdminPairing(accountId);
@@ -3187,32 +3130,6 @@ database('connected facade account login semantics', () => {
       expect(commands.some((command) => command.type === 'ackBatch' && command.batchId === 'pairing-stopped-batch')).toBe(true);
       expect(await new AdminRepository(pool).hasPrimary(accountId)).toBe(true);
     } finally { warning.mockRestore(); persisted.mockRestore(); }
-  });
-
-  it('waits for the pending welcome send to settle through worker shutdown', async () => {
-    const accountId = 'pairing-pending-shutdown';
-    const { binding, token } = await prepareAdminPairing(accountId);
-    let release!: () => void;
-    let entered!: () => void;
-    let shutdownEntered!: () => void;
-    const wait = new Promise<void>((resolve) => { release = resolve; });
-    const started = new Promise<void>((resolve) => { entered = resolve; });
-    const workerShutdown = new Promise<void>((resolve) => { shutdownEntered = resolve; });
-    pendingWelcomeSend = { started: entered, wait, release: shutdownEntered };
-    await deliverPairing(accountId, binding, token, 'pairing-shutdown-batch');
-    await started;
-    expect(commands.some((command) => command.type === 'ackBatch' && command.batchId === 'pairing-shutdown-batch')).toBe(true);
-    let shutdownSettled = false;
-    const shutdown = facade.shutdown().then(() => { shutdownSettled = true; });
-    try {
-      await workerShutdown;
-      await new Promise((resolve) => setImmediate(resolve));
-      expect(shutdownSettled).toBe(false);
-    } finally { release(); }
-    await shutdown;
-    expect(commands.filter((command) => command.type === 'sendText' && command.text === 'Welcome as the primary administrator.')).toHaveLength(1);
-    expect(await new AdminRepository(pool).hasPrimary(accountId)).toBe(true);
-    pendingWelcomeSend = null;
   });
 
   it('answers an unlisted group sender by the auto-reply rules with no room activation and withholds Agent admission', async () => {

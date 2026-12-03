@@ -3,7 +3,8 @@ import type { InboundEnvelope } from '@line-agent/contracts';
 import type { FreeModeKey, FreeModeRow } from '@line-agent/database';
 import {
   FreeModeService, FREE_MODE_JUDGE_SYSTEM_PROMPT, composeFreeModePrompt, composeFreeModeJudgePrompt, parseFreeModeVerdict, formatTaipeiTime, FREE_MODE_TEXT,
-  type FreeModeStore, type FreeModeJudgeInput, type FreeModeAuditEvent,
+  FREE_MODE_REPLY_COOLDOWN_MS,
+  type FreeModeStore, type FreeModeJudgeInput, type FreeModeAuditEvent, type FreeModeRecentLine,
 } from './free-mode-service.js';
 
 const KEY: FreeModeKey = { accountId: 'acc', chatType: 'group', chatId: 'g1' };
@@ -55,10 +56,12 @@ function harness(over: { available?: boolean; rows?: FreeModeRow[]; names?: Reco
     activeJobs.delete(jobId); cancelled.push(jobId); return true;
   });
   const events: FreeModeAuditEvent[] = [];
+  const recent: FreeModeRecentLine[] = [];
   const service = new FreeModeService({ store, roomAvailable: async () => over.available ?? true, sendSystemText, provider: async () => over.provider ?? 'claude',
+    recentConversation: async () => recent,
     ...(over.canUseCodex === undefined ? {} : { canUseProvider: async (_key: FreeModeKey, provider: string) => provider !== 'codex' || over.canUseCodex! }),
     workspacePath: async () => 'C:\\work', persona: async () => personaNow.value, kick, judge, interruptJob, audit: (event) => events.push(event), now: () => new Date(Date.now()), onError: (error) => { throw error; } });
-  return { service, store, rows, sent, sendSystemText, kick, activeJobs, verdicts, judge, judgeInputs, interruptJob, cancelled, events, personaNow };
+  return { service, store, rows, sent, sendSystemText, kick, activeJobs, verdicts, judge, judgeInputs, interruptJob, cancelled, events, personaNow, recent };
 }
 
 describe('FreeModeService', () => {
@@ -140,7 +143,7 @@ describe('FreeModeService', () => {
     const jobPrompt = (h: ReturnType<typeof harness>, index: number) =>
       (h.store.enqueueJob.mock.calls[index]![0] as { prompt: string }).prompt;
 
-    it('judges after 3 s of quiet, then creates one job with [名稱] lines and Taipei times (no NO_REPLY instruction)', async () => {
+    it('judges after 3 s of quiet, then creates one job with [名稱] lines and Taipei times (and the no-reply marker instruction)', async () => {
       const h = harness(); await on(h);
       h.service.addMessage(message('m1', 'alice', '大家早', new Date('2026-10-28T06:00:05Z')));
       await vi.advanceTimersByTimeAsync(2_000);
@@ -155,7 +158,7 @@ describe('FreeModeService', () => {
       expect(job.provider).toBe('claude');
       expect(job.prompt).toContain('[Alice] 14:00 大家早');
       expect(job.prompt).toContain('[Bob] 14:00 早安');
-      expect(job.prompt).not.toContain('[[NO_REPLY]]');
+      expect(job.prompt).toContain('[[NO_REPLY]]');
       expect(job.prompt).toContain('判斷已決定需要回覆');
       expect(h.kick).toHaveBeenCalledWith(expect.objectContaining(KEY));
       expect(h.events[0]).toMatchObject({ type: 'judge', verdict: { reply: true, urgency: 50 } });
@@ -184,6 +187,44 @@ describe('FreeModeService', () => {
       expect(h.store.enqueueJob).toHaveBeenCalledTimes(1);
       expect(jobPrompt(h, 0)).toContain('lol');
       expect(jobPrompt(h, 0)).toContain('幫我查一下');
+    });
+
+    it('gives the judge the recent conversation with the Agent lines marked [Agent]', async () => {
+      const h = harness({ fallback: { reply: false, urgency: 5 } }); await on(h);
+      h.recent.push(
+        { senderId: 'alice', senderName: 'Alice', text: '新石紀 大愛', occurredAt: START, fromAgent: false },
+        { senderId: 'bot', senderName: 'Bot', text: '我也追到最新一集', occurredAt: START, fromAgent: true });
+      h.service.addMessage(message('m1', 'bob', '動畫有點尷尬癌'));
+      await vi.advanceTimersByTimeAsync(3_000);
+      const prompt = h.judgeInputs[0]!.prompt;
+      expect(prompt).toContain('[最近對話（含 Agent 自己的回覆）]\n[Alice] 14:00 新石紀 大愛\n[Agent] 14:00 我也追到最新一集');
+    });
+
+    it('holds a non-urgent reply verdict until 90 s and 2 member messages passed since the Agent reply; urgency 70+ is never held', async () => {
+      const h = harness(); await on(h);
+      h.service.addMessage(message('m1', 'alice', 'first'));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(h.store.enqueueJob).toHaveBeenCalledTimes(1);
+      h.activeJobs.delete('job-1');
+      await vi.advanceTimersByTimeAsync(27_000); // 30 s after the reply
+      h.service.addMessage(message('m2', 'alice', 'second'));
+      h.service.addMessage(message('m3', 'bob', 'third'));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(h.store.enqueueJob).toHaveBeenCalledTimes(1);
+      expect(h.events.at(-1)).toMatchObject({ type: 'judge', replying: false, held: true });
+      h.verdicts.push({ reply: true, urgency: 80 });
+      h.service.addMessage(message('m4', 'alice', 'fourth'));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(h.store.enqueueJob).toHaveBeenCalledTimes(2);
+      expect(jobPrompt(h, 1)).toContain('second'); // the held batch is answered with the next one
+      expect(h.events.at(-1)).toMatchObject({ type: 'judge', replying: true, held: false });
+      h.activeJobs.delete('job-2');
+      await vi.advanceTimersByTimeAsync(FREE_MODE_REPLY_COOLDOWN_MS);
+      h.service.addMessage(message('m5', 'alice', 'fifth'));
+      h.service.addMessage(message('m6', 'bob', 'sixth'));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(h.store.enqueueJob).toHaveBeenCalledTimes(3);
+      expect(h.events.at(-1)).toMatchObject({ type: 'judge', replying: true, held: false });
     });
 
     it.each([
@@ -367,6 +408,7 @@ describe('FreeModeService', () => {
         await next(h, 'm3', 'third');
         h.activeJobs.delete('job-3');
         await vi.advanceTimersByTimeAsync(2_000); // round over
+        h.verdicts.push({ reply: true, urgency: 80 });
         h.service.addMessage(message('m4', 'alice', 'new round'));
         await vi.advanceTimersByTimeAsync(3_000);
         expect(h.store.enqueueJob).toHaveBeenCalledTimes(4);
@@ -378,6 +420,8 @@ describe('FreeModeService', () => {
       it('waits for the running reply when urgency < 70, then replies to the new messages', async () => {
         const h = harness(); await running(h);
         h.verdicts.push({ reply: true, urgency: 69 });
+        await vi.advanceTimersByTimeAsync(FREE_MODE_REPLY_COOLDOWN_MS); // flood control passes: 90 s and 2 member messages
+        h.service.addMessage(message('m2a', 'bob', 'and this'));
         await next(h, 'm2', 'also this');
         expect(h.interruptJob).not.toHaveBeenCalled();
         expect(h.store.enqueueJob).toHaveBeenCalledTimes(1);
@@ -399,6 +443,7 @@ describe('FreeModeService', () => {
         h.activeJobs.delete('job-1');
         await vi.advanceTimersByTimeAsync(10_000);
         expect(h.store.enqueueJob).toHaveBeenCalledTimes(1);
+        h.verdicts.push({ reply: true, urgency: 80 });
         h.service.addMessage(message('m3', 'alice', 'Agent？'));
         await vi.advanceTimersByTimeAsync(3_000);
         expect(h.store.enqueueJob).toHaveBeenCalledTimes(2);

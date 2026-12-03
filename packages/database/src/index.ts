@@ -34,6 +34,7 @@ export * from './mcp-token-repository.js';
 export * from './agent-permissions.js';
 export * from './chat-notes-repository.js';
 export * from './todo-repository.js';
+export * from './conversation-reply-items-repository.js';
 export * from './agent-room-history.js';
 export * from './agent-lineage.js';
 export * from './schedule-forward-repository.js';

@@ -100,6 +100,8 @@ export type Usage = z.infer<typeof UsageSchema>;
 export const AgentEventSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('started'), externalSessionId: IdSchema, workspacePath: z.string().min(1).optional() }),
   z.strictObject({ type: z.literal('text_delta'), text: z.string() }),
+  /** The text of one assistant step that came before a tool call of the same run. A LINE chat job may send it at once as its own message. */
+  z.strictObject({ type: z.literal('interim_text'), text: z.string() }),
   z.strictObject({ type: z.literal('tool_started'), toolName: z.string().min(1), toolUseId: IdSchema }),
   z.strictObject({ type: z.literal('tool_completed'), toolUseId: IdSchema, summary: z.string() }),
   z.strictObject({ type: z.literal('approval_required'), approvalId: IdSchema, summary: z.string().min(1) }),

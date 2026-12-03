@@ -14,7 +14,7 @@ export const isTodoToolName = (name: string): name is TodoToolName => (TODO_TOOL
 
 /** Text limit of one todo, in characters. */
 export const TODO_TEXT_MAX = 500;
-/** A todo that was closed (done or dismissed) longer ago than this is deleted. */
+/** A todo that was closed (done or dismissed) longer ago than this is deleted. An archived todo is never deleted. */
 export const TODO_RETENTION_DAYS = 90;
 /** Most todos that one list call returns. */
 export const TODO_LIST_MAX = 200;
@@ -25,13 +25,17 @@ export type TodoChatType = z.infer<typeof TodoChatTypeSchema>;
 /**
  * pending: an automatic capture that the judge has not decided yet (never listed, never counted).
  * skipped: the judge said that the message is not a todo.
+ * merged: the todo asks for the same matter as another todo (`merged_into`); it is never listed and never counted.
+ * dismissed: no work is needed. archived: no more work, kept for reference (never purged).
  */
-export const TodoStatusSchema = z.enum(['pending', 'open', 'skipped', 'done', 'dismissed']);
+export const TodoStatusSchema = z.enum(['pending', 'open', 'skipped', 'merged', 'done', 'dismissed', 'archived']);
 export type TodoStatus = z.infer<typeof TodoStatusSchema>;
 /** The statuses that a list call can ask for. `pending` is never listed. */
-export const TodoListStatusSchema = z.enum(['open', 'skipped', 'done', 'dismissed']);
+export const TodoListStatusSchema = z.enum(['open', 'skipped', 'done', 'dismissed', 'archived']);
+/** A list call can also ask for `history`: done, dismissed, archived and skipped together. */
+export const TodoListStatusFilterSchema = z.union([TodoListStatusSchema, z.literal('history')]);
 /** The statuses that a caller can set. Only the judge sets `pending` and `skipped`; a `skipped` todo can only move to `open`. */
-export const TodoSettableStatusSchema = z.enum(['open', 'done', 'dismissed']);
+export const TodoSettableStatusSchema = z.enum(['open', 'done', 'dismissed', 'archived']);
 export type TodoSettableStatus = z.infer<typeof TodoSettableStatusSchema>;
 /** mention: the message mentions the Primary Admin. reply: the message replies to a message of the Primary Admin. */
 export const TodoSourceSchema = z.enum(['mention', 'reply', 'rule', 'agent', 'admin']);
@@ -50,6 +54,17 @@ export type TodoChat = z.infer<typeof TodoChatSchema>;
 /** A group has the same id on the Agent account and on the Primary Admin account, so a filter names the chat without the account. */
 export const TodoChatRefSchema = z.strictObject({ chatType: TodoChatTypeSchema, chatId: z.string().trim().min(1).max(256) });
 export type TodoChatRef = z.infer<typeof TodoChatRefSchema>;
+
+/** One message of a merged todo (the todo of the first message and each todo that merged into it), oldest first. */
+export const TodoMergedMessageSchema = z.strictObject({
+  todoId: z.uuid(),
+  sourceMessageId: z.string().nullable(),
+  senderName: z.string().nullable(),
+  /** The time of the source message; the creation time of the todo when the message is gone. */
+  createdAt: z.iso.datetime({ offset: true }),
+  text: z.string().max(TODO_TEXT_MAX),
+});
+export type TodoMergedMessage = z.infer<typeof TodoMergedMessageSchema>;
 
 export const TodoSchema = z.strictObject({
   todoId: z.uuid(),
@@ -70,14 +85,18 @@ export const TodoSchema = z.strictObject({
   createdAt: z.iso.datetime({ offset: true }),
   updatedAt: z.iso.datetime({ offset: true }),
   closedAt: z.iso.datetime({ offset: true }).nullable(),
+  /** Only on a todo that other todos merged into: all its messages (its own first), oldest first. */
+  merged: z.array(TodoMergedMessageSchema).optional(),
 });
 export type Todo = z.infer<typeof TodoSchema>;
 
 /** Filter of a list call. `since` keeps the todos that were created at or after that time. */
 export const TodoListFilterSchema = z.strictObject({
-  status: TodoListStatusSchema.optional(),
+  status: TodoListStatusFilterSchema.optional(),
   since: z.iso.datetime({ offset: true }).optional(),
   chat: TodoChatRefSchema.optional(),
+  /** The MID of the sender of the todo. */
+  sender: z.string().trim().min(1).max(256).optional(),
 });
 export type TodoListFilter = z.infer<typeof TodoListFilterSchema>;
 
@@ -117,5 +136,7 @@ export const TodoPageSchema = z.strictObject({
   openCount: z.number().int().min(0),
   /** The chats that have at least one todo (for the chat filter), most recent first. */
   chats: z.array(z.strictObject({ chatType: TodoChatTypeSchema, chatId: z.string(), chatTitle: z.string().nullable() })).max(500),
+  /** The senders of the todos of the chat in the filter (for the person filter), most recent first. Empty when the filter has no chat. */
+  senders: z.array(z.strictObject({ senderId: z.string(), senderName: z.string().nullable() })).max(500),
 });
 export type TodoPage = z.infer<typeof TodoPageSchema>;

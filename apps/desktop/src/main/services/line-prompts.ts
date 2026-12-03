@@ -2,7 +2,9 @@ import { LocaleSchema, type Locale } from '../../locale.js';
 
 type PromptParams = { level?: string; code?: string; name?: string; token?: string; text?: string; scope?: string;
   /** `/更新` replies: the target version, the running version, the download percent and the failed stage. */
-  version?: string; current?: string; percent?: string; stage?: string };
+  version?: string; current?: string; percent?: string; stage?: string;
+  /** `unknownCommand`: the first word of the unknown slash command. */
+  command?: string };
 const keys = [
   'permissionReadOnly', 'permissionWorkspaceWrite', 'permissionTrust', 'permissionFull', 'permissionList', 'permissionReplyInstruction', 'permissionCurrentMarker',
   'permissionConflict', 'permissionFailure', 'permissionStale', 'permissionCancelled', 'permissionAlready',
@@ -24,7 +26,7 @@ const keys = [
   'personaLivelinessQuiet', 'personaLivelinessNormal', 'personaLivelinessLively', 'personaFailed',
   'rulesStatus', 'rulesNone', 'rulesBaseEmpty', 'rulesFileItem', 'rulesSet', 'rulesCleared', 'rulesAdded', 'rulesRemoved', 'rulesRemoveMissing',
   'rulesBadName', 'rulesUsage', 'rulesTooLarge', 'rulesMarker', 'rulesUnsafe', 'rulesFailed', 'helpCmdRules', 'startupMissed',
-  'helpTitle', 'helpMentionNote', 'helpMentionNoteGroupAdmin', 'helpSectionChat', 'helpCmdNew', 'helpCmdStop', 'helpCmdStatus', 'helpCmdQuota', 'helpCmdVer', 'appVersion',
+  'helpTitle', 'helpMentionNote', 'helpMentionNoteGroupAdmin', 'helpSectionChat', 'helpCmdNew', 'helpCmdStop', 'helpCmdStatus', 'helpCmdQuota', 'helpCmdVer', 'helpCmdUpdate', 'helpCmdTodo', 'appVersion', 'unknownCommand',
   'helpCmdAgentOnce', 'helpCmdHelp', 'helpSectionAgent', 'helpCmdAgentSwitch', 'helpCmdModel', 'helpSectionGroup', 'helpCmdFree', 'helpCmdPersona',
   'helpSectionFolder', 'helpCmdFolder', 'helpSectionUsers', 'helpCmdAdduser', 'helpCmdPermissions',
   'ownQrSuccess', 'ownQrSuccessNoImage', 'ownQrCurrent', 'ownQrCurrentNoImage', 'ownQrFailed',
@@ -124,7 +126,10 @@ export const LINE_PROMPT_CATALOG = {
     helpCmdStop: () => '/stop: stop the running work',
     helpCmdStatus: () => '/status: show the Agent status',
     helpCmdQuota: () => '/quota: show the model quota',
-    helpCmdVer: () => '/ver: show the LINEJS version', appVersion: ({ version }) => `LINEJS version: ${version}`,
+    helpCmdVer: () => '/ver: show the LINEJS version', helpCmdUpdate: () => '/update: check for and install a new version (one-to-one chat only)',
+    helpCmdTodo: () => '/todo (/待辦): list open todos; mark them done or dismissed by number (one-to-one chat only)',
+appVersion: ({ version }) => `LINEJS version: ${version}`,
+    unknownCommand: ({ command }) => `Unknown command: ${command}. Send /help to see the commands.`,
     helpCmdAgentOnce: () => '/agent codex|claude <text>: use that Agent for this message only',
     helpCmdHelp: () => '/help: show this list',
     helpSectionAgent: () => '[Agent settings]',
@@ -240,7 +245,10 @@ export const LINE_PROMPT_CATALOG = {
     helpCmdStop: () => '/stop：停止進行中的工作',
     helpCmdStatus: () => '/status：查看 Agent 狀態',
     helpCmdQuota: () => '/quota（/額度）：查看模型額度',
-    helpCmdVer: () => '/ver（/版本）：查看 LINEJS 版本', appVersion: ({ version }) => `LINEJS 版本：${version}`,
+    helpCmdVer: () => '/ver（/版本）：查看 LINEJS 版本', helpCmdUpdate: () => '/update（/更新）：檢查並安裝新版本（僅一對一聊天）',
+    helpCmdTodo: () => '/待辦（/todo）：列出待辦，可用編號多選完成或忽略（僅一對一聊天）',
+appVersion: ({ version }) => `LINEJS 版本：${version}`,
+    unknownCommand: ({ command }) => `沒有這個指令：${command}。輸入 /help 查看指令清單。`,
     helpCmdAgentOnce: () => '/agent codex|claude 內容：這則改用指定 Agent',
     helpCmdHelp: () => '/help（/說明、/指令）：顯示本說明',
     helpSectionAgent: () => '【Agent 設定】',
@@ -359,7 +367,10 @@ export const LINE_PROMPT_CATALOG = {
     helpCmdStop: () => '/stop：実行中の作業を停止',
     helpCmdStatus: () => '/status：Agent の状態を表示',
     helpCmdQuota: () => '/quota（/額度）：モデルの利用枠を表示',
-    helpCmdVer: () => '/ver（/版本）：LINEJS のバージョンを表示', appVersion: ({ version }) => `LINEJS バージョン：${version}`,
+    helpCmdVer: () => '/ver（/版本）：LINEJS のバージョンを表示', helpCmdUpdate: () => '/update（/更新）：新しいバージョンを確認してインストール（1対1チャットのみ）',
+    helpCmdTodo: () => '/todo（/待辦）：未完了のToDoを表示し、番号でまとめて完了・無視（1対1チャットのみ）',
+appVersion: ({ version }) => `LINEJS バージョン：${version}`,
+    unknownCommand: ({ command }) => `そのコマンドはありません：${command}。/help でコマンド一覧を表示します。`,
     helpCmdAgentOnce: () => '/agent codex|claude 内容：このメッセージだけ指定の Agent を使用',
     helpCmdHelp: () => '/help（/說明、/指令）：この一覧を表示',
     helpSectionAgent: () => '【Agent 設定】',
@@ -478,7 +489,10 @@ export const LINE_PROMPT_CATALOG = {
     helpCmdStop: () => '/stop: 진행 중인 작업 중지',
     helpCmdStatus: () => '/status: Agent 상태 보기',
     helpCmdQuota: () => '/quota(/額度): 모델 사용량 보기',
-    helpCmdVer: () => '/ver(/版本): LINEJS 버전 보기', appVersion: ({ version }) => `LINEJS 버전: ${version}`,
+    helpCmdVer: () => '/ver(/版本): LINEJS 버전 보기', helpCmdUpdate: () => '/update(/更新): 새 버전 확인 및 설치 (1:1 채팅만)',
+    helpCmdTodo: () => '/todo(/待辦): 미완료 할 일 목록 보기, 번호로 여러 개 완료 또는 무시 (1:1 채팅만)',
+appVersion: ({ version }) => `LINEJS 버전: ${version}`,
+    unknownCommand: ({ command }) => `없는 명령어입니다: ${command}. /help 로 명령어 목록을 보세요.`,
     helpCmdAgentOnce: () => '/agent codex|claude 내용: 이 메시지만 지정한 Agent 사용',
     helpCmdHelp: () => '/help(/說明, /指令): 이 안내 보기',
     helpSectionAgent: () => '[Agent 설정]',
@@ -528,7 +542,7 @@ export function lineHelpText(locale: Locale | string, variant: 'primary_admin' |
   ];
   const blocks: LinePromptKey[][] = variant === 'group_admin' ? groupAdminBlocks : [
     ['helpTitle', 'helpMentionNote'],
-    ['helpSectionChat', 'helpCmdNew', 'helpCmdStop', 'helpCmdStatus', 'helpCmdQuota', 'helpCmdVer', 'helpCmdAgentOnce', 'helpCmdHelp'],
+    ['helpSectionChat', 'helpCmdNew', 'helpCmdStop', 'helpCmdStatus', 'helpCmdQuota', 'helpCmdVer', 'helpCmdUpdate', 'helpCmdTodo', 'helpCmdAgentOnce', 'helpCmdHelp'],
     ['helpSectionAgent', 'helpCmdAgentSwitch', 'helpCmdModel'],
     ['helpSectionGroup', 'helpCmdFree', 'helpCmdPersona', 'helpCmdRules'],
     ['helpSectionFolder', 'helpCmdFolder'],

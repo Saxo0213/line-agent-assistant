@@ -82,10 +82,8 @@ windows('ProjectFolderService', () => {
   it('rejects bad paths with a short reason and never echoes the chat id', async () => {
     const texts = [
       await bind(join(base, 'missing')), await bind('relative\\path'), await bind(join(base, 'Windows')), await bind(join(base, 'app')),
-      await bind(await dir('a (b)')),
     ];
-    expect(texts).toEqual([PROJECT_FOLDER_TEXT.notFound, PROJECT_FOLDER_TEXT.notAbsolute, PROJECT_FOLDER_TEXT.forbidden, PROJECT_FOLDER_TEXT.forbidden,
-      PROJECT_FOLDER_TEXT.unsupportedChars]);
+    expect(texts).toEqual([PROJECT_FOLDER_TEXT.notFound, PROJECT_FOLDER_TEXT.notAbsolute, PROJECT_FOLDER_TEXT.forbidden, PROJECT_FOLDER_TEXT.forbidden]);
     expect(memory.rows).toEqual([]);
     expect(sent.every((item) => !item.text.includes('room-secret-id'))).toBe(true);
   });

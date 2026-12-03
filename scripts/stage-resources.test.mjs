@@ -17,8 +17,8 @@ test('stages and verifies the complete packaged runtime resource contract', asyn
   const manifest = await stageResources({ repositoryRoot, outputRoot: temporaryRoot });
 
   assert.equal(manifest.lineJs.name, '@jsr/evex__linejs');
-  assert.equal(manifest.lineJs.version, '3.6.9');
-  assert.equal(manifest.lineJs.integrity, 'sha512-3P6+e5z9nG0yZ9V0D+3r4svmkmDqOE1cki1uyW65z6ZGSMShLQkt2SkXnvqSrJWVRCFcbGUfJwA9RxLinw5jOg==');
+  assert.equal(manifest.lineJs.version, '3.6.13');
+  assert.equal(manifest.lineJs.integrity, 'sha512-+ZHpAsQ90sYtYsCM7W6gS5KClDbF5phLQ8VaZFvR7mW98bykMlc8nTbxlQDHJ4uYJxiXq9rAp0DhFxVrS3e6wQ==');
   const required = [
     'line-worker/process-entry.js',
     'line-worker/native/AttachmentBroker.exe',

@@ -4,6 +4,7 @@ import type { Pool } from 'pg';
 import { ensureLineageSessionRow } from './agent-lineage.js';
 import { lockAndCheckFreeMode } from './agent-authorization.js';
 import { FREE_MODE_MEMBER_ID } from './agent-permissions.js';
+import { ownMessageSql } from './name-resolution.js';
 
 export type FreeModeChatType = 'group' | 'room';
 export interface FreeModeKey extends WritableConversationKey { chatType: FreeModeChatType }
@@ -21,6 +22,8 @@ export interface FreeModeJobInput {
   prompt: string;
   workspacePath: string;
 }
+
+export interface FreeModeRecentMessage { senderId: string; senderName: string | null; text: string; occurredAt: Date; fromAgent: boolean }
 
 interface FreeModeDbRow { account_id: string; chat_type: FreeModeChatType; chat_id: string; enabled_by: string; expires_at: Date }
 
@@ -134,5 +137,22 @@ export class RoomFreeModeRepository {
        LEFT JOIN line_contacts lc ON lc.account_id = $1 AND lc.mid = r.mid`,
       [key.accountId, key.chatType, key.chatId, [...mids]]);
     return new Map(result.rows.flatMap((row) => row.name ? [[row.mid, row.name] as const] : []));
+  }
+
+  /** The newest text messages of the chat (oldest first), including the Agent account's own. Recalled messages are left out. */
+  async recentConversation(key: FreeModeKey, limit: number): Promise<FreeModeRecentMessage[]> {
+    const result = await this.pool.query<{ sender_id: string; name: string | null; text_content: string; occurred_at: Date; own: boolean }>(
+      `SELECT m.sender_id, m.text_content, m.occurred_at, ${ownMessageSql('m', 'la')} AS own,
+         COALESCE(NULLIF(lc.nickname, ''), NULLIF(lc.display_name, ''), NULLIF(cm.display_name, '')) AS name
+       FROM messages m
+       LEFT JOIN line_accounts la ON la.account_id = m.account_id
+       LEFT JOIN conversation_members cm ON cm.account_id = m.account_id AND cm.chat_type = m.chat_type AND cm.chat_id = m.chat_id AND cm.member_id = m.sender_id
+       LEFT JOIN line_contacts lc ON lc.account_id = m.account_id AND lc.mid = m.sender_id
+       WHERE m.account_id = $1 AND m.chat_type = $2 AND m.chat_id = $3 AND m.kind = 'text' AND m.text_content IS NOT NULL
+         AND m.recalled_at IS NULL
+       ORDER BY m.occurred_at DESC, m.message_id DESC LIMIT $4`,
+      [key.accountId, key.chatType, key.chatId, Math.max(1, Math.min(50, Math.trunc(limit)))]);
+    return result.rows.reverse().map((row) => ({ senderId: row.sender_id, senderName: row.name, text: row.text_content,
+      occurredAt: row.occurred_at, fromAgent: row.own }));
   }
 }

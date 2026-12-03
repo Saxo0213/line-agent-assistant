@@ -6,6 +6,24 @@ export type TaskDriftStore = Pick<AgentTaskRepository, 'driftTargets' | 'recordJ
 
 export interface TaskDriftMessage { accountId: string; chatType: string; chatId: string; messageId: string; senderId: string }
 
+/** The repository calls that the rules wake uses. */
+export type TaskRulesWakeStore = Pick<AgentTaskRepository, 'matchStoredMessage' | 'addMessageWake'>;
+
+/**
+ * Jev mode: a stored message that matches a message trigger by the rules (the chat and the sender filter) wakes that task, also when Jev
+ * chose another task or none. The task that Jev already woke is skipped, and addMessageWake never adds the same message to a task two times.
+ * Returns the ids of the tasks that this call woke.
+ */
+export async function wakeRulesMatchedTasks(store: TaskRulesWakeStore, source: { accountId: string; chatType: string; chatId: string; messageId: string },
+  judged: JevJudgeResult, startup: boolean): Promise<string[]> {
+  const woken: string[] = [];
+  for (const match of await store.matchStoredMessage(source, { triggerNotAfterMessage: startup })) {
+    if (judged.kind === 'task' && match.taskId === judged.taskId) continue;
+    if (await store.addMessageWake(match.taskId, source, { triggerId: match.triggerId, judge: { by: 'rules' }, triggerNotAfterMessage: startup })) woken.push(match.taskId);
+  }
+  return woken;
+}
+
 /**
  * Acts on the extra answers of the Jev judge for one stored message (Jev mode only). `wokenTaskId` is the task that the which_task answer
  * already woke with a message wake (or null). One judgment row is stored for each task whose message trigger names the chat and for which
@@ -17,7 +35,7 @@ export interface TaskDriftMessage { accountId: string; chatType: string; chatId:
  *   pending state  any other message in the chat, from any sender, with a good moment adds the drift wake (forgot_woken).
  * A reply or info message never adds a drift wake: the person works on the task.
  */
-export async function applyJevExtras(store: TaskDriftStore, message: TaskDriftMessage, judged: JevJudgeResult, wokenTaskId: string | null): Promise<void> {
+export async function applyJevExtras(store: TaskDriftStore, message: TaskDriftMessage, judged: JevJudgeResult, wokenTaskId: string | null, alsoWokenTaskIds: readonly string[] = []): Promise<void> {
   if (judged.kind === 'unavailable' || !judged.extras) return;
   const { relations, moment } = judged.extras;
   const targets = await store.driftTargets(message);
@@ -29,7 +47,7 @@ export async function applyJevExtras(store: TaskDriftStore, message: TaskDriftMe
   for (const [taskId, triggers] of byTask) {
     const relation = relations.find((item) => item.taskId === taskId);
     const woke = wokenTaskId === taskId;
-    const top = woke ? 'reply' : relation?.top;
+    const top = woke || alsoWokenTaskIds.includes(taskId) ? 'reply' : relation?.top;
     const judge = { reply: relation?.reply ?? 0, forgot: relation?.forgot ?? 0, momentGood: moment?.probability ?? null };
     let decision: AgentTaskJudgmentDecision | null = null;
     if (top === 'reply') decision = 'reply';

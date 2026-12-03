@@ -773,8 +773,10 @@ export class AgentRepository {
    * (the checks of the removed acceptQuotaRetry): the control epoch, ACTIVE_CONTROL, SYSTEM_LOGIN, the worker binding when given,
    * and the stored friend and room grants. It returns null when a check fails, the origin is not failed or interrupted, it has an
    * output, or it already has a continuation.
+   * `followUp` is the follow-up turn of a COMPLETED job (the open points of its reply plan): the origin must be completed, its output is
+   * expected, and every other check is the same. The unique index on retry_of_job_id still allows one follow-up per origin.
    */
-  async enqueueContinuation(input: { originJobId: string; prompt: string; workerInstanceId?: string; controlEpoch?: number }): Promise<AgentJobStatusProjection | null> {
+  async enqueueContinuation(input: { originJobId: string; prompt: string; workerInstanceId?: string; controlEpoch?: number; followUp?: boolean }): Promise<AgentJobStatusProjection | null> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -797,7 +799,8 @@ export class AgentRepository {
         `SELECT job_id, provider, status, source_message_id, source_request_id, source_sender_id, creation_epoch, workspace_path, attachments,
            free_mode, mcp_account_scope, account_source_id, direct_friend_grant_id, direct_friend_grant_version, room_agent_grant_id, room_agent_grant_version, task_id
          FROM agent_jobs WHERE job_id = $1 FOR UPDATE`, [input.originJobId])).rows[0];
-      if (!origin || (origin.status !== 'failed' && origin.status !== 'interrupted')) { await client.query('ROLLBACK'); return null; }
+      if (!origin || (input.followUp ? origin.status !== 'completed' : origin.status !== 'failed' && origin.status !== 'interrupted')) { await client.query('ROLLBACK'); return null; }
+      if (input.followUp && (peek.source_type !== 'line' || origin.free_mode || peek.chat_type !== 'direct')) { await client.query('ROLLBACK'); return null; }
       if (authority && peek.account_id !== null) {
         const controlEpoch = Number(authority.control_epoch);
         if (origin.creation_epoch === null || Number(origin.creation_epoch) !== controlEpoch
@@ -816,7 +819,8 @@ export class AgentRepository {
         }
       }
       const taken = await client.query(
-        'SELECT 1 FROM agent_jobs WHERE retry_of_job_id = $1 UNION ALL SELECT 1 FROM agent_outputs WHERE job_id = $1', [input.originJobId]);
+        input.followUp ? 'SELECT 1 FROM agent_jobs WHERE retry_of_job_id = $1'
+          : 'SELECT 1 FROM agent_jobs WHERE retry_of_job_id = $1 UNION ALL SELECT 1 FROM agent_outputs WHERE job_id = $1', [input.originJobId]);
       if (taken.rowCount) { await client.query('ROLLBACK'); return null; }
       let generation = 0;
       if (peek.source_type === 'line') {
@@ -1004,7 +1008,7 @@ export class AgentRepository {
    * holds the lock checks and marks `running` in one transaction, so a check can never miss a concurrent claim. Lock
    * order stays account_control -> line_accounts rows: these are advisory locks plus plain reads, no row locks on accounts.
    */
-  async claimNext(key: AgentQueueKey): Promise<ClaimedAgentJob | null> {
+  async claimNext(key: AgentQueueKey, options: { foldQueued?: boolean } = {}): Promise<ClaimedAgentJob | null> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -1069,7 +1073,7 @@ export class AgentRepository {
         await ensureSessionRow(client, sessionKey);
         session = { sessionKey, sessionGeneration: await readSessionGeneration(client, sessionKey, false) };
       }
-      const foldedJobs = row.source_type === 'line' ? await this.foldDeferredFollowers(client, row.job_id) : [];
+      const foldedJobs = row.source_type === 'line' ? await this.foldDeferredFollowers(client, row.job_id, options.foldQueued === true) : [];
       await client.query('COMMIT');
       const committed = claimed[0];
       if (!committed) throw new Error('Claimed job projection missing');
@@ -1088,15 +1092,16 @@ export class AgentRepository {
    * "deferred" when it was created before the latest end of another job of its chat (it waited while a turn ran); the owner,
    * a job that did not wait, folds nothing. A deferred lead folds the later queued jobs of the same chat, sender, provider,
    * generation and creation epoch (not free mode). Runs in the claim transaction, under the chat queue lock.
+   * With `foldQueued` (the direct turn gate released a held turn) the lead folds the queued followers also when it did not wait.
    */
-  private async foldDeferredFollowers(client: PoolClient, leadJobId: string): Promise<FoldedAgentJob[]> {
+  private async foldDeferredFollowers(client: PoolClient, leadJobId: string, foldQueued = false): Promise<FoldedAgentJob[]> {
     const folded = await client.query<{ job_id: string; prompt: string; source_message_id: string | null; queue_position: string }>(
       `UPDATE agent_jobs f SET folded_into = lead.job_id
        FROM agent_jobs lead
        WHERE lead.job_id = $1 AND lead.source_type = 'line' AND lead.free_mode = false AND lead.source_sender_id IS NOT NULL
-         AND lead.created_at < (SELECT max(d.completed_at) FROM agent_jobs d
+         AND ($2::boolean OR lead.created_at < (SELECT max(d.completed_at) FROM agent_jobs d
            WHERE d.account_id = lead.account_id AND d.chat_type = lead.chat_type AND d.chat_id = lead.chat_id
-             AND d.source_type = 'line' AND d.job_id <> lead.job_id AND d.completed_at IS NOT NULL)
+             AND d.source_type = 'line' AND d.job_id <> lead.job_id AND d.completed_at IS NOT NULL))
          AND f.status = 'queued' AND f.folded_into IS NULL AND f.job_id <> lead.job_id
          AND f.source_type = 'line' AND f.free_mode = false
          AND f.account_id = lead.account_id AND f.chat_type = lead.chat_type AND f.chat_id = lead.chat_id
@@ -1104,7 +1109,7 @@ export class AgentRepository {
          AND f.creation_epoch IS NOT DISTINCT FROM lead.creation_epoch
          AND f.source_sender_id = lead.source_sender_id
          AND f.created_at > lead.created_at AND f.queue_position > lead.queue_position
-       RETURNING f.job_id, f.prompt, f.source_message_id, f.queue_position::text AS queue_position`, [leadJobId]);
+       RETURNING f.job_id, f.prompt, f.source_message_id, f.queue_position::text AS queue_position`, [leadJobId, foldQueued]);
     return folded.rows.sort((a, b) => (BigInt(a.queue_position) < BigInt(b.queue_position) ? -1 : 1))
       .map((item) => ({ jobId: item.job_id, prompt: item.prompt, sourceMessageId: item.source_message_id, queuePosition: item.queue_position }));
   }

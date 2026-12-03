@@ -566,6 +566,8 @@ export class MessageRepository {
     sensitiveMessageIds: ReadonlySet<string> = new Set(),
     freshForForwarding = false,
     forwardingText:ReadonlyMap<string,string|null> = new Map(),
+    /** Messages whose rules wake of the Agent tasks the caller sends after the commit (a direct or an Agent-addressed message that a chat job may answer). */
+    skipTaskCaptureIds:ReadonlySet<string> = new Set(),
   ): Promise<{ inserted: number; duplicate: number; insertedMessageIds: string[]; changedMessageIds: string[]; jobIds: string[]; jobMessageIds: string[]; primaryAdminActionMessageIds: string[]; jobStatuses: NonNullable<IngestResult['jobStatus']>[];
     readPositionsChanged: number; readPositionChanges: ReadPositionChange[] }> {
     const readReceipts = ReadReceiptsSchema.parse(batch.readReceipts ?? []);
@@ -654,7 +656,7 @@ export class MessageRepository {
         if (freshForForwarding && receiptMode !== 'PAUSED' && envelope.ingestion.source === 'live' && !sensitiveMessageIds.has(envelope.messageId)) {
           await captureScheduleForward(client,{ accountId:envelope.accountId,chatType:envelope.chatType,chatId:envelope.chatId,messageId:envelope.messageId,attachmentOrder:envelope.attachments.map((item)=>item.id) },forwardingText.has(envelope.messageId)?forwardingText.get(envelope.messageId):envelope.text);
           // Message watch of the Agent tasks: under a SAVEPOINT, so a capture failure never aborts this ingress transaction.
-          await captureTaskTriggersSafely(client,{ accountId:envelope.accountId,chatType:envelope.chatType,chatId:envelope.chatId,messageId:envelope.messageId });
+          if (!skipTaskCaptureIds.has(envelope.messageId)) await captureTaskTriggersSafely(client,{ accountId:envelope.accountId,chatType:envelope.chatType,chatId:envelope.chatId,messageId:envelope.messageId });
           // Group todo list: a mention of the Primary Admin or a reply to the Primary Admin. Under a SAVEPOINT, like the task watch.
           await captureTodoSafely(client,{ accountId:envelope.accountId,chatType:envelope.chatType,chatId:envelope.chatId,messageId:envelope.messageId });
         }

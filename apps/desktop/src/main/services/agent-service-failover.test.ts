@@ -101,8 +101,8 @@ describe('AgentService failover routing (P5 B3a)', () => {
     expect(f.requests).toHaveLength(1);
     expect(f.requests[0]!.provider).toBe('codex');
     expect(f.requests[0]!.account).toEqual({ id: 'codex', kind: 'system' });
-    expect(f.requests[0]!.prompt).toContain('Recent LINEJS transcript for continuity');
-    expect(f.requests[0]!.prompt).toContain('User: earlier question');
+    expect(f.requests[0]!.prompt).toContain('earlier messages of this chat, for continuity');
+    expect(f.requests[0]!.prompt).toContain('提問：earlier question');
     expect(f.transcriptCalls).toEqual([{ jobId: 'job-1', generation: 4, from: { provider: 'claude', generation: 3 } }]);
     expect(f.notices).toEqual([['job-1', '已切換至 Codex']]);
     expect(f.binds).toEqual([]);
@@ -114,7 +114,7 @@ describe('AgentService failover routing (P5 B3a)', () => {
     await run(f);
     expect(f.requests[0]!.provider).toBe('claude');
     expect(f.requests[0]!.account).toEqual({ id: MANAGED, kind: 'managed' });
-    expect(f.requests[0]!.prompt).toContain('User: earlier question');
+    expect(f.requests[0]!.prompt).toContain('提問：earlier question');
     expect(f.transcriptCalls).toEqual([{ jobId: 'job-1', generation: 4, from: { provider: 'codex', generation: 3 } }]);
     expect(f.notices).toEqual([['job-1', '已切換至 Claude']]);
   });
@@ -122,7 +122,7 @@ describe('AgentService failover routing (P5 B3a)', () => {
   it('sends no notice and no previous transcript when the provider and the generation stay', async () => {
     const f = fixture({ provider: 'codex', decision: { kind: 'use', provider: 'codex', sourceId: 'codex' }, applied: { switched: false } });
     await run(f);
-    expect(f.requests[0]!.prompt).not.toContain('Recent LINEJS transcript');
+    expect(f.requests[0]!.prompt).not.toContain('earlier messages of this chat');
     expect(f.transcriptCalls).toEqual([]);
     expect(f.notices).toEqual([]);
   });

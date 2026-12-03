@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { InboundEnvelope, LineWorkerCommand, LineWorkerEvent, WorkerBinding } from '@line-agent/contracts';
 import type { AccountCapabilities } from '@line-agent/database';
-import { UpdateCommandService, updateErrorCode, type UpdateControl } from './update-command-service.js';
+import { UpdateCommandService, adminNoticeCoveredByCommand, updateErrorCode, type UpdateControl } from './update-command-service.js';
 import { linePrompt } from './line-prompts.js';
 
 const binding: WorkerBinding & { mode: 'ACTIVE_CONTROL' } = {
@@ -103,5 +103,13 @@ describe('UpdateCommandService', () => {
     expect(updateErrorCode(new Error('net::ERR_NAME_NOT_RESOLVED'))).toBe('ERR_NAME_NOT_RESOLVED');
     expect(updateErrorCode(new Error('status 503'))).toBe('HTTP_503');
     expect(updateErrorCode(new Error('boom'))).toBe('UNKNOWN');
+  });
+});
+
+describe('adminNoticeCoveredByCommand', () => {
+  it('skips the admin notice only when the command reply went to the Primary Admin chat', () => {
+    expect(adminNoticeCoveredByCommand('admin-chat', 'admin-chat')).toBe(true);
+    expect(adminNoticeCoveredByCommand('other-chat', 'admin-chat')).toBe(false);
+    expect(adminNoticeCoveredByCommand(null, 'admin-chat')).toBe(false);
   });
 });

@@ -121,7 +121,12 @@ export class CodexEvents {
     if(!data || this.terminal) return [];
     const events:AgentEvent[]=[];
     const item=asObject(data.item);
-    if(codexLineHasToolActivity(data,item)) {this.hadToolActivity=true;this.toolBoundary=this.messages.length;}
+    if(codexLineHasToolActivity(data,item)) {
+      // The messages written since the last tool item are one step that this tool item follows. They are reported once.
+      const step=this.messages.slice(this.toolBoundary).join('\n').trim();
+      this.hadToolActivity=true;this.toolBoundary=this.messages.length;
+      if(step) events.push({type:'interim_text',text:step});
+    }
     this.hadEffectiveOutput||=codexLineHasEffectiveOutput(data,item);
     switch(data.type) {
       case 'thread.started': {

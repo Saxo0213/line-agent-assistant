@@ -246,6 +246,45 @@ export class DeliveryService {
   }
 
   /**
+   * Sends the text of one step of a RUNNING LINE job at once as its own message (an interim segment). It uses the send path of the
+   * final reply: the same write check, binding check, redaction, mentions and worker command, and no quote (`replyToMessageId` null).
+   * It sends nothing unless the job is still `running` in the control epoch of its creation. It keeps no delivery row: the caller
+   * stores the segment. Returns true only when LINE confirmed the send. A failure is a diagnostic and never throws.
+   */
+  async sendInterim(jobId: string, text: string, firstOfRun: boolean): Promise<boolean> {
+    if (this.stopping || !text.trim()) return false;
+    try {
+      const job = await this.repository.getJob(jobId);
+      if (!job || job.sourceType !== 'line' || job.status !== 'running' || job.creationEpoch === null) return false;
+      if (!await this.canWriteLine(job.accountId)) return false;
+      const binding = await this.worker.binding(job.accountId);
+      const acknowledged = !this.worker.waitModeAck || await this.worker.waitModeAck(job.accountId, 'ACTIVE_CONTROL', 0);
+      if (!binding || binding.mode !== 'ACTIVE_CONTROL' || binding.controlEpoch !== job.creationEpoch || !acknowledged) return false;
+      let sendText = text;
+      if (this.redactText) {
+        try { sendText = await this.redactText(text, job.workspacePath); } catch (error) { this.reportFailure('execute', error, 'failed', { accountId: job.accountId }); }
+      }
+      const planned = await this.mentionsFor(job.accountId, job.chatType, job.chatId, sendText, firstOfRun ? jobId : null);
+      const requestId = randomUUID();
+      // The job may have ended while the text was prepared: check again just before the send.
+      if (this.stopping || (await this.repository.getJob(jobId))?.status !== 'running') return false;
+      try {
+        const result = await this.worker.send({ type: 'sendText', accountId: job.accountId, chatType: job.chatType, chatId: job.chatId,
+          workerInstanceId: binding.workerInstanceId, controlEpoch: binding.controlEpoch, requestId, text: planned.text, replyToMessageId: null,
+          ...(planned.mentions.length > 0 ? { mentions: planned.mentions } : {}) }, this.controller.signal);
+        if (result.requestId === requestId && result.accountId === job.accountId && result.workerInstanceId === binding.workerInstanceId
+          && result.controlEpoch === binding.controlEpoch && result.status === 'sent' && result.messageId) return true;
+        this.reportFailure('response', undefined, 'unknown', { jobId, accountId: job.accountId, requestId, workerInstanceId: binding.workerInstanceId });
+      } catch (error) {
+        this.reportFailure('execute', error, 'unknown', { jobId, accountId: job.accountId, requestId, workerInstanceId: binding.workerInstanceId });
+      }
+    } catch (error) {
+      this.reportFailure('execute', error, 'failed', { jobId });
+    }
+    return false;
+  }
+
+  /**
    * LINE mentions for the `@name` text of one group or room segment. A lookup failure only means the text goes out unmentioned;
    * it never blocks or fails the delivery. One-to-one chats never mention. The mentions are derived from the segment text at
    * send time, so a segment is claimed and sent at most once and needs no stored copy.

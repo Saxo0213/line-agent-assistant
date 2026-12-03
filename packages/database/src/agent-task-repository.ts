@@ -939,6 +939,9 @@ export class AgentTaskRepository {
   /** Read-only: true when a message that is not stored yet matches an enabled message trigger of an open task. See matchesOpenTaskTrigger. */
   matchesOpenTaskTrigger(probe: TaskTriggerProbe): Promise<boolean> { return matchesOpenTaskTrigger(this.pool, probe); }
 
+  /** Read-only: the open tasks (with the first matching trigger of each) that a message that is not stored yet matches by the rules. */
+  matchOpenTaskTriggers(probe: TaskTriggerProbe): Promise<Array<{ taskId: string; triggerId: string }>> { return matchOpenTaskTriggers(this.pool, probe); }
+
   /** True when the account is the AGENT account (only its messages are watched). */
   async isAgentAccount(accountId: string): Promise<boolean> {
     return ((await this.pool.query(`SELECT 1 FROM line_accounts WHERE account_id = $1 AND product_role = 'AGENT'`, [accountId])).rowCount ?? 0) > 0;
@@ -948,7 +951,7 @@ export class AgentTaskRepository {
   matchStoredMessage(source: TaskCaptureSource, options?: { triggerNotAfterMessage?: boolean }): Promise<Array<{ taskId: string; triggerId: string }>> { return matchStoredMessageTriggers(this.pool, source, options); }
 
   /** Adds one message wake outside the ingress. See addMessageWake. */
-  addMessageWake(taskId: string, source: TaskCaptureSource, options: { triggerId?: string; judge: TaskMessageJudge; triggerNotAfterMessage?: boolean }): Promise<AgentTaskWake | null> {
+  addMessageWake(taskId: string, source: TaskCaptureSource, options: { triggerId?: string; judge: TaskMessageJudge; triggerNotAfterMessage?: boolean; chatAnswered?: boolean }): Promise<AgentTaskWake | null> {
     return addMessageWake(this.pool, taskId, source, options);
   }
 
@@ -1268,17 +1271,23 @@ export interface TaskTriggerProbe { accountId: string; chatType: string; chatId:
  * Only the AGENT account counts, and a message of the Agent itself never matches.
  */
 export async function matchesOpenTaskTrigger(db: Pick<Pool, 'query'>, probe: TaskTriggerProbe): Promise<boolean> {
+  return (await matchOpenTaskTriggers(db, probe)).length > 0;
+}
+
+/** Read-only: the open tasks that the message would match by the rules, with the first matching trigger of each. See matchesOpenTaskTrigger. */
+export async function matchOpenTaskTriggers(db: Pick<Pool, 'query'>, probe: TaskTriggerProbe): Promise<Array<{ taskId: string; triggerId: string }>> {
   const candidates = await loadMessageTriggerCandidates(db);
-  if (candidates.length === 0) return false;
+  if (candidates.length === 0) return [];
   const agent = (await db.query<{ agent_mid: string; replies_to_agent: boolean }>(
     `SELECT la.own_mid agent_mid,
        ($4::text IS NOT NULL AND EXISTS (SELECT 1 FROM messages r WHERE r.account_id = la.account_id AND r.chat_type = $2::text AND r.chat_id = $3::text
          AND r.message_id = $4::text AND r.sender_id = la.own_mid)) replies_to_agent
      FROM line_accounts la WHERE la.account_id = $1 AND la.product_role = 'AGENT' AND la.own_mid IS NOT NULL`,
     [probe.accountId, probe.chatType, probe.chatId, probe.replyToMessageId])).rows[0];
-  if (!agent || !probe.senderId || probe.senderId === agent.agent_mid) return false;
-  return matchMessageTriggers(candidates, { accountId: probe.accountId, chatType: probe.chatType, chatId: probe.chatId, sender: probe.senderId,
-    agentMid: agent.agent_mid, mentionIds: probe.mentionIds, text: probe.text, repliesToAgent: agent.replies_to_agent }).size > 0;
+  if (!agent || !probe.senderId || probe.senderId === agent.agent_mid) return [];
+  return [...matchMessageTriggers(candidates, { accountId: probe.accountId, chatType: probe.chatType, chatId: probe.chatId, sender: probe.senderId,
+    agentMid: agent.agent_mid, mentionIds: probe.mentionIds, text: probe.text, repliesToAgent: agent.replies_to_agent })]
+    .map(([taskId, triggerId]) => ({ taskId, triggerId }));
 }
 
 /**
@@ -1315,9 +1324,9 @@ async function jevModeOn(db: Pick<Pool, 'query'>): Promise<boolean> {
 /** How a message wake was decided. A Jev wake carries the probability. A fallback wake names the code that made Jev unavailable. */
 export type TaskMessageJudge = { by: 'jev'; probability: number } | { by: 'rules'; fallback: string } | { by: 'rules' };
 
-function messageWakeItem(source: TaskCaptureSource, triggerId: string | null, sender: string, occurredAt: Date, judge?: TaskMessageJudge): Record<string, unknown> {
+function messageWakeItem(source: TaskCaptureSource, triggerId: string | null, sender: string, occurredAt: Date, judge?: TaskMessageJudge, chatAnswered?: boolean): Record<string, unknown> {
   return { reason: 'message', triggerId, accountId: source.accountId, chatType: source.chatType, chatId: source.chatId, messageId: source.messageId,
-    senderId: sender, at: occurredAt.toISOString(), ...(judge ? { judge } : {}) };
+    senderId: sender, at: occurredAt.toISOString(), ...(judge ? { judge } : {}), ...(chatAnswered === true ? { chatAnswered: true } : {}) };
 }
 
 /**
@@ -1355,7 +1364,9 @@ export async function matchStoredMessageTriggers(db: Pick<Pool, 'query'>, source
  * Without `triggerId` the first enabled message trigger of the task names the wake. Returns null when the message is gone, the sender is the
  * Agent, the task is closed, or the task has no enabled message trigger.
  */
-export async function addMessageWake(pool: Pool, taskId: string, source: TaskCaptureSource, options: { triggerId?: string; judge: TaskMessageJudge; triggerNotAfterMessage?: boolean }): Promise<AgentTaskWake | null> {
+export async function addMessageWake(pool: Pool, taskId: string, source: TaskCaptureSource, options: { triggerId?: string; judge: TaskMessageJudge; triggerNotAfterMessage?: boolean;
+  /** True when the normal chat job already answered the message: the item carries `chatAnswered`. */
+  chatAnswered?: boolean }): Promise<AgentTaskWake | null> {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -1373,7 +1384,7 @@ export async function addMessageWake(pool: Pool, taskId: string, source: TaskCap
          'accountId', $2::text, 'chatType', $3::text, 'chatId', $4::text, 'messageId', $5::text)) LIMIT 1`,
       [taskId, source.accountId, source.chatType, source.chatId, source.messageId])).rowCount === 1;
     const wake = stored && triggerId !== null && !duplicate
-      ? await addWake(client, taskId, { reason: 'message', triggerId, payloadItem: messageWakeItem(source, triggerId, stored.sender, stored.occurredAt, options.judge) }, new Date())
+      ? await addWake(client, taskId, { reason: 'message', triggerId, payloadItem: messageWakeItem(source, triggerId, stored.sender, stored.occurredAt, options.judge, options.chatAnswered) }, new Date())
       : null;
     await client.query('COMMIT');
     return wake;

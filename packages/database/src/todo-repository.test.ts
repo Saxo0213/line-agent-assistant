@@ -85,6 +85,46 @@ database('todo repository', () => {
     expect(await todos.purgeClosed()).toBe(1);
   });
 
+  it('merges the open todos of one sender: the group is listed and counted once, and a closed group takes no merge', async () => {
+    const open = async (id: string, sender = MEMBER, text = id) => {
+      await message('agent', id, { sender, text, mentions: [ADMIN] });
+      await capture('agent', id);
+      const todo = (await todos.nextPending())!;
+      await todos.settleJudged(todo.todoId, true, 'ok');
+      return todo.todoId;
+    };
+    const first = await open('a1', MEMBER, 'Can you sign?');
+    await open('other', 'member-2', 'Other sender');
+    const second = await open('a2', MEMBER, 'Please sign today');
+    const context = (await todos.mergeContext(second))!;
+    expect(context.existingTodoId).toBe(first);
+    expect(context.existing.map((item) => item.text)).toEqual(['Can you sign?']);
+    expect(context.candidate.text).toBe('Please sign today');
+    expect(await todos.mergeContext(await open('b1', 'member-3'))).toBeNull();
+    expect(await todos.mergeTodo(second, first, 'member-1：sign the form')).toBe(true);
+    const third = await open('a3', MEMBER, 'Still waiting');
+    expect((await todos.mergeContext(third))!.existing.map((item) => item.text)).toEqual(['Can you sign?', 'Please sign today']);
+    expect(await todos.mergeTodo(third, first, 'x'.repeat(600))).toBe(true);
+    const listed = await todos.list();
+    expect(listed.map((todo) => todo.sourceMessageId).sort()).toEqual(['a1', 'b1', 'other']);
+    expect(await todos.openCount()).toBe(3);
+    const group = listed.find((todo) => todo.todoId === first)!;
+    expect(Array.from(group.text)).toHaveLength(500);
+    expect(group.merged!.map((message) => [message.sourceMessageId, message.text])).toEqual([['a1', 'Can you sign?'], ['a2', 'Please sign today'], ['a3', 'Still waiting']]);
+    expect((await todos.page()).chats).toHaveLength(1);
+    // A merged todo does not change alone; the group changes as one and takes no merge while it is closed.
+    await expect(todos.update(second, 'done')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(await todos.update(first, 'done')).toMatchObject({ status: 'done', merged: [{}, {}, {}] });
+    expect(await todos.openCount()).toBe(2);
+    const late = await open('a4');
+    expect(await todos.mergeContext(late)).toBeNull();
+    expect(await todos.mergeTodo(late, first, 'late')).toBe(false);
+    // The merged todos go with the group.
+    await pool.query("UPDATE todos SET closed_at = now() - interval '91 days' WHERE todo_id = $1", [first]);
+    expect(await todos.purgeClosed()).toBe(1);
+    expect((await pool.query("SELECT count(*)::int AS n FROM todos WHERE status = 'merged'")).rows[0].n).toBe(0);
+  });
+
   it('keeps one todo for a message that both accounts receive', async () => {
     await message('agent', 'shared', { sender: MEMBER, mentions: [ADMIN], text: 'please check' });
     await message('admin', 'shared', { sender: MEMBER, mentions: [ADMIN], text: 'please check' });
@@ -143,6 +183,10 @@ database('todo repository', () => {
     expect((await todos.list({ since: new Date(Date.now() + 60_000).toISOString() }))).toHaveLength(0);
     expect((await todos.list({}, ['admin']))).toHaveLength(0);
     expect((await todos.update(first.todo.todoId, 'open')).closedAt).toBeNull();
+    expect((await todos.list({ sender: MEMBER })).map((item) => item.todoId)).toEqual([first.todo.todoId]);
+    expect((await todos.list({ sender: 'nobody' }))).toHaveLength(0);
+    expect((await todos.page({ chat: { chatType: 'group', chatId: 'g1' } })).senders).toMatchObject([{ senderId: MEMBER }]);
+    expect((await todos.page({ sender: MEMBER })).senders).toEqual([]);
     await expect(todos.update('00000000-0000-4000-8000-000000000009', 'done')).rejects.toMatchObject({ code: 'NOT_FOUND' });
 
     await todos.update(first.todo.todoId, 'dismissed');
@@ -151,6 +195,24 @@ database('todo repository', () => {
     expect(await todos.get(first.todo.todoId)).toBeNull();
     const page = await todos.page({ status: 'open' });
     expect(page).toMatchObject({ openCount: 1, chats: [{ chatType: 'group', chatId: 'g1', chatTitle: 'Group One' }] });
+  });
+
+  it('archives a todo, lists it in the history and never purges it', async () => {
+    const chat = { accountId: 'agent', chatType: 'group' as const, chatId: 'g1' };
+    const kept = (await todos.add({ chat, text: 'Keep me', source: 'admin' })).todo;
+    const dropped = (await todos.add({ chat, text: 'Drop me', source: 'admin' })).todo;
+    const archived = await todos.update(kept.todoId, 'archived');
+    expect(archived).toMatchObject({ status: 'archived' });
+    expect(archived.closedAt).not.toBeNull();
+    await todos.update(dropped.todoId, 'dismissed');
+    expect(await todos.openCount()).toBe(0);
+    expect((await todos.list({ status: 'archived' })).map((item) => item.todoId)).toEqual([kept.todoId]);
+    expect((await todos.list({ status: 'history' })).map((item) => item.status).sort()).toEqual(['archived', 'dismissed']);
+    expect((await todos.list({ status: 'open' }))).toHaveLength(0);
+    await pool.query("UPDATE todos SET closed_at = now() - interval '400 days'");
+    expect(await todos.purgeClosed()).toBe(1);
+    expect(await todos.get(kept.todoId)).not.toBeNull();
+    expect((await todos.update(kept.todoId, 'open')).closedAt).toBeNull();
   });
 
   it('cuts the text to 500 characters and labels a message without text', () => {

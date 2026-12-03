@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  createUpdateCheckService, DEFAULT_PERSISTED, isNewerVersion, parseReleaseVersion, UPDATE_CHECK_API_URL, UPDATE_CHECK_ENABLE_DELAY_MS,
+  createUpdateCheckService, decideUpdateAdminNotice, DEFAULT_PERSISTED, isNewerVersion, parseReleaseVersion, UPDATE_CHECK_API_URL, UPDATE_CHECK_ENABLE_DELAY_MS,
   UPDATE_CHECK_INTERVAL_MS, UPDATE_CHECK_MAX_BYTES, UPDATE_CHECK_STARTUP_DELAY_MS, type UpdateCheckPersisted, type UpdateCheckStore,
 } from './update-check-service.js';
 
@@ -41,6 +41,48 @@ describe('version comparison', () => {
     expect(isNewerVersion(parseReleaseVersion('1.0.9')!, current)).toBe(false);
     expect(isNewerVersion(parseReleaseVersion('1.1.0')!, current)).toBe(true);
     expect(isNewerVersion(parseReleaseVersion('2.0.0')!, current)).toBe(true);
+  });
+});
+
+describe('admin notice after a finished update', () => {
+  const start = async (version: string, packaged: boolean, initial: Partial<UpdateCheckPersisted> | null) => {
+    const memory = memoryStore(initial);
+    const service = createUpdateCheckService({ currentVersion: version, fetch: vi.fn(async () => jsonResponse(release())), store: memory.store,
+      openExternal: () => undefined, packaged });
+    await service.start();
+    return { service, memory };
+  };
+
+  it('decides: higher version notifies, same or first start does not, development stores nothing', () => {
+    const current = parseReleaseVersion('1.0.465')!;
+    expect(decideUpdateAdminNotice({ packaged: true, current, lastRunVersion: '1.0.464' })).toEqual({ lastRunVersion: '1.0.465', notify: true });
+    expect(decideUpdateAdminNotice({ packaged: true, current, lastRunVersion: '1.0.465' })).toEqual({ lastRunVersion: '1.0.465', notify: false });
+    expect(decideUpdateAdminNotice({ packaged: true, current, lastRunVersion: '1.0.466' })).toEqual({ lastRunVersion: '1.0.465', notify: false });
+    expect(decideUpdateAdminNotice({ packaged: true, current, lastRunVersion: null })).toEqual({ lastRunVersion: '1.0.465', notify: false });
+    expect(decideUpdateAdminNotice({ packaged: false, current, lastRunVersion: '1.0.464' })).toEqual({ lastRunVersion: '1.0.464', notify: false });
+  });
+
+  it('keeps one pending notice after an update and clears it once', async () => {
+    const { service, memory } = await start('1.0.465', true, { lastRunVersion: '1.0.464' });
+    expect(service.pendingAdminNotice()).toEqual({ version: '1.0.465' });
+    expect(memory.saved).toMatchObject({ lastRunVersion: '1.0.465', adminNotice: '1.0.465' });
+    await service.clearAdminNotice();
+    expect(service.pendingAdminNotice()).toBeNull();
+    expect(memory.saved).toMatchObject({ adminNotice: null });
+    const again = await start('1.0.465', true, memory.saved);
+    expect(again.service.pendingAdminNotice()).toBeNull();
+  });
+
+  it('sends nothing on the first start and stores the version', async () => {
+    const { service, memory } = await start('1.0.465', true, null);
+    expect(service.pendingAdminNotice()).toBeNull();
+    expect(memory.saved).toMatchObject({ lastRunVersion: '1.0.465', adminNotice: null });
+  });
+
+  it('stores and sends nothing in a development build', async () => {
+    const { service, memory } = await start('1.0.465', false, { lastRunVersion: '1.0.464' });
+    expect(service.pendingAdminNotice()).toBeNull();
+    expect(memory.saved).toMatchObject({ lastRunVersion: '1.0.464', adminNotice: null });
   });
 });
 

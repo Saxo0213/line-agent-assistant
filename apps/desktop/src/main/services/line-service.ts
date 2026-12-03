@@ -5,6 +5,7 @@ import type { AccountRepository, AdminRepository, AgentJobStatusProjection, Frie
 import type { ExternalMonitorAgentReceipt, TaskTriggerProbe } from '@line-agent/database';
 import { bridgeNativeEnvelope, normalizedFallbackOrder, routeKeyFor, type AccountSource } from '@line-agent/database';
 import { hasOwnMention, isAgentSwitchText, isFolderCommandText, isFreeCommandText, isPermissionCommandText, isPersonaCommandText, isRulesCommandText, routeTrigger, composeMentionOnlyPrompt, MENTION_CONTEXT_MAX_MESSAGES, type MentionContextMessage, type FolderCommand, type FreeCommand, type PersonaCommand, type RulesCommand, type TriggerDecision } from './trigger-router.js';
+import { TODO_COMMAND_FAILED, type TodoCommand } from './todo-command.js';
 import { executePersonaCommand } from './agent-persona.js';
 import { modelReply, normalizeModelForProvider, type ModelCommand } from './model-command.js';
 import { classifyRoomControl, ownMentionBody, sanitizeRoomControlEnvelope } from './room-control.js';
@@ -19,6 +20,8 @@ import { resolveChatProvider, resolveDefaultProvider } from './default-provider.
 import { formatProviderQuota, ProviderQuotaService, type ProviderQuotaSnapshot } from './provider-quota-service.js';
 import type { SystemTextResult } from './agent-line-send-service.js';
 import { sessionTag, type ExternalSessionRouting } from './external-session-service.js';
+import type { DirectTurnGateControl } from './direct-turn-gate.js';
+import type { TaskChatControl, TaskChatMatch } from './task-chat-link.js';
 
 import { pickWorkerBinding } from '../worker-binding-fields.js';
 export type BoundWorker = WorkerBinding & { mode: AccountMode };
@@ -146,6 +149,12 @@ export class LineService {
     private readonly onTaskMessageStored?: (message: TaskStoredMessage) => Promise<void> | void,
     /** Packaged desktop version for `/ver`. Without it `/ver` is an ordinary message. */
     private readonly appVersion?: string,
+    /** `/待辦` of the Primary Administrator in the one-to-one chat. It gives the reply text. Without it the command is an ordinary message. */
+    private readonly todoCommands?: { execute(key: WritableConversationKey, command: TodoCommand): Promise<string> },
+    /** Turn gate of the direct chat: a chat job of a direct chat starts when the person finished the turn. Without it the job starts at once. */
+    private readonly directTurnGate?: DirectTurnGateControl,
+    /** Link to the open Agent tasks: a task target gets the chat job (with the task block) and the task wakes after the job. Without it a task target is handled by the task alone. */
+    private readonly taskChat?: TaskChatControl,
   ) { this.quotaService = quotaService ?? new ProviderQuotaService((provider, account) => this.agents.queryQuota!(provider, account)); }
 
   private reportFailure(stage: SafeDiagnostic['stage'], error?: unknown): void {
@@ -514,6 +523,14 @@ export class LineService {
     let text: string;
     try { text = await this.chatRules!.execute(key, command, this.locale); }
     catch (error) { this.reportFailure('execute', error); text = linePrompt(this.locale, 'rulesFailed'); }
+    await this.sendChatText(binding, key, text, messageId);
+  }
+
+  /** Primary Administrator's `/待辦` in the one-to-one chat: executes it and answers with the result text. */
+  private async applyTodoCommand(binding: BoundWorker, key: WritableConversationKey, messageId: string, command: TodoCommand): Promise<void> {
+    let text: string;
+    try { text = await this.todoCommands!.execute(key, command); }
+    catch (error) { this.reportFailure('execute', error); text = TODO_COMMAND_FAILED; }
     await this.sendChatText(binding, key, text, messageId);
   }
 
@@ -1000,9 +1017,21 @@ export class LineService {
       return result.changedMessageIds;
     }
     const workspacePromise = this.workspaceAuthority.inspect();
+    // A direct message, or a message that mentions the Agent or replies to someone, may get a chat job that answers a task target.
+    // Its rules wake of the tasks is not part of the ingress commit: the code below sends it after the commit (after the chat job, or at once).
+    const skipTaskCaptureIds = new Set<string>();
+    if (this.taskChat && !recovered && account?.mode !== 'PAUSED') {
+      for (const { envelope, ownMid, sensitive } of prepared) {
+        if (envelope.ingestion.source === 'live' && !sensitive && ownMid !== null && envelope.senderId !== ownMid
+          && (envelope.chatType === 'direct' || hasOwnMention(envelope, ownMid) || envelope.replyToMessageId !== null)) skipTaskCaptureIds.add(envelope.messageId);
+      }
+    }
+    const sensitiveIds = new Set(prepared.filter((item) => item.sensitive).map((item) => item.envelope.messageId));
+    const forwardTexts = new Map(prepared.map((item)=>[item.envelope.messageId,item.forwardText]));
     const storagePromise = useIndependentIngest && !recovered
-      ? this.messages.ingestBatchSource(sourceBatch, new Set(prepared.filter((item) => item.sensitive).map((item) => item.envelope.messageId)), true,
-        new Map(prepared.map((item)=>[item.envelope.messageId,item.forwardText])))
+      ? (skipTaskCaptureIds.size > 0
+        ? this.messages.ingestBatchSource(sourceBatch, sensitiveIds, true, forwardTexts, skipTaskCaptureIds)
+        : this.messages.ingestBatchSource(sourceBatch, sensitiveIds, true, forwardTexts))
       : null;
     const existingRoutesPromise = useIndependentIngest
       ? this.messages.existingLiveRoutes(sourceBatch)
@@ -1026,15 +1055,20 @@ export class LineService {
       const versionDispatches = new Set<string>();
     const permissionHintDispatches = new Set<string>();
     const helpDispatches = new Set<string>();
+    const unknownCommandDispatches = new Map<string, string>();
     const groupAdminHelpIds = new Set<string>();
     const primaryAdminMessageIds = new Set<string>();
     const noAutoReplyIds = new Set<string>();
     const taskJudgeIds = new Set<string>();
+    // Messages of a task target that the chat job answers (the task wakes after the job), and direct messages without a chat job that wait for the end of the turn.
+    const chatTaskById = new Map<string, TaskChatMatch[]>();
+    const turnHeldById = new Map<string, TaskChatMatch[]>();
     const folderDispatches = new Map<string, FolderCommand>();
     const folderAdminCommandIds = new Set<string>();
     const personaAdminCommandIds = new Set<string>();
     const personaDispatches = new Map<string, PersonaCommand>();
     const rulesDispatches = new Map<string, RulesCommand>();
+    const todoDispatches = new Map<string, TodoCommand>();
     const primaryAdminLookupFailedIds = new Set<string>();
     const quoteDispatches = new Map<string, { sessionKey: string; seq: number; label: string; closed: boolean }>();
     const contactSessionDispatches = new Map<string, { sessionKey: string }>();
@@ -1058,7 +1092,28 @@ export class LineService {
       // A live message that matches the message trigger of an open Agent task belongs to that task: no chat Agent job, no auto-reply.
       // The Primary Admin in the direct chat, command routes and a failed check keep the current route. A free-mode message is checked too.
       let taskOwned = false;
-      if (this.matchesTaskTrigger && envelope.ingestion.source === 'live' && envelope.senderId !== ownMid && directAdmin !== true
+      // A direct message, or a message that mentions the Agent, of a person that an open task watches (by the rules) goes to the chat job.
+      // The prompt gets the task block, and the task wakes after the job. A direct file or image of such a person waits for the end of the turn.
+      let chatTaskContext = '';
+      if (this.taskChat && skipTaskCaptureIds.has(envelope.messageId) && directAdmin !== true && control.type === 'none'
+        && !administrative.has(envelope.messageId) && !permissionClaimed && !primaryAdminLookupFailed) {
+        const probe: TaskTriggerProbe = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId, senderId: envelope.senderId,
+          mentionIds: envelope.mentionIds, replyToMessageId: envelope.replyToMessageId, text: envelope.text ?? '', messageId: envelope.messageId, kind: envelope.kind };
+        if (routedBase.type === 'prompt') {
+          const matches = await this.taskChat.match(probe);
+          if (matches.length > 0) { chatTaskById.set(envelope.messageId, matches); chatTaskContext = await this.taskChat.context(matches); }
+        } else if (this.directTurnGate && envelope.chatType === 'direct' && routedBase.type === 'ignore' && envelope.kind !== 'text') {
+          const triggerContext = await routeCtx.triggerContext();
+          if (triggerContext.agentEnabled && triggerContext.senderIsPrimaryAdmin) {
+            const matches = await this.taskChat.match(probe);
+            if (matches.length > 0) turnHeldById.set(envelope.messageId, matches);
+          }
+        }
+      }
+      // In a direct chat a prompt always goes to the chat job; a task never takes it over.
+      const directPrompt = envelope.chatType === 'direct' && routedBase.type === 'prompt' && this.taskChat !== undefined;
+      if (this.matchesTaskTrigger && !directPrompt && !chatTaskById.has(envelope.messageId) && !turnHeldById.has(envelope.messageId)
+        && envelope.ingestion.source === 'live' && envelope.senderId !== ownMid && directAdmin !== true
         && control.type === 'none' && !sensitive && !administrative.has(envelope.messageId) && !permissionClaimed
         && (routedBase.type === 'prompt' || routedBase.type === 'free_message' || (routedBase.type === 'ignore' && ownMentionBody(envelope, ownMid) !== null))) {
         try {
@@ -1069,14 +1124,17 @@ export class LineService {
       }
       // The messages that the post-commit task callback may judge: the same exclusions as the probe, without the routing condition.
       if (envelope.ingestion.source === 'live' && envelope.senderId !== ownMid && directAdmin !== true && control.type === 'none' && !sensitive
-        && !administrative.has(envelope.messageId) && !permissionClaimed) taskJudgeIds.add(envelope.messageId);
+        && !administrative.has(envelope.messageId) && !permissionClaimed && !chatTaskById.has(envelope.messageId) && !turnHeldById.has(envelope.messageId)) taskJudgeIds.add(envelope.messageId);
       // A lone Agent mention calls the Agent with the recent messages of the chat; the batch messages before it are not stored yet.
-      const routed: TriggerDecision = taskOwned ? { type: 'ignore' }
+      const routedPrompt: TriggerDecision = taskOwned ? { type: 'ignore' }
         : routedBase.type === 'prompt' && routedBase.mentionOnly
         && !existingRoutes.has(envelope.messageId) && control.type === 'none' && !administrative.has(envelope.messageId) && !sensitive
         ? { ...routedBase, prompt: await composeMentionOnlyPrompt(() => this.loadMentionContext(envelope,
           prepared.slice(0, preparedIndex).filter((item) => item.control.type === 'none' && !item.sensitive && !administrative.has(item.envelope.messageId)))) }
         : routedBase;
+      // The task block (data) follows the prompt of a chat job for a task target.
+      const routed: TriggerDecision = routedPrompt.type === 'prompt' && chatTaskContext !== ''
+        ? { ...routedPrompt, prompt: `${routedPrompt.prompt}\n\n${chatTaskContext}` } : routedPrompt;
       if (!['prompt','ignore','stop','new','status'].includes(routed.type)) monitorLiveFallback=true;
       // Free-mode decisions are applied after ingestion; for storage and admission they are plain ignored messages.
       const freeDispatch: FreeDispatch | null = !this.freeMode ? null : routed.type === 'free' || routed.type === 'free_range' ? { command: routed }
@@ -1084,15 +1142,18 @@ export class LineService {
       if (primaryAdmin === true || groupAdmin) primaryAdminMessageIds.add(envelope.messageId);
       if (groupAdmin && routed.type === 'help') groupAdminHelpIds.add(envelope.messageId);
       // The auto-reply answers only a sender that the Agent does not serve in any other way.
-      if (taskOwned || primaryAdmin === true || friendAuthorization !== null || routed.type !== 'ignore') noAutoReplyIds.add(envelope.messageId);
+      if (taskOwned || turnHeldById.has(envelope.messageId) || primaryAdmin === true || friendAuthorization !== null || routed.type !== 'ignore') noAutoReplyIds.add(envelope.messageId);
       const agentDispatch = routed.type === 'agent_provider' || routed.type === 'agent_usage' || routed.type === 'agent_model' ? routed : null;
       if (routed.type === 'agent_quota') quotaDispatches.add(envelope.messageId);
       if (routed.type === 'app_version' && !permissionClaimed && control.type === 'none' && !sensitive) versionDispatches.add(envelope.messageId);
+      const todoRouted = routed.type === 'todo_list' || routed.type === 'todo_set' || routed.type === 'todo_usage' ? routed : null;
+      if (todoRouted && this.todoCommands && !permissionClaimed && control.type === 'none' && !sensitive) todoDispatches.set(envelope.messageId, todoRouted);
       if (routed.type === 'permission_hint' && !permissionClaimed && control.type === 'none' && !sensitive) permissionHintDispatches.add(envelope.messageId);
       if (routed.type === 'help' && !permissionClaimed && control.type === 'none' && !sensitive) helpDispatches.add(envelope.messageId);
-      const routedDecision: Exclude<TriggerDecision, FreeCommand | FolderCommand | PersonaCommand | RulesCommand | { type: 'free_message' } | AgentDispatch> = routed.type === 'free' || routed.type === 'free_range' || routed.type === 'folder'
+      if (routed.type === 'unknown_command' && !permissionClaimed && control.type === 'none' && !sensitive) unknownCommandDispatches.set(envelope.messageId, routed.command);
+      const routedDecision: Exclude<TriggerDecision, FreeCommand | FolderCommand | PersonaCommand | RulesCommand | TodoCommand | { type: 'free_message' } | AgentDispatch> = routed.type === 'todo_list' || routed.type === 'todo_set' || routed.type === 'todo_usage' || routed.type === 'free' || routed.type === 'free_range' || routed.type === 'folder'
         || routed.type === 'persona' || routed.type === 'rules' || routed.type === 'free_message' || routed.type === 'agent_provider' || routed.type === 'agent_usage' || routed.type === 'agent_model'
-        || routed.type === 'agent_quota' || routed.type === 'app_version' || routed.type === 'permission_hint' || routed.type === 'help' ? { type: 'ignore' } : routed;
+        || routed.type === 'agent_quota' || routed.type === 'app_version' || routed.type === 'permission_hint' || routed.type === 'help' || routed.type === 'unknown_command' ? { type: 'ignore' } : routed;
       const authorization = !primaryAdmin && friendAuthorization ? {
         directGrantId: friendAuthorization.grantId,
         directGrantVersion: friendAuthorization.version,
@@ -1164,7 +1225,7 @@ export class LineService {
     // Configuration/dialogue effects retain their existing live receiver. Do not close their canonical route.
     if (recovered?.monitorReceipt && ((!existingRoutes.size && decisions.every((decision)=>!decision.eligible && !('workspaceFailure' in decision) && decision.action==='ignore'))
       || monitorLiveFallback || primaryAdminLookupFailedIds.size || permissionTickets.size || freeDispatches.size || folderDispatches.size
-      || personaDispatches.size || rulesDispatches.size || agentDispatches.size || quotaDispatches.size || versionDispatches.size || administrative.size
+      || personaDispatches.size || rulesDispatches.size || agentDispatches.size || quotaDispatches.size || versionDispatches.size || todoDispatches.size || administrative.size
       || prepared.some(({ control, sensitive }) => control.type !== 'none' || sensitive))) return [];
     const admissionPromise = useIndependentIngest
       ? this.messages.admitLiveBatch(sourceBatch, decisions, recovered?.monitorReceipt)
@@ -1270,10 +1331,30 @@ export class LineService {
         }
       }
     }
+    // The wake of the tasks for the messages whose ingress capture was skipped. A chat job that waits in the queue answers the message first;
+    // any other message wakes the tasks by the rules now (rules mode).
+    if (this.taskChat && skipTaskCaptureIds.size > 0) {
+      for (const { envelope } of admitted) {
+        if (!skipTaskCaptureIds.has(envelope.messageId)) continue;
+        const source = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId, messageId: envelope.messageId };
+        const chatMatches = chatTaskById.get(envelope.messageId);
+        const heldMatches = turnHeldById.get(envelope.messageId);
+        if (chatMatches && queued.has(envelope.messageId)) this.taskChat.expectJob(source, chatMatches);
+        else if (heldMatches) this.taskChat.holdForTurn(source, heldMatches);
+        else this.taskChat.wakeByRules(source);
+      }
+    }
+    const admittedIds = new Set(admitted.map(({ envelope }) => envelope.messageId));
     for (const [index, action] of actions.entries()) {
-      const envelope = prepared[index]!.envelope;
-      if (queued.has(envelope.messageId)) this.agents.kick(action.key);
-      await this.applyPendingAction(binding, action.key, envelope.messageId);
+      const { envelope, ownMid } = prepared[index]!;
+      const messageId = envelope.messageId;
+      if (this.directTurnGate && envelope.chatType === 'direct' && envelope.senderId !== ownMid && !recovered
+        && (queued.has(messageId) || (turnHeldById.has(messageId) && admittedIds.has(messageId)))) {
+        // A slash command is never held: the hold of the chat ends and the job starts.
+        if ((envelope.text ?? '').trim().startsWith('/')) { this.directTurnGate.flush(action.key); if (queued.has(messageId)) this.agents.kick(action.key); }
+        else this.directTurnGate.submit(action.key, { messageId, kind: envelope.kind, hasJob: queued.has(messageId) });
+      } else if (queued.has(messageId)) this.agents.kick(action.key);
+      await this.applyPendingAction(binding, action.key, messageId);
     }
     if (!useIndependentIngest && !recovered?.monitorReceipt) {
       // Keep the legacy path for narrow service test doubles; production ACK is issued from storagePromise above.
@@ -1334,6 +1415,13 @@ export class LineService {
       this.scheduleRoomEffect(() => this.sendChatText(binding, versionKey, linePrompt(this.locale, 'appVersion', { version }), envelope.messageId));
     }
     for (const { envelope } of admitted) {
+      const todoCommand = todoDispatches.get(envelope.messageId);
+      if (!todoCommand || administrative.has(envelope.messageId)
+        || primaryAdminLookupFailedIds.has(envelope.messageId) || this.bindings.get(binding.workerInstanceId) !== binding) continue;
+      const todoKey: WritableConversationKey = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
+      this.scheduleRoomEffect(() => this.applyTodoCommand(binding, todoKey, envelope.messageId, todoCommand));
+    }
+    for (const { envelope } of admitted) {
       if (!permissionHintDispatches.has(envelope.messageId) || administrative.has(envelope.messageId)
         || primaryAdminLookupFailedIds.has(envelope.messageId) || this.bindings.get(binding.workerInstanceId) !== binding) continue;
       const hintKey: WritableConversationKey = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
@@ -1345,6 +1433,13 @@ export class LineService {
       const helpKey: WritableConversationKey = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
       this.scheduleRoomEffect(() => this.sendChatText(binding, helpKey, lineHelpText(this.locale,
         groupAdminHelpIds.has(envelope.messageId) ? 'group_admin' : 'primary_admin'), envelope.messageId));
+    }
+    for (const { envelope } of admitted) {
+      const unknownCommand = unknownCommandDispatches.get(envelope.messageId);
+      if (unknownCommand === undefined || administrative.has(envelope.messageId)
+        || primaryAdminLookupFailedIds.has(envelope.messageId) || this.bindings.get(binding.workerInstanceId) !== binding) continue;
+      const unknownKey: WritableConversationKey = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
+      this.scheduleRoomEffect(() => this.sendChatText(binding, unknownKey, linePrompt(this.locale, 'unknownCommand', { command: unknownCommand }), envelope.messageId));
     }
     for (const { envelope } of admitted) {
       const quote = quoteDispatches.get(envelope.messageId);

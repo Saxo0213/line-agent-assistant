@@ -1,4 +1,4 @@
-import { CODEX_ASSIST_TOOL_NAME, type ChatNotesChat, type TodoChat, type TodoToolName, TODO_ADD_TOOL_NAME, TODO_LIST_TOOL_NAME, TODO_UPDATE_TOOL_NAME, isTodoToolName, GET_CHAT_NOTES_TOOL_NAME, UPDATE_CHAT_NOTES_TOOL_NAME, AGENT_TASK_ADMIN_TOOL_NAMES,AGENT_TASK_JOB_TOOL_NAMES, isAgentTaskToolName, EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME, GET_CHAT_RULES_TOOL_NAME, SET_CHAT_RULES_TOOL_NAME, GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, isExternalSessionToolName, AGENT_ROOM_HISTORY_TOOL_NAME, isChatDownloadFolderToolName, SET_CHAT_DEFAULT_DOWNLOAD_FOLDER_TOOL_NAME,LIST_SEND_TARGETS_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, SCHEDULE_TOOL_NAMES, isScheduleToolName, MCP_TOOL_EFFECTS, MCP_TOOL_PERMISSIONS, MCP_TOOL_NAMES, McpToolNameSchema, type McpInternalToolName, type EffectivePermissions, type ConversationKey, type McpToolName } from '@line-agent/contracts';
+import { CODEX_ASSIST_TOOL_NAME, isReplyPlanToolName, type ChatNotesChat, type TodoChat, type TodoToolName, TODO_ADD_TOOL_NAME, TODO_LIST_TOOL_NAME, TODO_UPDATE_TOOL_NAME, isTodoToolName, GET_CHAT_NOTES_TOOL_NAME, UPDATE_CHAT_NOTES_TOOL_NAME, AGENT_TASK_ADMIN_TOOL_NAMES,AGENT_TASK_JOB_TOOL_NAMES, isAgentTaskToolName, EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME, GET_CHAT_RULES_TOOL_NAME, SET_CHAT_RULES_TOOL_NAME, GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, isExternalSessionToolName, AGENT_ROOM_HISTORY_TOOL_NAME, isChatDownloadFolderToolName, SET_CHAT_DEFAULT_DOWNLOAD_FOLDER_TOOL_NAME,LIST_SEND_TARGETS_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, SCHEDULE_TOOL_NAMES, isScheduleToolName, MCP_TOOL_EFFECTS, MCP_TOOL_PERMISSIONS, MCP_TOOL_NAMES, McpToolNameSchema, type McpInternalToolName, type EffectivePermissions, type ConversationKey, type McpToolName } from '@line-agent/contracts';
 import type { Pool, PoolClient } from 'pg';
 import { lockAndCheckAgentAuthorization, lockAndCheckFreeMode } from './agent-authorization.js';
 import { findSharedAdminChat, type SharedAdminChat } from './agent-repository.js';
@@ -497,6 +497,8 @@ export class McpTokenRepository {
     chatNotes: boolean;
     /** The todo tools the principal may call (a hint for tools/list; tools/call re-checks). */
     todoTools: TodoToolName[];
+    /** True only for a LINE job in a direct chat that is not a free-mode job (reply_plan, reply_item, reply_item_skip); tools/call re-checks. */
+    replyTools: boolean;
     /** The task tools the principal may call (admin tools, job tools, or none); a hint for tools/list, tools/call re-checks. */
     taskCaller: AgentTaskCaller | null;
     /** True only for the desktop operator, the Primary Admin and a task run (codex_assist); a hint for tools/list, tools/call re-checks. */
@@ -510,8 +512,20 @@ export class McpTokenRepository {
         forwardToSession: adminDirect, summaryGuideWrite: adminDirect || resolved.principalId === 'internal:ui',
         chatRules: (await this.primaryAdminRulesChat(client, input.context, resolved.principalId)) !== null,
         chatNotes: !resolved.principalId.startsWith(TASK_PRINCIPAL_PREFIX) && resolved.principalId !== SCHEDULE_PRINCIPAL_ID,
-        todoTools: await this.todoToolsFor(client, input.context, resolved.principalId) };
+        todoTools: await this.todoToolsFor(client, input.context, resolved.principalId),
+        replyTools: (await this.replyToolsJob(client, input.context)) !== null };
     });
+  }
+
+  /**
+   * The chat of a job that may call the reply tools, or null: a LINE job in a direct chat that is not a free-mode job. A task, schedule,
+   * Agent room, group and room job never passes. The job row was already checked by resolveInternalPrincipal.
+   */
+  private async replyToolsJob(client: PoolClient, context: InternalAgentExecutionContext): Promise<{ accountId: string; chatId: string } | null> {
+    if (context.sourceType !== 'job' && context.sourceType !== 'line') return null;
+    const row = (await client.query<{ account_id: string; chat_id: string }>(
+      "SELECT account_id, chat_id FROM agent_jobs WHERE job_id = $1 AND source_type = 'line' AND chat_type = 'direct' AND free_mode = false", [context.jobId])).rows[0];
+    return row ? { accountId: row.account_id, chatId: row.chat_id } : null;
   }
 
   /**
@@ -668,6 +682,27 @@ export class McpTokenRepository {
           accountScopes: [accountId], grantVersion: null, disposition: 'ALLOWED', resultCount: executed.resultCount ?? null,
         });
         return executed.data;
+      }
+
+      // Reply tools: only a LINE job in a direct chat (not free mode), re-derived on every call. The tool body gets the chat of the job
+      // (`ownChat`) and runs after this transaction; the LINE send of reply_item never runs inside it.
+      if (isReplyPlanToolName(input.toolName)) {
+        const own = await this.replyToolsJob(client, input.context);
+        if (own === null) {
+          await this.insertAudit(client, {
+            tokenId: null, principalId, initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
+            accountScopes: [], grantVersion: null, disposition: 'PERMISSION_DENIED', resultCount: null,
+          });
+          await client.query('COMMIT');
+          throw new McpDomainError('PERMISSION_DENIED', 'This Agent job does not have permission to use this tool.');
+        }
+        const { data, resultCount } = await input.execute({ client, principalId, authorizedAccountIds: [own.accountId], ownLineNamesOnly: false,
+          ownChat: { accountId: own.accountId, chatType: 'direct', chatId: own.chatId } });
+        await this.insertAudit(client, {
+          tokenId: null, principalId, initiator: 'internal_agent', action: 'TOOL_CALLED', toolName: input.toolName,
+          accountScopes: [own.accountId], grantVersion: null, disposition: 'ALLOWED', resultCount: resultCount ?? null,
+        });
+        return data;
       }
 
       // Download folder tools: the Primary Admin and the Agent room (full), or a whitelisted user (own chat only), re-derived on every

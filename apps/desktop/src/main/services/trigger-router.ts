@@ -1,6 +1,7 @@
 import type { AgentLiveliness, AgentProvider, InboundEnvelope } from '@line-agent/contracts';
 import { parseLivelinessWord } from './agent-persona.js';
 import { parseModelCommand, type ModelCommand } from './model-command.js';
+import { parseTodoCommand, type TodoCommand } from './todo-command.js';
 
 export function findOwnMentionRange(
   envelope: InboundEnvelope,
@@ -100,6 +101,28 @@ export const PERMISSION_COMMAND_PATTERN = /^(\/權限|\/permissions)$/i;
 
 /** `/help`, `/說明` and `/指令` (exact text, mention already removed). */
 const HELP_COMMAND_PATTERN = /^(?:\/help|\/說明|\/指令)$/i;
+
+/**
+ * The first word (lowercase) of every slash command that the code handles, with every alias. Sources:
+ * this file (stop, new, status, help, quota, ver, agent, model, free, folder, persona, rules, 權限),
+ * update-command-service.ts (update, 更新), own-qr-service.ts (qr) and friend-enrollment-service.ts (adduser, 新增使用者).
+ * Add a new command here when you add its parser, or the system answers "unknown command" for it.
+ */
+export const KNOWN_SLASH_COMMANDS: ReadonlySet<string> = new Set([
+  '/stop', '/new', '/status', '/help', '/說明', '/指令', '/quota', '/額度', '/ver', '/版本',
+  '/agent', '/model', '/free', '/folder', '/persona', '/rules', '/權限', '/permissions',
+  '/update', '/更新', '/qr', '/adduser', '/新增使用者', '/待辦', '/todo',
+]);
+
+/**
+ * The first word of a trimmed text (at most 32 characters) when the text is an unknown slash command; otherwise null.
+ * `/`, `//x`, `/ x` and a first word with a second `/` (a path) are not commands.
+ */
+export function unknownSlashCommand(text: string): string | null {
+  const word = text.trim().split(/\s/, 1)[0] ?? '';
+  if (!/^\/[^\s/]+$/.test(word)) return null;
+  return KNOWN_SLASH_COMMANDS.has(word.normalize('NFC').toLowerCase()) ? null : Array.from(word).slice(0, 32).join('');
+}
 
 /** True for a group/room text that is `/權限` or `/permissions` (with or without an Agent mention). */
 export function isPermissionCommandText(envelope: InboundEnvelope, ownMid: string | null): boolean {
@@ -263,12 +286,16 @@ export type TriggerDecision =
   | { type: 'permission_hint' }
   /** `/help`, `/說明` or `/指令` from the Primary Administrator in the one-to-one chat: reply with the command list. No Agent job. */
   | { type: 'help' }
+  /** An unknown slash command from a sender that may use `/help`: reply with the fixed text. No Agent job. */
+  | { type: 'unknown_command'; command: string }
   /** Primary Administrator's `/model` or `/model <argument>`: show, set or clear this chat's Claude model. No Agent job. */
   | { type: 'agent_model'; command: ModelCommand }
   | FreeCommand
   | FolderCommand
   | PersonaCommand
   | RulesCommand
+  /** `/待辦` or `/todo` from the Primary Administrator in the one-to-one chat: list, complete or dismiss todos. No Agent job. */
+  | TodoCommand
   | { type: 'free_message' };
 
 /** Bare `/agent claude|codex|default` (already trimmed, mention removed); anything with content is a prompt instead. */
@@ -287,6 +314,11 @@ export function routeTrigger(envelope: InboundEnvelope, context: TriggerContext)
       : (context.agentEnabled || (context.primaryAdmin ?? context.senderIsPrimaryAdmin)) && hasOwnMention(envelope, context.ownMid);
     if (/^\/(?:quota|額度)$/i.test(text) && quotaGate) return { type: 'agent_quota' };
     if (/^\/(?:ver|版本)$/i.test(text) && quotaGate) return { type: 'app_version' };
+    // `/待辦` follows the `/update` gate: the Primary Administrator in the one-to-one chat only. Anyone else sends ordinary text.
+    if (envelope.chatType === 'direct' && context.senderIsFolderAdmin === true) {
+      const todo = parseTodoCommand(text);
+      if (todo) return todo;
+    }
   }
   // Group free mode (docs/architecture/group-free-mode.md): `/free` is a Primary Administrator command, mention optional.
   // The sender gates of routeNormalTrigger (live, text, not own, decrypt_failed) hold for every free decision too.
@@ -356,6 +388,12 @@ function routeNormalTrigger(envelope: InboundEnvelope, context: TriggerContext):
   // A group admin also gets `/help` in its own group or room (after the Agent mention).
   if (((envelope.chatType === 'direct' && (context.primaryAdmin ?? context.senderIsPrimaryAdmin))
     || (envelope.chatType !== 'direct' && context.groupAdmin === true)) && HELP_COMMAND_PATTERN.test(text)) return { type: 'help' };
+  // The same senders as `/help` get one fixed reply for an unknown slash command; the Agent never guesses a system command.
+  if ((envelope.chatType === 'direct' && (context.primaryAdmin ?? context.senderIsPrimaryAdmin))
+    || (envelope.chatType !== 'direct' && context.groupAdmin === true)) {
+    const unknown = unknownSlashCommand(text);
+    if (unknown) return { type: 'unknown_command', command: unknown };
+  }
   const switchCommand = parseAgentSwitch(text);
   if (switchCommand) {
     if (context.primaryAdmin ?? context.senderIsPrimaryAdmin) return { type: 'agent_provider', provider: switchCommand.provider };

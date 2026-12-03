@@ -203,31 +203,39 @@ database('durable message forwarding schedule lifecycle', () => {
     };
     const parts=async (workId:string)=>(await pool.query('SELECT kind,text,state,error_code,filename FROM agent_schedule_forward_parts WHERE work_id=$1 ORDER BY part_index',[workId])).rows;
 
-    it('replaces the waiting image part by a notice and a failed part, and keeps the notice text pending after settle',async()=>{
+    it('keeps the image part of an External Monitor message waiting while the download bridge works, then sends it when the attachment is ready',async()=>{
       await store('e-img','hello',[image('e1')]);
       await markExternal('e-img');
       const {workId}=await capture('e-img','hello',['e1']);
-      const rows=await parts(workId);
-      expect(rows).toEqual([
-        {kind:'text',text:'u-ext: hello\n[圖片]',state:'pending',error_code:null,filename:null},
-        {kind:'image',text:null,state:'failed',error_code:CODE,filename:'e1.png'}]);
-      await new ScheduleForwardRepository(pool).settle();
-      expect((await parts(workId)).map((part)=>part.state)).toEqual(['pending','failed']);
+      await pool.query("UPDATE attachments SET status='queued' WHERE account_id='agent' AND message_id='e-img'");
+      expect(await parts(workId)).toEqual([
+        {kind:'text',text:'u-ext: hello',state:'pending',error_code:null,filename:null},
+        {kind:'image',text:null,state:'waiting',error_code:null,filename:'e1.png'}]);
+      const forwards=new ScheduleForwardRepository(pool);
+      await forwards.settle();
+      expect((await parts(workId)).map((part)=>part.state)).toEqual(['pending','waiting']);
+      const text=(await forwards.pending()).find((part)=>part.workId===workId)!;
+      expect(await forwards.mark(text,'sending')).toBe(true);
+      expect(await forwards.mark(text,'sent',null,true)).toBe(true);
+      // The attachment is not ready: the image part is not offered for send.
+      expect((await forwards.pending()).some((part)=>part.workId===workId)).toBe(false);
+      await pool.query("UPDATE attachments SET status='ready',relative_path='att-e1.blob',sha256=repeat('a',64),size_bytes=4 WHERE account_id='agent' AND message_id='e-img'");
+      await forwards.settle();
+      expect((await forwards.pending()).filter((part)=>part.workId===workId).map((part)=>part.kind)).toEqual(['image']);
     });
-    it('uses a name and notice only text for an image-only message',async()=>{
+    it('uses a name only text for an image-only message and waits for the image',async()=>{
       await store('e-only','',[image('e4')]);
       const {workId}=await capture('e-only','',['e4'],true,true);
       expect(await parts(workId)).toEqual([
-        {kind:'text',text:'u-ext: [圖片]',state:'pending',error_code:null,filename:null},
-        {kind:'image',text:null,state:'failed',error_code:CODE,filename:'e4.png'}]);
+        {kind:'text',text:'u-ext:',state:'pending',error_code:null,filename:null},
+        {kind:'image',text:null,state:'waiting',error_code:null,filename:'e4.png'}]);
     });
-    it('puts the notice on a new line after the text and counts repeated kinds',async()=>{
+    it('keeps every image part of an External Monitor message waiting',async()=>{
       await store('e-two','hello text',[image('e2'),image('e3')]);
       const {workId}=await capture('e-two','hello text',['e2','e3'],true);
       const rows=await parts(workId);
-      expect(rows[0]).toMatchObject({kind:'text',text:'u-ext: hello text\n[圖片×2]',state:'pending'});
-      expect(rows.slice(1)).toMatchObject([{kind:'image',state:'failed',error_code:CODE},{kind:'image',state:'failed',error_code:CODE}]);
-      expect(rows.some((part)=>part.state==='waiting')).toBe(false);
+      expect(rows[0]).toMatchObject({kind:'text',text:'u-ext: hello text',state:'pending'});
+      expect(rows.slice(1)).toMatchObject([{kind:'image',state:'waiting',error_code:null},{kind:'image',state:'waiting',error_code:null}]);
     });
     it('keeps the waiting image part for a message that is not from an External Monitor',async()=>{
       await store('s-img','hello',[image('s1')]);
@@ -236,18 +244,22 @@ database('durable message forwarding schedule lifecycle', () => {
         {kind:'text',text:'u-ext: hello',state:'pending',error_code:null,filename:null},
         {kind:'image',text:null,state:'waiting',error_code:null,filename:'s1.png'}]);
     });
-    it('fails an old waiting part of an External Monitor attachment in settle and ends the run as send_failed',async()=>{
+    it('fails a waiting part of an External Monitor attachment only after the wait limit and ends the run as send_failed',async()=>{
       await store('o-img','hello',[image('o1')]);
       const {workId,runId}=await capture('o-img','hello',['o1']);
       await pool.query("UPDATE attachments SET status='queued' WHERE account_id='agent' AND message_id='o-img'");
       await markExternal('o-img');
       const forwards=new ScheduleForwardRepository(pool);
+      await pool.query("UPDATE agent_schedule_forward_work SET created_at=clock_timestamp()-interval '9 minutes' WHERE work_id=$1",[workId]);
       await forwards.settle();
-      expect((await parts(workId)).map((part)=>[part.state,part.error_code])).toEqual([['pending',null],['failed',CODE]]);
+      expect((await parts(workId)).map((part)=>[part.state,part.error_code])).toEqual([['pending',null],['waiting',null]]);
+      // The text part goes out at once in real use; it is sent before the wait limit ends.
       const text=(await forwards.pending()).find((part)=>part.workId===workId)!;
       expect(await forwards.mark(text,'sending')).toBe(true);
       expect(await forwards.mark(text,'sent',null,true)).toBe(true);
+      await pool.query("UPDATE agent_schedule_forward_work SET created_at=clock_timestamp()-interval '11 minutes' WHERE work_id=$1",[workId]);
       await forwards.settle();
+      expect((await parts(workId)).map((part)=>[part.state,part.error_code])).toEqual([['sent',null],['failed',CODE]]);
       expect((await pool.query('SELECT outcome FROM agent_schedule_runs WHERE run_id=$1',[runId])).rows[0].outcome).toBe('send_failed');
     });
     it('still cancels pending parts after another failure',async()=>{

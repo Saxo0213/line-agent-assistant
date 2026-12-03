@@ -37,10 +37,11 @@ function claudeLevelTools(policy:AgentRunRequest['tools']):string[] {
 /**
  * Claude permission-rule path form. Rules are matched against POSIX-normalized paths (`C:\a\b` -> `/c/a/b`, UNC `\\s\h\x` -> `//s/h/x`),
  * and a rule starting with `//` means "absolute from the filesystem root" (that first slash is stripped), so the rule path is '/' + the POSIX form.
+ * Glob characters `( ) [ ] { } ! ^ # \`` become `?` (one character each), so the deny rule still covers the folder.
  */
 export function claudePermissionPath(path:string):string {
   const posix=path.startsWith('\\\\')?path.replaceAll('\\','/'):/^[A-Za-z]:[\\/]/.test(path)?'/'+path[0]!.toLowerCase()+path.slice(2).replaceAll('\\','/'):path.replaceAll('\\','/');
-  return '/'+posix.replace(/\/+$/,'');
+  return '/'+posix.replace(/\/+$/,'').replace(/[()[\]{}!^#`]/g,'?');
 }
 /** `Edit` deny rules (documented: Edit rules cover every built-in file-editing tool, Write and NotebookEdit included; a deny beats any allow) for every project folder the job may only read. */
 export function claudeProjectDenyRules(projectDirs:AgentRunRequest['tools']['projectDirs']):string[] {
@@ -146,6 +147,8 @@ export class ClaudeEvents {
   private terminal=false;
   private sessionSeen=false;
   private assistantText='';
+  /** The assistant text written since the last tool call. */
+  private stepText='';
   private lastLabel:string|undefined;
   private toolCount=0;
   /** Same meaning as CliTalkAgent `provider_line_has_tool_activity` (any line of the run). */
@@ -171,6 +174,15 @@ export class ClaudeEvents {
       case 'assistant': {
         const text=claudeAssistantText(data);
         if(text!==undefined) this.assistantText+=text;
+        // The text of a step that a tool call follows is reported once, before the tool. A sub-agent line is not a step of this run.
+        if(data.parent_tool_use_id===undefined || data.parent_tool_use_id===null) {
+          if(text!==undefined) this.stepText+=text;
+          if(claudeToolUseBlocks(data).length>0) {
+            const step=stripLeadingTimestamp(this.stepText.trim());
+            this.stepText='';
+            if(step.trim()) events.push({type:'interim_text',text:step});
+          }
+        }
         const label=claudeStatusLabel(data);
         if(label!==undefined && label!==this.lastLabel) {
           this.lastLabel=label;

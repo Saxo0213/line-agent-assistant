@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { PendingTodo, TodoJudgeContext } from '@line-agent/database';
-import { composeTodoJudgePrompt, parseTodoVerdict, TODO_JUDGE_FAILED_REASON, TodoJudgeService } from './todo-judge-service.js';
+import { composeTodoJudgePrompt, composeTodoMergePrompt, parseTodoMergeVerdict, parseTodoVerdict, TODO_JUDGE_FAILED_REASON, TodoJudgeService } from './todo-judge-service.js';
 
 const at = new Date('2026-12-01T02:30:00.000Z');
 const context = (text = 'please check'): TodoJudgeContext => ({
@@ -61,5 +61,50 @@ describe('todo judge', () => {
     none.kick();
     await none.whenIdle();
     expect(settled).toEqual([['x', true, TODO_JUDGE_FAILED_REASON]]);
+  });
+
+  it('parses a strict merge verdict only', () => {
+    expect(parseTodoMergeVerdict('{"same": true, "summary": "Alice：sign\\nthe form"}')).toEqual({ same: true, summary: 'Alice：sign the form' });
+    expect(parseTodoMergeVerdict('{"same": false}')).toEqual({ same: false, summary: '' });
+    expect(parseTodoMergeVerdict('{"same": true, "summary": "  "}')).toBeNull();
+    expect(parseTodoMergeVerdict('{"same": "yes", "summary": "x"}')).toBeNull();
+    expect(parseTodoMergeVerdict('{"same": false, "summary": 3}')).toBeNull();
+    expect(parseTodoMergeVerdict('no json')).toBeNull();
+  });
+
+  it('puts the group messages and the new message in one data block', () => {
+    const prompt = composeTodoMergePrompt({ existing: [context('first').candidate, context('second').candidate], candidate: context('third').candidate });
+    expect(prompt.startsWith('<data>')).toBe(true);
+    expect(prompt).toMatch(/\[Alice\] 10:30 first\n\[Alice\] 10:30 second\n\n\[新訊息\]\n\[Alice\] 10:30 third\n<\/data>/);
+  });
+
+  it('merges only on same:true from the CLI judge and leaves the todo open otherwise', async () => {
+    const run = async (answers: Array<string | Error>) => {
+      const merged: Array<[string, string, string]> = [];
+      const prompts: string[] = [];
+      let call = 0;
+      const service = new TodoJudgeService({
+        store: {
+          nextPending: async (exclude = []) => exclude.length ? null : { todoId: 't1', accountId: 'agent', chatType: 'group', chatId: 'g', sourceMessageId: 'm' },
+          judgeContext: async () => context(),
+          settleJudged: async () => true,
+          mergeContext: async () => ({ existingTodoId: 'old', existing: [context('first').candidate], candidate: context('again').candidate }),
+          mergeTodo: async (id, existing, summary) => { merged.push([id, existing, summary]); return true; },
+        },
+        judge: async ({ prompt }) => { prompts.push(prompt); const answer = answers[call++]!; if (answer instanceof Error) throw answer; return answer; },
+        timeoutMs: 50 });
+      service.kick();
+      await service.whenIdle();
+      return { merged, prompts };
+    };
+    const yes = await run(['{"todo": true, "reason": "asks"}', '{"same": true, "summary": "Alice：sign the form"}']);
+    expect(yes.merged).toEqual([['t1', 'old', 'Alice：sign the form']]);
+    expect(yes.prompts[1]).toContain('[新訊息]');
+    expect((await run(['{"todo": true, "reason": "asks"}', '{"same": false, "summary": ""}'])).merged).toEqual([]);
+    expect((await run(['{"todo": true, "reason": "asks"}', 'not json'])).merged).toEqual([]);
+    expect((await run(['{"todo": true, "reason": "asks"}', new Error('down')])).merged).toEqual([]);
+    // A skipped todo and a failed judge give no merge turn.
+    expect((await run(['{"todo": false, "reason": "banter"}'])).prompts).toHaveLength(1);
+    expect((await run(['bad'])).prompts).toHaveLength(1);
   });
 });

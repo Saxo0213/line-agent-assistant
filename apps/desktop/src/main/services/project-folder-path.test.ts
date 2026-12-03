@@ -99,10 +99,10 @@ windows('project folder path validation', () => {
     expect(await validateProjectFolderPath(through, policy)).toEqual({ ok: false, reason: 'forbidden' });
   });
 
-  it('refuses characters that cannot be written safely into a permission rule', async () => {
-    for (const name of ['專案 (舊)', 'a[1]', 'a{b}', 'what#', 'x^y', 'bang!']) {
+  it('accepts every character that Windows allows in a path name and refuses the others', async () => {
+    for (const name of ['專案 (舊)', 'a[1]', 'a{b}', 'what#', 'x^y', 'bang!', 'a (b)[c]']) {
       const path = await dir(name);
-      expect(await validateProjectFolderPath(path, policy), name).toEqual({ ok: false, reason: 'unsupported_chars' });
+      expect(await validateProjectFolderPath(path, policy), name).toEqual({ ok: true, path });
     }
     expect(await validateProjectFolderPath(`${base}\\a*b`, policy)).toEqual({ ok: false, reason: 'not_found' });
   });

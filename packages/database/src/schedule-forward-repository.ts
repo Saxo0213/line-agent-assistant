@@ -63,6 +63,8 @@ function forwardSenderName(resolved:string|null,label:string|undefined,senderId:
 }
 
 const EXTERNAL_UNAVAILABLE='EXTERNAL_SOURCE_DOWNLOAD_UNAVAILABLE';
+/** A waiting part of an EXTERNAL_MONITOR attachment fails with EXTERNAL_UNAVAILABLE when the download bridge has not made it ready in this time. */
+export const EXTERNAL_WAIT_MINUTES=10;
 const KIND_LABELS:ReadonlyArray<readonly [string,string]>=[['image','圖片'],['video','影片'],['audio','語音'],['file','檔案']];
 /** One notice for all attachments that cannot be forwarded, grouped by kind in order of first appearance. */
 export function forwardNotice(kinds:readonly string[]):string {
@@ -154,16 +156,10 @@ export async function captureScheduleForward(client: Queryable, source: ForwardS
     }
     const attachments=await client.query<{ attachment_id:string;kind:string;name:string|null }>(`SELECT attachment_id,kind,name FROM attachments
       WHERE account_id=$1 AND chat_type=$2 AND chat_id=$3 AND message_id=$4 ORDER BY array_position($5::text[],external_attachment_id),created_at,attachment_id LIMIT 20`,[source.accountId,source.chatType,source.chatId,source.messageId,source.attachmentOrder??[]]);
-    // An EXTERNAL_MONITOR attachment never downloads automatically, so it cannot be forwarded.
-    const external=source.externalMonitor===true || (await client.query(`SELECT 1 FROM message_source_provenance p WHERE p.account_id=$1
-      AND p.message_id=$2 AND p.origin='EXTERNAL_MONITOR'`,[source.accountId,source.messageId])).rowCount===1;
-    const blocked=external ? attachments.rows : [];
-    const forwardable=external ? [] : attachments.rows;
-    const notice=forwardNotice(blocked.map((attachment)=>attachment.kind));
+    // Every attachment waits for its download. An EXTERNAL_MONITOR attachment is downloaded by the official download bridge; settle() fails
+    // such a part after EXTERNAL_WAIT_MINUTES when the attachment is still not ready.
     // The sender name leads the first text part; a text-less media message gets a name-only part before its attachments.
-    const forwardText=blocked.length>0 ? (message.text.length>0 ? `${senderName}: ${message.text}
-${notice}` : `${senderName}: ${notice}`)
-      : message.text.length>0 ? `${senderName}: ${message.text}` : attachments.rowCount ? `${senderName}:` : '';
+    const forwardText=message.text.length>0 ? `${senderName}: ${message.text}` : attachments.rowCount ? `${senderName}:` : '';
     let index=0;
     // One persisted part is one physical text send; concatenating these chunks preserves every original code unit.
     for (let start=0;start<forwardText.length;) {
@@ -173,10 +169,8 @@ ${notice}` : `${senderName}: ${notice}`)
       start=end;
       if(index>=80) break;
     }
-    for(const attachment of forwardable) await client.query(`INSERT INTO agent_schedule_forward_parts(work_id,part_index,kind,attachment_id,filename,state)
+    for(const attachment of attachments.rows) await client.query(`INSERT INTO agent_schedule_forward_parts(work_id,part_index,kind,attachment_id,filename,state)
       VALUES($1,$2,$3,$4,$5,'waiting')`,[workId,index++,attachment.kind==='image'?'image':'file',attachment.attachment_id,attachment.name]);
-    for(const attachment of blocked) await client.query(`INSERT INTO agent_schedule_forward_parts(work_id,part_index,kind,attachment_id,filename,state,error_code)
-      VALUES($1,$2,$3,$4,$5,'failed',$6)`,[workId,index++,attachment.kind==='image'?'image':'file',attachment.attachment_id,attachment.name,EXTERNAL_UNAVAILABLE]);
     if(index===0 || (!attachments.rowCount && message.kind!=='text')) await client.query(`INSERT INTO agent_schedule_forward_parts(work_id,part_index,kind,state,error_code)
       VALUES($1,$2,'unsupported','failed','unsupported_content')`,[workId,index++]);
     await client.query(`UPDATE agent_schedules SET last_fire_at=(SELECT scheduled_for FROM agent_schedule_runs WHERE run_id=$2),last_outcome='submitting' WHERE schedule_id=$1`,[rule.schedule_id,runId]);
@@ -237,14 +231,16 @@ export class ScheduleForwardRepository {
       AND (($5 AND state='sending') OR (NOT $5 AND state IN ('pending','waiting')))`,[part.workId,part.partIndex,state,errorCode,completingSend])).rowCount===1;
   }
   async settle():Promise<void> {
-    // Old rows: a waiting part of an EXTERNAL_MONITOR attachment that is not ready can never download.
+    // A waiting part of an EXTERNAL_MONITOR attachment waits for the download bridge. When the attachment is still not ready after the
+    // wait limit (counted from the work row), the part fails. A terminal attachment status is handled by the drain step.
     await this.pool.query(`UPDATE agent_schedule_forward_parts p SET state='failed',error_code='${EXTERNAL_UNAVAILABLE}'
-      FROM attachments a WHERE p.state='waiting' AND p.kind<>'text' AND a.attachment_id=p.attachment_id AND a.status<>'ready'
+      FROM attachments a,agent_schedule_forward_work w WHERE w.work_id=p.work_id AND p.state='waiting' AND p.kind<>'text' AND a.attachment_id=p.attachment_id
+      AND a.status NOT IN ('ready','failed','expired','unavailable') AND w.created_at<clock_timestamp()-interval '${EXTERNAL_WAIT_MINUTES} minutes'
       AND EXISTS(SELECT 1 FROM message_source_provenance pr WHERE pr.account_id=a.account_id AND pr.message_id=a.message_id AND pr.origin='EXTERNAL_MONITOR')`);
     await this.pool.query(`UPDATE agent_schedule_forward_parts p SET state='cancelled',error_code='forwarding_cancelled'
       FROM agent_schedule_forward_work w JOIN agent_schedules s USING(schedule_id) WHERE p.work_id=w.work_id
       AND p.state IN ('pending','waiting') AND (NOT s.enabled OR s.rule_revision<>w.revision OR EXISTS(
-        SELECT 1 FROM agent_schedule_forward_parts x WHERE x.work_id=w.work_id AND (x.state IN ('failed','unknown','cancelled') AND x.error_code IS DISTINCT FROM '${EXTERNAL_UNAVAILABLE}')))`);
+        SELECT 1 FROM agent_schedule_forward_parts x WHERE x.work_id=w.work_id AND (x.state IN ('failed','unknown','cancelled'))))`);
     // A disabled or changed rule closes its pending notice and Agent copy, like it cancels its parts. A deleted rule removes the rows.
     await this.pool.query(`UPDATE agent_schedule_forward_work w SET notify_state=CASE WHEN w.notify_state='pending' THEN 'failed' ELSE w.notify_state END,
       agent_state=CASE WHEN w.agent_state='pending' THEN 'skipped' ELSE w.agent_state END,

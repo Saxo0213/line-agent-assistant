@@ -317,7 +317,7 @@ function fakeApi(): DesktopApi {
     saveChatWorkNote: vi.fn(async () => ({ type: 'accepted' as const, requestId: 'r', ok: true as const })),
     listAgentTasks: vi.fn(async () => ({ items: [], nextCursor: null })),
     getAgentTask: vi.fn(async () => null),
-    listTodos: vi.fn(async () => ({ todos: [], openCount: 0, chats: [] })),
+    listTodos: vi.fn(async () => ({ todos: [], openCount: 0, chats: [], senders: [] })),
     addTodo: vi.fn(),
     updateTodo: vi.fn(),
     getTodoOpenCount: vi.fn(async () => 0),

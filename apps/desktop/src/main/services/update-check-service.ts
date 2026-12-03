@@ -43,7 +43,24 @@ export type UpdateCheckPersisted = {
   autoInstallFrom: string | null;
   /** Set when the install was requested by the LINE `/更新` command: the reply target and the target version. Read after the restart to send "updated", then cleared. */
   lineCommand: UpdateLineNotice | null;
+  /** The packaged version that ran at the last start. A higher version at the next start means an update finished. */
+  lastRunVersion: string | null;
+  /** The version of a finished update whose notice to the Primary Admin is not sent yet. Cleared before the send. */
+  adminNotice: string | null;
 };
+
+/**
+ * What a start does with the stored last running version.
+ * A development build stores and notifies nothing. A start with no stored version stores the current one and notifies nothing.
+ * A higher version notifies once. The same or a lower version only stores the current one.
+ */
+export function decideUpdateAdminNotice(input: { packaged: boolean; current: Triple | null; lastRunVersion: string | null }):
+  { lastRunVersion: string | null; notify: boolean } {
+  const { packaged, current, lastRunVersion } = input;
+  if (!packaged || !current) return { lastRunVersion, notify: false };
+  const last = parseReleaseVersion(lastRunVersion);
+  return { lastRunVersion: current.join('.'), notify: last !== null && isNewerVersion(current, last) };
+}
 
 /** Where the LINE `/更新` command replies, and the version that the command installs. */
 export type UpdateLineNotice = { accountId: string; chatId: string; version: string };
@@ -70,7 +87,7 @@ function parseLineNotice(value: unknown): UpdateLineNotice | null {
   if (typeof accountId !== 'string' || accountId === '' || typeof chatId !== 'string' || chatId === '' || !parsed) return null;
   return { accountId, chatId, version: parsed.join('.') };
 }
-export const DEFAULT_PERSISTED: UpdateCheckPersisted = { enabled: true, autoInstall: true, autoInstallFrom: null, lineCommand: null, lastCheckedAt: null, lastCheckFailed: false, latestVersion: null, releaseUrl: null, available: false, ignoredVersion: null, pendingInstallTarget: null, installedNotice: null };
+export const DEFAULT_PERSISTED: UpdateCheckPersisted = { enabled: true, autoInstall: true, autoInstallFrom: null, lineCommand: null, lastRunVersion: null, adminNotice: null, lastCheckedAt: null, lastCheckFailed: false, latestVersion: null, releaseUrl: null, available: false, ignoredVersion: null, pendingInstallTarget: null, installedNotice: null };
 
 /** The slice of electron-updater's AppUpdater that the service drives; injected so tests never touch the real updater. */
 export type AppUpdaterLike = {
@@ -127,6 +144,8 @@ type Options = {
   userAgent?: string;
   /** False when not packaged: 「更新」 opens the release page instead of installing. */
   canAutoInstall?: boolean;
+  /** True for a packaged build. Only a packaged build stores the last running version and owes the Primary Admin an "updated" notice. */
+  packaged?: boolean;
   /** Lazily creates the updater (electron-updater is only loaded when an install starts). */
   getUpdater?: () => AppUpdaterLike;
   /** Runs the normal service shutdown (PostgreSQL, workers, agents) and resolves true when it is safe to hand over to the installer. */
@@ -544,6 +563,15 @@ export function createUpdateCheckService(options: Options) {
     pendingLineNotice(): UpdateLineNotice | null {
       return persisted.lineCommand && current && persisted.lineCommand.version === current.join('.') ? { ...persisted.lineCommand } : null;
     },
+    /** The version of a finished update that the Primary Admin has not been told about, or null. */
+    pendingAdminNotice(): { version: string } | null {
+      return persisted.adminNotice && current && persisted.adminNotice === current.join('.') ? { version: persisted.adminNotice } : null;
+    },
+    async clearAdminNotice(): Promise<void> {
+      if (!persisted.adminNotice) return;
+      persisted = { ...persisted, adminNotice: null };
+      await persistNow();
+    },
     async clearLineNotice(): Promise<void> {
       if (!persisted.lineCommand) return;
       persisted = { ...persisted, lineCommand: null };
@@ -571,6 +599,8 @@ export function createUpdateCheckService(options: Options) {
             ? { version: parseReleaseVersion(saved.installedNotice.version)!.join('.'), releaseUrl: saved.installedNotice.releaseUrl } : null,
           autoInstallFrom: typeof saved.autoInstallFrom === 'string' && parseReleaseVersion(saved.autoInstallFrom) ? saved.autoInstallFrom : null,
           lineCommand: parseLineNotice(saved.lineCommand),
+          lastRunVersion: typeof saved.lastRunVersion === 'string' && parseReleaseVersion(saved.lastRunVersion) ? saved.lastRunVersion : null,
+          adminNotice: typeof saved.adminNotice === 'string' && parseReleaseVersion(saved.adminNotice) ? saved.adminNotice : null,
         };
         if (!persisted.latestVersion) persisted.available = false;
       }
@@ -583,6 +613,10 @@ export function createUpdateCheckService(options: Options) {
         persisted.pendingInstallTarget = null;
       }
       persisted.autoInstallFrom = null;
+      const adminDecision = decideUpdateAdminNotice({ packaged: options.packaged === true, current, lastRunVersion: persisted.lastRunVersion });
+      persisted.lastRunVersion = adminDecision.lastRunVersion;
+      persisted.adminNotice = adminDecision.notify && current ? current.join('.')
+        : options.packaged === true && current && persisted.adminNotice === current.join('.') ? persisted.adminNotice : null;
       // A command install that did not reach its target version leaves no "updated" notice.
       if (persisted.lineCommand && (!current || persisted.lineCommand.version !== current.join('.'))) persisted.lineCommand = null;
       if (!persisted.installedNotice && persisted.available && current && parseReleaseVersion(persisted.latestVersion)?.join('.') === current.join('.')

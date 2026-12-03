@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { InboundEnvelope } from '@line-agent/contracts';
 import { modelReply, normalizeModelArgument, normalizeModelForProvider, parseModelCommand } from './model-command.js';
-import { composeMentionOnlyPrompt, hasOwnMention, isFolderCommandText, MENTION_ONLY_INSTRUCTION, parseAgentSwitch, parseFolderCommand, routeTrigger, type TriggerContext } from './trigger-router.js';
+import { composeMentionOnlyPrompt, hasOwnMention, isFolderCommandText, KNOWN_SLASH_COMMANDS, MENTION_ONLY_INSTRUCTION, parseAgentSwitch, parseFolderCommand,
+  parseFreeCommand, parsePersonaCommand, parseRulesCommand, PERMISSION_COMMAND_PATTERN, routeTrigger, type TriggerContext } from './trigger-router.js';
 
 const envelope = (overrides: Partial<InboundEnvelope> = {}): InboundEnvelope => ({
   eventId: 'e1', accountId: 'a', chatType: 'group', chatId: 'g', senderId: 'user', messageId: 'm1',
@@ -252,6 +253,51 @@ describe('provider quota system command', () => {
     expect(routeTrigger(direct('/ver'),{...context,primaryAdmin:false,senderIsPrimaryAdmin:false})).toEqual({type:'ignore'});
     expect(routeTrigger(envelope({text:'/ver',mentionIds:[],mentionRanges:[]}),{...context,agentEnabled:true}).type).not.toBe('app_version');
     expect(routeTrigger(envelope({text:'@Agent /ver',...mention}),{...context,agentEnabled:true})).toEqual({type:'app_version'});
+  });
+  it('routes /待辦 and /todo only for the Primary Admin in the one-to-one chat',()=>{
+    const direct=(text:string)=>envelope({chatType:'direct',text,mentionIds:[],mentionRanges:[]});
+    const admin={...context,senderIsPrimaryAdmin:true,primaryAdmin:true,senderIsFolderAdmin:true};
+    expect(routeTrigger(direct('/待辦'),admin)).toEqual({type:'todo_list'});
+    expect(routeTrigger(direct('/todo 完成 1 3'),admin)).toEqual({type:'todo_set',status:'done',numbers:[1,3]});
+    expect(routeTrigger(direct('/待辦 忽略 x'),admin)).toEqual({type:'todo_usage'});
+    expect(routeTrigger(direct('/待辦'),{...admin,senderIsFolderAdmin:false}).type).not.toBe('todo_list');
+    expect(routeTrigger(envelope({text:'@Agent /待辦'}),admin).type).not.toBe('todo_list');
+    expect(routeTrigger(envelope({text:'/待辦',mentionIds:[],mentionRanges:[]}),admin).type).not.toBe('todo_list');
+  });
+  it('answers an unknown slash command from the senders of /help, with no Agent job',()=>{
+    const direct=(text:string)=>envelope({chatType:'direct',text,mentionIds:[],mentionRanges:[]});
+    const admin={...context,senderIsPrimaryAdmin:true,primaryAdmin:true};
+    expect(routeTrigger(direct('/xyz'),admin)).toEqual({type:'unknown_command',command:'/xyz'});
+    expect(routeTrigger(direct('/updata'),admin)).toEqual({type:'unknown_command',command:'/updata'});
+    expect(routeTrigger(direct('/xyz a b'),admin)).toEqual({type:'unknown_command',command:'/xyz'});
+    expect(routeTrigger(direct(`/${'a'.repeat(40)}`),admin)).toEqual({type:'unknown_command',command:`/${'a'.repeat(31)}`});
+    // A member (not the Primary Admin) keeps the current route.
+    expect(routeTrigger(direct('/xyz'),{...context,primaryAdmin:false,senderIsPrimaryAdmin:false})).toEqual({type:'ignore'});
+    // Group: a group admin with the mention only.
+    const groupAdmin={...context,groupAdmin:true};
+    expect(routeTrigger(envelope({text:'@Agent /xyz',...mention}),groupAdmin)).toEqual({type:'unknown_command',command:'/xyz'});
+    expect(routeTrigger(envelope({text:'/xyz',mentionIds:[],mentionRanges:[]}),groupAdmin).type).not.toBe('unknown_command');
+    expect(routeTrigger(envelope({text:'@Agent /xyz',...mention}),context).type).toBe('prompt');
+  });
+  it('does not catch known commands, paths or bare slashes',()=>{
+    const direct=(text:string)=>envelope({chatType:'direct',text,mentionIds:[],mentionRanges:[]});
+    const admin={...context,senderIsPrimaryAdmin:true,primaryAdmin:true};
+    for(const text of ['/a/b','/c/Users/x','/','//x','/ x','/new','/stop','/status','/agent claude hi','/model','/folder x','/help','/update']) {
+      expect(routeTrigger(direct(text),admin).type).not.toBe('unknown_command');
+    }
+    expect(routeTrigger(direct('/quota extra'),admin).type).toBe('prompt');
+  });
+  it('lists a sample of every command parser in KNOWN_SLASH_COMMANDS',()=>{
+    const first=(text:string)=>text.split(/\s/,1)[0]!.toLowerCase();
+    const samples=['/stop','/new','/status','/help','/說明','/指令','/quota','/額度','/ver','/版本','/agent claude x','/model x','/free 5','/folder rw x',
+      '/persona x','/rules x','/權限','/permissions','/update','/更新','/qr 更新','/adduser','/新增使用者'];
+    for(const sample of samples) expect(KNOWN_SLASH_COMMANDS.has(first(sample)),sample).toBe(true);
+    for(const sample of ['/permissions','/權限']) expect(PERMISSION_COMMAND_PATTERN.test(sample)).toBe(true);
+    expect(parseFreeCommand('/free 5')).not.toBeNull();
+    expect(parseRulesCommand('/rules x')).not.toBeNull();
+    expect(parsePersonaCommand('/persona x')).not.toBeNull();
+    expect(parseFolderCommand('/folder x')).not.toBeNull();
+    expect(parseModelCommand('/model x')).not.toBeNull();
   });
 });
 
