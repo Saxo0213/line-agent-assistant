@@ -505,7 +505,7 @@ export class MessageRepository {
   private static readonly MAX_PENDING_ATTACHMENT_CONNECTIONS = 4;
   constructor(private readonly pool: Pool) {}
 
-  private async boundedRead<T extends QueryResultRow>(query: string, values: unknown[] = []): Promise<QueryResult<T>> {
+  private async boundedRead<T extends QueryResultRow>(query: string, values: unknown[] = [], timeoutMs = 2000): Promise<QueryResult<T>> {
     let client: PoolClient | undefined;
     let timedOut = false;
     let acquired = false;
@@ -531,13 +531,13 @@ export class MessageRepository {
         this.pendingReadFences.add(fence);
         void fence.then(() => this.pendingReadFences.delete(fence));
         reject(new Error('ATTACHMENT_READ_TIMEOUT'));
-      }, 2000);
+      }, timeoutMs);
     });
     read = (async () => {
       const connection = await acquisition;
       try {
         await connection.query('BEGIN READ ONLY');
-        await connection.query("SET LOCAL statement_timeout = '2000ms'");
+        await connection.query(`SET LOCAL statement_timeout = '${Math.trunc(timeoutMs)}ms'`);
         const result = await connection.query<T>(query, values);
         if (timedOut) throw new Error('ATTACHMENT_READ_TIMEOUT');
         await connection.query('COMMIT');
@@ -1808,7 +1808,8 @@ export class MessageRepository {
       ...(row.status === 'queued' && isAttachmentBlockReason(row.block_reason) ? { blockReason: row.block_reason } : {}) }));
   }
 
-  async listAttachmentActivity(limit = 100): Promise<AttachmentActivityRecord[]> {
+  /** Newest rows first. With `since` (ISO time) every row updated at or after it, with no row limit; without it at most `limit` (at most 100). */
+  async listAttachmentActivity(limit = 100, since?: string): Promise<AttachmentActivityRecord[]> {
     const result = await this.boundedRead<{
       account_id: string; chat_type: ConversationKey['chatType']; chat_id: string;
       kind: Attachment['kind']; status: Attachment['status']; retry_count: number; updated_at: Date;
@@ -1816,13 +1817,16 @@ export class MessageRepository {
       `SELECT a.account_id, c.chat_type, a.chat_id, a.kind, a.status, a.retry_count, a.updated_at
        FROM attachments a JOIN conversations c ON c.account_id = a.account_id AND c.chat_type = a.chat_type AND c.chat_id = a.chat_id
        JOIN line_accounts la ON la.account_id = a.account_id AND la.connection_mode <> 'EXTERNAL_MONITOR'
-       ORDER BY a.updated_at DESC, a.attachment_id DESC LIMIT ${Math.max(1, Math.min(100, Math.trunc(limit)))}`,
+       ${since === undefined ? '' : 'WHERE a.updated_at >= $1::timestamptz'}
+       ORDER BY a.updated_at DESC, a.attachment_id DESC${since === undefined ? ` LIMIT ${Math.max(1, Math.min(100, Math.trunc(limit)))}` : ''}`,
+      since === undefined ? [] : [since], since === undefined ? 2000 : 60_000,
     );
     return result.rows.map((row) => ({ accountId: row.account_id, chatType: row.chat_type, chatId: row.chat_id,
       kind: row.kind, status: row.status, retryCount: row.retry_count, updatedAt: row.updated_at.toISOString() }));
   }
 
-  async listTerminalAttachmentErrors(limit = 100, automaticAttemptLimit = 3): Promise<TerminalAttachmentErrorRecord[]> {
+  /** Newest rows first. With `since` (ISO time) every row updated at or after it, with no row limit; without it at most `limit` (at most 100). */
+  async listTerminalAttachmentErrors(limit = 100, automaticAttemptLimit = 3, since?: string): Promise<TerminalAttachmentErrorRecord[]> {
     const result = await this.boundedRead<{
       account_id: string; chat_type: ConversationKey['chatType']; chat_id: string;
       kind: Attachment['kind']; status: 'failed' | 'expired'; retry_count: number; updated_at: Date;
@@ -1830,9 +1834,10 @@ export class MessageRepository {
       `SELECT a.account_id, c.chat_type, a.chat_id, a.kind, a.status, a.retry_count, a.updated_at
        FROM attachments a JOIN conversations c ON c.account_id = a.account_id AND c.chat_type = a.chat_type AND c.chat_id = a.chat_id
        JOIN line_accounts la ON la.account_id = a.account_id AND la.connection_mode <> 'EXTERNAL_MONITOR'
-       WHERE a.status = 'expired' OR (a.status = 'failed' AND (a.retry_count >= $1 OR a.retry_after = 'infinity'::timestamptz))
-       ORDER BY a.updated_at DESC, a.attachment_id DESC LIMIT ${Math.max(1, Math.min(100, Math.trunc(limit)))}`,
-      [automaticAttemptLimit],
+       WHERE (a.status = 'expired' OR (a.status = 'failed' AND (a.retry_count >= $1 OR a.retry_after = 'infinity'::timestamptz)))
+         ${since === undefined ? '' : 'AND a.updated_at >= $2::timestamptz'}
+       ORDER BY a.updated_at DESC, a.attachment_id DESC${since === undefined ? ` LIMIT ${Math.max(1, Math.min(100, Math.trunc(limit)))}` : ''}`,
+      since === undefined ? [automaticAttemptLimit] : [automaticAttemptLimit, since], since === undefined ? 2000 : 60_000,
     );
     return result.rows.map((row) => ({ accountId: row.account_id, chatType: row.chat_type, chatId: row.chat_id,
       kind: row.kind, status: row.status, retryCount: row.retry_count, updatedAt: row.updated_at.toISOString() }));

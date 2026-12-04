@@ -26,7 +26,7 @@ export class AuditRepository {
   private readonly pendingReadFences = new Set<Promise<void>>();
   constructor(private readonly pool: Pool) {}
 
-  private async boundedRead<T extends QueryResultRow>(query: string, values: unknown[]): Promise<QueryResult<T>> {
+  private async boundedRead<T extends QueryResultRow>(query: string, values: unknown[], timeoutMs = 2000): Promise<QueryResult<T>> {
     let client: PoolClient | undefined;
     let timedOut = false;
     let acquired = false;
@@ -52,13 +52,13 @@ export class AuditRepository {
         this.pendingReadFences.add(fence);
         void fence.then(() => this.pendingReadFences.delete(fence));
         reject(new Error('AUDIT_READ_TIMEOUT'));
-      }, 2000);
+      }, timeoutMs);
     });
     read = (async () => {
       const connection = await acquisition;
       try {
         await connection.query('BEGIN READ ONLY');
-        await connection.query("SET LOCAL statement_timeout = '2000ms'");
+        await connection.query(`SET LOCAL statement_timeout = '${Math.trunc(timeoutMs)}ms'`);
         const result = await connection.query<T>(query, values);
         if (timedOut) throw new Error('AUDIT_READ_TIMEOUT');
         await connection.query('COMMIT');
@@ -150,11 +150,33 @@ export class AuditRepository {
   }
 
   async list(limit = 500): Promise<SafeAuditRecord[]> {
-    const result = await this.boundedRead<{ action: string; actor: SafeAuditRecord['initiator']; details: Record<string, unknown>; created_at: Date }>(
+    const result = await this.boundedRead<AuditRow>(
       'SELECT action, actor, details, created_at FROM audit_logs ORDER BY created_at DESC, audit_id DESC LIMIT $1',
       [Math.max(1, Math.min(500, Math.trunc(limit)))],
     );
-    return result.rows.map((row) => ({
+    return result.rows.map(toRecord);
+  }
+
+  /**
+   * Every row at or after `since` (ISO time), newest first. There is no row limit (the `/log` export).
+   * It selects only the fields that the system records projection reads: phase, correlation id, reason code, error code and diagnostic.
+   */
+  async listSince(since: string): Promise<SafeAuditRecord[]> {
+    const result = await this.boundedRead<AuditRow>(
+      `SELECT action, actor, created_at, jsonb_strip_nulls(jsonb_build_object('phase', details->'phase',
+         'correlation_id', details->'correlation_id', 'reason_code', details->'reason_code',
+         'error_code', details->'error_code', 'diagnostic', details->'diagnostic')) AS details
+       FROM audit_logs WHERE created_at >= $1::timestamptz ORDER BY created_at DESC, audit_id DESC`,
+      [since], 60_000,
+    );
+    return result.rows.map(toRecord);
+  }
+}
+
+type AuditRow = { action: string; actor: SafeAuditRecord['initiator']; details: Record<string, unknown>; created_at: Date };
+
+function toRecord(row: AuditRow): SafeAuditRecord {
+  return ({
       action: row.action,
       phase: row.details.phase as SafeAuditRecord['phase'],
       initiator: row.actor,
@@ -171,6 +193,5 @@ export class AuditRepository {
       ...(parseIngestLatency(row.details.latency) ? { latency: parseIngestLatency(row.details.latency)! } : {}),
       ...(parseSafeDiagnostic(row.details.diagnostic) ? { diagnostic: parseSafeDiagnostic(row.details.diagnostic)! } : {}),
       createdAt: row.created_at.toISOString(),
-    }));
-  }
+  });
 }

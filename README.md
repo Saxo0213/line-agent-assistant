@@ -26,7 +26,7 @@
 </tr>
 </table>
 
-v1.0.504 adds a conversation flow for one-to-one chats: the Agent handles new messages while it replies, sends reply parts as they are ready, and keeps per-person memories with a local vector model. It also adds Codex segment mode, background sub-agents and app workers, automatic attachment downloads, and continues interrupted replies after a restart. Since v1.0.395 the app updates itself: a new version downloads in the background and installs when the app is idle, then the app reopens. Older versions update once with the app's **Check for updates**. See the [v1.0.479 → v1.0.504 release notes](docs/releases/v1.0.504.md) for the changes, and the [v1.0.479 release notes](docs/releases/v1.0.479.md) for the previous version.
+v1.0.505 adds the LINE command `/log N`: the Primary Admin gets a text file with the system records and system errors of the last N minutes, with secrets and local paths masked. Since v1.0.395 the app updates itself: a new version downloads in the background and installs when the app is idle, then the app reopens. Older versions update once with the app's **Check for updates**. See the [v1.0.504 → v1.0.505 release notes](docs/releases/v1.0.505.md) for the changes, and the [v1.0.504 release notes](docs/releases/v1.0.504.md) for the previous version.
 
 ## Installation
 

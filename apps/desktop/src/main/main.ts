@@ -386,7 +386,7 @@ async function initializeServices(): Promise<void> {
     projectFolderProtectedPaths: [app.getPath('userData'), app.getAppPath(), path.dirname(process.execPath), process.resourcesPath,
       ...(process.env.LOCALAPPDATA ? [path.join(process.env.LOCALAPPDATA, 'LineAgentAssistant'), path.join(process.env.LOCALAPPDATA, 'LINEJS')] : [])]
       .filter((entry): entry is string => typeof entry === 'string' && entry !== ''),
-    locale: getEffectiveLocale(), appVersion: app.getVersion(),
+    locale: getEffectiveLocale(), appVersion: app.getVersion(), appPackaged: app.isPackaged,
     // The update service is created later by createWindow; each call reads it then. Without it the LINE `/更新` command answers "development build".
     updateControl: {
       run: async (origin, report) => {

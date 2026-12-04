@@ -29,7 +29,7 @@ import type { Attachment, BridgeVerificationCounts, FailoverScope, ExternalDirec
 import type { DesktopServiceFacade, TimelineMessage, WorkRecord } from './service-facade.js';
 import { FRIEND_LIST_LIMIT, MESSAGE_READER_LIMIT } from '../desktop-protocol.js';
 import { PRIMARY_ADMIN_LINE_LOGIN_ENABLED } from '../primary-admin-line-login.js';
-import type { AgentJobStatusProjection } from '@line-agent/database';
+import type { AgentJobStatusProjection, SafeAuditRecord } from '@line-agent/database';
 import type { Locale } from '../locale.js';
 
 import { boundedSticonRawSql, projectSticons } from './sticon-projection.js';
@@ -108,6 +108,7 @@ import { OfficialThumbKeyProbe } from './services/local-cache/official-thumb-key
 import { OfficialCacheCollector, defaultOfficialCacheRoot, type LocalCacheResultCode } from './services/local-cache/official-cache-collector.js';
 import { FriendEnrollmentService } from './services/friend-enrollment-service.js';
 import { OwnQrService } from './services/own-qr-service.js';
+import { LogCommandService } from './services/log-command-service.js';
 import { UpdateCommandService, adminNoticeCoveredByCommand, type UpdateControl } from './services/update-command-service.js';
 import { RoomAutomationService, type RoomAutomationTransport } from './services/room-automation.js';
 import { McpService } from './services/mcp-service.js';
@@ -247,6 +248,8 @@ export interface ConnectedFacadeOptions {
   locale?: Locale;
   /** Packaged desktop version (`app.getVersion()`), shown by the LINE command `/ver`. */
   appVersion?: string;
+  /** True for an installed (packaged) app; shown in the header of the `/log` file. */
+  appPackaged?: boolean;
   pool: Pool;
   workers: IntegratedWorkerGateway;
   agent: IntegratedAgent;
@@ -287,7 +290,7 @@ export interface ConnectedFacadeOptions {
   refreshProcessEnvironment?: () => Promise<void>;
   /** Support for CHROMEOS login: the ltsm asset service, the native folder picker and the Chrome Web Store opener. If absent, CHROMEOS is not available. */
   chromeLogin?: { ltsm: ChromeLtsmControl; chooseFolder(): Promise<string | null>; openStore(url: string): Promise<void> };
-  audit?: OperationalAudit & { listEvents?: (limit?: number, onUpdate?: (result: AuditEventsReadResult) => void) => Promise<AuditEventsReadResult>; waitForReadDrain?: () => Promise<void> };
+  audit?: OperationalAudit & { listEvents?: (limit?: number, onUpdate?: (result: AuditEventsReadResult) => void, since?: string) => Promise<AuditEventsReadResult>; waitForReadDrain?: () => Promise<void> };
   publish?: (event: IpcEvent) => void;
   /** Shows one desktop notification of a message rule; resolves false when it cannot be shown. Absent = no notification is shown. */
   forwardNotify?: ForwardNotify;
@@ -2073,6 +2076,31 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     isCurrentActiveControlBinding: (binding) => options.workers.isCurrentActiveControlBinding(binding),
     async send(command) { await assertLineWriteAllowed(command.accountId); return options.workers.send(command); },
   }, update: options.updateControl, locale: options.locale ?? 'en' });
+  // `/log N`: the rows of the two Settings > Records tabs, the same reads as listSystemActivity and listSystemErrors.
+  const logCommand = new LogCommandService({ admins, accounts, workers: {
+    binding: (accountId) => options.workers.binding(accountId),
+    isCurrentActiveControlBinding: (binding) => options.workers.isCurrentActiveControlBinding(binding),
+    async send(command) { await assertLineWriteAllowed(command.accountId); return options.workers.send(command); },
+    ...(options.workers.sendMedia ? { sendMedia: async (command) => {
+      await assertLineWriteAllowed(command.accountId); return options.workers.sendMedia!(command); } } : {}),
+  }, collect: async (sinceTime) => {
+    // Own reads with a time lower bound, not the single-flight tab snapshot. Every row in range is read: there is no row limit.
+    const since = sinceTime.toISOString();
+    const unavailable = { events: [] as SafeAuditRecord[], available: false, partial: true };
+    const [auditRead, attachmentRead, terminalRead] = await Promise.all([
+      options.audit?.listEvents ? options.audit.listEvents(1, undefined, since).catch(() => unavailable)
+        : Promise.resolve(unavailable),
+      messages.listAttachmentActivity(1, since).then(
+        (value) => ({ available: true, partial: false, value }), () => ({ available: false, partial: false, value: [] })),
+      messages.listTerminalAttachmentErrors(1, conversationSettings.attachmentAutoAttemptLimit, since).then(
+        (value) => ({ available: true, partial: false, value }), () => ({ available: false, partial: false, value: [] })),
+    ]);
+    const audit = { available: auditRead.available, partial: auditRead.partial, value: auditRead.events };
+    const activity = systemActivityResult(audit, attachmentRead, null);
+    const errors = systemErrorsResult({ ...audit, events: auditRead.events }, terminalRead, null);
+    return { activity: activity.activity, errors: errors.errors, partial: activity.partial || errors.partial };
+  }, appVersion: options.appVersion ?? 'unknown', packaged: options.appPackaged ?? false,
+  audit: options.audit, locale: options.locale ?? 'en' });
   const roomIsCurrentControl = async (binding: WorkerBinding): Promise<boolean> => {
     const [control, current] = await Promise.all([accounts.getControlState(), options.workers.binding(binding.accountId)]);
     return control.activeAccountId === binding.accountId && control.controlEpoch === binding.controlEpoch
@@ -2400,12 +2428,14 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       const enrolled = await friendEnrollment.handle(envelope, secretCandidate, ownMid, capturedBinding);
       const ownQrHandled = await ownQr.handle(envelope, ownMid, capturedBinding);
       const updateHandled = await updateCommand.handle(envelope, ownMid, capturedBinding);
-      return paired || change.kind !== 'ignored' || enrolled || ownQrHandled || updateHandled;
+      const logHandled = await logCommand.handle(envelope, ownMid, capturedBinding);
+      return paired || change.kind !== 'ignored' || enrolled || ownQrHandled || updateHandled || logHandled;
     }, admins, workspace, roomAutomation, friendWhitelist,
     async (envelope, candidate, ownMid) => adminPairings.classify(envelope)
       || await friendEnrollment.classify(envelope, candidate, ownMid)
       || await ownQr.classify(envelope, ownMid)
-      || await updateCommand.classify(envelope, ownMid),
+      || await updateCommand.classify(envelope, ownMid)
+      || await logCommand.classify(envelope, ownMid),
     publishCommittedLineStatuses, permissionCommands,
     (changes) => {
       if (closing) return;

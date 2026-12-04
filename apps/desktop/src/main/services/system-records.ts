@@ -27,7 +27,7 @@ const actionLabels: Record<AuditAction, SystemActionLabel> = {
   album_photo_download: '相簿照片下載',
   free_mode_judge: '自由模式回覆判斷', free_mode_interrupt: '自由模式中斷回覆',
   bridge_message_verify: '下載橋接訊息驗證', app_auto_update: '自動更新', chat_rules_restored: '聊天室規則檔已還原',
-  agent_reply_audit: 'Agent 回覆稽核', local_media_cache_extract: '本機快取收集',
+  agent_reply_audit: 'Agent 回覆稽核', local_media_cache_extract: '本機快取收集', log_export: 'LOG 匯出',
   line_ingest_slow_upstream: 'LINE 訊息延遲（LINE 至本機）', line_ingest_slow_main: 'LINE 訊息延遲（本機佇列／寫入）',
 };
 const phaseLabels: Record<SafeAuditRecord['phase'], Extract<SystemActivity, { kind: 'audit' }>['phase']> = {
@@ -57,7 +57,11 @@ const normalizedTime = (value: string): string | null => {
 const actionLabel = (action: string): SystemActionLabel => AUDIT_ACTIONS.includes(action as AuditAction)
   ? actionLabels[action as AuditAction] : '系統作業';
 
-export function projectSystemActivity(events: readonly SafeAuditRecord[], attachments: readonly AttachmentActivityRecord[]): SystemActivityRow[] {
+/** The tabs keep the newest 100 rows. The `/log` export passes `null` and keeps every row. */
+export const SYSTEM_TAB_ROW_LIMIT = 100;
+
+export function projectSystemActivity(events: readonly SafeAuditRecord[], attachments: readonly AttachmentActivityRecord[],
+  limit: number | null = SYSTEM_TAB_ROW_LIMIT): SystemActivityRow[] {
   const rows: SystemActivityRow[] = [];
   for (const event of events) {
     const createdAt = normalizedTime(event.createdAt);
@@ -71,12 +75,14 @@ export function projectSystemActivity(events: readonly SafeAuditRecord[], attach
       status: attachmentStatusLabels(attachment.status, attachment.retryCount), attachmentKind: attachment.kind,
       retryCount: attachment.retryCount, key: { accountId: attachment.accountId, chatType: attachment.chatType, chatId: attachment.chatId } });
   }
-  return rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 100);
+  const sorted = rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return limit === null ? sorted : sorted.slice(0, limit);
 }
 
-export function systemActivityResult(audit: ReadProjection<SafeAuditRecord>, attachments: ReadProjection<AttachmentActivityRecord>) {
+export function systemActivityResult(audit: ReadProjection<SafeAuditRecord>, attachments: ReadProjection<AttachmentActivityRecord>,
+  limit: number | null = SYSTEM_TAB_ROW_LIMIT) {
   if (!audit.available && !attachments.available) throw new Error('SYSTEM_ACTIVITY_UNAVAILABLE');
-  return { activity: projectSystemActivity(audit.value, attachments.value),
+  return { activity: projectSystemActivity(audit.value, attachments.value, limit),
     partial: !audit.available || !attachments.available || audit.partial };
 }
 
@@ -91,7 +97,8 @@ function errorCode(event: SafeAuditRecord): SystemErrorRow['code'] {
   return 'UNKNOWN_ERROR';
 }
 
-export function projectSystemErrors(events: readonly SafeAuditRecord[], attachments: readonly TerminalAttachmentErrorRecord[]): SystemErrorRow[] {
+export function projectSystemErrors(events: readonly SafeAuditRecord[], attachments: readonly TerminalAttachmentErrorRecord[],
+  limit: number | null = SYSTEM_TAB_ROW_LIMIT): SystemErrorRow[] {
   const rows: SystemErrorRow[] = [];
   for (const event of events) {
     if (event.phase !== 'failed' && !(typeof event.errorCode === 'string' && event.errorCode.length > 0)) continue;
@@ -107,12 +114,13 @@ export function projectSystemErrors(events: readonly SafeAuditRecord[], attachme
     if (!createdAt) continue;
     rows.push({ createdAt, action: '附件下載', code: attachment.status === 'expired' ? 'ATTACHMENT_EXPIRED' : 'ATTACHMENT_DOWNLOAD_FAILED' });
   }
-  return rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 100);
+  const sorted = rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return limit === null ? sorted : sorted.slice(0, limit);
 }
 
 export function systemErrorsResult(audit: { available: boolean; partial: boolean; events: readonly SafeAuditRecord[] },
-  attachments: ReadProjection<TerminalAttachmentErrorRecord>) {
+  attachments: ReadProjection<TerminalAttachmentErrorRecord>, limit: number | null = SYSTEM_TAB_ROW_LIMIT) {
   if (!audit.available && !attachments.available) throw new Error('SYSTEM_ERRORS_UNAVAILABLE');
-  return { errors: projectSystemErrors(audit.events, attachments.value),
+  return { errors: projectSystemErrors(audit.events, attachments.value, limit),
     partial: !audit.available || !attachments.available || audit.partial };
 }

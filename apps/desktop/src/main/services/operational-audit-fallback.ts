@@ -50,7 +50,12 @@ export class OperationalAuditFallback {
     return events;
   }
 
-  async listStrict(limit = 500, signal?: AbortSignal): Promise<AuditEvent[]> {
+  /**
+   * Newest events first. With `since` (epoch ms) the read returns every event at or after it, with no event limit (the `/log` export);
+   * the byte limit of the fallback files still holds. Without `since` the limit is at most 500.
+   */
+  async listStrict(limit = 500, signal?: AbortSignal, since?: number): Promise<AuditEvent[]> {
+    const maxEvents = since === undefined ? Math.max(1, Math.min(500, Math.trunc(limit))) : Number.POSITIVE_INFINITY;
     await this.ready;
     signal?.throwIfAborted();
     let names: string[];
@@ -71,7 +76,8 @@ export class OperationalAuditFallback {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
     }
-    const cutoff = Date.now() - retentionMs;
+    // A file last written before `since` holds no event in range.
+    const cutoff = Math.max(Date.now() - retentionMs, since ?? 0);
     const recent = files.filter((file) => file.modifiedAt >= cutoff).sort((a, b) => b.modifiedAt - a.modifiedAt);
     const events: AuditEvent[] = [];
     let bytesRead = 0;
@@ -90,9 +96,9 @@ export class OperationalAuditFallback {
         if (Buffer.byteLength(line, 'utf8') > 8192) continue;
         try {
           const event = parseOperationalAuditEvent(JSON.parse(line));
-          if (event) events.push(event);
+          if (event && (since === undefined || Date.parse(event.createdAt) >= since)) events.push(event);
         } catch { /* Ignore partial trailing lines and malformed legacy records. */ }
-        if (events.length >= Math.max(1, Math.min(500, Math.trunc(limit)))) return events;
+        if (events.length >= maxEvents) return events;
       }
     }
     return events;
