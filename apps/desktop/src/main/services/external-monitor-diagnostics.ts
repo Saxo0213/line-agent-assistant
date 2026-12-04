@@ -39,7 +39,7 @@ const externalMonitorFailureDetails: readonly ExternalMonitorFailureDetail[] = [
 const nativeFailureCodes = new Set([
   'unsupported_build', 'build_rotation', 'candidate_missing', 'candidate_ambiguous', 'candidate_limit',
   'process_missing', 'process_ambiguous', 'process_limit', 'source_reparse_or_type', 'source_too_large',
-  'source_io_error', 'owner_invalid', 'key_unavailable', 'snapshot_hot_journal', 'snapshot_source_changed',
+  'source_io_error', 'owner_invalid', 'key_unavailable', 'thumb_key_unavailable', 'thumb_key_not_found','snapshot_hot_journal', 'snapshot_source_changed',
   'snapshot_backup_failed', 'snapshot_backup_init_failed', 'snapshot_backup_no_progress', 'snapshot_source_unavailable',
   'snapshot_key_mismatch', 'snapshot_wal_no_commit', 'snapshot_wal_invalid', 'snapshot_database_header_invalid',
   'snapshot_size_limit', 'mid_or_schema_mismatch', 'official_account_not_active', 'deadline_invalid', 'protocol_invalid',

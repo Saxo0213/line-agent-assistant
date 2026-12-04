@@ -189,6 +189,13 @@ export async function resolveJobPolicy(queryable: Queryable, jobId: string): Pro
     source_message_id: string | null; source_sender_id: string | null; free_mode: boolean; task_id: string | null }>(
     'SELECT account_id, chat_type, chat_id, source_type, source_message_id, source_sender_id, free_mode, task_id FROM agent_jobs WHERE job_id = $1', [jobId])).rows[0];
   if (!job) return null;
+  // A worker job (agent_workers) runs with the requester and the permission result of its parent job: the parent job row decides, never the worker row.
+  // The worker job has no account and no chat of its own; the policy that comes back names the chat of the parent.
+  if (job.source_type === 'worker') {
+    const parent = (await queryable.query<{ parent_job_id: string }>(
+      "SELECT parent_job_id FROM agent_workers WHERE job_id = $1 AND kind = 'app_worker'", [jobId])).rows[0];
+    return parent ? resolveJobPolicy(queryable, parent.parent_job_id) : null;
+  }
   // The shared Agent room and scheduled runs are the operator's own: account-less, full permissions, no chat folders.
   if (job.source_type === 'ui' || job.source_type === 'schedule') {
     return { principal: { kind: 'operator' }, accountId: null, chatType: null, chatId: null, permissions: allPermissions('ALLOW'), linkedChats: [], groupAdmin: false };

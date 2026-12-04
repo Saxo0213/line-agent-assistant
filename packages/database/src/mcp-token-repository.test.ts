@@ -897,6 +897,37 @@ database('MCP token & audit repository and target/time message queries', () => {
     expect((await tokens.verifyInternalAgentAccess({ context: memberCtx })).chatRules).toBe(false);
     await expect(rulesCall(memberCtx, 'set_chat_rules')).rejects.toMatchObject({ code: 'SCOPE_DENIED' });
 
+    // Memory tools: the principal comes from the job row only. A direct-chat LINE job: the account and the chat partner. An Agent room job
+    // (source ui): the Primary Admin of the shared admin chat. A group job, a free-mode job and a bare ui context have none and are refused.
+    const memoryCall = (context: Parameters<McpTokenRepository['executeForInternalAgent']>[0]['context'], toolName: 'save_memory' | 'set_session_state') =>
+      tokens.executeForInternalAgent({ context, toolName, execute: async ({ memoryActor }) => ({ data: memoryActor, resultCount: 1 }) });
+    for (const toolName of ['save_memory', 'set_session_state'] as const) {
+      expect(await memoryCall(adminDirectCtx, toolName)).toMatchObject({ principalId: 'account-agent:chat-admin-direct', accountId: 'account-agent', jobId: adminDirectJob });
+      expect(await memoryCall(friendCtx, toolName)).toMatchObject({ principalId: 'account-agent:chat-friend-direct' });
+      await expect(memoryCall(groupCtx, toolName)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      await expect(memoryCall({ sourceType: 'line', jobId: adminGroupJob }, toolName)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      await expect(memoryCall(memberCtx, toolName)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      await expect(memoryCall({ sourceType: 'ui' }, toolName)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+    }
+    const roomJobId = randomUUID();
+    await pool.query(
+      `INSERT INTO agent_jobs (job_id, provider, source_type, source_request_id, prompt, workspace_path, generation, status)
+       VALUES ($1, 'claude', 'ui', 'room-request', 'room', 'C:\\workspace', 1, 'running')`, [roomJobId]);
+    const roomCtx = { sourceType: 'job' as const, jobId: roomJobId, generation: 1, accountId: null };
+    expect(await memoryCall(roomCtx, 'save_memory')).toMatchObject({ principalId: 'account-agent:chat-admin-direct', accountId: 'account-agent', turnId: null });
+    expect((await tokens.verifyInternalAgentAccess({ context: roomCtx })).memoryTools).toBe(true);
+    expect((await tokens.verifyInternalAgentAccess({ context: adminDirectCtx })).memoryTools).toBe(true);
+    expect((await tokens.verifyInternalAgentAccess({ context: friendCtx })).memoryTools).toBe(true);
+    expect((await tokens.verifyInternalAgentAccess({ context: groupCtx })).memoryTools).toBe(false);
+    expect((await tokens.verifyInternalAgentAccess({ context: memberCtx })).memoryTools).toBe(false);
+    expect((await tokens.verifyInternalAgentAccess({ context: { sourceType: 'ui' } })).memoryTools).toBe(false);
+    expect((await tokens.listAuditRecords(50)).some((row) => row.toolName === 'save_memory' && row.action === 'AUTH_REJECTED' && row.disposition === 'PERMISSION_DENIED')).toBe(true);
+    // The audit rows of the memory tools (allowed and refused) hold no MID and no chat id.
+    const memoryAudits = (await tokens.listAuditRecords(500)).filter((row) => row.toolName === 'save_memory' || row.toolName === 'set_session_state');
+    expect(memoryAudits.some((row) => row.action === 'TOOL_CALLED')).toBe(true);
+    expect(memoryAudits.some((row) => row.action === 'AUTH_REJECTED')).toBe(true);
+    for (const row of memoryAudits) expect(row.principalId).toMatch(/^internal:memory:(none|[0-9a-f]{16})$/);
+
     // Group admin: the chat rules tools work in the group of the admin row only, and never in a free-mode job.
     await pool.query(`INSERT INTO conversations (account_id, chat_type, chat_id, title) VALUES ('account-agent', 'group', 'group-beta', 'Beta') ON CONFLICT DO NOTHING`);
     await pool.query(

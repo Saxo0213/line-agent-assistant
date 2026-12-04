@@ -161,6 +161,15 @@ export function buildPlainMessageFromNativeRow(row: NativeRowInput | null | unde
   return { id, contentType, contentMetadata };
 }
 
+/**
+ * The parsed `_contentInfo` object of the official row, or null.
+ * It can hold `keyMaterial` (a key). Never log, audit or store any value of it.
+ */
+export function nativeContentInfoFromRow(row: NativeRowInput | null | undefined): Record<string, unknown> | null {
+  if (!row || !Array.isArray(row.columns) || !Array.isArray(row.cells)) return null;
+  return parseObject(cellText(row, '_contentInfo'));
+}
+
 /** Takes the native envelope (raw.native of an External Monitor message) and returns the plain _message row. Null for any other shape. */
 export function nativeRowFromEnvelope(native: unknown): NativeRowInput | null {
   if (!isRecord(native)) return null;

@@ -322,6 +322,19 @@ database('AgentRepository with PostgreSQL (set TEST_DATABASE_URL to run)', () =>
     expect(await agents.claimLineDelivery(jobId, 1, controlEpoch)).toBeNull();
   });
 
+  it('cancelPendingDeliveries cancels only the pending rows of the job and returns the count', async () => {
+    const input = envelope('cancel-pending-chat');
+    const { jobId } = await messages.ingestAndRoute(input, route);
+    if (!jobId) throw new Error('expected job');
+    await agents.claimNext({ accountId: input.accountId, chatType: input.chatType, chatId: input.chatId });
+    await agents.saveFinal(jobId, 'abc');
+    expect(await agents.createLineDelivery(jobId, controlEpoch, ['a', 'b', 'c'])).toBe(true);
+    expect(await agents.claimLineDelivery(jobId, 0, controlEpoch)).toMatchObject({ partIndex: 0, status: 'sending' });
+    expect(await agents.cancelPendingDeliveries(jobId)).toBe(2);
+    expect((await agents.listDeliveries(jobId)).map((part) => part.status)).toEqual(['sending', 'cancelled', 'cancelled']);
+    expect(await agents.cancelPendingDeliveries(jobId)).toBe(0);
+  });
+
   it('appends relay deliveries to a completed LINE job and rejects a job that is not completed', async () => {
     const input = envelope('relay-chat');
     const { jobId } = await messages.ingestAndRoute(input, route);

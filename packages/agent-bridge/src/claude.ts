@@ -3,6 +3,7 @@ import {asIdentifier,asObject,asText,asUsage} from './jsonl.js';
 import {classifyProviderFailure,providerMessage} from './failure.js';
 import {claudeMcpConfig,claudeMcpToolNames,claudePermissionPromptToolName} from './mcp.js';
 import {claudeExtensionPlan} from './extensions.js';
+import {NO_LOCAL_FILE_MEMORY_RULE} from './project-instructions.js';
 
 /**
  * Claude Code writes `No conversation found with session ID: <id>` to stderr and exits with 1 when `--resume <id>` names a session that
@@ -45,7 +46,7 @@ export function claudePermissionPath(path:string):string {
 }
 /** `Edit` deny rules (documented: Edit rules cover every built-in file-editing tool, Write and NotebookEdit included; a deny beats any allow) for every project folder the job may only read. */
 export function claudeProjectDenyRules(projectDirs:AgentRunRequest['tools']['projectDirs']):string[] {
-  return (projectDirs??[]).filter(dir=>!dir.writable).flatMap(dir=>{const rule=`${claudePermissionPath(dir.path)}/**`;return [`Edit(${rule})`];});
+  return (projectDirs??[]).filter(dir=>!dir.writable).flatMap(dir=>[dir.path,...(dir.aliasPath?[dir.aliasPath]:[])].map(path=>`Edit(${claudePermissionPath(path)}/**)`));
 }
 /** `Edit` deny rules for the per-chat rule files of a protected job: AGENTS.md, CLAUDE.md and everything under rules/. */
 export function claudeChatRulesDenyRules(workspacePath:string):string[] {
@@ -56,33 +57,89 @@ export function claudeChatRulesDenyRules(workspacePath:string):string[] {
 export function claudeReadOnlyDenyRules(paths:readonly string[]):string[] {
   return claudeProjectDenyRules(paths.map(path=>({path,writable:false})));
 }
-/** One-shot arguments: the text input head, the LINE tool arguments, and `--resume` last. */
-export function claudeArguments(request:AgentRunRequest) {
-  return ['-p','--input-format','text','--output-format','stream-json','--verbose','--include-partial-messages',...claudeToolArguments(request,request.mcp?.endpoint),...(request.resumeSessionId?['--resume',request.resumeSessionId]:[])];
+/**
+ * The checkpoint tool line of the resident system prompt (CliTalkAgent stream_json_host CHECKPOINT_TOOL_INSTRUCTION, word for word, without its
+ * leading blank lines): the Agent calls checkpoint_session when a task segment is done and nothing is pending.
+ */
+export const CHECKPOINT_TOOL_INSTRUCTION='當你完成一個獨立的任務段落、且沒有待續事項時，呼叫 checkpoint_session 工具宣告段落結束（系統會在你閒置時自動翻頁，將精華蒸餾進記憶）。';
+/**
+ * One-shot arguments: the text input head, the system prompt (the no-local-file-memory rule, for every run), the LINE tool arguments,
+ * and `--resume` last.
+ */
+export function claudeArguments(request:AgentRunRequest,options:{toolHook?:ClaudeToolHook|undefined}={}) {
+  return ['-p','--input-format','text','--output-format','stream-json','--verbose','--include-partial-messages','--append-system-prompt',NO_LOCAL_FILE_MEMORY_RULE,...claudeToolArguments(request,request.mcp?.endpoint,options.toolHook),...(request.resumeSessionId?['--resume',request.resumeSessionId]:[])];
+}
+/** The tool that waits inside a run. A LINE run ends instead and gets the result in a new turn. */
+export const CLAUDE_MONITOR_TOOL='Monitor';
+/** `--disallowedTools` entries that every LINE job gets. */
+function claudeMonitorDisallow(request:AgentRunRequest):string[] {
+  // `effectiveRunAccess` builds a request without a source; that request is not a LINE job.
+  return request.source?.type==='line'?[CLAUDE_MONITOR_TOOL]:[];
+}
+/** The script that Claude runs before each tool call of a LINE job (`claude-tool-hook.mjs`), and the runtime that starts it. */
+export interface ClaudeToolHook {
+  /** Absolute path of the Node runtime. For the Electron executable, set `runtimeIsElectron`. */
+  runtime:string;
+  /** Absolute path of claude-tool-hook.mjs. */
+  script:string;
+  /** The runtime is the Electron executable: the hook command sets ELECTRON_RUN_AS_NODE=1 for the hook process only. */
+  runtimeIsElectron?:boolean|undefined;
+}
+const CLAUDE_HOOK_TOOLS=['Bash','Glob','Grep','Read'];
+/** The built-in sub-agent tool. The CLI names the tool call `Agent` (checked in claude.exe 2.1.295). */
+export const CLAUDE_AGENT_TOOL='Agent';
+/** True for the main Agent job of a LINE direct chat. Only this job gets the `Agent` tool and the direct-chat hook mode. */
+function isLineDirectJob(request:AgentRunRequest):boolean {
+  return request.source?.type==='line'&&request.source.chatType==='direct';
+}
+/**
+ * The `hooks` part of `--settings`: only for a LINE job that has a tool of the hook and only when the bridge has the hook script.
+ * A LINE direct-chat job uses hook mode `line-direct` and also hooks `Agent`. Any other LINE job keeps mode `line`.
+ * The command runs in Git Bash: forward slashes, double quotes, and the Electron mode as a prefix of this command only
+ * (the Claude child and the tools of the job keep their own environment).
+ */
+function claudeHookSettings(request:AgentRunRequest,tools:readonly string[],hook:ClaudeToolHook|undefined):Record<string,unknown>|undefined {
+  const direct=isLineDirectJob(request);
+  const hooked=direct?[...CLAUDE_HOOK_TOOLS,CLAUDE_AGENT_TOOL]:CLAUDE_HOOK_TOOLS;
+  if(!hook||request.source?.type!=='line'||!tools.some(tool=>hooked.includes(tool))) return undefined;
+  const path=(value:string)=>`"${value.replaceAll('\\','/')}"`;
+  const command=`${hook.runtimeIsElectron?'ELECTRON_RUN_AS_NODE=1 ':''}${path(hook.runtime)} ${path(hook.script)} ${direct?'line-direct':'line'}`;
+  return {PreToolUse:[{matcher:hooked.join('|'),hooks:[{type:'command',command}]}]};
 }
 /**
  * Resident arguments. Same order as CliTalkAgent `build_stream_json_claude_args` (adapters.rs): the stream-json head,
  * `--setting-sources`, the system prompt, `--resume`, `--model`, then the LINE tool arguments.
  */
-export function claudeResidentArguments(request:AgentRunRequest,options:{systemPrompt?:string|undefined;model?:string|undefined;mcpEndpoint?:string|undefined}) {
-  const systemPrompt=options.systemPrompt?.trim();
+export function claudeResidentArguments(request:AgentRunRequest,options:{systemPrompt?:string|undefined;model?:string|undefined;mcpEndpoint?:string|undefined;toolHook?:ClaudeToolHook|undefined}) {
+  // The no-local-file-memory rule is the last part of the system prompt of every run. It is a rule text, never memory content.
+  // The checkpoint line is only for a resident process (CliTalkAgent CHECKPOINT_TOOL_INSTRUCTION, appended to every resident system prompt).
+  const systemPrompt=[options.systemPrompt?.trim(),NO_LOCAL_FILE_MEMORY_RULE,CHECKPOINT_TOOL_INSTRUCTION].filter(part=>part).join('\n\n');
   const model=options.model?.trim();
-  return ['-p','--input-format','stream-json','--output-format','stream-json','--verbose','--include-partial-messages','--setting-sources','project,local',
-    ...(systemPrompt?['--append-system-prompt',systemPrompt]:[]),
+  return ['-p','--input-format','stream-json','--output-format','stream-json','--verbose','--include-partial-messages','--replay-user-messages','--setting-sources','project,local',
+    '--append-system-prompt',systemPrompt,
     ...(request.resumeSessionId?['--resume',request.resumeSessionId]:[]),
     '--model',model||'opus',
-    ...claudeToolArguments(request,options.mcpEndpoint)];
+    ...claudeToolArguments(request,options.mcpEndpoint,options.toolHook)];
 }
 /** One user turn for the resident stdin: one JSON line (CliTalkAgent stream-json input). */
-export function claudeUserTurnLine(text:string):string {
-  return JSON.stringify({type:'user',message:{role:'user',content:text}})+'\n';
+export function claudeUserTurnLine(text:string,uuid?:string):string {
+  return JSON.stringify({type:'user',...(uuid===undefined?{}:{uuid}),message:{role:'user',content:text}})+'\n';
+}
+/** The echo of a user line that the CLI read into the conversation (`--replay-user-messages`): a `user` line with `isReplay:true` and the same uuid. */
+export function isUserEcho(line:unknown,uuid:string):boolean {
+  const data=asObject(line);
+  return data?.type==='user'&&data.isReplay===true&&data.uuid===uuid;
+}
+/** The stdin line that interrupts the running turn. The CLI ends the turn with a `result` of subtype `error_during_execution`; the process stays. */
+export function interruptRequestLine(requestId:string):string {
+  return JSON.stringify({type:'control_request',request_id:requestId,request:{subtype:'interrupt'}})+'\n';
 }
 /**
  * Arguments of a member job (approval mode `policy`). The CLI starts with the tools, folders and deny rules of the member's permissions.
  * Anything those settings do not allow reaches the internal permission prompt tool, and the app answers it from the current permissions.
  * Only the internal MCP tools are pre-allowed. Never full access, also at level `full`.
  */
-function claudePolicyToolArguments(request:AgentRunRequest,mcpEndpoint:string,level:string):string[] {
+function claudePolicyToolArguments(request:AgentRunRequest,mcpEndpoint:string,level:string,toolHook:ClaudeToolHook|undefined):string[] {
   const policy=request.tools;
   const readOnly=level==='read_only';
   const tools:string[]=[
@@ -90,6 +147,7 @@ function claudePolicyToolArguments(request:AgentRunRequest,mcpEndpoint:string,le
     ...(policy.fileWrite&&!readOnly?['Write','Edit']:[]),
     ...(policy.localTools&&!readOnly?['Bash']:[]),
     ...(policy.webTools?CLAUDE_WEB_TOOLS:[]),
+    ...(isLineDirectJob(request)?[CLAUDE_AGENT_TOOL]:[]),
   ];
   const projectDirs=policy.projectDirs??[];
   const directories=[...(policy.fileRead?policy.linkedReadDirs:[]),...projectDirs.map(dir=>dir.path)];
@@ -98,17 +156,19 @@ function claudePolicyToolArguments(request:AgentRunRequest,mcpEndpoint:string,le
     `Edit(${chatBase}/.claude/**)`,...claudeChatRulesDenyRules(request.workspacePath),
     ...(policy.ownFolderUnreadable?[`Read(${chatBase}/**)`]:[])];
   const extension=claudeExtensionPlan(request.extensions);
-  const allowed=[...new Set([...claudeMcpToolNames(),...extension.allowedTools])];
+  const allowed=[...new Set([...claudeMcpToolNames(),...extension.allowedTools,...(isLineDirectJob(request)?[CLAUDE_AGENT_TOOL]:[])])];
+  const hooks=claudeHookSettings(request,tools,toolHook);
+  const disallowed=[...(tools.includes('Bash')?[]:['Bash']),...claudeMonitorDisallow(request)];
   return ['--restricted','--permission-mode','default','--permission-prompt-tool',claudePermissionPromptToolName,'--strict-mcp-config',
     ...directories.flatMap(directory=>['--add-dir',directory]),'--tools',tools.join(','),
-    '--settings',JSON.stringify({permissions:{deny}}),
-    ...(tools.includes('Bash')?[]:['--disallowedTools','Bash']),
+    '--settings',JSON.stringify({permissions:{deny},...(hooks?{hooks}:{})}),
+    ...(disallowed.length?['--disallowedTools',disallowed.join(',')]:[]),
     '--mcp-config',claudeMcpConfig({endpoint:mcpEndpoint},extension.servers),'--allowedTools',allowed.join(',')];
 }
 /** The permission, tool, add-dir, settings, MCP and allowedTools arguments. `mcpEndpoint` is the internal MCP URL; without it the job has no internal MCP. */
-export function claudeToolArguments(request:AgentRunRequest,mcpEndpoint:string|undefined):string[] {
+export function claudeToolArguments(request:AgentRunRequest,mcpEndpoint:string|undefined,toolHook?:ClaudeToolHook):string[] {
   const level=request.tools.level ?? (request.tools.localTools?'workspace_write':'read_only');
-  if(toolApprovalMode(request.tools)==='policy'&&mcpEndpoint) return claudePolicyToolArguments(request,mcpEndpoint,level);
+  if(toolApprovalMode(request.tools)==='policy'&&mcpEndpoint) return claudePolicyToolArguments(request,mcpEndpoint,level,toolHook);
   const fullAccess=level==='full'&&request.tools.localTools;
   const allowed:string[]=[...(mcpEndpoint?claudeMcpToolNames():[]),...(request.tools.fileWrite&&['workspace_write','trust','full'].includes(level)?['Write','Edit']:[])];
   const interactive=request.tools.interactiveApproval&&!!mcpEndpoint;
@@ -125,18 +185,25 @@ export function claudeToolArguments(request:AgentRunRequest,mcpEndpoint:string|u
   const bashByToggle=!!toggles?.bash&&!fullAccess&&interactive&&level==='read_only';
   tools.push(...added);
   if(askBash||bashByToggle) tools.push('Bash');
+  // The main Agent of a LINE direct chat runs commands and searches through background sub-agents. A sub-agent uses the permission arguments of this job.
+  const agentTool=isLineDirectJob(request)?[CLAUDE_AGENT_TOOL]:[];
+  tools.push(...agentTool);
   const askBashEffective=askBash||bashByToggle;
   // Non-interactive jobs at full access with local tools (admin, or a user holding agent.local_tools) run Bash unprompted; deny rules still apply.
   const fullUnattended=fullAccess&&!interactive;
   const disallowBash=fullUnattended?false:!interactive||(level==='read_only'&&!bashByToggle);
   // LINE jobs run in dontAsk mode: a tool missing from --allowedTools is refused, so the web tools are listed explicitly.
   const webAllowed=request.tools.webTools&&(!fullAccess||fullUnattended)?CLAUDE_WEB_TOOLS:[];
-  allowed.push(...added,...(fullUnattended?['Bash']:[]),...webAllowed,...extension.allowedTools);
+  allowed.push(...added,...(fullUnattended?['Bash']:[]),...webAllowed,...extension.allowedTools,...agentTool);
   const projectDirs=request.tools.projectDirs??[];
   // Linked folders are always read-only; a job whose writes exist only for project folders must not write its own chat folder either.
   const deny=[...claudeProjectDenyRules(projectDirs),...claudeReadOnlyDenyRules([...(request.tools.fileWrite?request.tools.linkedReadDirs:[]),...(request.tools.ownFolderReadOnly?[request.workspacePath]:[])]),...(request.tools.chatRulesProtected?claudeChatRulesDenyRules(request.workspacePath):[])];
-  const settings=askBashEffective||deny.length?['--settings',JSON.stringify({permissions:{...(askBashEffective?{ask:['Bash']}:{}),...(deny.length?{deny}:{})}})]:[];
-  return [...(fullAccess?[]:['--restricted']),'--permission-mode',interactive?'default':'dontAsk',...(interactive?['--permission-prompt-tool',claudePermissionPromptToolName]:[]),'--strict-mcp-config',...[...(request.tools.workspaceRootDir?[request.tools.workspaceRootDir]:[]),...request.tools.linkedReadDirs,...projectDirs.map(dir=>dir.path)].flatMap(directory=>['--add-dir',directory]),...(fullAccess?[]:['--tools',tools.join(',')]),...settings,...(disallowBash?['--disallowedTools','Bash']:[]),...(mcpEndpoint||Object.keys(extension.servers).length?['--mcp-config',claudeMcpConfig(mcpEndpoint?{endpoint:mcpEndpoint}:undefined,extension.servers)]:[]),...(allowed.length?['--allowedTools',[...new Set(allowed)].join(',')]:[])];
+  // Full access lists no tools: every tool is there.
+  const hooks=claudeHookSettings(request,fullAccess?CLAUDE_HOOK_TOOLS:tools,toolHook);
+  const permissions=askBashEffective||deny.length?{permissions:{...(askBashEffective?{ask:['Bash']}:{}),...(deny.length?{deny}:{})}}:{};
+  const settings=Object.keys(permissions).length||hooks?['--settings',JSON.stringify({...permissions,...(hooks?{hooks}:{})})]:[];
+  const disallowed=[...(disallowBash?['Bash']:[]),...claudeMonitorDisallow(request)];
+  return [...(fullAccess?[]:['--restricted']),'--permission-mode',interactive?'default':'dontAsk',...(interactive?['--permission-prompt-tool',claudePermissionPromptToolName]:[]),'--strict-mcp-config',...[...(request.tools.workspaceRootDir?[request.tools.workspaceRootDir]:[]),...request.tools.linkedReadDirs,...projectDirs.map(dir=>dir.path)].flatMap(directory=>['--add-dir',directory]),...(fullAccess?[]:['--tools',tools.join(',')]),...settings,...(disallowed.length?['--disallowedTools',disallowed.join(',')]:[]),...(mcpEndpoint||Object.keys(extension.servers).length?['--mcp-config',claudeMcpConfig(mcpEndpoint?{endpoint:mcpEndpoint}:undefined,extension.servers)]:[]),...(allowed.length?['--allowedTools',[...new Set(allowed)].join(',')]:[])];
 }
 /**
  * Claude `stream-json` reader. Port of CliTalkAgent adapters.rs and stream_json_host.rs.
@@ -168,7 +235,8 @@ export class ClaudeEvents {
       case 'stream_event': {
         const event=asObject(data.event);
         const delta=asObject(event?.delta);
-        if(event?.type==='content_block_delta' && delta?.type==='text_delta' && typeof delta.text==='string') events.push({type:'text_delta',text:delta.text});
+        // A sub-agent line is not text of this run (the same rule as stepText).
+        if((data.parent_tool_use_id===undefined || data.parent_tool_use_id===null) && event?.type==='content_block_delta' && delta?.type==='text_delta' && typeof delta.text==='string') events.push({type:'text_delta',text:delta.text});
         break;
       }
       case 'assistant': {
@@ -331,10 +399,45 @@ export function claudeIsTaskNotification(line:unknown):boolean {
   if(Array.isArray(content)) return content.some(block=>marker(asObject(block)?.text));
   return false;
 }
+/** A background sub-agent of the main Agent, read from the `system` lines of the CLI (checked in claude.exe 2.1.295). */
+export type ClaudeSubagentEvent=
+  |{type:'started';taskId:string;title:string;task:string}
+  /** `chars` is the length of the `summary` text of the notification (the text is not kept). */
+  |{type:'ended';taskId:string;status:'completed'|'failed';failureCode?:string;chars:number};
+const SUBAGENT_TITLE_MAX=80;
+const SUBAGENT_TASK_MAX=4000;
+/**
+ * `system` line `task_started` with `task_type` `local_agent` and `is_backgrounded` true, launched by the main Agent (`spawn_depth` 1 or absent):
+ * the sub-agent runs now. `system` line `task_notification` (`status` completed, failed or stopped): a task ended.
+ * A notification can name a background command too; the caller keeps only the task ids it saw start.
+ * `stopped` is a failure with the code `stopped`. Any other line gives undefined.
+ */
+export function claudeSubagentEvent(line:unknown):ClaudeSubagentEvent|undefined {
+  const data=asObject(line);
+  if(data?.type!=='system') return undefined;
+  const taskId=asIdentifier(data.task_id);
+  if(taskId===undefined) return undefined;
+  if(data.subtype==='task_started') {
+    if(data.task_type!=='local_agent'||data.is_backgrounded!==true) return undefined;
+    if(typeof data.spawn_depth==='number'&&data.spawn_depth>1) return undefined;
+    const description=typeof data.description==='string'?data.description.trim():'';
+    const prompt=typeof data.prompt==='string'?data.prompt.trim():'';
+    const title=(description||(typeof data.subagent_type==='string'?data.subagent_type.trim():'')||'Agent').slice(0,SUBAGENT_TITLE_MAX);
+    return {type:'started',taskId,title,task:(prompt||title).slice(0,SUBAGENT_TASK_MAX)};
+  }
+  if(data.subtype==='task_notification') {
+    const chars=typeof data.summary==='string'?data.summary.length:0;
+    if(data.status==='completed') return {type:'ended',taskId,status:'completed',chars};
+    if(data.status==='failed') return {type:'ended',taskId,status:'failed',failureCode:'failed',chars};
+    if(data.status==='stopped') return {type:'ended',taskId,status:'failed',failureCode:'stopped',chars};
+  }
+  return undefined;
+}
 /** CliTalkAgent `claude_stream_result_text` and `claude_stream_result_error`: the text and error flag of a `result` line, or undefined for any other line. */
-export function claudeResultOf(line:unknown):{text:string;isError:boolean}|undefined {
+export function claudeResultOf(line:unknown):{text:string;isError:boolean;subtype?:string}|undefined {
   const data=asObject(line);
   if(data?.type!=='result') return undefined;
-  if(data.is_error===true) return {text:claudeResultError(data),isError:true};
-  return {text:typeof data.result==='string'?data.result:'',isError:false};
+  const subtype=typeof data.subtype==='string'?{subtype:data.subtype}:{};
+  if(data.is_error===true) return {text:claudeResultError(data),isError:true,...subtype};
+  return {text:typeof data.result==='string'?data.result:'',isError:false,...subtype};
 }

@@ -1,7 +1,19 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AGENT_RUNTIME_DEFAULTS, resolveAgentRuntimeSettings, SettingsRepository } from './settings-repository.js';
+import { AGENT_RUNTIME_DEFAULTS, resolveAgentRuntimeSettings, resolveMemoryThresholds, SettingsRepository } from './settings-repository.js';
 import { createTestDatabase } from './test-database.js';
 import { DEFAULT_AGENT_RESIDENT_LIMITS, DEFAULT_AGENT_STATUS_ICONS, DEFAULT_DOWNLOAD_BRIDGE_INTERVALS } from '@line-agent/contracts';
+
+describe('memory threshold settings', () => {
+  it('reads the duplicate threshold from 0 to 1 and the vector margin from 0 to 0.5, and leaves a missing or invalid value absent (the code default applies)', () => {
+    expect(resolveMemoryThresholds({})).toEqual({});
+    expect(resolveMemoryThresholds({ memory_duplicate_threshold: 0.8, memory_vector_min_margin: 0.03 })).toEqual({ duplicateThreshold: 0.8, vectorMinMargin: 0.03 });
+    expect(resolveMemoryThresholds({ memory_duplicate_threshold: 1, memory_vector_min_margin: 0.5 })).toEqual({ duplicateThreshold: 1, vectorMinMargin: 0.5 });
+    expect(resolveMemoryThresholds({ memory_duplicate_threshold: 0, memory_vector_min_margin: 0 })).toEqual({ duplicateThreshold: 0, vectorMinMargin: 0 });
+    expect(resolveMemoryThresholds({ memory_duplicate_threshold: 1.5, memory_vector_min_margin: 0.6 })).toEqual({});
+    expect(resolveMemoryThresholds({ memory_duplicate_threshold: '0.8', memory_vector_min_margin: -0.1 })).toEqual({});
+    expect(resolveMemoryThresholds({ memory_vector_min_margin: Number.NaN })).toEqual({});
+  });
+});
 
 describe('agent runtime settings', () => {
   it('gives the defaults when no value is set', () => {

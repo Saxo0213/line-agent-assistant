@@ -60,6 +60,22 @@ database('reply plan items and the follow-up turn (migration 137, real database)
     expect((await items.list([jobId])).map((row) => row.status)).toEqual(['answered', 'skipped', 'carried']);
   });
 
+  it('markDropped sets an open point to dropped and clears its send marker; a point that is not open is refused', async () => {
+    const { jobId } = await lineJob();
+    const [one, two] = await items.replacePlan({ jobId, accountId: 'account-R', chatId: 'c', texts: ['一', '二'] });
+    expect(await items.markSendTried(one!.itemId)).toBe(true);
+    expect(await items.markSendTried(two!.itemId)).toBe(true);
+    expect(await items.countSendTried(jobId)).toBe(2);
+    expect(await items.markDropped(one!.itemId)).toBe(true);
+    expect(await items.get(one!.itemId)).toMatchObject({ status: 'dropped', sendTriedAt: null });
+    expect(await items.countSendTried(jobId)).toBe(1);
+    expect(await items.markDropped(one!.itemId)).toBe(false);
+    expect(await items.markAnswered(two!.itemId)).toBe(true);
+    expect(await items.markDropped(two!.itemId)).toBe(false);
+    expect(await items.get(two!.itemId)).toMatchObject({ status: 'answered' });
+    expect(await items.get(two!.itemId).then((row) => row!.sendTriedAt)).not.toBeNull();
+  });
+
   it('queues one follow-up for a completed direct job and refuses every other origin', async () => {
     const origin = await lineJob({ status: 'completed' });
     const projection = await agents.enqueueContinuation({ originJobId: origin.jobId, prompt: '[LINEJS: follow-up]', followUp: true });

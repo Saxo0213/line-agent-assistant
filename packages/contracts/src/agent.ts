@@ -17,6 +17,8 @@ export const AgentSourceSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('schedule'), requestId: IdSchema }),
   /** A task run: its own queue; it resumes the dedicated session of its task (agent_task_sessions). */
   z.strictObject({ type: z.literal('task'), requestId: IdSchema }),
+  /** An app worker run (agent_workers): its own queue and a brand-new provider session; its text goes to the main Agent, never to LINE. */
+  z.strictObject({ type: z.literal('worker'), requestId: IdSchema }),
 ]);
 export type AgentSource = z.infer<typeof AgentSourceSchema>;
 
@@ -109,8 +111,16 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('failed'), code: z.string().min(1), message: z.string().min(1), retryable: z.boolean(),
     quotaRecoveryAt: TimestampSchema.optional(), detail: z.string().regex(/^[a-z_]{1,60}$/).optional(),
     // Flags of the CLI run (CliTalkAgent ProviderTurnFailure). Set only for a failure after the CLI started.
-    hadToolActivity: z.boolean().optional(), hadEffectiveOutput: z.boolean().optional() }),
+    hadToolActivity: z.boolean().optional(), hadEffectiveOutput: z.boolean().optional(),
+    // Steer uuids that had no echo when the turn timed out. The caller returns these messages to pending.
+    unechoedSteers: z.array(z.string().min(1)).optional() }),
   z.strictObject({ type: z.literal('cancelled') }),
+  /** The turn was interrupted by the caller (CLI interrupt request). It is no failure; the resident process stays. */
+  z.strictObject({ type: z.literal('interrupted') }),
+  /** A steered user line (uuid) was read into the running turn. */
+  z.strictObject({ type: z.literal('steer_echo'), uuid: z.string().min(1) }),
+  /** The final text of a result that ended no job: a steer had no echo yet, so the same job goes on with a second CLI turn. */
+  z.strictObject({ type: z.literal('segment_completed'), finalText: z.string() }),
   z.strictObject({ type: z.literal('mcp_status'), status: z.enum(['configured', 'available', 'not_loaded']), message: z.string().min(1) }),
   /** The reply audit of a non-admin chat held back this reply; `draft` is the original text, kept only in the job event log. */
   z.strictObject({ type: z.literal('reply_audit_blocked'), draft: z.string() }),

@@ -106,7 +106,9 @@ export const AgentToolPolicySchema = z.strictObject({
   /** Canonical absolute paths of linked group folders, mounted read-only (one `--add-dir` each). */
   linkedReadDirs: z.array(z.string().min(1)).max(32),
   /** Canonical project folders bound to the job's chat with /folder; `writable` only when this job may modify that folder. */
-  projectDirs: z.array(z.strictObject({ path: z.string().min(1), writable: z.boolean() })).max(8).default([]),
+  projectDirs: z.array(z.strictObject({ path: z.string().min(1), writable: z.boolean(),
+    /** The UNC path when `path` is the mapped drive-letter form of a network folder (the deny rules cover both spellings). */
+    aliasPath: z.string().min(1).optional() })).max(8).default([]),
   /** True when file writes are enabled only for writable project folders: the job's own chat folder must stay read-only. */
   ownFolderReadOnly: z.boolean().optional(),
   /** True when file reads are enabled only for project folders: the job's own chat folder must not be read (the member has no chat_folder.read). */

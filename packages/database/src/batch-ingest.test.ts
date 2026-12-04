@@ -51,6 +51,17 @@ database('atomic batch ingestion on PostgreSQL', () => {
     expect(decision.rows[0]).toEqual({ action: 'prompt', provider: 'codex' });
   });
 
+  it('an unrouted decision stores the message and records no route and no job', async () => {
+    // The stored message m1 of the first test: remove its route, then record an unrouted decision for it. The record writes nothing, so the
+    // message stays unrouted and the heal of the unrouted live messages finds it again. An ignore decision records a route.
+    const input = batch('m1', '1');
+    await pool.query("DELETE FROM message_routes WHERE account_id = 'batch-account' AND message_id = 'm1'");
+    await repo.recordBatchRoutes(input, [{ eligible: false, action: 'unrouted' }], new Set());
+    expect((await pool.query("SELECT 1 FROM message_routes WHERE account_id = 'batch-account' AND message_id = 'm1'")).rowCount).toBe(0);
+    await repo.recordBatchRoutes(input, [{ eligible: false, action: 'ignore' }], new Set());
+    expect((await pool.query("SELECT action FROM message_routes WHERE account_id = 'batch-account' AND message_id = 'm1'")).rows[0]).toEqual({ action: 'ignore' });
+  });
+
   it('keeps first-chat source persistence and Agent admission independent in both failure directions', async () => {
     const accountId = 'batch-account';
 

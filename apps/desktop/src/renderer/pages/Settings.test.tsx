@@ -586,11 +586,11 @@ describe('settings layout and status preview', () => {
     const grid = document.querySelector('.agent-status-icon-grid')!;
     const rows = [...grid.querySelectorAll(':scope > .agent-status-icon-row')];
     expect(rows.map((row) => row.querySelector('.agent-status-icon-note')?.textContent)).toEqual([
-      'AMAZING', desktopTextFor(locale, 'alternating'), 'LOVE', 'SAD', 'FUN', 'OMG',
+      'AMAZING', desktopTextFor(locale, 'alternating'), desktopTextFor(locale, 'lineReactionRemoved'), 'SAD', 'FUN', 'OMG',
     ]);
     expect(rows.map((row) => [...row.querySelectorAll('.agent-status-marker .agent-status-glyph')].map((glyph) => glyph.textContent))).toEqual([
       [LINE_REACTION_GLYPHS.AMAZING], [LINE_REACTION_GLYPHS.NICE, LINE_REACTION_GLYPHS.AMAZING, LINE_REACTION_GLYPHS.FUN],
-      [LINE_REACTION_GLYPHS.LOVE], [LINE_REACTION_GLYPHS.SAD], [LINE_REACTION_GLYPHS.FUN], [LINE_REACTION_GLYPHS.OMG],
+      [], [LINE_REACTION_GLYPHS.SAD], [LINE_REACTION_GLYPHS.FUN], [LINE_REACTION_GLYPHS.OMG],
     ]);
     const preview = within(rows[1] as HTMLElement).getByLabelText(desktopTextFor(locale, 'arg0PreviewAlternatingArg1', { arg0: desktopTextFor(locale, 'running'), arg1: 'NICE、AMAZING、FUN' }));
     expect(preview.className).toContain('agent-status-marker running');

@@ -9,8 +9,9 @@ import { createServer } from 'node:net';
 import { once } from 'node:events';
 import { request as httpRequest } from 'node:http';
 import { IpcResultSchema, LineWorkerCommandSchema, lineMediaUrl, parseLineMediaUrl,type AgentExecutionLevel, type AgentRunRequest, type InboundEnvelope, type IpcEvent, type LineWorkerCommand, type LineWorkerEvent, type LineMediaTarget } from '@line-agent/contracts';
-import { AccountRepository, AdminRepository, AgentPermissionRepository, AgentRepository, ExternalMonitorRepository, MessageRepository, SettingsRepository } from '@line-agent/database';
+import { AccountRepository, AdminRepository, AgentPermissionRepository, AgentRepository, ConversationRepository, ExternalMonitorRepository, MessageRepository, PendingTurnRepository, SettingsRepository } from '@line-agent/database';
 import { createTestDatabase } from '../../../../packages/database/src/test-database.js';
+import { ConversationService } from './services/conversation/conversation-service.js';
 import { plainEnvelope } from '../../../../packages/database/src/content-bridge/test-support.js';
 import { FRIEND_LIST_LIMIT, FriendListSchema, MessagePageSchema, MessageReadersSchema } from '../desktop-protocol.js';
 import { createConnectedFacade, createPermissionCommandService, resolveMcpLocalClientBridgePath, sameJsonValue, toExternalObservation, type ConnectedFacadeOptions, type IntegratedAgent, type IntegratedWorkerGateway } from './connected-facade.js';
@@ -581,6 +582,41 @@ database('connected facade account login semantics', () => {
       const rows = await pool.query<{ event: { type: string; status?: string } }>('SELECT event FROM agent_events WHERE job_id = $1 ORDER BY event_id', [jobId]);
       expect(rows.rows.map((row) => row.event).find((event) => event.type === 'mcp_status')).toMatchObject({ status: 'configured' });
     });
+  });
+
+  it('starts the conversation runtime in order: interrupted jobs, pending turns, restart settle, Session recovery; the 60 s settle stops at shutdown', async () => {
+    await facade.shutdown();
+    const interrupted = vi.spyOn(AgentRepository.prototype, 'recoverInterruptedState');
+    const pendingTurns = vi.spyOn(PendingTurnRepository.prototype, 'recoverAfterRestart');
+    const openSessions = vi.spyOn(ConversationRepository.prototype, 'listOpenSessions');
+    const recover = vi.spyOn(ConversationService.prototype, 'recover');
+    const setSpy = vi.spyOn(globalThis, 'setInterval');
+    const clearSpy = vi.spyOn(globalThis, 'clearInterval');
+    try {
+      facade = await createConnectedFacade({ pool, workers, agent, attachmentRoot: 'C:\\attachments', secretStore, audit,
+        runMigrations: false, closePoolOnShutdown: false, mcpHttpPort: 0, skillsDirectory: join(import.meta.dirname, '..', '..', '..', '..', 'skills') });
+      const at = (spy: { mock: { invocationCallOrder: number[] } }) => spy.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY;
+      // The restart settle is the first read of the queued Sessions; the Session recovery is the first read of the collecting Sessions.
+      const settleCall = openSessions.mock.calls.findIndex(([state]) => state === 'queued');
+      const recoverCall = openSessions.mock.calls.findIndex(([state]) => state === 'collecting');
+      expect(settleCall).toBeGreaterThanOrEqual(0);
+      await waitForState(() => expect(recover).toHaveBeenCalled());
+      expect(at(interrupted)).toBeLessThan(at(pendingTurns));
+      expect(at(pendingTurns)).toBeLessThan(openSessions.mock.invocationCallOrder[settleCall]!);
+      expect(openSessions.mock.invocationCallOrder[settleCall]!).toBeLessThan(at(recover));
+      expect(recoverCall).toBeGreaterThan(settleCall);
+      const settleIntervals = setSpy.mock.calls.flatMap(([, delay], index) => delay === 60_000 ? [setSpy.mock.results[index]!.value] : []);
+      expect(settleIntervals.length).toBeGreaterThan(0);
+      // The skill tidy (every day) starts after the gate opened, and stops at shutdown.
+      const daily = setSpy.mock.calls.flatMap(([, delay], index) => delay === 24 * 3_600_000 ? [setSpy.mock.results[index]!.value] : []);
+      // The daily list also holds the todo purge timer of the facade: the skill tidy is the second one.
+      expect(daily.length).toBeGreaterThanOrEqual(2);
+      await facade.shutdown();
+      expect(settleIntervals.some((handle) => clearSpy.mock.calls.some(([cleared]) => cleared === handle))).toBe(true);
+      expect(daily.every((handle) => clearSpy.mock.calls.some(([cleared]) => cleared === handle))).toBe(true);
+    } finally {
+      for (const spy of [interrupted, pendingTurns, openSessions, recover, setSpy, clearSpy]) spy.mockRestore();
+    }
   });
 
   it('round-trips a pending Agent tool approval through IPC, maps broker errors, and publishes approval and policy events', async () => {

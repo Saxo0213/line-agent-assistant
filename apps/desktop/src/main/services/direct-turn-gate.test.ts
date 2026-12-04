@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DirectTurnGate, TURN_MAX_WAIT_MS, TURN_MEDIA_QUIET_MS, TURN_QUIET_MS, TURN_RECHECK_MAX_MS, TURN_RECHECK_MIN_MS, type TurnVerdict } from './direct-turn-gate.js';
+import { DirectTurnGate, TURN_MAX_WAIT_MS, TURN_MEDIA_QUIET_MS, TURN_QUIET_MAX_MS, TURN_QUIET_MIN_MS, TURN_RECHECK_MAX_MS, TURN_RECHECK_MIN_MS, type TurnVerdict } from './direct-turn-gate.js';
+
+/** The text quiet window with `random() = 0.5`. */
+const TURN_QUIET_MS = (TURN_QUIET_MIN_MS + TURN_QUIET_MAX_MS) / 2;
 
 /** The recheck delay with `random() = 0.5`. */
 const RECHECK_MID_MS = (TURN_RECHECK_MIN_MS + TURN_RECHECK_MAX_MS) / 2;
@@ -35,7 +38,7 @@ describe('DirectTurnGate', () => {
     expect(judge).toHaveBeenCalledTimes(2);
     expect(events).toEqual(['hold', 'release']);
     expect(turns).toEqual([['m1', 'm2']]);
-    expect(releases).toEqual([{ foldQueued: true }]);
+    expect(releases).toEqual([{ foldQueued: true, turnMessageIds: ['m1'] }]);
     expect(gate.isHeld(key)).toBe(false);
   });
 
@@ -55,7 +58,7 @@ describe('DirectTurnGate', () => {
     expect(turns).toEqual([['m1', 'm2']]);
   });
 
-  it('uses the fixed windows when Jev is unavailable: 15 s for text, 45 s for a file', async () => {
+  it('uses the fixed windows when Jev is unavailable: 3 to 5 s for text, 45 s for a file', async () => {
     const text = setup(['unavailable']);
     text.gate.submit(key, { messageId: 'm1', kind: 'text', hasJob: true });
     await vi.advanceTimersByTimeAsync(TURN_QUIET_MS - 1);
@@ -74,7 +77,7 @@ describe('DirectTurnGate', () => {
   it('restarts the quiet window with each new message', async () => {
     const { gate, events } = setup(['unavailable', 'unavailable']);
     gate.submit(key, { messageId: 'm1', kind: 'text', hasJob: true });
-    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(TURN_QUIET_MS - 1_000);
     gate.submit(key, { messageId: 'm2', kind: 'text', hasJob: true });
     await vi.advanceTimersByTimeAsync(TURN_QUIET_MS - 1);
     expect(events).toEqual(['hold']);
@@ -169,7 +172,7 @@ describe('DirectTurnGate', () => {
     const { gate, releases } = setup(['unavailable']);
     gate.submit(key, { messageId: 'f1', kind: 'file', hasJob: false });
     await vi.advanceTimersByTimeAsync(TURN_MAX_WAIT_MS);
-    expect(releases).toEqual([{ foldQueued: true }]);
+    expect(releases).toEqual([{ foldQueued: true, turnMessageIds: ['f1'] }]);
   });
 
   it('writes one log line per verdict without text or ids', async () => {

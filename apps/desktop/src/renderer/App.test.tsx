@@ -492,7 +492,7 @@ describe('last visited page', () => {
   });
 
   it('keeps the remembered page when the first snapshot has an account', async () => {
-    localStorage.setItem('linejs.lastPage', 'jobs');
+    localStorage.setItem('linejs.lastPage', 'tasks');
     const api = fakeApi();
     expect(snapshot.accounts.length).toBeGreaterThan(0);
     render(<App api={api} />);
@@ -507,7 +507,7 @@ describe('last visited page', () => {
   });
 
   it('restores a remembered page and stores left navigation clicks', async () => {
-    localStorage.setItem('linejs.lastPage', 'jobs');
+    localStorage.setItem('linejs.lastPage', 'tasks');
     render(<App api={fakeApi()} />);
     expect(await screen.findByRole('heading', { name: '任務' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '設定' }));
@@ -917,7 +917,7 @@ describe('operator console', () => {
     const api = fakeApi();
     api.listMessages = vi.fn(async () => ({ messages: [
       { ...message('account-A', 'plain-msg') },
-      { ...message('account-A', 'reacted-msg'), agentJobStatus: 'completed' as const,
+      { ...message('account-A', 'reacted-msg'), agentJobStatus: 'running' as const,
         reactions: [{ kind: 'NICE' as const, count: 2, reactorNames: ['小明', '小華'] }] },
     ], olderCursor: null }));
     const { container } = await renderLineApp(api);
@@ -1593,7 +1593,7 @@ describe('operator console', () => {
     render(<App api={fakeApi()} />);
     const navigation = await screen.findByRole('navigation', { name: '主要導覽' });
     expect(Array.from(navigation.querySelectorAll('.nav-short'), (item) => item.textContent)).toEqual([
-      '聊天', '助理', '排程', '委派', '搜尋', '待辦', '任務', '設定',
+      '聊天', '助理', '排程', '任務', '搜尋', '待辦', '設定',
     ]);
     fireEvent.click(screen.getByRole('button', { name: '設定' }));
     expect(await screen.findByRole('tab', { name: '紀錄' })).toBeTruthy();
@@ -1689,6 +1689,7 @@ describe('operator console', () => {
     }] }));
     fireEvent.click(screen.getByRole('button', { name: '設定' }));
     fireEvent.click(await screen.findByRole('tab', { name: '紀錄' }));
+    fireEvent.click(await screen.findByRole('tab', { name: '系統紀錄' }));
     fireEvent.click(await screen.findByRole('button', { name: '查看來源訊息' }));
     expect(await screen.findByRole('heading', { name: '新 Agent 聊天' })).toBeTruthy();
     await waitFor(() => expect(api.listMessages).toHaveBeenLastCalledWith(
@@ -1722,7 +1723,8 @@ describe('operator console', () => {
     api.getSnapshot = vi.fn(async () => ({ ...snapshot, jobs: [job] }));
     api.onEvent = vi.fn((listener) => { listeners.push(listener); return () => undefined; });
     await renderLineApp(api);
-    fireEvent.click(await screen.findByRole('button', { name: '任務' }));
+    fireEvent.click(await screen.findByRole('button', { name: '設定' }));
+    fireEvent.click(await screen.findByRole('tab', { name: '紀錄' }));
     const jobsTable = within(screen.getByRole('table', { name: 'Agent 任務列表' }));
     expect(await jobsTable.findByText('(執行中)')).toBeTruthy();
     const update = createCoalescedSnapshotPublisher(async () => ({ ...snapshot, jobs: [{ ...job, status: 'completed' }] }),
@@ -2584,11 +2586,12 @@ describe('operator console', () => {
       { ...message('account-A', 'agent-f'), agentJobId: 'job-f', agentJobStatus: 'failed' as const },
     ], olderCursor: null }));
     await renderLineApp(api);
-    await waitFor(() => expect(document.querySelectorAll('.agent-status-marker[role="status"]').length).toBe(3));
-    for (const [status, reaction] of [['running', 'NICE'], ['completed', 'LOVE'], ['failed', 'SAD']] as const) {
+    await waitFor(() => expect(document.querySelectorAll('.agent-status-marker[role="status"]').length).toBe(2));
+    for (const [status, reaction] of [['running', 'NICE'], ['failed', 'SAD']] as const) {
       const marker = document.querySelector('.agent-status-marker.' + status)!;
       expect(marker.querySelector('.agent-status-glyph')?.textContent).toBe(LINE_REACTION_GLYPHS[reaction]);
     }
+    expect(document.querySelector('.agent-status-marker.completed')).toBeNull();
   });
 
   it('always renders the Agent marker even when the stored toggle is false', async () => {
@@ -2614,9 +2617,10 @@ describe('operator console', () => {
       page.resolve({ messages: [{ ...message('account-A', 'agent-race'), agentJobId: 'job-race', agentJobStatus: 'running' }], olderCursor: null });
       await page.promise;
     });
-    await waitFor(() => expect(document.querySelector('.agent-status-marker.completed')).toBeTruthy());
+    await screen.findByText('agent-race');
+    expect(document.querySelector('.agent-status-marker')).toBeNull();
     act(() => listeners.forEach((listener) => listener({ type: 'agentJobStatusChanged', accountId: 'account-A', chatType: 'group', chatId: 'same-chat', sourceMessageId: 'agent-race', jobId: 'job-race', status: 'running', revision: '99' })));
-    expect(document.querySelector('.agent-status-marker.completed')).toBeTruthy();
+    expect(document.querySelector('.agent-status-marker')).toBeNull();
     act(() => listeners.forEach((listener) => listener({ type: 'agentJobStatusChanged', accountId: 'account-A', chatType: 'group', chatId: 'same-chat', sourceMessageId: 'agent-race', jobId: 'job-race', status: 'failed', revision: '101' })));
     expect(document.querySelector('.agent-status-marker.failed')).toBeTruthy();
     expect(screen.getByText('agent-race')).toBeTruthy();

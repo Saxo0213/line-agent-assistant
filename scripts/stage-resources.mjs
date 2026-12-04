@@ -118,6 +118,21 @@ export async function pruneRuntimeDependencies(nodeModulesRoot) {
   }
 }
 
+// onnxruntime-node ships binaries for every platform (about 290 MB). The packaged app is Windows x64 only, so only that folder stays.
+const ONNX_RUNTIME_KEEP = 'win32/x64';
+
+export async function pruneOnnxRuntimeBinaries(nodeModulesRoot) {
+  const napi = path.join(nodeModulesRoot, 'onnxruntime-node', 'bin', 'napi-v6');
+  const platforms = await readdir(napi, { withFileTypes: true }).catch(() => []);
+  for (const platform of platforms) {
+    if (!platform.isDirectory()) continue;
+    for (const architecture of await readdir(path.join(napi, platform.name))) {
+      if (`${platform.name}/${architecture}` !== ONNX_RUNTIME_KEEP) await rm(path.join(napi, platform.name, architecture), { recursive: true, force: true });
+    }
+  }
+  await stat(path.join(napi, ...ONNX_RUNTIME_KEEP.split('/'), 'onnxruntime_binding.node'));
+}
+
 async function filesBelow(root, current = root) {
   const entries = await readdir(current, { withFileTypes: true });
   const result = [];
@@ -198,8 +213,17 @@ export async function stageResources({ repositoryRoot = thisRepositoryRoot, outp
   const runtimeDependencies = await copyRuntimeDependencyGraph(repositoryRoot, path.join(workerRoot, 'node_modules'), ['@evex/linejs', 'zod']);
   await pruneRuntimeDependencies(path.join(workerRoot, 'node_modules'));
 
+  // The local memory embedder (step P4): the bundled worker, and its only native dependency onnxruntime-node. It stays outside app.asar.
+  const embedderRoot = path.join(outputRoot, 'memory-embedder');
+  await copyRequired(path.join(repositoryRoot, 'apps', 'desktop', 'dist', 'memory-embedder-worker.mjs'), path.join(embedderRoot, 'worker.mjs'));
+  await writeFile(path.join(embedderRoot, 'package.json'), `${JSON.stringify({ name: '@line-agent/packaged-memory-embedder', private: true, type: 'module' }, null, 2)}\n`);
+  const embedderDependencies = await copyRuntimeDependencyGraph(repositoryRoot, path.join(embedderRoot, 'node_modules'), ['onnxruntime-node']);
+  await pruneRuntimeDependencies(path.join(embedderRoot, 'node_modules'));
+  await pruneOnnxRuntimeBinaries(path.join(embedderRoot, 'node_modules'));
+
   await copyRequired(path.join(repositoryRoot, 'packages', 'agent-bridge', 'dist', 'native', 'JobHost.exe'), path.join(outputRoot, 'native', 'JobHost.exe'));
   await copyRequired(path.join(repositoryRoot, 'packages', 'agent-bridge', 'dist', 'native', 'codex-permission-hook.mjs'), path.join(outputRoot, 'native', 'codex-permission-hook.mjs'));
+  await copyRequired(path.join(repositoryRoot, 'packages', 'agent-bridge', 'dist', 'native', 'claude-tool-hook.mjs'), path.join(outputRoot, 'native', 'claude-tool-hook.mjs'));
   if (process.platform === 'win32') await copyRequired(path.join(repositoryRoot, 'apps', 'desktop', 'dist', 'native', 'ChatResourceArchiveHost.exe'), path.join(outputRoot, 'native', 'ChatResourceArchiveHost.exe'));
   await copyRequired(path.join(repositoryRoot, 'packages', 'database', 'migrations'), path.join(outputRoot, 'database', 'migrations'));
   await copyRequired(path.join(repositoryRoot, 'skills', 'linejs-mcp'), path.join(outputRoot, 'skills', 'linejs-mcp'));
@@ -208,7 +232,7 @@ export async function stageResources({ repositoryRoot = thisRepositoryRoot, outp
   const files = await hashFiles(outputRoot);
   const lineJsFiles = Object.entries(files).filter(([name]) => name.startsWith('line-worker/node_modules/@evex/linejs/'));
   const treeHash = createHash('sha256').update(lineJsFiles.map(([name, hash]) => `${name}\0${hash}\n`).join('')).digest('hex');
-  const manifest = { schemaVersion: 1, lineJs: { ...lineJs, treeHash }, runtimeDependencies, files };
+  const manifest = { schemaVersion: 1, lineJs: { ...lineJs, treeHash }, runtimeDependencies, memoryEmbedderDependencies: embedderDependencies, files };
   await writeFile(path.join(outputRoot, 'resource-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
   await verifyStagedResources(outputRoot);
   return manifest;

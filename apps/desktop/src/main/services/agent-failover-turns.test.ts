@@ -209,6 +209,21 @@ describe('AgentFailoverTurns transient rate limit (P5 B3b)', () => {
     expect(disposed.enqueued).toEqual([]);
   });
 
+  it('a refused enqueue at the due time sends no resume notice, and cancelTimersOf clears the timer of a cancelled job (round 8)', async () => {
+    vi.useFakeTimers();
+    const refused = fixture({ enqueueRefused: true });
+    await refused.turns.afterFailure(context(), failed('PROVIDER_RATE_LIMITED'));
+    await vi.advanceTimersByTimeAsync(181_000);
+    expect(refused.notices).toEqual([]);
+    const cleared = fixture();
+    await cleared.turns.afterFailure(context(), failed('PROVIDER_RATE_LIMITED'));
+    cleared.turns.cancelTimersOf(['other-job']);
+    cleared.turns.cancelTimersOf(['job-1']);
+    await vi.advanceTimersByTimeAsync(181_000);
+    expect(cleared.enqueued).toEqual([]);
+    expect(cleared.notices).toEqual([]);
+  });
+
   it('a continuation that hits the limit again hands its replaying row to the next continuation', async () => {
     vi.useFakeTimers();
     const f = fixture({ row: { status: 'replaying', activeJobId: 'job-1' } });

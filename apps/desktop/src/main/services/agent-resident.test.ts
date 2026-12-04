@@ -7,6 +7,7 @@ import { AgentService } from './agent-service.js';
 import { fullToolsEnvironment } from './agent-service-test-support.js';
 import type { AgentEvent, AgentRunRequest, WritableConversationKey } from '@line-agent/contracts';
 import type { AgentRepository } from '@line-agent/database';
+import { NO_LOCAL_FILE_MEMORY_RULE } from '@line-agent/agent-bridge';
 import { buildResidentPrompt, parseResidentKey, residentIdentity, residentKey } from './agent-resident.js';
 import { newAgentService } from './agent-service-test-support.js';
 import type { AgentRunner, InternalMcpLauncher } from './agent-service.js';
@@ -55,6 +56,12 @@ describe('resident prompt builder', () => {
     expect(none.systemPrompt).toBe('FOLDERS\n\nPERSONA');
   });
 
+  it('puts the memory section last in the message and never in the system prompt', () => {
+    const { systemPrompt, message } = buildResidentPrompt({ ...base, waitingSessionsSection: '\n\nWAIT', chatNotesSection: '\n\nNOTES', memorySection: '\n\n<memory-context>M</memory-context>' });
+    expect(message.endsWith('FILES\n\nWAIT\n\nNOTES\n\n<memory-context>M</memory-context>')).toBe(true);
+    expect(systemPrompt).not.toContain('memory-context');
+  });
+
   it('keeps each part text equal to the one-shot parts', () => {
     const oneShot = withMcpSkill('SKILL', withOutputChannel(withIdentityBlock('hello', formatIdentityBlock(groupIdentity)), 'line'));
     expect(oneShot).toContain('提問者：Mei');
@@ -75,6 +82,9 @@ function serviceFixture(provider: 'claude' | 'codex', sourceType: 'line' | 'sche
     async claimNext() { if (claimed) return null; claimed = true; return job; },
     async getJob() { return job; },
     async sharesAgentRoomHistory() { return false; },
+    // The resident keys of this fixture have generation 3: the cleanup of a stop stops up to the current generation.
+    async currentResidentGeneration() { return 3; },
+    async listJobProjections() { return []; },
     async describeJobIdentity() { return { agent: null, admin: null, current: null }; },
     async lookupSession() { return resumed ? { externalSessionId: resumed.sessionId, generation: 3 } : null; },
     async appendEvent(_id: string, event: AgentEvent) { appended.push(event); },
@@ -131,6 +141,36 @@ describe('AgentService resident path', () => {
     expect(f.appended.find((event) => event.type === 'mcp_status')).toMatchObject({ status: 'configured' });
   });
 
+  it('adds the memory blocks of the job to the run message of Claude and Codex alike, never to the system prompt', async () => {
+    const blocks = '\n\n<memory-context>\n[m1] fact\n</memory-context>';
+    const claude = serviceFixture('claude', 'line', {});
+    (claude.repository as unknown as { memoryInjection: (jobId: string) => Promise<string> }).memoryInjection = async () => blocks;
+    claude.service.kick(key);
+    await claude.service.idle();
+    expect(claude.turns[0]!.request.prompt).toBe(`hi${blocks}`);
+    expect(claude.turns[0]!.systemPrompt).not.toContain('memory-context');
+    const codex = serviceFixture('codex', 'line', {});
+    (codex.repository as unknown as { memoryInjection: (jobId: string) => Promise<string> }).memoryInjection = async () => blocks;
+    codex.service.kick(key);
+    await codex.service.idle();
+    expect(codex.runs[0]!.prompt.endsWith(blocks)).toBe(true);
+  });
+
+  it('keeps the no-local-file-memory rule out of the user message (the bridge adds it to the system prompt of every Claude run)', async () => {
+    const f = serviceFixture('claude', 'line', {});
+    f.service.kick(key);
+    await f.service.idle();
+    expect(f.turns[0]!.request.prompt).not.toContain(NO_LOCAL_FILE_MEMORY_RULE);
+  });
+
+  it('runs the job without the blocks when the memory read fails', async () => {
+    const claude = serviceFixture('claude', 'line', {});
+    (claude.repository as unknown as { memoryInjection: (jobId: string) => Promise<string> }).memoryInjection = async () => { throw new Error('db down'); };
+    claude.service.kick(key);
+    await claude.service.idle();
+    expect(claude.turns[0]!.request.prompt).toBe('hi');
+  });
+
   it('keeps Codex jobs and schedule runs on run()', async () => {
     const codex = serviceFixture('codex', 'line', {});
     codex.service.kick(key);
@@ -162,17 +202,44 @@ describe('AgentService resident path', () => {
     }
   });
 
-  it('stopChat resets the residents of that chat only', async () => {
+  it('stopChat resets the idle residents of that chat only (every generation of its identity), not the residents of another chat', async () => {
     const f = serviceFixture('claude', 'line', {});
-    await f.service.stopChat(key);
+    await f.service.stopChat(key, { jobIds: [], replay: false });
+    expect(f.this_keys.map((k) => k.hit)).toEqual([true, false, false]);
+  });
+
+  it('stopChat of a command for a chat without a Session applies it once (applyChatStop) and stops the residents; a retry applies nothing again (round 5, item 7)', async () => {
+    const f = serviceFixture('claude', 'line', {});
+    const calls: string[] = [];
+    (f.repository as unknown as { applyChatStop: (k: unknown, id: string) => Promise<unknown> }).applyChatStop = async (_k, id) => {
+      calls.push(id);
+      return { jobIds: [], replay: calls.length > 1 };
+    };
+    await f.service.stopChat(key, { commandMessageId: 'group-stop' });
+    await f.service.stopChat(key, { commandMessageId: 'group-stop' });
+    expect(calls).toEqual(['group-stop', 'group-stop']);
     expect(f.this_keys.map((k) => k.hit)).toEqual([true, false, false]);
   });
 
   it('stopChat also resets the Agent room key while the room shares the chat', async () => {
     const f = serviceFixture('claude', 'line', {});
     (f.repository as unknown as { sharesAgentRoomHistory: () => Promise<boolean> }).sharesAgentRoomHistory = async () => true;
-    await f.service.stopChat(key);
+    await f.service.stopChat(key, { jobIds: [], replay: false });
     expect(f.this_keys.map((k) => k.hit)).toEqual([true, true, false]);
+  });
+
+  it('resetChat of a /new that has no record (applied before the upgrade) stops no resident process (round 5, item 5)', async () => {
+    const f = serviceFixture('claude', 'line', {});
+    (f.repository as unknown as { resetConversationForMessage: () => Promise<unknown> }).resetConversationForMessage = async () =>
+      ({ result: 'already_applied', cancelledJobIds: [], cancelledJobs: [], recorded: false });
+    await f.service.resetChat(key, 'old-new-command');
+    expect(f.this_keys.map((k) => k.hit)).toEqual([false, false, false]);
+    // With a record the residents of the chat stop (a fresh service: the first reset released its queue, which started the fixture job).
+    const g = serviceFixture('claude', 'line', {});
+    (g.repository as unknown as { resetConversationForMessage: () => Promise<unknown> }).resetConversationForMessage = async () =>
+      ({ result: 'already_applied', cancelledJobIds: [], cancelledJobs: [], recorded: true });
+    await g.service.resetChat(key, 'recorded-new-command');
+    expect(g.this_keys.map((k) => k.hit)).toEqual([true, false, false]);
   });
 
   it('noteAgentPolicyChanged marks every resident stale', () => {

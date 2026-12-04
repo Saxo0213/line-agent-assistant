@@ -1,6 +1,6 @@
 import { generatedMessageText, useDesktopLocale, useDesktopText, useExtraText, useSafeErrorText } from '../desktop-i18n.js';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { type AgentAccountSource, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN, DEFAULT_AGENT_STATUS_ICONS, DEFAULT_AUTORESPONDER_FALLBACK, normalizeAutoresponderTrigger, validateAutoresponderConfig, type AgentStatusIcons, type AutoResponderRule, type AutoResponderSettings, type ComponentHealth, type ConversationKey, type LineAccountSummary, type McpLocalClientKind, type McpLocalClientStatus, type McpServerStatus, type ProviderStatus } from '@line-agent/contracts';
+import { type AgentAccountSource, type AgentJobSummary,AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN, DEFAULT_AGENT_STATUS_ICONS, DEFAULT_AUTORESPONDER_FALLBACK, normalizeAutoresponderTrigger, validateAutoresponderConfig, type AgentStatusIcons, type AutoResponderRule, type AutoResponderSettings, type ComponentHealth, type ConversationKey, type LineAccountSummary, type McpLocalClientKind, type McpLocalClientStatus, type McpServerStatus, type ProviderStatus } from '@line-agent/contracts';
 import type { DesktopApi } from '../../preload/api.js';
 import { isValidEmbeddedPassword } from '../../setup-protocol.js';
 import { storeSettingsTab, type SettingsTabId } from '../settings-tab-storage.js';
@@ -29,6 +29,7 @@ import { TodoAutoCaptureSwitch } from './TodoAutoCaptureSwitch.js';
 const EMPTY_PROVIDERS: ProviderStatus[] = [];
 const EMPTY_ACCOUNTS: LineAccountSummary[] = [];
 const EMPTY_CONVERSATIONS: readonly ProjectFolderChat[] = [];
+const EMPTY_JOBS: AgentJobSummary[] = [];
 
 function splitDisplayPath(path: string): { start: string; middle: string; tail: string } {
   const separator = Math.max(path.lastIndexOf('\\'), path.lastIndexOf('/'));
@@ -50,7 +51,7 @@ function splitDisplayPath(path: string): { start: string; middle: string; tail: 
   };
 }
 
-export function Settings({ api, headingRef, defaultProvider = 'claude', providers = EMPTY_PROVIDERS, agentAccountSources, agentAutoFailoverEnabled = true, addFriendBasisEnabled = false, accounts = EMPTY_ACCOUNTS, components = [], initialTab = 'system', live = null, conversations = EMPTY_CONVERSATIONS, onOpenWorkConversation = () => undefined, onNotice }: { conversations?: readonly ProjectFolderChat[]; api: DesktopApi; headingRef: React.RefObject<HTMLHeadingElement | null>; defaultProvider?: 'codex' | 'claude'; providers?: ProviderStatus[]; agentAccountSources?: AgentAccountSource[] | undefined; agentAutoFailoverEnabled?: boolean | undefined; addFriendBasisEnabled?: boolean | undefined; accounts?: LineAccountSummary[]; components?: ComponentHealth[]; initialTab?: SettingsTabId; live?: LineLoginView | null; onOpenWorkConversation?: (key: ConversationKey) => void; onNotice?: (message: string) => void }) {
+export function Settings({ api, headingRef, defaultProvider = 'claude', providers = EMPTY_PROVIDERS, agentAccountSources, agentAutoFailoverEnabled = true, addFriendBasisEnabled = false, accounts = EMPTY_ACCOUNTS, components = [], initialTab = 'system', live = null, conversations = EMPTY_CONVERSATIONS, jobs = EMPTY_JOBS, onOpenWorkConversation = () => undefined, onNotice }: { conversations?: readonly ProjectFolderChat[]; jobs?: AgentJobSummary[]; api: DesktopApi; headingRef: React.RefObject<HTMLHeadingElement | null>; defaultProvider?: 'codex' | 'claude'; providers?: ProviderStatus[]; agentAccountSources?: AgentAccountSource[] | undefined; agentAutoFailoverEnabled?: boolean | undefined; addFriendBasisEnabled?: boolean | undefined; accounts?: LineAccountSummary[]; components?: ComponentHealth[]; initialTab?: SettingsTabId; live?: LineLoginView | null; onOpenWorkConversation?: (key: ConversationKey) => void; onNotice?: (message: string) => void }) {
   const [tab, setTabState] = useState<SettingsTabId>(initialTab);
   // Only the user's own tab choices are remembered; the app's default and redirects are stored by App.
   const setTab = (next: SettingsTabId) => { setTabState(next); storeSettingsTab(next); };
@@ -89,7 +90,7 @@ export function Settings({ api, headingRef, defaultProvider = 'claude', provider
     switch (key) {
       case 'queued': return desktopText('lineReactionAmazing');
       case 'running': return desktopText('alternating');
-      case 'completed': return desktopText('lineReactionLove');
+      case 'completed': return desktopText('lineReactionRemoved');
       case 'failed': return desktopText('lineReactionSad');
       case 'cancelled': return desktopText('lineReactionFun');
       case 'interrupted': return desktopText('lineReactionOmg');
@@ -601,7 +602,7 @@ export function Settings({ api, headingRef, defaultProvider = 'claude', provider
         </form></section></div>}
       </section>
     </div>
-      : tab === 'work' ? <div role="tabpanel"><WorkRecords api={api} onOpen={onOpenWorkConversation} headingRef={headingRef} /></div>
+      : tab === 'work' ? <div role="tabpanel" className="settings-work-panel"><WorkRecords api={api} jobs={jobs} onOpen={onOpenWorkConversation} {...(onNotice ? { onNotice } : {})} headingRef={headingRef} /></div>
       : tab === 'agent' ? <div role="tabpanel" className="agent-settings">
       <div className="cards secondary-settings"><section className="panel agent-basics"><div className="panel-top"><h2>{desktopText('agentSettings')}</h2><div className="agent-basics-actions"><label>{desktopText('defaultAgent')}<select aria-label={desktopText('defaultAgent')} value={provider} onChange={(event) => { setProvider(event.target.value as 'codex' | 'claude'); setProviderDirty(true); }}><option value="claude">Claude</option><option value="codex">Codex</option></select></label><button className="primary" disabled={!workspace.trim() || agentSaving} onClick={() => void saveAgentSettings()}>{agentSaving ? desktopText('saving') : desktopText('save')}</button></div></div>{agentAccountSources && <AgentAutoFailoverSwitch api={api} enabled={agentAutoFailoverEnabled} onStatus={setStatus} />}<div className="agent-login-row">{[...providers].sort((a, b) => (a.provider === b.provider ? 0 : a.provider === 'codex' ? -1 : 1)).map((item) => <section className="agent-login-panel" key={item.provider}><div className="panel-top"><h3>{item.provider === 'codex' ? 'Codex' : 'Claude'}</h3><span className="badge">{agentStatusLabel[item.status]}</span></div>{agentAccountSources ? <AgentAccountSources api={api} provider={item.provider} sources={agentAccountSources} onStatus={setStatus} /> : <AgentProviderAuthControl api={api} providerStatus={item} onStatus={setStatus} />}</section>)}</div><div className="agent-setting-section agent-workspace-row"><label htmlFor="agent-workspace-path">{desktopText('workspace')}</label><div className="path-picker"><input id="agent-workspace-path" aria-label={desktopText('agentWorkspace')} value={workspace} onChange={(event) => setWorkspace(event.target.value)} placeholder={desktopText('forExampleDProjectsWorkspace')} /><button onClick={() => void chooseAgentWorkspace()}>{desktopText('chooseFolder')}</button></div></div>
         </section></div>

@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
-import { AGENT_ROOM_KEY } from '@line-agent/contracts';
+import { AGENT_ROOM_KEY, AgentProviderSchema } from '@line-agent/contracts';
+import { compareProviderLockOrder, PROVIDER_LOCK_ORDER } from './agent-sessions.js';
 import { AgentRepository, type SessionKey } from './agent-repository.js';
 import { AccountRepository } from './account-repository.js';
 import { AccountSourceRepository } from './account-source-repository.js';
-import { routeKeyFor } from './pending-turn-repository.js';
+import { PendingTurnRepository, routeKeyFor } from './pending-turn-repository.js';
 import { createTestDatabase } from './test-database.js';
 
 const database = process.env.TEST_DATABASE_URL ? describe : describe.skip;
@@ -194,6 +195,290 @@ database('AgentRepository routes and continuations (real database)', () => {
       }
       expect((await pool.query('SELECT 1 FROM agent_jobs WHERE retry_of_job_id = $1', [origin.jobId])).rowCount).toBe(0);
       expect(await agents.enqueueContinuation({ originJobId: origin.jobId, prompt: 'continue', controlEpoch })).not.toBeNull();
+    });
+
+    /** A failed job that waits for its rate-limit timer: failed, a PROVIDER_RATE_LIMITED event, ended now, no continuation. */
+    async function rateLimitedLineJob(chatId: string, generation = 0) {
+      const origin = await failedLineJob(chatId);
+      await pool.query('UPDATE agent_jobs SET generation = $2, completed_at = now() WHERE job_id = $1', [origin.jobId, generation]);
+      await pool.query(`INSERT INTO agent_events (job_id, event) VALUES ($1, '{"type":"failed","code":"PROVIDER_RATE_LIMITED","message":"m","retryable":true}'::jsonb)`, [origin.jobId]);
+      return origin;
+    }
+    const statusOfJob = async (jobId: string) => (await pool.query('SELECT status FROM agent_jobs WHERE job_id = $1', [jobId])).rows[0].status as string;
+    const waits = (jobId: string) => agents.hasFailoverWait(jobId, { rateLimit: true, windowMs: 300_000 });
+
+    it('a /stop while a rate-limit retry waits cancels the failed origin; the timer then creates no job (round 8)', async () => {
+      const origin = await rateLimitedLineJob('wait-stop');
+      expect(await waits(origin.jobId)).toBe(true);
+      const cancelled = await agents.cancelConversationJobs(chatKey('wait-stop'));
+      expect(cancelled.map((item) => item.jobId)).toEqual([origin.jobId]);
+      expect(await statusOfJob(origin.jobId)).toBe('cancelled');
+      expect(await waits(origin.jobId)).toBe(false);
+      expect(await agents.enqueueContinuation({ originJobId: origin.jobId, prompt: 'timer', workerInstanceId: workerId, controlEpoch })).toBeNull();
+      expect((await pool.query('SELECT 1 FROM agent_jobs WHERE retry_of_job_id = $1', [origin.jobId])).rowCount).toBe(0);
+    });
+
+    it('a stop between the failure of the job and recordFailure: no pending row, no job, no code check (round 9)', async () => {
+      // The job failed (no failed event and no pending row exist yet: the failure path writes them later).
+      const origin = await failedLineJob('wait-race');
+      await pool.query('UPDATE agent_jobs SET completed_at = now() WHERE job_id = $1', [origin.jobId]);
+      const { PendingTurnRepository } = await import('./pending-turn-repository.js');
+      const store = new PendingTurnRepository(pool);
+      expect(await agents.cancelConversationJobs(chatKey('wait-race'))).toHaveLength(1);
+      expect(await statusOfJob(origin.jobId)).toBe('cancelled');
+      const lineageKey = routeKeyFor({ accountId: 'account-A', chatType: 'direct', chatId: 'wait-race', provider: 'claude', sourceType: 'line' });
+      expect(await store.recordFailure({ originJobId: origin.jobId, lineageKey, userText: 'work', provider: 'claude', sourceId: 'claude',
+        hadToolActivity: false, hadEffectiveOutput: false, error: 'limit' })).toBe('cancelled');
+      expect((await pool.query('SELECT 1 FROM agent_pending_turns WHERE origin_job_id = $1', [origin.jobId])).rowCount).toBe(0);
+      expect(await agents.enqueueContinuation({ originJobId: origin.jobId, prompt: 'replay', workerInstanceId: workerId, controlEpoch })).toBeNull();
+      expect((await pool.query('SELECT 1 FROM agent_jobs WHERE retry_of_job_id = $1', [origin.jobId])).rowCount).toBe(0);
+    });
+
+    it('a /new while a rate-limit retry waits: the timer creates no job, not even one of the new generation (round 8)', async () => {
+      const origin = await rateLimitedLineJob('wait-new');
+      const reset = await agents.resetGeneration({ ...sessionKey('wait-new', 'claude') });
+      expect(reset.generation).toBe(1);
+      expect(reset.cancelledJobIds).toContain(origin.jobId);
+      expect(await statusOfJob(origin.jobId)).toBe('cancelled');
+      expect(await agents.enqueueContinuation({ originJobId: origin.jobId, prompt: 'timer', workerInstanceId: workerId, controlEpoch })).toBeNull();
+      expect((await pool.query("SELECT 1 FROM agent_jobs WHERE chat_id = 'wait-new' AND status IN ('queued', 'running')")).rowCount).toBe(0);
+    });
+
+    it('a pending quota row of the chat becomes superseded by a stop; the replay entry refuses it and the row stays final (round 8)', async () => {
+      const origin = await failedLineJob('wait-row');
+      const { PendingTurnRepository } = await import('./pending-turn-repository.js');
+      const store = new PendingTurnRepository(pool);
+      const row = (await store.recordFailure({ originJobId: origin.jobId, lineageKey: routeKeyFor({ accountId: 'account-A', chatType: 'direct', chatId: 'wait-row', provider: 'claude', sourceType: 'line' }),
+        userText: 'work', provider: 'claude', sourceId: 'claude', hadToolActivity: false, hadEffectiveOutput: false, error: 'limit' }))!;
+      expect(await waits(origin.jobId)).toBe(true);
+      await agents.cancelConversationJobs(chatKey('wait-row'));
+      expect((await store.get(row.pendingId))!.status).toBe('superseded');
+      expect(await waits(origin.jobId)).toBe(false);
+      expect(await store.claimSafe(row.pendingId, 'codex')).toBeNull();
+      expect(await agents.enqueueContinuation({ originJobId: origin.jobId, prompt: 'replay', workerInstanceId: workerId, controlEpoch })).toBeNull();
+      expect(await store.markCompleted(row.pendingId)).toBe(false);
+      expect(await store.requireConfirmation(row.pendingId, 'x')).toBe(false);
+      expect((await store.get(row.pendingId))!.status).toBe('superseded');
+    });
+
+    it('the UI stop and the UI new session cancel a waiting Agent room job the same way (round 8)', async () => {
+      await agents.enqueueUiJob({ requestId: 'wait-ui', provider: 'claude', prompt: 'ui work', workspacePath: 'C:\\work' });
+      const uiJob = (await pool.query("SELECT job_id FROM agent_jobs WHERE source_request_id = 'wait-ui'")).rows[0].job_id as string;
+      await pool.query("UPDATE agent_jobs SET status = 'failed', completed_at = now() WHERE job_id = $1", [uiJob]);
+      await pool.query(`INSERT INTO agent_events (job_id, event) VALUES ($1, '{"type":"failed","code":"PROVIDER_RATE_LIMITED","message":"m","retryable":true}'::jsonb)`, [uiJob]);
+      expect(await waits(uiJob)).toBe(true);
+      const cancelled = await agents.cancelConversationJobs(AGENT_ROOM_KEY);
+      expect(cancelled.map((item) => item.jobId)).toContain(uiJob);
+      expect(await agents.enqueueContinuation({ originJobId: uiJob, prompt: 'timer' })).toBeNull();
+      await agents.enqueueUiJob({ requestId: 'wait-ui-2', provider: 'claude', prompt: 'ui work 2', workspacePath: 'C:\\work' });
+      const second = (await pool.query("SELECT job_id FROM agent_jobs WHERE source_request_id = 'wait-ui-2'")).rows[0].job_id as string;
+      await pool.query("UPDATE agent_jobs SET status = 'failed', completed_at = now() WHERE job_id = $1", [second]);
+      await pool.query(`INSERT INTO agent_events (job_id, event) VALUES ($1, '{"type":"failed","code":"PROVIDER_RATE_LIMITED","message":"m","retryable":true}'::jsonb)`, [second]);
+      const reset = await agents.resetGeneration({ ...AGENT_ROOM_KEY, provider: 'claude', sourceType: 'ui' });
+      expect(reset.cancelledJobIds).toContain(second);
+      expect(await agents.enqueueContinuation({ originJobId: second, prompt: 'timer' })).toBeNull();
+    });
+  });
+
+  describe('account source row first (round 11)', () => {
+    it('applyRoute takes the source row before any provider session row: while the removal holds the source, applyRoute waits holding no session row, and then stops with the removed-source error (no deadlock)', async () => {
+      const chatId = 'route-source-first';
+      await chat(chatId);
+      const managed = await new AccountSourceRepository(pool).add({ provider: 'claude', label: 'source first' });
+      const job = await lineJob(chatId);
+      await agents.bindSession({ ...sessionKey(chatId, 'claude'), externalSessionId: 'ext-first', workspacePath: 'C:\\work', generation: 0 });
+      await pool.query('UPDATE agent_sessions SET account_source_id = $3 WHERE chat_type = $1 AND chat_id = $2', ['direct', chatId, managed.sourceId]);
+      const removal = await pool.connect();
+      const probe = await pool.connect();
+      try {
+        // The first statement of AccountSourceRepository.remove: the source row FOR UPDATE.
+        await removal.query('BEGIN');
+        await removal.query('SELECT 1 FROM agent_account_sources WHERE source_id = $1 FOR UPDATE', [managed.sourceId]);
+        let settled = false;
+        const routing = agents.applyRoute({ jobId: job, sessionKey: sessionKey(chatId, 'claude'), sessionGeneration: 0, provider: 'claude', sourceId: managed.sourceId })
+          .then(() => 'applied', (error: Error) => error.message).finally(() => { settled = true; });
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(settled).toBe(false);
+        // applyRoute holds no provider session row yet: the removal can lock and clear it (the second step of remove).
+        await probe.query('BEGIN');
+        await expect(probe.query("SELECT 1 FROM agent_sessions WHERE chat_type = 'direct' AND chat_id = $1 AND provider = 'claude' FOR UPDATE NOWAIT", [chatId])).resolves.toBeDefined();
+        await probe.query('ROLLBACK');
+        await removal.query('UPDATE agent_sessions SET account_source_id = NULL, external_session_id = NULL WHERE account_source_id = $1', [managed.sourceId]);
+        await removal.query('DELETE FROM agent_account_sources WHERE source_id = $1', [managed.sourceId]);
+        await removal.query('COMMIT');
+        expect(await routing).toBe('Agent account source was removed');
+      } finally {
+        await removal.query('ROLLBACK').catch(() => undefined);
+        await probe.query('ROLLBACK').catch(() => undefined);
+        removal.release(); probe.release();
+      }
+    });
+  });
+
+  describe('one provider lock order (round 10)', () => {
+    it('the order helper is the AgentProviderSchema.options order and sorts providers in it', () => {
+      expect([...PROVIDER_LOCK_ORDER]).toEqual([...AgentProviderSchema.options]);
+      expect((['claude', 'codex'] as const).slice().sort(compareProviderLockOrder)).toEqual([...AgentProviderSchema.options]);
+    });
+
+    it('lockChatProviderSessions takes the first provider of the order first: while another transaction holds it, the stop holds no other row; no deadlock when that transaction then takes the second row', async () => {
+      const chatId = 'lock-order-chat';
+      const first = PROVIDER_LOCK_ORDER[0]!;
+      const second = PROVIDER_LOCK_ORDER[1]!;
+      for (const provider of PROVIDER_LOCK_ORDER) {
+        await pool.query("INSERT INTO agent_sessions (chat_type, chat_id, provider, source_type) VALUES ('direct', $1, $2, 'line') ON CONFLICT DO NOTHING", [chatId, provider]);
+      }
+      const rowSql = (provider: string, suffix: string) => `SELECT 1 FROM agent_sessions WHERE chat_type = 'direct' AND chat_id = '${chatId}' AND provider = '${provider}' AND source_type = 'line' ${suffix}`;
+      // The routing of a job (applyRoute) takes the rows in the lock order: the first row now, the second one later.
+      const routing = await pool.connect();
+      const stopping = await pool.connect();
+      const probe = await pool.connect();
+      try {
+        await routing.query('BEGIN');
+        await routing.query(rowSql(first, 'FOR UPDATE'));
+        await stopping.query('BEGIN');
+        let stopDone = false;
+        const stop = agents.lockChatProviderSessions(stopping, { chatType: 'direct', chatId }).then(() => { stopDone = true; });
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(stopDone).toBe(false);
+        // The stop waits on the FIRST row and holds nothing else: the second row is free.
+        await probe.query('BEGIN');
+        await expect(probe.query(rowSql(second, 'FOR UPDATE NOWAIT'))).resolves.toBeDefined();
+        await probe.query('ROLLBACK');
+        // The routing takes the second row: no cycle, no deadlock error.
+        await routing.query(rowSql(second, 'FOR UPDATE'));
+        await routing.query('COMMIT');
+        await stop;
+        expect(stopDone).toBe(true);
+        await stopping.query('COMMIT');
+      } finally {
+        await routing.query('ROLLBACK').catch(() => undefined);
+        await stopping.query('ROLLBACK').catch(() => undefined);
+        await probe.query('ROLLBACK').catch(() => undefined);
+        routing.release(); stopping.release(); probe.release();
+      }
+    });
+  });
+
+  describe('each lock waits before it takes the next row (round 12)', () => {
+    const first = PROVIDER_LOCK_ORDER[0]!;
+    const second = PROVIDER_LOCK_ORDER[1]!;
+    const wait = () => new Promise((resolve) => setTimeout(resolve, 300));
+
+    it('applyRoute ensures and locks each provider row in turn: while another transaction holds the first row, the missing second row is not inserted yet', async () => {
+      const chatId = 'route-ensure-then-lock';
+      await chat(chatId);
+      await pool.query("INSERT INTO agent_sessions (chat_type, chat_id, provider, source_type) VALUES ('direct', $1, $2, 'line')", [chatId, first]);
+      const managed = await new AccountSourceRepository(pool).add({ provider: second, label: 'ensure then lock' });
+      const job = await lineJob(chatId, { provider: first });
+      const holder = await pool.connect();
+      try {
+        await holder.query('BEGIN');
+        await holder.query("SELECT 1 FROM agent_sessions WHERE chat_type = 'direct' AND chat_id = $1 AND provider = $2 AND source_type = 'line' FOR UPDATE", [chatId, first]);
+        let settled = false;
+        const routing = agents.applyRoute({ jobId: job, sessionKey: sessionKey(chatId, first), sessionGeneration: 0, provider: second, sourceId: managed.sourceId })
+          .finally(() => { settled = true; });
+        await wait();
+        expect(settled).toBe(false);
+        expect(await sessionRow(chatId, second)).toBeUndefined();
+        await holder.query('COMMIT');
+        expect((await routing).switched).toBe(true);
+        expect(await sessionRow(chatId, second)).toBeDefined();
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        holder.release();
+      }
+    });
+
+    it('setJobAccountSource takes the source row before the job row', async () => {
+      const chatId = 'job-source-first';
+      await chat(chatId);
+      const managed = await new AccountSourceRepository(pool).add({ provider: first, label: 'job source first' });
+      const job = await lineJob(chatId, { provider: first });
+      const removal = await pool.connect();
+      const probe = await pool.connect();
+      try {
+        await removal.query('BEGIN');
+        await removal.query('SELECT 1 FROM agent_account_sources WHERE source_id = $1 FOR UPDATE', [managed.sourceId]);
+        let settled = false;
+        const setting = agents.setJobAccountSource(job, managed.sourceId).finally(() => { settled = true; });
+        await wait();
+        expect(settled).toBe(false);
+        await probe.query('BEGIN');
+        await expect(probe.query('SELECT 1 FROM agent_jobs WHERE job_id = $1 FOR UPDATE NOWAIT', [job])).resolves.toBeDefined();
+        await probe.query('ROLLBACK');
+        await removal.query('ROLLBACK');
+        await setting;
+        expect(await agents.jobAccountSource(job)).toBe(managed.sourceId);
+      } finally {
+        await removal.query('ROLLBACK').catch(() => undefined);
+        await probe.query('ROLLBACK').catch(() => undefined);
+        removal.release(); probe.release();
+      }
+    });
+
+    it('bindActiveJob takes the new job row before the pending row', async () => {
+      const chatId = 'pending-bind-job-first';
+      await chat(chatId);
+      const origin = await lineJob(chatId, { provider: first });
+      const next = await lineJob(chatId, { provider: first, status: 'queued' });
+      const pendingId = randomUUID();
+      await pool.query(
+        `INSERT INTO agent_pending_turns (pending_id, origin_job_id, active_job_id, lineage_key, user_text, origin_provider, last_provider, status,
+           had_tool_activity, had_effective_output, attempted_source_ids, attempt_count)
+         VALUES ($1, $2, $2, $3, 'text', $4, $4, 'pending', false, false, '{}'::text[], 0)`, [pendingId, origin, `lineage-${pendingId}`, first]);
+      const holder = await pool.connect();
+      const probe = await pool.connect();
+      try {
+        await holder.query('BEGIN');
+        await holder.query('SELECT 1 FROM agent_jobs WHERE job_id = $1 FOR UPDATE', [next]);
+        let settled = false;
+        const binding = new PendingTurnRepository(pool).bindActiveJob(pendingId, next).finally(() => { settled = true; });
+        await wait();
+        expect(settled).toBe(false);
+        await probe.query('BEGIN');
+        await expect(probe.query('SELECT 1 FROM agent_pending_turns WHERE pending_id = $1 FOR UPDATE NOWAIT', [pendingId])).resolves.toBeDefined();
+        await probe.query('ROLLBACK');
+        await holder.query('ROLLBACK');
+        expect(await binding).toBe(true);
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        await probe.query('ROLLBACK').catch(() => undefined);
+        holder.release(); probe.release();
+      }
+    });
+
+    it('lockChatProviderSessions without the create option creates no row, even when the key has an account id (the stop path)', async () => {
+      const chatId = 'stop-creates-no-rows';
+      await chat(chatId);
+      const stopping = await pool.connect();
+      try {
+        await stopping.query('BEGIN');
+        await agents.lockChatProviderSessions(stopping, { accountId: 'account-A', chatType: 'direct', chatId } as { chatType: string; chatId: string });
+        await stopping.query('COMMIT');
+        for (const provider of PROVIDER_LOCK_ORDER) expect(await sessionRow(chatId, provider)).toBeUndefined();
+      } finally {
+        await stopping.query('ROLLBACK').catch(() => undefined);
+        stopping.release();
+      }
+    });
+
+    it('lockChatProviderSessions with the create option creates and locks every missing provider row (the close path)', async () => {
+      const chatId = 'close-ensure-rows';
+      await chat(chatId);
+      const closing = await pool.connect();
+      try {
+        await closing.query('BEGIN');
+        await agents.lockChatProviderSessions(closing, { chatType: 'direct', chatId }, { create: { accountId: 'account-A' } });
+        for (const provider of PROVIDER_LOCK_ORDER) expect(await sessionRow(chatId, provider)).toBeUndefined();
+        const own = await closing.query("SELECT provider FROM agent_sessions WHERE chat_type = 'direct' AND chat_id = $1 AND source_type = 'line'", [chatId]);
+        expect(own.rows.map((row: { provider: string }) => row.provider).sort()).toEqual([...PROVIDER_LOCK_ORDER].sort());
+        await closing.query('COMMIT');
+        for (const provider of PROVIDER_LOCK_ORDER) expect(await sessionRow(chatId, provider)).toBeDefined();
+      } finally {
+        await closing.query('ROLLBACK').catch(() => undefined);
+        closing.release();
+      }
     });
   });
 });

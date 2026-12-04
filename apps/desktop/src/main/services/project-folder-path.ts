@@ -6,7 +6,7 @@ import { win32 } from 'node:path';
  * Every path is compared in its canonical form (`fs.realpath`: junctions and symlinks resolved), case-insensitively.
  */
 export interface ProjectPathPolicy {
-  /** Nothing equal to or below these may be bound (Windows directory, Program Files, ProgramData). */
+  /** Nothing equal to, below, or above these may be bound (Windows directory, Program Files, ProgramData). */
   forbiddenTrees: readonly string[];
   /** Nothing equal to, below, or above these may be bound (app data, installation, the Agent workspace and its parents). */
   protectedPaths: readonly string[];
@@ -72,10 +72,11 @@ export async function validateProjectFolderPath(raw: string, policy: ProjectPath
   } catch { return { ok: false, reason: 'not_found' }; }
   if (!(DRIVE_PATH.test(real) || UNC_PATH.test(real))) return { ok: false, reason: 'forbidden' };
   const target = comparable(real);
-  // Drive root (`D:\`) and UNC share root (`\\server\share`).
-  if (comparable(win32.parse(real).root) === target) return { ok: false, reason: 'forbidden' };
+  // A drive root or UNC share root follows the same rules as any folder; `C:\` is refused because it holds the Windows directory.
   for (const tree of policy.forbiddenTrees) {
-    for (const candidate of new Set([comparable(tree), comparable(await canonicalOrSelf(tree))])) if (isInside(candidate, target)) return { ok: false, reason: 'forbidden' };
+    for (const candidate of new Set([comparable(tree), comparable(await canonicalOrSelf(tree))])) {
+      if (isInside(candidate, target) || isInside(target, candidate)) return { ok: false, reason: 'forbidden' };
+    }
   }
   const workspace = policy.workspace ? await policy.workspace().catch(() => null) : null;
   for (const protectedPath of [...policy.protectedPaths, ...(workspace ? [workspace] : [])]) {

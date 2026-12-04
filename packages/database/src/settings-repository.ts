@@ -44,7 +44,31 @@ export function resolveAgentRuntimeSettings(raw: Readonly<Record<string, unknown
 /** Switch of the automatic provider and source failover (P5, plan D26). Stored as a raw boolean; a missing or malformed row means true. */
 export const AGENT_AUTO_FAILOVER_KEY = 'agent_auto_failover_enabled';
 
-const appSettingKeys = new Set(['default_provider', 'workspace_path', 'attachment_root', 'attachment_auto_attempt_limit', 'show_agent_status_markers', 'agent_status_icons', 'agent_status_rotation_interval_seconds', 'manual_unsend_window', 'agent_persona_description', 'agent_persona_liveliness', AGENT_AUTO_FAILOVER_KEY, ...AGENT_RUNTIME_SETTING_KEYS]);
+/** Which providers run a direct-chat job in segments (plan, item, closing). A missing or malformed row means 'codex'. */
+export const CONVERSATION_SEGMENT_MODE_KEY = 'conversation_segment_mode';
+export type ConversationSegmentMode = 'codex' | 'all';
+
+/**
+ * App setting keys of the memory thresholds. The duplicate threshold is a number from 0 to 1. The vector margin is a number from 0 to 0.5
+ * (how far a cosine must be above the mean cosine of the search). No value or an invalid value means the code default. There is no UI.
+ */
+export const MEMORY_DUPLICATE_THRESHOLD_KEY = 'memory_duplicate_threshold';
+export const MEMORY_VECTOR_MIN_MARGIN_KEY = 'memory_vector_min_margin';
+
+export interface MemoryThresholds { duplicateThreshold?: number; vectorMinMargin?: number }
+
+const rangeNumber = (max: number) => (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= max ? value : undefined;
+const unitNumber = rangeNumber(1);
+const marginNumber = rangeNumber(0.5);
+
+/** Reads the two memory thresholds from raw setting values. A field is absent when the value is missing or outside its range. Pure function. */
+export function resolveMemoryThresholds(raw: Readonly<Record<string, unknown>>): MemoryThresholds {
+  const duplicate = unitNumber(raw[MEMORY_DUPLICATE_THRESHOLD_KEY]);
+  const margin = marginNumber(raw[MEMORY_VECTOR_MIN_MARGIN_KEY]);
+  return { ...(duplicate === undefined ? {} : { duplicateThreshold: duplicate }), ...(margin === undefined ? {} : { vectorMinMargin: margin }) };
+}
+
+const appSettingKeys = new Set([MEMORY_DUPLICATE_THRESHOLD_KEY, MEMORY_VECTOR_MIN_MARGIN_KEY, 'default_provider', 'workspace_path', 'attachment_root', 'attachment_auto_attempt_limit', 'show_agent_status_markers', 'agent_status_icons', 'agent_status_rotation_interval_seconds', 'manual_unsend_window', 'agent_persona_description', 'agent_persona_liveliness', AGENT_AUTO_FAILOVER_KEY, CONVERSATION_SEGMENT_MODE_KEY, ...AGENT_RUNTIME_SETTING_KEYS]);
 
 export type ConversationSettings = { attachmentAutoAttemptLimit: number; showAgentStatusMarkers: boolean; agentStatusIcons: AgentStatusIcons; agentStatusRotationIntervalSeconds: number };
 
@@ -74,6 +98,7 @@ export const LINE_ADD_FRIEND_BASIS_KEY = 'line_add_friend_basis';
 export const LINE_OWN_TICKET_KEY = 'line_own_ticket';
 
 export const OFFICIAL_LINE_BUILD_TRUST_KEY = 'official_line_build_trust';
+export const OFFICIAL_THUMB_KEY = 'official_thumb_key';
 /** Toggle of the automatic download of new External Monitor attachments through the download bridge. Value: {"enabled": boolean}. */
 export const EXTERNAL_BRIDGE_AUTO_DOWNLOAD_KEY = 'external_bridge_auto_download';
 
@@ -160,6 +185,24 @@ export class SettingsRepository {
   async getOfficialBuildTrust(): Promise<unknown | null> {
     const result = await this.pool.query<{ value: unknown }>('SELECT value FROM app_settings WHERE key = $1', [OFFICIAL_LINE_BUILD_TRUST_KEY]);
     return result.rows[0]?.value ?? null;
+  }
+
+  /** The single persisted official-LINE thumbnail key record (the key is DPAPI-protected by the desktop main process). */
+  async getOfficialThumbKey(): Promise<unknown | null> {
+    const result = await this.pool.query<{ value: unknown }>('SELECT value FROM app_settings WHERE key = $1', [OFFICIAL_THUMB_KEY]);
+    return result.rows[0]?.value ?? null;
+  }
+
+  /** A null value removes the row. */
+  async setOfficialThumbKey(value: object | null): Promise<void> {
+    if (value === null) {
+      await this.pool.query('DELETE FROM app_settings WHERE key = $1', [OFFICIAL_THUMB_KEY]);
+      return;
+    }
+    await this.pool.query(
+      'INSERT INTO app_settings (key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()',
+      [OFFICIAL_THUMB_KEY, JSON.stringify(value)],
+    );
   }
 
   async setOfficialBuildTrust(value: object): Promise<void> {
@@ -290,6 +333,13 @@ export class SettingsRepository {
     const result = await this.pool.query<{ key: string; value: unknown }>(
       'SELECT key, value FROM app_settings WHERE key = ANY($1::text[])', [[...AGENT_RUNTIME_SETTING_KEYS]]);
     return resolveAgentRuntimeSettings(Object.fromEntries(result.rows.map((row) => [row.key, row.value])));
+  }
+
+  /** The memory thresholds, read at each call so a change applies without a restart. An absent field means the code default. */
+  async getMemoryThresholds(): Promise<MemoryThresholds> {
+    const result = await this.pool.query<{ key: string; value: unknown }>(
+      'SELECT key, value FROM app_settings WHERE key = ANY($1::text[])', [[MEMORY_DUPLICATE_THRESHOLD_KEY, MEMORY_VECTOR_MIN_MARGIN_KEY]]);
+    return resolveMemoryThresholds(Object.fromEntries(result.rows.map((row) => [row.key, row.value])));
   }
 
   async getConversationSettings(): Promise<ConversationSettings> {
@@ -453,6 +503,17 @@ export class SettingsRepository {
   async setAgentAutoFailoverEnabled(enabled: boolean): Promise<void> {
     if (typeof enabled !== 'boolean') throw new Error('Agent auto failover must be a boolean');
     await this.setAppSetting(AGENT_AUTO_FAILOVER_KEY, enabled);
+  }
+
+  /** Segment mode of direct-chat jobs. A missing or invalid row means 'codex'. */
+  async getConversationSegmentMode(): Promise<ConversationSegmentMode> {
+    const value = await this.getAppSetting(CONVERSATION_SEGMENT_MODE_KEY);
+    return value === 'all' ? 'all' : 'codex';
+  }
+
+  async setConversationSegmentMode(mode: ConversationSegmentMode): Promise<void> {
+    if (mode !== 'codex' && mode !== 'all') throw new Error("Conversation segment mode must be 'codex' or 'all'");
+    await this.setAppSetting(CONVERSATION_SEGMENT_MODE_KEY, mode);
   }
 
   async setAppSetting(key: string, value: string | boolean | number): Promise<void> {

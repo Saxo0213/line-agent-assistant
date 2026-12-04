@@ -462,7 +462,9 @@ export const AgentJobSummarySchema = z.strictObject({
    * Stamped by Main for jobs the Agent room shows (its own, or the admin's direct LINE chat while that chat is shared), and
    * 'schedule' for scheduled runs, which the Jobs page lists but the Agent room never shows.
    */
-  origin: z.enum(['agent_room', 'line_admin_direct', 'schedule']).optional(),
+  origin: z.enum(['agent_room', 'line_admin_direct', 'schedule', 'worker']).optional(),
+  /** The main Agent job that started this job (only a worker job has it). */
+  parentJobId: IdSchema.optional(),
   /** Files attached in the Agent room, for display only (no paths). Absent when there are none. */
   attachments: z.array(AgentAttachmentSummarySchema).max(10).optional(),
 });

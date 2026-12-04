@@ -47,10 +47,13 @@ windows('project folder path validation', () => {
     expect(await validateProjectFolderPath(file, policy)).toEqual({ ok: false, reason: 'not_found' });
   });
 
-  it('refuses drive roots', async () => {
+  it('refuses a drive root that holds a forbidden tree, protected path or profile root, and accepts a root that holds none', async () => {
     const root = parse(base).root;
     expect(await validateProjectFolderPath(root, policy)).toEqual({ ok: false, reason: 'forbidden' });
     expect(await validateProjectFolderPath(root.replace(/\\$/, ''), policy)).toMatchObject({ ok: false });
+    const clean: ProjectPathPolicy = { forbiddenTrees: [], protectedPaths: [], profileRoots: [] };
+    expect(await validateProjectFolderPath(root, clean)).toEqual({ ok: true, path: root });
+    expect(await validateProjectFolderPath(root, { ...clean, forbiddenTrees: [join(base, 'Windows')] })).toEqual({ ok: false, reason: 'forbidden' });
   });
 
   it.each([
@@ -107,7 +110,7 @@ windows('project folder path validation', () => {
     expect(await validateProjectFolderPath(`${base}\\a*b`, policy)).toEqual({ ok: false, reason: 'not_found' });
   });
 
-  it('refuses a UNC share root and accepts a folder below it (syntax and root rule only)', async () => {
+  it('treats a UNC share root like any folder (syntax only)', async () => {
     // The share does not exist here, so both stay not_found; the root rule is covered through the real drive-root case above.
     expect(await validateProjectFolderPath('\\\\no-such-host-for-test\\share', policy)).toMatchObject({ ok: false });
     expect(await validateProjectFolderPath('\\\\no-such-host-for-test\\share\\Projects', policy)).toEqual({ ok: false, reason: 'not_found' });

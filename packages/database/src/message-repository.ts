@@ -15,7 +15,7 @@ import { loadChatEventNames } from './content-bridge/chat-event-names.js';
 import { nativeReactions, type MessageReaction } from './native-reactions.js';
 import { lockAgentSession } from './agent-sessions.js';
 import { expandAgentLineage, mergeLineageConversations, resolveAgentLineage } from './agent-lineage.js';
-import { promptWithContactCards } from './agent-contact-cards.js';
+import { formatContactCardBlock, parseStoredContact, promptWithContactCards } from './agent-contact-cards.js';
 import { stageSystemLoginObservation, upsertCommunityMemberNames, lockMonitorAgentReceipt, lockMonitorRouteReceipt, projectMonitorAgentReceipt, type ExternalMonitorAgentReceipt, type ExternalObservation } from './external-monitor-repository.js';
 
 export type ReadPositionChange = Readonly<{ key: ConversationKey; messageId: string }>;
@@ -95,7 +95,9 @@ function squareObservation(envelope: ArchiveInboundEnvelope): ExternalObservatio
 }
 
 export type RoutingDecision =
-  | { eligible: false; action?: 'ignore' | 'stop' | 'new' | 'status'; primaryAdminSenderId?: string }
+  /** `session`: the message enters the conversation Session of a direct chat; the admission creates no job for it. */
+  /** `unrouted`: a check of the message failed (an ownership lookup). It gets no route and no job, so the heal of the unrouted live messages asks again. */
+  | { eligible: false; action?: 'ignore' | 'stop' | 'new' | 'status' | 'session' | 'unrouted'; primaryAdminSenderId?: string }
   | { eligible: false; workspaceFailure: { provider: AgentProvider; prompt: string; workspacePath: string | null;
       code: 'INVALID_WORKSPACE'; reason: string }; authorization?: AgentAdmissionAuthorization; primaryAdminSenderId?: string }
   | { eligible: true; provider: AgentProvider; prompt: string; workspacePath: string;
@@ -103,7 +105,10 @@ export type RoutingDecision =
 
 export type PendingRouteAction = 'stop' | 'new' | 'status';
 export type PendingRoute = { key: ConversationKey; messageId: string };
-export type UnroutedLiveSourceMessage = Readonly<{ observationId: string; envelope: InboundEnvelope | null; receiptMode: 'ACTIVE_CONTROL' | 'MONITOR_ONLY' | 'PAUSED'; receiptControlEpoch: number; sensitive: boolean }>;
+export type UnroutedLiveSourceMessage = Readonly<{ observationId: string; envelope: InboundEnvelope | null; receiptMode: 'ACTIVE_CONTROL' | 'MONITOR_ONLY' | 'PAUSED'; receiptControlEpoch: number; sensitive: boolean;
+  /** An applied `/stop` or `/new` of the same chat arrived after this message: it must not enter the Session at heal time (it gets an `ignore` route). */
+  olderThanAppliedCommand: boolean }>;
+export type PendingCommandRoute = { key: ConversationKey; messageId: string; action: 'stop' | 'new' };
 
 export interface IngestResult {
   disposition: 'inserted' | 'duplicate';
@@ -187,6 +192,22 @@ export interface Attachment {
   externalSource: boolean;
 }
 
+/** Source row of one External Monitor attachment (table external_attachment_sources). */
+export type ExternalAttachmentSourceKind = 'saved' | 'original' | 'original_preview' | 'thumbnail';
+export type ExternalAttachmentSourceStatus = 'ready' | 'thumb_ready' | 'not_cached' | 'hmac_failed' | 'key_missing' | 'format_invalid';
+export interface ExternalAttachmentSource {
+  attachmentId: string;
+  accountId: string;
+  /** Path of the official cache file, relative to the official cache root, with `/` separators. */
+  originalCachePath: string | null;
+  sourceKind: ExternalAttachmentSourceKind | null;
+  sourceStatus: ExternalAttachmentSourceStatus;
+  /** Managed path of the preview file (reduced original or thumbnail), or null. */
+  thumbnailRelativePath: string | null;
+  thumbnailSha256: string | null;
+  checkedAt: string;
+}
+
 /** Splits the stored `raw` of an attachment message into the worker message and the native envelope. */
 export function attachmentRawFields(raw: Record<string, JsonValue>): { lineMessage: JsonValue; nativeEnvelope: JsonValue | null } {
   return { lineMessage: raw.message ?? raw, nativeEnvelope: raw.native ?? null };
@@ -226,6 +247,8 @@ export type AttachmentStateRecord = {
   sizeBytes: number; status: Attachment['status']; canRetryManually: boolean;
   /** Why a queued attachment cannot download now. It is absent when the row has no block reason. */
   blockReason?: AttachmentBlockReason;
+  /** Set for a not-ready image that has a preview file. It never holds a path or hash. */
+  previewKind?: 'original_preview' | 'thumbnail';
 };
 export type TerminalAttachmentErrorRecord = Pick<AttachmentActivityRecord, 'accountId' | 'chatType' | 'chatId' | 'kind' | 'status' | 'retryCount' | 'updatedAt'>;
 
@@ -366,6 +389,115 @@ const toSendAttachment = (row: SendAttachmentRow): SendAttachment => ({
   attachmentId: row.attachment_id, accountId: row.account_id, kind: row.kind, name: row.name, status: row.status, relativePath: row.relative_path,
   sha256: row.sha256, sizeBytes: row.size_bytes === null ? null : Number(row.size_bytes),
 });
+
+type LineJobRow = { job_id: string; status: 'queued' | 'failed'; revision: string };
+
+/**
+ * Admission authority of the worker of an account. Locks account_control and the account row (shared) in the caller's transaction.
+ * `current` is false when the worker lease, the control epoch or the logged-in source no longer match. `mode` is the account mode.
+ */
+async function checkAdmissionAuthority(client: PoolClient, accountId: string, workerInstanceId: string, controlEpoch: number):
+Promise<{ current: boolean; mode: string | null }> {
+  const control = await client.query<{ control_epoch: string }>('SELECT control_epoch FROM account_control WHERE singleton=true FOR SHARE');
+  const authority = await client.query<{ mode: string; worker_instance_id: string | null; worker_binding_epoch: string | null;
+    connection_mode: string; own_mid: string | null; selected_source_id: string | null; selected_source_generation: string | null;
+    source_type: string | null; source_state: string | null; verified_account_mid: string | null }>(
+    `SELECT a.mode,a.worker_instance_id,a.worker_binding_epoch,a.connection_mode,a.own_mid,a.selected_source_id,
+      a.selected_source_generation,s.source_type,s.state AS source_state,s.verified_account_mid
+     FROM line_accounts a LEFT JOIN line_account_sources s ON s.account_id=a.account_id
+       AND s.source_id=a.selected_source_id AND s.generation=a.selected_source_generation
+     WHERE a.account_id=$1 FOR SHARE OF a`, [accountId]);
+  const account = authority.rows[0];
+  const stale = !account || account.worker_instance_id !== workerInstanceId
+    || Number(account.worker_binding_epoch) !== controlEpoch || controlEpoch > Number(control.rows[0]?.control_epoch)
+    || (account.mode === 'ACTIVE_CONTROL' && controlEpoch !== Number(control.rows[0]?.control_epoch))
+    || account.connection_mode !== 'SYSTEM_LOGIN' || !account.selected_source_id || account.source_type !== 'SYSTEM_LOGIN'
+    || account.source_state !== 'ACTIVE' || account.own_mid !== account.verified_account_mid;
+  return { current: !stale, mode: account?.mode ?? null };
+}
+
+/** True when no Primary Admin sender is required, or when that sender is still bound as Primary Admin of the Agent role. */
+async function isPrimaryAdminStillBound(client: PoolClient, accountId: string, primaryAdminSenderId: string | undefined): Promise<boolean> {
+  if (primaryAdminSenderId === undefined) return true;
+  return (await client.query(
+    `SELECT 1 FROM account_administrators WHERE agent_role='AGENT' AND role='PRIMARY_ADMIN' AND user_id=$2
+       AND ${currentRoleAccountSql('$1', 'AGENT')} FOR SHARE OF account_administrators`,
+    [accountId, primaryAdminSenderId])).rowCount === 1;
+}
+
+const selectLineJob = (client: PoolClient, accountId: string, messageId: string): Promise<QueryResult<LineJobRow>> => client.query<LineJobRow>(
+  `SELECT job_id,status,((extract(epoch FROM updated_at)*1000000)::numeric(20,0))::text revision
+   FROM agent_jobs WHERE account_id=$1 AND source_type='line' AND source_message_id=$2 AND retry_of_job_id IS NULL`, [accountId, messageId]);
+
+/**
+ * Finds the LINE job of a source message, or inserts it (status queued, or failed with a failed event for a workspace failure).
+ * Runs in the caller's transaction. Returns null when the account holds no Agent session (the message gets no Agent job).
+ * buildPrompt runs only when the job is new. turnId links the job to its Turn.
+ */
+async function findOrInsertLineJob(client: PoolClient, input: {
+  accountId: string; chatType: ConversationKey['chatType']; chatId: string; senderId: string; messageId: string; controlEpoch: number;
+  provider: AgentProvider; workspacePath: string; failure?: { code: string; reason: string }; authorization?: AgentAdmissionAuthorization;
+  turnId: string | null; buildPrompt: () => Promise<string>;
+}): Promise<LineJobRow | null> {
+  await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,2))', [`${input.accountId}:${input.messageId}`]);
+  let job = (await selectLineJob(client, input.accountId, input.messageId)).rows[0];
+  if (job) return job;
+  const prompt = await input.buildPrompt();
+  // The session belongs to the Agent role: an account that does not hold the AGENT role now has none and gets no Agent job.
+  const sessionGeneration = await lockAgentSession(client, { accountId: input.accountId, chatType: input.chatType, chatId: input.chatId, provider: input.provider });
+  if (sessionGeneration === null) return null;
+  const jobId = randomUUID();
+  const inserted = await client.query<LineJobRow>(
+    `INSERT INTO agent_jobs(job_id,account_id,chat_type,chat_id,provider,source_type,source_message_id,source_sender_id,prompt,workspace_path,
+       generation,creation_epoch,status,completed_at,direct_friend_grant_id,direct_friend_grant_version,turn_id)
+     VALUES($1,$2,$3,$4,$5,'line',$6,$7,$8,$9,$10,$11,$12,CASE WHEN $12='failed' THEN now() ELSE NULL END,$13,$14,$15)
+     ON CONFLICT(account_id,source_message_id) WHERE source_type='line' AND retry_of_job_id IS NULL DO NOTHING
+     RETURNING job_id,status,((extract(epoch FROM updated_at)*1000000)::numeric(20,0))::text revision`,
+    [jobId,input.accountId,input.chatType,input.chatId,input.provider,input.messageId,input.senderId,prompt,input.workspacePath,sessionGeneration,
+      input.controlEpoch,input.failure?'failed':'queued',input.authorization?.directGrantId??null,input.authorization?.directGrantVersion??null,input.turnId]);
+  job = inserted.rows[0] ?? (await selectLineJob(client, input.accountId, input.messageId)).rows[0];
+  if (!job) throw new Error('Agent job insert did not produce or find a job');
+  if (input.failure && inserted.rowCount) await client.query('INSERT INTO agent_events(job_id,event) VALUES($1,$2::jsonb)',
+    [job.job_id,JSON.stringify({type:'failed',code:input.failure.code,message:input.failure.reason,retryable:false})]);
+  return job;
+}
+
+/** The decision for one Turn job: a prompt decision of RoutingDecision (eligible, or a workspace failure). */
+export type TurnJobDecision = (Extract<RoutingDecision, { eligible: true }> | Extract<RoutingDecision, { workspaceFailure: unknown }>);
+
+export interface AdmitTurnJobInput {
+  accountId: string;
+  chatType: 'direct';
+  chatId: string;
+  turnId: string;
+  /** The first message of the Turn. The job is unique for (accountId, sourceMessageId). */
+  sourceMessageId: string;
+  senderId: string;
+  workerInstanceId: string;
+  controlEpoch: number;
+  decision: TurnJobDecision;
+}
+
+/** One stored message of a conversation Turn (see MessageRepository.loadTurnMessageContents). */
+export interface TurnMessageContents {
+  messageId: string;
+  chatId: string;
+  senderId: string;
+  kind: string;
+  /** The text for the prompt. For a contact message it is the contact card line. */
+  text: string | null;
+  /** The stored visible text without the contact card line. The task match reads it. */
+  storedText: string | null;
+  replyToMessageId: string | null;
+  mentionIds: string[];
+  attachmentName: string | null;
+}
+
+export type AdmitTurnJobResult =
+  | { kind: 'job'; jobId: string; status: 'queued' | 'failed'; revision: string }
+  | { kind: 'no_binding' }
+  | { kind: 'not_authorized' }
+  | { kind: 'no_agent_session' };
 
 export class MessageRepository {
   private pendingAttachmentConnections = 0;
@@ -836,22 +968,9 @@ export class MessageRepository {
         await lockMonitorAgentReceipt(client, monitorReceipt);
         await projectMonitorAgentReceipt(client, monitorReceipt, batch.envelopes[0]!);
       }
-      const control = await client.query<{ control_epoch: string }>('SELECT control_epoch FROM account_control WHERE singleton=true FOR SHARE');
-      const authority = await client.query<{ mode: string; worker_instance_id: string | null; worker_binding_epoch: string | null;
-        connection_mode: string; own_mid: string | null; selected_source_id: string | null; selected_source_generation: string | null;
-        source_type: string | null; source_state: string | null; verified_account_mid: string | null }>(
-        `SELECT a.mode,a.worker_instance_id,a.worker_binding_epoch,a.connection_mode,a.own_mid,a.selected_source_id,
-          a.selected_source_generation,s.source_type,s.state AS source_state,s.verified_account_mid
-         FROM line_accounts a LEFT JOIN line_account_sources s ON s.account_id=a.account_id
-           AND s.source_id=a.selected_source_id AND s.generation=a.selected_source_generation
-         WHERE a.account_id=$1 FOR SHARE OF a`, [batch.accountId]);
-      const account = authority.rows[0];
-      if (!account || account.worker_instance_id !== batch.workerInstanceId
-        || Number(account.worker_binding_epoch) !== batch.controlEpoch || batch.controlEpoch > Number(control.rows[0]?.control_epoch)
-        || (account.mode === 'ACTIVE_CONTROL' && batch.controlEpoch !== Number(control.rows[0]?.control_epoch))
-        || account.connection_mode !== 'SYSTEM_LOGIN' || !account.selected_source_id || account.source_type !== 'SYSTEM_LOGIN'
-        || account.source_state !== 'ACTIVE' || account.own_mid !== account.verified_account_mid) throw new Error('Stale login admission authority');
-      if (account.mode !== 'ACTIVE_CONTROL') {
+      const authority = await checkAdmissionAuthority(client, batch.accountId, batch.workerInstanceId, batch.controlEpoch);
+      if (!authority.current) throw new Error('Stale login admission authority');
+      if (authority.mode !== 'ACTIVE_CONTROL') {
         routeDecisions.fill({ eligible: false, action: 'ignore' });
         await client.query('COMMIT');
         return { jobIds, jobMessageIds, jobStatuses, primaryAdminActionMessageIds, routeDecisions };
@@ -877,10 +996,7 @@ export class MessageRepository {
         }
         if (priorRoute.rowCount) continue;
         const requested = decisions[index]!;
-        const primaryAdminStillBound = requested.primaryAdminSenderId === undefined || (await client.query(
-          `SELECT 1 FROM account_administrators WHERE agent_role='AGENT' AND role='PRIMARY_ADMIN' AND user_id=$2
-             AND ${currentRoleAccountSql('$1', 'AGENT')} FOR SHARE OF account_administrators`,
-          [batch.accountId, requested.primaryAdminSenderId])).rowCount === 1;
+        const primaryAdminStillBound = await isPrimaryAdminStillBound(client, batch.accountId, requested.primaryAdminSenderId);
         const requestedAuthorization = requested.eligible || 'workspaceFailure' in requested ? requested.authorization : undefined;
         const grantAuthorized = requestedAuthorization ? await this.lockAndCheckAgentAuthorization(client, batch.accountId,
           envelope.chatType, envelope.chatId, envelope.senderId, requestedAuthorization) : true;
@@ -892,34 +1008,14 @@ export class MessageRepository {
         }
         const failure = !decision.eligible && 'workspaceFailure' in decision ? decision.workspaceFailure : undefined;
         if (!decision.eligible && !failure) continue;
-        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,2))', [`${batch.accountId}:${envelope.messageId}`]);
-        const existing = await client.query<{ job_id: string; status: 'queued' | 'failed'; revision: string }>(
-          `SELECT job_id,status,((extract(epoch FROM updated_at)*1000000)::numeric(20,0))::text revision
-           FROM agent_jobs WHERE account_id=$1 AND source_type='line' AND source_message_id=$2 AND retry_of_job_id IS NULL`, [batch.accountId,envelope.messageId]);
-        let job = existing.rows[0];
-        if (!job) {
-          const provider = decision.eligible ? decision.provider : failure!.provider;
-          const prompt = decision.eligible ? await promptWithContactCards(client, envelope, decision.prompt, batch.envelopes.slice(0, index)) : failure!.prompt;
-          const workspacePath = decision.eligible ? decision.workspacePath : failure!.workspacePath ?? '';
-          // The session belongs to the Agent role: an account that does not hold the AGENT role now has none and gets no Agent job.
-          const sessionGeneration = await lockAgentSession(client, { accountId: batch.accountId, chatType: envelope.chatType, chatId: envelope.chatId, provider });
-          if (sessionGeneration === null) continue;
-          const jobId = randomUUID();
-          const inserted = await client.query<{ job_id: string; status: 'queued'|'failed'; revision: string }>(
-            `INSERT INTO agent_jobs(job_id,account_id,chat_type,chat_id,provider,source_type,source_message_id,source_sender_id,prompt,workspace_path,
-               generation,creation_epoch,status,completed_at,direct_friend_grant_id,direct_friend_grant_version)
-             VALUES($1,$2,$3,$4,$5,'line',$6,$7,$8,$9,$10,$11,$12,CASE WHEN $12='failed' THEN now() ELSE NULL END,$13,$14)
-             ON CONFLICT(account_id,source_message_id) WHERE source_type='line' AND retry_of_job_id IS NULL DO NOTHING
-             RETURNING job_id,status,((extract(epoch FROM updated_at)*1000000)::numeric(20,0))::text revision`,
-            [jobId,batch.accountId,envelope.chatType,envelope.chatId,provider,envelope.messageId,envelope.senderId,prompt,workspacePath,sessionGeneration,
-              batch.controlEpoch,failure?'failed':'queued',requestedAuthorization?.directGrantId??null,requestedAuthorization?.directGrantVersion??null]);
-          job = inserted.rows[0] ?? (await client.query<{ job_id: string; status: 'queued'|'failed'; revision: string }>(
-            `SELECT job_id,status,((extract(epoch FROM updated_at)*1000000)::numeric(20,0))::text revision
-             FROM agent_jobs WHERE account_id=$1 AND source_type='line' AND source_message_id=$2 AND retry_of_job_id IS NULL`, [batch.accountId,envelope.messageId])).rows[0];
-          if (!job) throw new Error('Agent job insert did not produce or find a job');
-          if (failure && inserted.rowCount) await client.query('INSERT INTO agent_events(job_id,event) VALUES($1,$2::jsonb)',
-            [job.job_id,JSON.stringify({type:'failed',code:failure.code,message:failure.reason,retryable:false})]);
-        }
+        const job = await findOrInsertLineJob(client, {
+          accountId: batch.accountId, chatType: envelope.chatType, chatId: envelope.chatId, senderId: envelope.senderId, messageId: envelope.messageId,
+          controlEpoch: batch.controlEpoch, provider: decision.eligible ? decision.provider : failure!.provider,
+          workspacePath: decision.eligible ? decision.workspacePath : failure!.workspacePath ?? '',
+          ...(failure ? { failure } : {}), ...(requestedAuthorization ? { authorization: requestedAuthorization } : {}), turnId: null,
+          buildPrompt: async () => decision.eligible ? await promptWithContactCards(client, envelope, decision.prompt, batch.envelopes.slice(0, index)) : failure!.prompt,
+        });
+        if (!job) continue;
         jobIds.push(job.job_id);
         jobStatuses.push({ accountId:batch.accountId,chatType:envelope.chatType,chatId:envelope.chatId,
           sourceMessageId:envelope.messageId,jobId:job.job_id,status:job.status,revision:job.revision });
@@ -929,6 +1025,7 @@ export class MessageRepository {
         for (const [index,envelope] of batch.envelopes.entries()) {
           const decision = routeDecisions[index]!;
           const failure = !decision.eligible && 'workspaceFailure' in decision ? decision.workspaceFailure : undefined;
+          if (!decision.eligible && !failure && 'action' in decision && decision.action === 'unrouted') continue;
           const action = decision.eligible || failure ? 'prompt' : ('action' in decision ? decision.action : 'ignore');
           await client.query(`INSERT INTO message_routes(account_id,message_id,action,provider,creation_epoch,
             monitor_source_id,monitor_generation,monitor_observation_id,monitor_origin)
@@ -943,6 +1040,64 @@ export class MessageRepository {
     finally { client.release(); }
   }
 
+  /**
+   * Admits the one job of a Turn of a direct chat. Runs in the caller's transaction (the caller holds the Session lock) and uses the same
+   * checks as admitLiveBatch: account authority, Primary Admin binding, friend grant, Agent session. A refusal is a result, not an error.
+   * A second call for the same source message returns the job that exists.
+   */
+  async admitTurnJob(client: PoolClient, input: AdmitTurnJobInput): Promise<AdmitTurnJobResult> {
+    const authority = await checkAdmissionAuthority(client, input.accountId, input.workerInstanceId, input.controlEpoch);
+    if (!authority.current || authority.mode !== 'ACTIVE_CONTROL') return { kind: 'no_binding' };
+    const decision = input.decision;
+    const authorization = decision.authorization;
+    const primaryAdminBound = await isPrimaryAdminStillBound(client, input.accountId, decision.primaryAdminSenderId);
+    const grantAuthorized = authorization ? await lockAndCheckAgentAuthorization(client, input.accountId, input.chatType, input.chatId, input.senderId, authorization) : true;
+    if (!primaryAdminBound || !grantAuthorized) return { kind: 'not_authorized' };
+    const failure = !decision.eligible && 'workspaceFailure' in decision ? decision.workspaceFailure : undefined;
+    const job = await findOrInsertLineJob(client, {
+      accountId: input.accountId, chatType: input.chatType, chatId: input.chatId, senderId: input.senderId, messageId: input.sourceMessageId,
+      controlEpoch: input.controlEpoch, provider: decision.eligible ? decision.provider : failure!.provider,
+      workspacePath: decision.eligible ? decision.workspacePath : failure!.workspacePath ?? '',
+      ...(failure ? { failure } : {}), ...(authorization ? { authorization } : {}), turnId: input.turnId,
+      buildPrompt: async () => decision.eligible ? decision.prompt : failure!.prompt,
+    });
+    return job ? { kind: 'job', jobId: job.job_id, status: job.status, revision: job.revision } : { kind: 'no_agent_session' };
+  }
+
+  /** Changes the prompt of a job that is still queued. Returns true when it changed a row. */
+  async updateQueuedJobPrompt(client: PoolClient, jobId: string, prompt: string): Promise<boolean> {
+    const result = await client.query("UPDATE agent_jobs SET prompt=$2 WHERE job_id=$1 AND status='queued'", [jobId, prompt]);
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  /** Changes the prompt of a job that runs now (the steer echo of a running Turn job adds messages to its Turn). Returns true when it changed a row. */
+  async updateRunningJobPrompt(client: PoolClient, jobId: string, prompt: string): Promise<boolean> {
+    const result = await client.query("UPDATE agent_jobs SET prompt=$2 WHERE job_id=$1 AND status='running'", [jobId, prompt]);
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  /**
+   * The stored content of the given messages of one account, for the prompt of a conversation Turn. The order of the result is not defined and
+   * a missing message gives no row. `text` is the visible text (null for a removed message). For a contact message `text` is the contact card line
+   * (the same line format as the card block of a text job). `attachmentName` is the name of the first attachment row of the message, or null.
+   */
+  async loadTurnMessageContents(accountId: string, messageIds: readonly string[]): Promise<TurnMessageContents[]> {
+    if (messageIds.length === 0) return [];
+    const result = await this.pool.query<{ message_id: string; chat_id: string; sender_id: string; kind: string; text: string | null; content: unknown; raw: unknown;
+      reply_to_message_id: string | null; mention_ids: string[] | null; attachment_name: string | null }>(
+      `SELECT m.message_id, m.chat_id, m.sender_id, m.kind, ${AGENT_VISIBLE_TEXT_SQL} AS text, m.content, m.raw, m.reply_to_message_id, m.mention_ids,
+         (SELECT NULLIF(BTRIM(a.name), '') FROM attachments a WHERE a.account_id = m.account_id AND a.chat_type = m.chat_type AND a.chat_id = m.chat_id
+            AND a.message_id = m.message_id ORDER BY a.attachment_id LIMIT 1) AS attachment_name
+       FROM messages m WHERE m.account_id = $1 AND m.message_id = ANY($2::text[])`,
+      [accountId, [...messageIds]]);
+    return result.rows.map((row) => {
+      const contact = row.kind === 'contact' ? parseStoredContact(row.content, row.raw) : null;
+      return { messageId: row.message_id, chatId: row.chat_id, senderId: row.sender_id, kind: row.kind,
+        text: contact ? formatContactCardBlock([contact]) : row.text, storedText: row.text,
+        replyToMessageId: row.reply_to_message_id, mentionIds: row.mention_ids ?? [], attachmentName: row.attachment_name };
+    });
+  }
+
   async recordBatchRoutes(batch: Extract<LineWorkerEvent, { type: 'batch' }>, decisions: readonly RoutingDecision[], completedPrompts: ReadonlySet<string>): Promise<void> {
     if (batch.envelopes.length !== decisions.length) throw new Error('One routing decision is required per envelope');
     for (const [index, envelope] of batch.envelopes.entries()) {
@@ -950,6 +1105,8 @@ export class MessageRepository {
       const decision = decisions[index]!;
       const failure = !decision.eligible && 'workspaceFailure' in decision ? decision.workspaceFailure : undefined;
       if ((decision.eligible || failure) && !completedPrompts.has(envelope.messageId)) continue;
+      // An unrouted decision records nothing: the message stays unrouted and the heal retries it.
+      if (!decision.eligible && !failure && 'action' in decision && decision.action === 'unrouted') continue;
       const action = decision.eligible || failure ? 'prompt' : ('action' in decision ? decision.action : undefined) ?? 'ignore';
       await this.pool.query(`INSERT INTO message_routes(account_id,message_id,action,provider,creation_epoch)
         SELECT $1,$2,$3,$4,$5 WHERE EXISTS(SELECT 1 FROM messages WHERE account_id=$1 AND message_id=$2)
@@ -972,8 +1129,16 @@ export class MessageRepository {
   async listUnroutedLiveSourceMessages(input: { accountId: string; workerInstanceId: string; controlEpoch: number;
     afterObservationId?: string; limit?: number }): Promise<UnroutedLiveSourceMessage[]> {
     const limit = Math.max(1, Math.min(100, Math.trunc(input.limit ?? 100)));
-    const result = await this.pool.query<{ observation_id: string; recovery: Record<string, unknown> | null }>(
-      `SELECT o.observation_id,o.normalized_payload->'livePayload'->'recovery' AS recovery
+    const result = await this.pool.query<{ observation_id: string; recovery: Record<string, unknown> | null; older_than_command: boolean }>(
+      // older_than_command: an APPLIED `/stop` or `/new` (command_scopes) of the same chat arrived after this message. The order key is the
+      // observation id, the durable arrival position of a live message (the same key that orders this list). Such a message must not enter the
+      // Session at heal time: it gets an `ignore` route.
+      `SELECT o.observation_id,o.normalized_payload->'livePayload'->'recovery' AS recovery,
+         EXISTS (SELECT 1 FROM command_scopes cs
+           JOIN message_source_provenance cp ON cp.account_id=cs.account_id AND cp.message_id=cs.message_id AND cp.origin='SYSTEM_LOGIN_LIVE'
+           JOIN external_source_observations co ON co.source_id=cp.source_id AND co.generation=cp.generation AND co.observation_id=cp.observation_id
+           WHERE cs.account_id=p.account_id AND cs.chat_id=(o.normalized_payload->'livePayload'->'recovery'->'envelope'->>'chatId')
+             AND co.observation_id > o.observation_id) AS older_than_command
        FROM line_accounts a
        JOIN line_account_sources s ON s.account_id=a.account_id AND s.source_id=a.selected_source_id
          AND s.generation=a.selected_source_generation AND s.source_type='SYSTEM_LOGIN' AND s.state='ACTIVE'
@@ -999,8 +1164,33 @@ export class MessageRepository {
       const receiptControlEpoch = Number.isSafeInteger(recovery.controlEpoch) && Number(recovery.controlEpoch) >= 0
         ? Number(recovery.controlEpoch) : -1;
       return { observationId: row.observation_id, envelope: parsed.success ? parsed.data : null,
-        receiptMode, receiptControlEpoch, sensitive: recovery.sensitive === true };
+        receiptMode, receiptControlEpoch, sensitive: recovery.sensitive === true, olderThanAppliedCommand: row.older_than_command === true };
     });
+  }
+
+  /** Records an `ignore` route for a stored message (a message that arrived before an applied command of its chat): the heal never routes it again. */
+  async recordIgnoreRoute(accountId: string, messageId: string): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO message_routes(account_id,message_id,action,provider,creation_epoch)
+       SELECT $1,$2,'ignore',NULL,NULL WHERE EXISTS(SELECT 1 FROM messages WHERE account_id=$1 AND message_id=$2)
+       ON CONFLICT(account_id,message_id) DO NOTHING`, [accountId, messageId]);
+  }
+
+  /**
+   * The pending (not yet applied) `/stop` and `/new` commands of every account, in arrival order (route_position). The restart gate applies them
+   * before any judge, RESPOND or claim runs (LineService.applyPendingCommands). A command of an older control epoch, of an account that is not in
+   * ACTIVE_CONTROL, or of a monitor receipt is not listed (the same conditions as listPendingRouteActions, without the worker binding).
+   */
+  async listPendingCommandRoutes(): Promise<PendingCommandRoute[]> {
+    const result = await this.pool.query<{ chat_type: ConversationKey['chatType']; chat_id: string; account_id: string; message_id: string; action: 'stop' | 'new' }>(
+      `SELECT m.chat_type, m.chat_id, r.account_id, r.message_id, r.action FROM message_routes r
+       JOIN messages m ON m.account_id = r.account_id AND m.message_id = r.message_id
+       JOIN line_accounts a ON a.account_id = r.account_id
+       JOIN account_control c ON c.singleton = true
+       WHERE a.mode = 'ACTIVE_CONTROL' AND r.creation_epoch = c.control_epoch AND NOT r.monitor_origin
+         AND r.action IN ('stop', 'new') AND r.effect_applied_at IS NULL
+       ORDER BY r.route_position`);
+    return result.rows.map((row) => ({ key: { accountId: row.account_id, chatType: row.chat_type, chatId: row.chat_id }, messageId: row.message_id, action: row.action }));
   }
 
   /** Close pending inbound effects before startup catch-up; suppression leaves effect_applied_at untouched. */
@@ -1578,7 +1768,7 @@ export class MessageRepository {
     if (attachmentIds.length === 0) return [];
     const result = await this.boundedRead<{
       attachment_id: string; message_id: string; kind: Attachment['kind']; name: string; mime_type: string;
-      size_bytes: string | number; status: Attachment['status']; can_retry_manually: boolean; block_reason: string | null;
+      size_bytes: string | number; status: Attachment['status']; can_retry_manually: boolean; block_reason: string | null; preview_kind: string | null;
     }>(
       `SELECT a.attachment_id, a.message_id, a.kind, COALESCE(NULLIF(BTRIM(a.name), ''), '') AS name,
          COALESCE(a.mime_type,'application/octet-stream') AS mime_type, COALESCE(a.size_bytes,0) AS size_bytes,
@@ -1600,7 +1790,10 @@ export class MessageRepository {
            OR (a.status IN ('queued','failed') AND a.kind IN ('image','file') AND a.chat_type IN ('direct','group','room')
              AND m.occurred_at >= now() - interval '7 days' AND EXISTS (SELECT 1 FROM message_source_provenance p
                WHERE p.account_id=a.account_id AND p.message_id=a.message_id AND p.origin='EXTERNAL_MONITOR')), FALSE) AS can_retry_manually,
-         CASE WHEN a.status='queued' AND a.error = ANY($6::text[]) THEN a.error END AS block_reason
+         CASE WHEN a.status='queued' AND a.error = ANY($6::text[]) THEN a.error END AS block_reason,
+         CASE WHEN a.status <> 'ready' AND a.kind = 'image' THEN (SELECT s.source_kind FROM external_attachment_sources s
+             WHERE s.attachment_id = a.attachment_id AND s.source_status = 'thumb_ready' AND s.thumbnail_relative_path IS NOT NULL
+               AND s.source_kind IN ('original_preview','thumbnail')) END AS preview_kind
        FROM attachments a JOIN messages m ON m.account_id=a.account_id AND m.chat_type=a.chat_type
          AND m.chat_id=a.chat_id AND m.message_id=a.message_id
        JOIN line_accounts la ON la.account_id=a.account_id
@@ -1611,6 +1804,7 @@ export class MessageRepository {
     return result.rows.map((row) => ({ attachmentId: row.attachment_id, messageId: row.message_id, kind: row.kind,
       name: row.name, mimeType: row.mime_type, sizeBytes: Number(row.size_bytes), status: row.status,
       canRetryManually: row.can_retry_manually,
+      ...(row.preview_kind === 'original_preview' || row.preview_kind === 'thumbnail' ? { previewKind: row.preview_kind } : {}),
       ...(row.status === 'queued' && isAttachmentBlockReason(row.block_reason) ? { blockReason: row.block_reason } : {}) }));
   }
 
@@ -2073,6 +2267,78 @@ export class MessageRepository {
        RETURNING attachment_id`,
       [input.attachmentId, input.accountId, input.relativePath, input.sha256, input.sizeBytes, input.name ?? null]);
     return result.rowCount === 1;
+  }
+
+  /** The source row of one attachment, or null when the collector has not checked it. */
+  async getExternalAttachmentSource(attachmentId: string): Promise<ExternalAttachmentSource | null> {
+    const result = await this.pool.query<{ attachment_id: string; account_id: string; original_cache_path: string | null;
+      source_kind: ExternalAttachmentSourceKind | null; source_status: ExternalAttachmentSourceStatus;
+      thumbnail_relative_path: string | null; thumbnail_sha256: string | null; checked_at: Date }>(
+      `SELECT attachment_id, account_id, original_cache_path, source_kind, source_status, thumbnail_relative_path, thumbnail_sha256, checked_at
+         FROM external_attachment_sources WHERE attachment_id = $1`, [attachmentId]);
+    const row = result.rows[0];
+    return row ? { attachmentId: row.attachment_id, accountId: row.account_id, originalCachePath: row.original_cache_path,
+      sourceKind: row.source_kind, sourceStatus: row.source_status, thumbnailRelativePath: row.thumbnail_relative_path,
+      thumbnailSha256: row.thumbnail_sha256, checkedAt: row.checked_at.toISOString() } : null;
+  }
+
+  /** Writes the preview file of one attachment (status thumb_ready). It does not change `attachments`. */
+  async markExternalAttachmentPreview(input: { attachmentId: string; accountId: string; sourceKind: 'original_preview' | 'thumbnail';
+    relativePath: string; sha256: string }): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO external_attachment_sources(attachment_id, account_id, source_kind, source_status, thumbnail_relative_path, thumbnail_sha256, checked_at, updated_at)
+       VALUES ($1, $2, $3, 'thumb_ready', $4, $5, now(), now())
+       ON CONFLICT (attachment_id) DO UPDATE SET
+         source_kind = EXCLUDED.source_kind, source_status = 'thumb_ready',
+         thumbnail_relative_path = EXCLUDED.thumbnail_relative_path, thumbnail_sha256 = EXCLUDED.thumbnail_sha256,
+         checked_at = now(), updated_at = now()`,
+      [input.attachmentId, input.accountId, input.sourceKind, input.relativePath, input.sha256]);
+  }
+
+  /** Writes the source row of one attachment. A stored cache path stays when the input has no path. */
+  async upsertExternalAttachmentSource(input: { attachmentId: string; accountId: string; originalCachePath?: string | null;
+    sourceKind: ExternalAttachmentSourceKind | null; sourceStatus: ExternalAttachmentSourceStatus; clearPreview?: boolean }): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO external_attachment_sources(attachment_id, account_id, original_cache_path, source_kind, source_status, checked_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, now(), now())
+       ON CONFLICT (attachment_id) DO UPDATE SET
+         original_cache_path = COALESCE(EXCLUDED.original_cache_path, external_attachment_sources.original_cache_path),
+         source_kind = EXCLUDED.source_kind, source_status = EXCLUDED.source_status, checked_at = now(), updated_at = now(),
+         thumbnail_relative_path = CASE WHEN $6::boolean THEN NULL ELSE external_attachment_sources.thumbnail_relative_path END,
+         thumbnail_sha256 = CASE WHEN $6::boolean THEN NULL ELSE external_attachment_sources.thumbnail_sha256 END`,
+      [input.attachmentId, input.accountId, input.originalCachePath ?? null, input.sourceKind, input.sourceStatus, input.clearPreview === true]);
+  }
+
+  /**
+   * One page of External Monitor attachments that the local cache sweep can try: status queued, failed or expired.
+   * The page is ordered by attachment id. Pass the last id of the previous page as `after`.
+   */
+  async listExternalCacheSweepCandidates(after: string | null, limit: number): Promise<string[]> {
+    const result = await this.pool.query<{ attachment_id: string }>(
+      `SELECT a.attachment_id FROM attachments a
+        WHERE a.status IN ('queued', 'failed', 'expired') AND a.kind IN ('image', 'video', 'audio', 'file')
+          AND ($1::uuid IS NULL OR a.attachment_id > $1::uuid)
+          AND EXISTS (SELECT 1 FROM message_source_provenance p WHERE p.account_id = a.account_id
+            AND p.message_id = a.message_id AND p.origin = 'EXTERNAL_MONITOR')
+        ORDER BY a.attachment_id LIMIT $2`,
+      [after, Math.max(1, Math.min(500, Math.trunc(limit)))]);
+    return result.rows.map((row) => row.attachment_id);
+  }
+
+  /**
+   * The native envelopes (`raw.native`) of the newest External Monitor image and video attachments of one account.
+   * The caller reads `_contentInfo.thumbPath` in TypeScript. Newest message first.
+   */
+  async listRecentExternalThumbnailSources(accountId: string, limit: number): Promise<JsonValue[]> {
+    const result = await this.pool.query<{ native: JsonValue }>(
+      `SELECT m.raw->'native' AS native FROM attachments a
+         JOIN messages m ON m.account_id = a.account_id AND m.chat_type = a.chat_type AND m.chat_id = a.chat_id AND m.message_id = a.message_id
+        WHERE a.account_id = $1 AND a.kind IN ('image', 'video') AND m.raw->'native' IS NOT NULL
+          AND EXISTS (SELECT 1 FROM message_source_provenance p WHERE p.account_id = a.account_id
+            AND p.message_id = a.message_id AND p.origin = 'EXTERNAL_MONITOR')
+        ORDER BY m.occurred_at DESC, a.attachment_id DESC LIMIT $2`,
+      [accountId, Math.max(1, Math.min(500, Math.trunc(limit)))]);
+    return result.rows.map((row) => row.native);
   }
 
   async markAttachmentFailed(mutation: AttachmentAttemptMutation, error: string, automaticAttemptLimit = 3): Promise<boolean> {

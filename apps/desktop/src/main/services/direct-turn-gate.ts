@@ -1,7 +1,11 @@
 import type { WritableConversationKey } from '@line-agent/contracts';
 
-/** Quiet window of a direct chat when Jev is unavailable: the turn starts when no new message came for this long. */
-export const TURN_QUIET_MS = 15_000;
+/**
+ * Quiet window of a direct chat when Jev is unavailable: the turn starts when no new message came for this long.
+ * The gate picks one value for each message, uniform between these bounds.
+ */
+export const TURN_QUIET_MIN_MS = 3_000;
+export const TURN_QUIET_MAX_MS = 5_000;
 /** The same window when the last message is a file, an image, audio or video. */
 export const TURN_MEDIA_QUIET_MS = 45_000;
 /** The longest hold of one turn, counted from its first held message. */
@@ -37,7 +41,7 @@ export interface DirectTurnGateControl {
 export interface TurnJudgeContext { silenceSeconds: number; recheck: boolean }
 
 export interface DirectTurnGateOptions {
-  /** Random function in [0, 1) for the recheck delay. `Math.random` by default. */
+  /** Random function in [0, 1) for the quiet window and the recheck delay. `Math.random` by default. */
   random?: () => number;
 }
 
@@ -46,8 +50,8 @@ export interface DirectTurnGateDeps {
   judge(key: WritableConversationKey, context: TurnJudgeContext): Promise<TurnVerdict | TurnJudgment>;
   /** Holds the start of the queued jobs of the chat. One `release` follows each `hold`. */
   hold(key: WritableConversationKey): void;
-  /** Ends the hold. `foldQueued` is true when the queued jobs of the turn must run as one job. `stalled` is true when the person stopped in the middle (the job gets one system line). */
-  release(key: WritableConversationKey, options: { foldQueued: boolean; stalled?: boolean }): void;
+  /** Ends the hold. `foldQueued` is true when the queued jobs of the turn must run as one job. `stalled` is true when the person stopped in the middle (the job gets one system line). `turnMessageIds` are the held messages that have no job, in message order. */
+  release(key: WritableConversationKey, options: { foldQueued: boolean; stalled?: boolean; turnMessageIds?: readonly string[] }): void;
   /** One line per verdict for the main-process log. It has no message text, no MID and no chat id. */
   log?(line: string): void;
   /** Called (before `release`) with the messages of the turn that ended. It must be quick: it runs before the jobs start. */
@@ -64,6 +68,8 @@ interface TurnState {
   lastVerdict: TurnVerdict | undefined;
   lastAt: number;
   lastMedia: boolean;
+  /** The quiet window of the last text message. It is picked when the message comes, so a recheck does not pick a new one. */
+  quietMs: number;
   asking: boolean;
   /** A message came while the question was open: the answer is old and the turn is asked again. */
   dirty: boolean;
@@ -96,7 +102,7 @@ export class DirectTurnGate implements DirectTurnGateControl {
     const id = keyText(key);
     let turn = this.turns.get(id);
     if (!turn) {
-      turn = { key, messages: [], firstAt: Date.now(), lastVerdict: undefined, lastAt: Date.now(), lastMedia: false, asking: false, dirty: false, quietTimer: undefined, recheckTimer: undefined, maxTimer: undefined, released: false };
+      turn = { key, messages: [], firstAt: Date.now(), lastVerdict: undefined, lastAt: Date.now(), lastMedia: false, quietMs: TURN_QUIET_MIN_MS, asking: false, dirty: false, quietTimer: undefined, recheckTimer: undefined, maxTimer: undefined, released: false };
       this.turns.set(id, turn);
       this.deps.hold(key);
       const created = turn;
@@ -107,6 +113,7 @@ export class DirectTurnGate implements DirectTurnGateControl {
     turn.messages.push(message);
     turn.lastAt = Date.now();
     turn.lastMedia = isMediaKind(message.kind);
+    turn.quietMs = TURN_QUIET_MIN_MS + this.random() * (TURN_QUIET_MAX_MS - TURN_QUIET_MIN_MS);
     turn.lastVerdict = undefined;
     if (turn.quietTimer) { clearTimeout(turn.quietTimer); turn.quietTimer = undefined; }
     if (turn.recheckTimer) { clearTimeout(turn.recheckTimer); turn.recheckTimer = undefined; }
@@ -150,7 +157,7 @@ export class DirectTurnGate implements DirectTurnGateControl {
         // A recheck means the person was silent for at least the minimum delay: start now.
         if (recheck) { record('release'); this.finish(turn, true, false); return; }
         record('quiet_window');
-        const wait = (turn.lastMedia ? TURN_MEDIA_QUIET_MS : TURN_QUIET_MS) - (Date.now() - turn.lastAt);
+        const wait = (turn.lastMedia ? TURN_MEDIA_QUIET_MS : turn.quietMs) - (Date.now() - turn.lastAt);
         turn.quietTimer = setTimeout(() => this.finish(turn, true, false), Math.max(0, wait));
         turn.quietTimer.unref?.();
         return;
@@ -180,7 +187,9 @@ export class DirectTurnGate implements DirectTurnGateControl {
     const id = keyText(turn.key);
     if (this.turns.get(id) === turn) this.turns.delete(id);
     try { this.deps.onTurn?.(turn.key, turn.messages); } catch (error) { this.report(error); }
-    this.deps.release(turn.key, stalled ? { foldQueued, stalled: true } : { foldQueued });
+    // The messages of the turn that have no job (image, file, video, audio, other kinds) go to the job that runs the turn, in message order.
+    const jobless = turn.messages.filter((message) => !message.hasJob).map((message) => message.messageId);
+    this.deps.release(turn.key, { foldQueued, ...(stalled ? { stalled: true } : {}), ...(jobless.length > 0 ? { turnMessageIds: jobless } : {}) });
   }
 
   private report(error: unknown): void {

@@ -5,6 +5,7 @@ import {AgentCliBridge} from './index.js';
 import {claudeArguments,claudeBuiltInTools,claudePermissionPath,claudeProjectDenyRules} from './claude.js';
 import {claudeMcpConfig,claudeMcpToolNames,claudePermissionPromptToolName} from './mcp.js';
 import {codexArguments} from './codex.js';
+import {NO_LOCAL_FILE_MEMORY_RULE} from './project-instructions.js';
 import {NodeProcessRunner} from './process-runner.js';
 import {cleanup,fixtures,request,temporaryDirectory} from './test-support.js';
 
@@ -19,7 +20,7 @@ function previousClaudeArguments(req:AgentRunRequest) {
   const level=req.tools.level??(req.tools.localTools?'workspace_write':'read_only');
   const fullAccess=level==='full'&&req.tools.localTools;
   const allowed=[...(req.mcp?claudeMcpToolNames():[]),...(req.tools.fileWrite&&['workspace_write','trust','full'].includes(level)?['Write','Edit']:[])];
-  return ['-p','--input-format','text','--output-format','stream-json','--verbose','--include-partial-messages',...(fullAccess?[]:['--restricted']),'--permission-mode','dontAsk','--strict-mcp-config',...[...(req.tools.workspaceRootDir?[req.tools.workspaceRootDir]:[]),...req.tools.linkedReadDirs].flatMap(directory=>['--add-dir',directory]),...(fullAccess?[]:['--tools',claudeBuiltInTools(req.tools).join(',')]),'--disallowedTools','Bash',...(req.mcp?['--mcp-config',claudeMcpConfig(req.mcp)]:[]),...(allowed.length?['--allowedTools',allowed.join(',')]:[]),...(req.resumeSessionId?['--resume',req.resumeSessionId]:[])];
+  return ['-p','--input-format','text','--output-format','stream-json','--verbose','--include-partial-messages','--append-system-prompt',NO_LOCAL_FILE_MEMORY_RULE,...(fullAccess?[]:['--restricted']),'--permission-mode','dontAsk','--strict-mcp-config',...[...(req.tools.workspaceRootDir?[req.tools.workspaceRootDir]:[]),...req.tools.linkedReadDirs].flatMap(directory=>['--add-dir',directory]),...(fullAccess?[]:['--tools',claudeBuiltInTools(req.tools).join(',')]),'--disallowedTools','Bash',...(req.mcp?['--mcp-config',claudeMcpConfig(req.mcp)]:[]),...(allowed.length?['--allowedTools',allowed.join(',')]:[]),...(req.resumeSessionId?['--resume',req.resumeSessionId]:[])];
 }
 function bridge(provider:'codex'|'claude') {
   return new AgentCliBridge({enabled:true,workspaceRoots:[root],runner:new NodeProcessRunner(),environment:process.env,
@@ -40,7 +41,7 @@ describe('Claude built-in tools come from the Main-resolved policy',()=>{
     const args=claudeArguments({...request('claude',root,{tools:none}),mcp});
     expect(value(args,'--tools')).toBe('');
     expect(args).not.toContain('--add-dir');
-    expect(value(args,'--allowedTools')).toBe('mcp__linejs__list_targets,mcp__linejs__query_target_messages,mcp__linejs__query_target_messages_by_time,mcp__linejs__list_active_chats,mcp__linejs__list_chat_albums,mcp__linejs__get_chat_album,mcp__linejs__read_message_attachment,mcp__linejs__query_agent_room_history,mcp__linejs__list_send_targets,mcp__linejs__send_to_target,mcp__linejs__list_schedules,mcp__linejs__create_schedule,mcp__linejs__update_schedule,mcp__linejs__delete_schedule,mcp__linejs__list_chat_download_folders,mcp__linejs__add_chat_download_folder,mcp__linejs__set_chat_download_folder_description,mcp__linejs__set_chat_default_download_folder,mcp__linejs__remove_chat_download_folder,mcp__linejs__forward_to_session,mcp__linejs__get_summary_guide,mcp__linejs__set_summary_guide,mcp__linejs__get_chat_rules,mcp__linejs__set_chat_rules,mcp__linejs__get_chat_notes,mcp__linejs__update_chat_notes,mcp__linejs__todo_list,mcp__linejs__todo_add,mcp__linejs__todo_update,mcp__linejs__codex_assist,mcp__linejs__reply_plan,mcp__linejs__reply_item,mcp__linejs__reply_item_skip,mcp__linejs__task_create,mcp__linejs__task_answer,mcp__linejs__task_list,mcp__linejs__task_get,mcp__linejs__task_cancel,mcp__linejs__task_events,mcp__linejs__task_update,mcp__linejs__task_stage,mcp__linejs__task_trigger_set,mcp__linejs__task_trigger_remove,mcp__linejs__task_ask,mcp__linejs__task_close,mcp__linejs__task_note_set,mcp__linejs__task_note_remove');
+    expect(value(args,'--allowedTools')).toBe('mcp__linejs__list_targets,mcp__linejs__query_target_messages,mcp__linejs__query_target_messages_by_time,mcp__linejs__list_active_chats,mcp__linejs__list_chat_albums,mcp__linejs__get_chat_album,mcp__linejs__read_message_attachment,mcp__linejs__query_agent_room_history,mcp__linejs__list_send_targets,mcp__linejs__send_to_target,mcp__linejs__list_schedules,mcp__linejs__create_schedule,mcp__linejs__update_schedule,mcp__linejs__delete_schedule,mcp__linejs__list_chat_download_folders,mcp__linejs__add_chat_download_folder,mcp__linejs__set_chat_download_folder_description,mcp__linejs__set_chat_default_download_folder,mcp__linejs__remove_chat_download_folder,mcp__linejs__forward_to_session,mcp__linejs__get_summary_guide,mcp__linejs__set_summary_guide,mcp__linejs__get_chat_rules,mcp__linejs__set_chat_rules,mcp__linejs__get_chat_notes,mcp__linejs__update_chat_notes,mcp__linejs__todo_list,mcp__linejs__todo_add,mcp__linejs__todo_update,mcp__linejs__codex_assist,mcp__linejs__delete_files,mcp__linejs__reply_plan,mcp__linejs__reply_item,mcp__linejs__reply_item_skip,mcp__linejs__save_memory,mcp__linejs__search_memory,mcp__linejs__rate_memory,mcp__linejs__manage_skill,mcp__linejs__search_skills,mcp__linejs__set_session_state,mcp__linejs__checkpoint_session,mcp__linejs__task_create,mcp__linejs__task_answer,mcp__linejs__task_list,mcp__linejs__task_get,mcp__linejs__task_cancel,mcp__linejs__task_events,mcp__linejs__task_update,mcp__linejs__task_stage,mcp__linejs__task_trigger_set,mcp__linejs__task_trigger_remove,mcp__linejs__task_ask,mcp__linejs__task_close,mcp__linejs__task_note_set,mcp__linejs__task_note_remove,mcp__linejs__start_worker,mcp__linejs__list_workers,mcp__linejs__stop_worker');
   });
   it('grants read tools for chat_folder.read and adds Write/Edit (explicitly allowed) for chat_folder.write',()=>{
     const read=claudeArguments(request('claude',root,{tools:{...none,fileRead:true,level:'workspace_write'}}));
@@ -216,6 +217,9 @@ describe('project folders (/folder) reach the providers',()=>{
   });
   it('writes UNC rules with the root-relative double slash kept',()=>{
     expect(claudeProjectDenyRules([{path:'\\\\server\\share\\Docs',writable:false}])[0]).toBe('Edit(///server/share/Docs/**)');
+  });
+  it('denies both spellings of a network folder when aliasPath is set',()=>{
+    expect(claudeProjectDenyRules([{path:'Z:\\Docs',writable:false,aliasPath:'\\\\server\\share\\Docs'}])).toEqual(['Edit(//z/Docs/**)','Edit(///server/share/Docs/**)']);
   });
   it('merges the deny rules with the interactive Bash ask rule into one --settings value',()=>{
     const args=claudeArguments({...request('claude',root,{tools:projectTools({interactiveApproval:true})}),mcp});

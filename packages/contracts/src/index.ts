@@ -35,6 +35,8 @@ export * from './agent-task.js';
 export * from './agent-task-ask.js';
 export * from './agent-task-tools.js';
 export * from './agent-task-view.js';
+export * from './agent-worker.js';
 export * from './chat-work-notes.js';
 export * from './todos.js';
 export * from './reply-plan.js';
+export * from './agent-memory.js';

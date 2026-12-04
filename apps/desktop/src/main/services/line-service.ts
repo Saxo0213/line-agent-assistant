@@ -4,8 +4,9 @@ import { isWritableChatType, diagnosticFailure, InboundEnvelopeSchema, normalize
 import type { AccountRepository, AdminRepository, AgentJobStatusProjection, FriendWhitelistRepository, MessageRepository, RoutingDecision, SettingsRepository } from '@line-agent/database';
 import type { ExternalMonitorAgentReceipt, TaskTriggerProbe } from '@line-agent/database';
 import { bridgeNativeEnvelope, normalizedFallbackOrder, routeKeyFor, type AccountSource } from '@line-agent/database';
-import { hasOwnMention, isAgentSwitchText, isFolderCommandText, isFreeCommandText, isPermissionCommandText, isPersonaCommandText, isRulesCommandText, routeTrigger, composeMentionOnlyPrompt, MENTION_CONTEXT_MAX_MESSAGES, type MentionContextMessage, type FolderCommand, type FreeCommand, type PersonaCommand, type RulesCommand, type TriggerDecision } from './trigger-router.js';
+import { hasOwnMention, isAgentSwitchText, isFolderCommandText, isFreeCommandText, isPermissionCommandText, isPersonaCommandText, isRulesCommandText, parseAgentPromptPrefix, routeTrigger, composeMentionOnlyPrompt, MENTION_CONTEXT_MAX_MESSAGES, type MentionContextMessage, type FolderCommand, type FreeCommand, type PersonaCommand, type RulesCommand, type TriggerDecision } from './trigger-router.js';
 import { TODO_COMMAND_FAILED, type TodoCommand } from './todo-command.js';
+import { MEMORY_COMMAND_FAILED, type MemoryCommand } from './memory-command.js';
 import { executePersonaCommand } from './agent-persona.js';
 import { modelReply, normalizeModelForProvider, type ModelCommand } from './model-command.js';
 import { classifyRoomControl, ownMentionBody, sanitizeRoomControlEnvelope } from './room-control.js';
@@ -22,6 +23,8 @@ import type { SystemTextResult } from './agent-line-send-service.js';
 import { sessionTag, type ExternalSessionRouting } from './external-session-service.js';
 import type { DirectTurnGateControl } from './direct-turn-gate.js';
 import type { TaskChatControl, TaskChatMatch } from './task-chat-link.js';
+import type { ConversationService } from './conversation/conversation-service.js';
+import { grantAuthorization, promptDecision } from './conversation/admission.js';
 
 import { pickWorkerBinding } from '../worker-binding-fields.js';
 export type BoundWorker = WorkerBinding & { mode: AccountMode };
@@ -49,10 +52,12 @@ export interface WorkerCommandSink {
 export interface AgentControl {
   kick(key: WritableConversationKey): void;
   /** Resolves true when it cancelled a running or queued job. */
-  stopChat(key: WritableConversationKey): Promise<boolean | void>;
-  resetChat(key: WritableConversationKey, commandMessageId?: string): Promise<void>;
+  stopChat(key: WritableConversationKey, options?: { jobIds: readonly string[]; replay: boolean } | { commandMessageId: string }): Promise<boolean | void>;
+  resetChat(key: WritableConversationKey, commandMessageId?: string, options?: { jobIds?: readonly string[] }): Promise<void>;
   getChatStatus?(key: WritableConversationKey): Promise<{ runningJobId: string | null }>;
   queryQuota?(provider: import('@line-agent/contracts').AgentProvider, account?: import('./provider-quota-service.js').QuotaAccount): Promise<unknown>;
+  /** `/記憶` of a person (account and sender MID) in the one-to-one chat: the reply text. Without it the command is an ordinary message. */
+  memoryCommand?(person: { accountId: string; mid: string }, command: MemoryCommand): Promise<string>;
 }
 
 interface AttachmentControl { downloadById(attachmentId: string, signal?: AbortSignal, live?: boolean): Promise<boolean>; }
@@ -77,6 +82,12 @@ export interface ChatRulesControl {
 export interface ProjectFolderControl {
   handleCommand(key: WritableConversationKey, actor: string, command: FolderCommand): Promise<void>;
 }
+
+/**
+ * What LineService needs from the conversation runtime (ConversationService fits). Without it a direct chat keeps the old path:
+ * a prompt gets one job at ingest and the turn gate holds the queue.
+ */
+export type ConversationControl = Pick<ConversationService, 'receive' | 'respondNow' | 'stop' | 'closeForCommand' | 'distillRetired' | 'reconcile'>;
 
 type FreeDispatch = { command: FreeCommand } | { message: true };
 type AgentDispatch = Extract<TriggerDecision, { type: 'agent_provider' | 'agent_usage' | 'agent_model' }>;
@@ -155,6 +166,8 @@ export class LineService {
     private readonly directTurnGate?: DirectTurnGateControl,
     /** Link to the open Agent tasks: a task target gets the chat job (with the task block) and the task wakes after the job. Without it a task target is handled by the task alone. */
     private readonly taskChat?: TaskChatControl,
+    /** Conversation Sessions of the direct chats (design 12-b). A live message that the Agent serves goes to `receive`; it gets no job at ingest. */
+    private readonly conversation?: ConversationControl,
   ) { this.quotaService = quotaService ?? new ProviderQuotaService((provider, account) => this.agents.queryQuota!(provider, account)); }
 
   private reportFailure(stage: SafeDiagnostic['stage'], error?: unknown): void {
@@ -262,7 +275,8 @@ export class LineService {
     const repository = this.messages as MessageRepository & {
       listUnroutedLiveSourceMessages?: (input: { accountId: string; workerInstanceId: string; controlEpoch: number;
         afterObservationId?: string; limit?: number }) => Promise<Array<{ observationId: string; envelope: InboundEnvelope | null;
-          receiptMode: 'ACTIVE_CONTROL' | 'MONITOR_ONLY' | 'PAUSED'; receiptControlEpoch: number; sensitive: boolean }>>;
+          receiptMode: 'ACTIVE_CONTROL' | 'MONITOR_ONLY' | 'PAUSED'; receiptControlEpoch: number; sensitive: boolean; olderThanAppliedCommand?: boolean }>>;
+      recordIgnoreRoute?: (accountId: string, messageId: string) => Promise<void>;
     };
     if (binding.mode !== 'ACTIVE_CONTROL' || !repository.listUnroutedLiveSourceMessages) return;
     let afterObservationId: string | undefined;
@@ -276,6 +290,13 @@ export class LineService {
       for (const item of page) {
         afterObservationId = item.observationId;
         if (!item.envelope || item.envelope.accountId !== binding.accountId || item.envelope.ingestion.source !== 'live') continue;
+        // The message arrived before an applied `/stop` or `/new` of its chat (the order key is the observation id): it never enters the Session now.
+        if (item.olderThanAppliedCommand && repository.recordIgnoreRoute) {
+          try { await repository.recordIgnoreRoute(item.envelope.accountId, item.envelope.messageId); } catch (error) {
+            if (!replayFailureReported) { replayFailureReported = true; this.reportFailure('recover', error); }
+          }
+          continue;
+        }
         const currentReceipt = item.receiptMode === 'ACTIVE_CONTROL' && item.receiptControlEpoch === binding.controlEpoch;
         const event: LineWorkerEvent = { type: 'batch', accountId: binding.accountId, workerInstanceId: binding.workerInstanceId,
           controlEpoch: binding.controlEpoch, batchId: `recovery:${item.observationId}`,
@@ -356,16 +377,63 @@ export class LineService {
     }
   }
 
+  /**
+   * One call to the conversation runtime for a message of a direct chat, after the ingest commit. A Session message goes to `receive`
+   * (one job for the whole Turn is made later). Any other command first ends the collecting of the Session.
+   * (`/stop` and `/new` run in the durable command handler: see applyPendingAction.)
+   * A failure is reported and never blocks the ingest. When `receive` fails, the route `session` is already recorded but the message has no Session
+   * row: one retry of the chat (`reconcile`) runs after 3 to 5 s, and the next start heals it too.
+   */
+  private async feedConversation(conversation: ConversationControl, envelope: InboundEnvelope,
+    input: { session: { providerOverride?: 'codex' | 'claude' } | null; respondNow: boolean }): Promise<void> {
+    const key = { accountId: envelope.accountId, chatId: envelope.chatId };
+    try {
+      if (input.session) {
+        try {
+          await conversation.receive({ key, messageId: envelope.messageId, senderId: envelope.senderId, kind: envelope.kind,
+            occurredAt: new Date(envelope.occurredAt), ...(input.session.providerOverride ? { providerOverride: input.session.providerOverride } : {}) });
+        } catch (error) {
+          this.scheduleConversationRetry(conversation, key);
+          throw error;
+        }
+      } else if (input.respondNow) await conversation.respondNow(key);
+    } catch (error) { this.reportFailure('persist', error); }
+  }
+
+  private readonly conversationRetries = new Map<string, ReturnType<typeof setTimeout>>();
+
+  /**
+   * Retries the heal of the chat until it works or the shutdown starts. `failures` counts the failures in a row (the failed receive is the first):
+   * the first 5 retries wait a random 3 to 5 s, later retries wait 60 s. A chat has one timer.
+   */
+  private scheduleConversationRetry(conversation: ConversationControl, key: { accountId: string; chatId: string }, failures = 1): void {
+    const id = `${key.accountId}\u0000${key.chatId}`;
+    if (this.ingressClosed || this.conversationRetries.has(id)) return;
+    const timer = setTimeout(() => {
+      this.conversationRetries.delete(id);
+      if (this.ingressClosed) return;
+      void conversation.reconcile(key).catch((error) => {
+        this.reportFailure('persist', error);
+        this.scheduleConversationRetry(conversation, key, failures + 1);
+      });
+    }, failures <= 5 ? 3_000 + Math.random() * 2_000 : 60_000);
+    timer.unref?.();
+    this.conversationRetries.set(id, timer);
+  }
+
   private async applyPendingAction(binding: BoundWorker, key: WritableConversationKey, messageId: string, signal?: AbortSignal): Promise<void> {
     if (signal?.aborted || binding.mode !== 'ACTIVE_CONTROL' || this.bindings.get(binding.workerInstanceId) !== binding) return;
     await this.messages.applyPendingRouteAction(key, messageId, binding.workerInstanceId, async (action) => {
       if (signal?.aborted || this.bindings.get(binding.workerInstanceId) !== binding) return;
-      if (action === 'stop') {
-        const stopped = await this.agents.stopChat(key) === true;
-        await this.sendChatText(binding, key, linePrompt(this.locale, stopped ? 'agentStopped' : 'agentNothingToStop'), messageId);
-      } else if (action === 'new') {
-        await this.agents.resetChat(key, messageId);
-        await this.sendChatText(binding, key, linePrompt(this.locale, 'agentNewStarted'), messageId);
+      // The ordered lane: this handler runs after the `receive()` of every message before the command (the routing loop of the ingest, and at restart
+      // the drain of the pending commands before the heal of the unrouted messages and before any later batch). So the command applies at its place in
+      // the order of the chat. A failure propagates: the command is not applied, stays pending and runs again at its place.
+      // The application is ONE transaction (queue lock, Session lock, provider sessions, jobs): it cancels the jobs of the chat, changes the Session
+      // (`/new` closes it and raises the generation once) and records the applied command with the cancelled job ids. A retry of an applied command
+      // only stops the recorded jobs physically and acknowledges.
+      if (action === 'stop' || action === 'new') {
+        const done = await this.applyCommandEffect(key, messageId, action);
+        await this.sendChatText(binding, key, linePrompt(this.locale, done), messageId);
       }
       else {
         const status = await this.agents.getChatStatus?.(key);
@@ -377,6 +445,51 @@ export class LineService {
         await this.sendChatText(binding, key, text, messageId);
       }
     });
+  }
+
+  /**
+   * The whole effect of one `/stop` or `/new` except the acknowledgement: the application (ONE transaction that cancels the jobs of the chat,
+   * changes the Session, raises the generation for `/new`, and records the command), then the physical stop of the recorded jobs and the residents,
+   * then (for `/new`) the distill of the old generation. A retry of an applied command only does the physical part. It needs no worker, so the
+   * restart gate can run it (applyPendingCommands). Returns the key of the acknowledgement text.
+   */
+  private async applyCommandEffect(key: WritableConversationKey, messageId: string, action: 'stop' | 'new'): Promise<'agentStopped' | 'agentNothingToStop' | 'agentNewStarted'> {
+    let closeOutcome: Awaited<ReturnType<ConversationControl['closeForCommand']>> | null = null;
+    let stopScope: Awaited<ReturnType<ConversationControl['stop']>> | null = null;
+    if (this.conversation && key.chatType === 'direct') {
+      const conversationKey = { accountId: key.accountId, chatId: key.chatId };
+      if (action === 'stop') stopScope = await this.conversation.stop(conversationKey, messageId);
+      else closeOutcome = await this.conversation.closeForCommand(conversationKey, messageId);
+    }
+    if (action === 'stop') {
+      // A direct chat with a Session: the jobs are cancelled already; only they are stopped physically. A chat without a Session (a group, a room,
+      // a direct chat without the conversation runtime): AgentService applies the command in one transaction (applyChatStop) or reads its record.
+      const stopped = await this.agents.stopChat(key, stopScope ?? { commandMessageId: messageId }) === true;
+      return stopped ? 'agentStopped' : 'agentNothingToStop';
+    }
+    // Order of `/new`: the application (jobs cancelled, Session closed, generation + 1, record), then the physical stop of the recorded jobs and
+    // the residents, then the distill of the old generation (a job that completed before the cancel is still in the old generation and is read).
+    await this.agents.resetChat(key, messageId, closeOutcome ? { jobIds: closeOutcome.jobIds } : undefined);
+    if (closeOutcome?.closed) await this.conversation!.distillRetired(closeOutcome.closed);
+    return 'agentNewStarted';
+  }
+
+  /**
+   * The restart gate step "commands" (before the gate opens: no judge, RESPOND or claim has run yet). Applies every pending `/stop` and `/new` of
+   * every account in arrival order, the application and the physical part only. The command stays pending (effect_applied_at is not set), so the
+   * acknowledgement and the mark follow at the bind of the worker, as a retry of an applied command (it only repeats the physical stop and acknowledges).
+   * A failure propagates: the gate retries the step, and the gate stays closed.
+   */
+  async applyPendingCommands(): Promise<number> {
+    const repository = this.messages as MessageRepository & { listPendingCommandRoutes?: MessageRepository['listPendingCommandRoutes'] };
+    if (!repository.listPendingCommandRoutes) return 0;
+    let applied = 0;
+    for (const route of await repository.listPendingCommandRoutes()) {
+      if (!isWritableChatType(route.key.chatType)) continue;
+      await this.applyCommandEffect({ ...route.key, chatType: route.key.chatType }, route.messageId, route.action);
+      applied += 1;
+    }
+    return applied;
   }
 
   /** Sends a text that the app wrote itself (a command reply or a notice), so it starts with the system prefix. */
@@ -527,6 +640,14 @@ export class LineService {
   }
 
   /** Primary Administrator's `/待辦` in the one-to-one chat: executes it and answers with the result text. */
+  /** `/記憶` of a person in the one-to-one chat: the principal is the account and the sender MID. Answers with the result text. */
+  private async applyMemoryCommand(binding: BoundWorker, key: WritableConversationKey, senderMid: string, messageId: string, command: MemoryCommand): Promise<void> {
+    let text: string;
+    try { text = await this.agents.memoryCommand!({ accountId: key.accountId, mid: senderMid }, command); }
+    catch (error) { this.reportFailure('execute', error); text = MEMORY_COMMAND_FAILED; }
+    await this.sendChatText(binding, key, text, messageId);
+  }
+
   private async applyTodoCommand(binding: BoundWorker, key: WritableConversationKey, messageId: string, command: TodoCommand): Promise<void> {
     let text: string;
     try { text = await this.todoCommands!.execute(key, command); }
@@ -780,6 +901,8 @@ export class LineService {
 
   async shutdownIngress(): Promise<void> {
     this.ingressClosed = true;
+    for (const timer of this.conversationRetries.values()) clearTimeout(timer);
+    this.conversationRetries.clear();
     await Promise.allSettled([...this.ingressLanes.values()].map((lane) => lane.tail));
   }
 
@@ -816,7 +939,9 @@ export class LineService {
     await this.bindingReady.get(processInstanceId);
     if (!this.isCurrentWorkerEvent(processInstanceId, event)) return;
     if (event.type === 'squareBatch') return this.handleSquareBatch(binding, event);
-    if (binding.mode === 'ACTIVE_CONTROL' && !recovered) {
+    // A live batch and a monitor receipt both wait for the recovery of the bind (the drain of the pending commands, then the heal of the unrouted
+    // messages). The heal itself (`recovered` without a monitor receipt) must not wait for itself.
+    if (binding.mode === 'ACTIVE_CONTROL' && (!recovered || recovered.monitorReceipt)) {
       const recovery = this.recoveryReady.get(processInstanceId) ?? this.drainPendingActions(binding);
       this.recoveryReady.set(processInstanceId, recovery);
       try { await recovery; } finally {
@@ -1063,12 +1188,16 @@ export class LineService {
     // Messages of a task target that the chat job answers (the task wakes after the job), and direct messages without a chat job that wait for the end of the turn.
     const chatTaskById = new Map<string, TaskChatMatch[]>();
     const turnHeldById = new Map<string, TaskChatMatch[]>();
+    // Messages that enter the conversation Session (with the provider of `/agent <provider> <text>`), and the commands that end the collecting of a Session.
+    const sessionMessages = new Map<string, { providerOverride?: 'codex' | 'claude' }>();
+    const respondNowIds = new Set<string>();
     const folderDispatches = new Map<string, FolderCommand>();
     const folderAdminCommandIds = new Set<string>();
     const personaAdminCommandIds = new Set<string>();
     const personaDispatches = new Map<string, PersonaCommand>();
     const rulesDispatches = new Map<string, RulesCommand>();
     const todoDispatches = new Map<string, TodoCommand>();
+    const memoryDispatches = new Map<string, MemoryCommand>();
     const primaryAdminLookupFailedIds = new Set<string>();
     const quoteDispatches = new Map<string, { sessionKey: string; seq: number; label: string; closed: boolean }>();
     const contactSessionDispatches = new Map<string, { sessionKey: string }>();
@@ -1089,6 +1218,21 @@ export class LineService {
       if (primaryAdminLookupFailed) primaryAdminLookupFailedIds.add(envelope.messageId);
       const routedBase = permissionClaimed || primaryAdminLookupFailed ? { type: 'ignore' as const }
         : routeTrigger(envelope, await routeCtx.triggerContext());
+      // Conversation Session (design 12-b). A live message of a direct chat enters the Session when the Agent serves the sender: a prompt
+      // (`routedBase` is `prompt`: the Primary Admin or a sender with a friend grant), or any message that is not text from such a sender
+      // (`senderIsPrimaryAdmin` of the trigger context has the same meaning for both). The checks that need later results (task owner, external
+      // session) are added where the decision is made. Closed routes and messages of the account itself never enter. A live message that missed its
+      // routing (the restart heal, an external monitor receipt) enters by the same rules; a history message (source is not live) never enters.
+      // A recovered message whose receipt is not current has a closed route (`routeIsClosed`), so it never enters either.
+      const sessionBase = this.conversation !== undefined && envelope.chatType === 'direct' && envelope.ingestion.source === 'live'
+        && ownMid !== null && envelope.senderId !== ownMid && control.type === 'none' && !sensitive && !administrative.has(envelope.messageId)
+        && !permissionClaimed && !primaryAdminLookupFailed && !existingRoutes.has(envelope.messageId);
+      // One workspace rule for every message kind: without an available workspace no message enters the Session. A text message then takes the
+      // ingest path (a failed job with INVALID_WORKSPACE), any other message the ignore path. The end-of-collecting of a command (`respondNow`)
+      // does not depend on the workspace: a Session that already exists still ends its collecting.
+      const sessionCandidate = sessionBase && workspace.status === 'available' && envelope.kind !== 'event'
+        && (routedBase.type === 'prompt'
+          || (routedBase.type === 'ignore' && envelope.kind !== 'text' && (await routeCtx.triggerContext()).senderIsPrimaryAdmin));
       // A live message that matches the message trigger of an open Agent task belongs to that task: no chat Agent job, no auto-reply.
       // The Primary Admin in the direct chat, command routes and a failed check keep the current route. A free-mode message is checked too.
       let taskOwned = false;
@@ -1102,9 +1246,10 @@ export class LineService {
         if (routedBase.type === 'prompt') {
           const matches = await this.taskChat.match(probe);
           if (matches.length > 0) { chatTaskById.set(envelope.messageId, matches); chatTaskContext = await this.taskChat.context(matches); }
-        } else if (this.directTurnGate && envelope.chatType === 'direct' && routedBase.type === 'ignore' && envelope.kind !== 'text') {
+        } else if ((sessionCandidate || this.directTurnGate) && envelope.chatType === 'direct' && routedBase.type === 'ignore' && envelope.kind !== 'text') {
           const triggerContext = await routeCtx.triggerContext();
-          if (triggerContext.agentEnabled && triggerContext.senderIsPrimaryAdmin) {
+          // The old turn gate held a message only when the chat switch was on; a Session message needs only that the Agent serves the sender.
+          if (sessionCandidate || (triggerContext.agentEnabled && triggerContext.senderIsPrimaryAdmin)) {
             const matches = await this.taskChat.match(probe);
             if (matches.length > 0) turnHeldById.set(envelope.messageId, matches);
           }
@@ -1151,24 +1296,29 @@ export class LineService {
       if (routed.type === 'permission_hint' && !permissionClaimed && control.type === 'none' && !sensitive) permissionHintDispatches.add(envelope.messageId);
       if (routed.type === 'help' && !permissionClaimed && control.type === 'none' && !sensitive) helpDispatches.add(envelope.messageId);
       if (routed.type === 'unknown_command' && !permissionClaimed && control.type === 'none' && !sensitive) unknownCommandDispatches.set(envelope.messageId, routed.command);
-      const routedDecision: Exclude<TriggerDecision, FreeCommand | FolderCommand | PersonaCommand | RulesCommand | TodoCommand | { type: 'free_message' } | AgentDispatch> = routed.type === 'todo_list' || routed.type === 'todo_set' || routed.type === 'todo_usage' || routed.type === 'free' || routed.type === 'free_range' || routed.type === 'folder'
+      const memoryRouted = routed.type === 'memory_list' || routed.type === 'memory_archive' || routed.type === 'memory_usage' ? routed : null;
+      if (memoryRouted && this.agents.memoryCommand && !permissionClaimed && control.type === 'none' && !sensitive) memoryDispatches.set(envelope.messageId, memoryRouted);
+      const routedDecision: Exclude<TriggerDecision, FreeCommand | FolderCommand | PersonaCommand | RulesCommand | TodoCommand | MemoryCommand | { type: 'free_message' } | AgentDispatch> = routed.type === 'memory_list' || routed.type === 'memory_archive' || routed.type === 'memory_usage' || routed.type === 'todo_list' || routed.type === 'todo_set' || routed.type === 'todo_usage' || routed.type === 'free' || routed.type === 'free_range' || routed.type === 'folder'
         || routed.type === 'persona' || routed.type === 'rules' || routed.type === 'free_message' || routed.type === 'agent_provider' || routed.type === 'agent_usage' || routed.type === 'agent_model'
         || routed.type === 'agent_quota' || routed.type === 'app_version' || routed.type === 'permission_hint' || routed.type === 'help' || routed.type === 'unknown_command' ? { type: 'ignore' } : routed;
-      const authorization = !primaryAdmin && friendAuthorization ? {
-        directGrantId: friendAuthorization.grantId,
-        directGrantVersion: friendAuthorization.version,
-      } : undefined;
+      const authorization = grantAuthorization(primaryAdmin, friendAuthorization);
       const routeIsClosed = existingRoutes.has(envelope.messageId) || (recovered && !recovered.receiptCurrent);
+      // The two ownership lookups below also run for a recovered live message (the restart heal, a monitor receipt): a message that an external
+      // session owns never enters the Conversation Session. The no-replay rule stays: the dispatch effects (the quote notice, the forward to the
+      // session) run only for messages in `admitted`, which a heal of the restart never has, so an owned recovered message is stored as ignored.
       // A live message of the Primary Admin in the direct chat that quotes a message sent for an external session
       // (docs/design/external-session-reply.md). Commands win: only a plain prompt (or a non-text message) is a candidate.
       // An open session gets the message and no Agent job. A closed session leaves the normal Agent route and gets a notice.
+      // A failed ownership lookup fails closed (for a live, a recovered and a monitor-receipt message alike): the message gets no route, no Session
+      // entry and no job, and no effect runs for it. It stays unrouted, so the next heal at a bind (or the next monitor receipt) asks again.
+      let ownerLookupFailed = false;
       let quotedSession: { sessionKey: string; seq: number; label: string; closed: boolean } | null = null;
-      if (this.externalSessions && envelope.chatType === 'direct' && directAdmin === true && !recovered && !routeIsClosed
+      if (this.externalSessions && envelope.chatType === 'direct' && directAdmin === true && !routeIsClosed
         && envelope.ingestion.source === 'live' && envelope.replyToMessageId !== null && envelope.senderId !== ownMid
         && control.type === 'none' && !sensitive && !permissionClaimed && !administrative.has(envelope.messageId)
         && (routed.type === 'prompt' || (routed.type === 'ignore' && envelope.kind !== 'text'))) {
         try { quotedSession = await this.externalSessions.findQuoted(envelope.accountId, envelope.replyToMessageId); }
-        catch (error) { this.reportFailure('persist', error); }
+        catch (error) { this.reportFailure('persist', error); ownerLookupFailed = true; primaryAdminLookupFailedIds.add(envelope.messageId); }
         // A closed session keeps the Agent route, which exists only for a prompt.
         if (quotedSession?.closed && routed.type !== 'prompt') quotedSession = null;
       }
@@ -1177,17 +1327,27 @@ export class LineService {
       // external session (docs/design/external-session-contact-reply.md). Commands win. The session gets the message; no Agent job,
       // no auto-reply. A chat without an open watch keeps its route.
       let contactSession: { sessionKey: string } | null = null;
-      if (this.externalSessions && envelope.chatType === 'direct' && directAdmin !== true && !recovered && !routeIsClosed
+      if (this.externalSessions && envelope.chatType === 'direct' && directAdmin !== true && !routeIsClosed
         && envelope.ingestion.source === 'live' && envelope.senderId !== ownMid && ownMid !== null
         && control.type === 'none' && !sensitive && !permissionClaimed && !administrative.has(envelope.messageId)
         && (routed.type === 'prompt' || routed.type === 'ignore')) {
         try {
           contactSession = await this.externalSessions.findContactSession({ accountId: envelope.accountId, chatId: envelope.chatId,
             quotedMessageId: envelope.replyToMessageId });
-        } catch (error) { this.reportFailure('persist', error); }
+        } catch (error) { this.reportFailure('persist', error); ownerLookupFailed = true; primaryAdminLookupFailedIds.add(envelope.messageId); }
       }
       if (contactSession) { contactSessionDispatches.set(envelope.messageId, contactSession); noAutoReplyIds.add(envelope.messageId); }
       const decision: typeof routedDecision = (quotedSession && !quotedSession.closed) || contactSession ? { type: 'ignore' } : routedDecision;
+      // The Session takes the message when no other owner has it: not an open external session, not a contact session, not a task target.
+      const enteringSession = sessionCandidate && !taskOwned && !routeIsClosed && !ownerLookupFailed && !(quotedSession && !quotedSession.closed) && !contactSession;
+      if (enteringSession) {
+        const providerOverride = envelope.kind === 'text' ? parseAgentPromptPrefix(envelope.text ?? '')?.provider : undefined;
+        sessionMessages.set(envelope.messageId, providerOverride ? { providerOverride } : {});
+      }
+      // A command of a served sender in a direct chat ends the collecting of the Session before it runs (`/stop` and `/new` have their own calls).
+      if (this.conversation !== undefined && sessionBase && !routeIsClosed && !['ignore', 'prompt', 'stop', 'new', 'free_message'].includes(routed.type)) {
+        respondNowIds.add(envelope.messageId);
+      }
       // `/folder` is applied after ingestion like free mode; for storage and admission it is a plain ignored message.
       if (routed.type === 'folder') folderAdminCommandIds.add(envelope.messageId);
       if (routed.type === 'folder' && this.projectFolders && !routeIsClosed && !permissionClaimed && control.type === 'none'
@@ -1213,19 +1373,18 @@ export class LineService {
         || permissionClaimed || control.type !== 'none' || administrative.has(envelope.messageId) || sensitive) {
         decisions.push({ eligible: false, action: 'ignore' });
       }
+      // The ownership lookup failed: no route and no job (the heal asks again later).
+      else if (ownerLookupFailed) decisions.push({ eligible: false, action: 'unrouted' });
+      // A Session message gets no job here: the Session makes one job for the whole Turn when the person finished the turn.
+      else if (enteringSession) decisions.push({ eligible: false, action: 'session' });
       else if (decision.type !== 'prompt') decisions.push({ eligible: false, action: decision.type, ...primaryAdminAdmission });
-      else if (workspace.status === 'available') decisions.push({ eligible: true, provider: decision.provider,
-        prompt: decision.prompt, workspacePath: workspace.path, ...(authorization ? { authorization } : {}),
-        ...primaryAdminAdmission });
-      else decisions.push({ eligible: false, ...(authorization ? { authorization } : {}),
-        workspaceFailure: { provider: decision.provider, prompt: decision.prompt,
-          workspacePath: workspace.configuredPath, code: 'INVALID_WORKSPACE', reason: workspace.reason },
-        ...primaryAdminAdmission });
+      else decisions.push(promptDecision(workspace, { provider: decision.provider, prompt: decision.prompt, authorization,
+        primaryAdminSenderId: 'primaryAdminSenderId' in primaryAdminAdmission ? primaryAdminAdmission.primaryAdminSenderId : undefined }));
     }
     // Configuration/dialogue effects retain their existing live receiver. Do not close their canonical route.
     if (recovered?.monitorReceipt && ((!existingRoutes.size && decisions.every((decision)=>!decision.eligible && !('workspaceFailure' in decision) && decision.action==='ignore'))
       || monitorLiveFallback || primaryAdminLookupFailedIds.size || permissionTickets.size || freeDispatches.size || folderDispatches.size
-      || personaDispatches.size || rulesDispatches.size || agentDispatches.size || quotaDispatches.size || versionDispatches.size || todoDispatches.size || administrative.size
+      || personaDispatches.size || rulesDispatches.size || agentDispatches.size || quotaDispatches.size || versionDispatches.size || todoDispatches.size || memoryDispatches.size || administrative.size
       || prepared.some(({ control, sensitive }) => control.type !== 'none' || sensitive))) return [];
     const admissionPromise = useIndependentIngest
       ? this.messages.admitLiveBatch(sourceBatch, decisions, recovered?.monitorReceipt)
@@ -1314,6 +1473,16 @@ export class LineService {
       }
     }
     const queued = new Set(result.jobMessageIds);
+    // The route that was recorded for each message (the admission may replace the requested decision). A Session message has the action `session`.
+    const finalRoutes = result.routeDecisions ?? decisions;
+    const routeActionAt = (index: number): string | undefined => {
+      const route = finalRoutes[index];
+      return route !== undefined && 'action' in route ? route.action : undefined;
+    };
+    const sessionRouted = new Set<string>();
+    for (const [index, { envelope }] of prepared.entries()) {
+      if (sessionMessages.has(envelope.messageId) && routeActionAt(index) === 'session' && envelope.accountId === binding.accountId) sessionRouted.add(envelope.messageId);
+    }
     const attachmentIds: string[] = [];
     // An attachment of a message that this worker ingested as live downloads at once. Any other source keeps the normal pacing.
     const liveAttachmentIds = new Set<string>();
@@ -1339,6 +1508,8 @@ export class LineService {
         const source = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId, messageId: envelope.messageId };
         const chatMatches = chatTaskById.get(envelope.messageId);
         const heldMatches = turnHeldById.get(envelope.messageId);
+        // The tasks of a Session message wake after the job of its Turn (the conversation service calls the task link when the job is queued).
+        if (sessionRouted.has(envelope.messageId) && (chatMatches || heldMatches)) continue;
         if (chatMatches && queued.has(envelope.messageId)) this.taskChat.expectJob(source, chatMatches);
         else if (heldMatches) this.taskChat.holdForTurn(source, heldMatches);
         else this.taskChat.wakeByRules(source);
@@ -1348,7 +1519,13 @@ export class LineService {
     for (const [index, action] of actions.entries()) {
       const { envelope, ownMid } = prepared[index]!;
       const messageId = envelope.messageId;
-      if (this.directTurnGate && envelope.chatType === 'direct' && envelope.senderId !== ownMid && !recovered
+      // The conversation Session first: a message goes to `receive`; a command ends the collecting before it runs. The calls run in batch
+      // order, so a command sees every earlier message of the batch.
+      if (this.conversation && envelope.chatType === 'direct') {
+        await this.feedConversation(this.conversation, envelope, {
+          session: sessionRouted.has(messageId) ? sessionMessages.get(messageId) ?? {} : null, respondNow: respondNowIds.has(messageId) });
+      }
+      if (this.directTurnGate && envelope.chatType === 'direct' && envelope.senderId !== ownMid && !recovered && !sessionRouted.has(messageId)
         && (queued.has(messageId) || (turnHeldById.has(messageId) && admittedIds.has(messageId)))) {
         // A slash command is never held: the hold of the chat ends and the job starts.
         if ((envelope.text ?? '').trim().startsWith('/')) { this.directTurnGate.flush(action.key); if (queued.has(messageId)) this.agents.kick(action.key); }
@@ -1420,6 +1597,13 @@ export class LineService {
         || primaryAdminLookupFailedIds.has(envelope.messageId) || this.bindings.get(binding.workerInstanceId) !== binding) continue;
       const todoKey: WritableConversationKey = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
       this.scheduleRoomEffect(() => this.applyTodoCommand(binding, todoKey, envelope.messageId, todoCommand));
+    }
+    for (const { envelope } of admitted) {
+      const memoryCommand = memoryDispatches.get(envelope.messageId);
+      if (!memoryCommand || administrative.has(envelope.messageId)
+        || primaryAdminLookupFailedIds.has(envelope.messageId) || this.bindings.get(binding.workerInstanceId) !== binding) continue;
+      const memoryKey: WritableConversationKey = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
+      this.scheduleRoomEffect(() => this.applyMemoryCommand(binding, memoryKey, envelope.senderId, envelope.messageId, memoryCommand));
     }
     for (const { envelope } of admitted) {
       if (!permissionHintDispatches.has(envelope.messageId) || administrative.has(envelope.messageId)

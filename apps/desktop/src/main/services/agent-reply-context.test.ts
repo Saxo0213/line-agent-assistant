@@ -143,7 +143,7 @@ database('reply context of a LINE job (real database)', () => {
     await message('r6', { reply: 'q6' });
     const result = (await resolver()(input('r6')))!;
     expect(result.files).toEqual([]);
-    expect(result.section).toContain('\n[圖片] photo.png（12 B）未附上：外部監控來源無法下載\n[影片] photo.png（12 B）未附上：尚未下載');
+    expect(result.section).toMatch(/\n\[圖片\] photo\.png（12 B）未附上：外部監控來源無法下載（attachmentId: [0-9a-f-]{36}）\n\[影片\] photo\.png（12 B）未附上：下載中（attachmentId: [0-9a-f-]{36}）/);
   });
 
   it('skips a file over the size limit', async () => {
@@ -234,31 +234,31 @@ ${expected}`);
     expect(result.section).toContain('[圖片] photo.png（12 B）已附上');
   });
 
-  it('keeps 尚未下載 when the download does not finish in the wait', async () => {
+  it('names the state 排隊中 when the download does not finish in the wait', async () => {
     {
       await message('w2', { kind: 'image' });
       await attachment('w2', { status: 'queued', name: null });
       await message('r-w2', { reply: 'w2' });
       const result = (await resolver()(input('r-w2')))!;
       expect(result.files).toEqual([]);
-      expect(result.section).toContain('[圖片]（12 B）未附上：尚未下載');
+      expect(result.section).toMatch(/\[圖片\]（12 B）未附上：排隊中（attachmentId: [0-9a-f-]{36}）/);
     }
   });
 
-  it('does not download External Monitor, failed or expired rows', async () => {
+  it('downloads a failed system-login row, and does not download External Monitor or expired rows', async () => {
     await message('w3', { kind: 'image' });
     await attachment('w3', { status: 'queued', error: 'EXTERNAL_SOURCE_DOWNLOAD_UNAVAILABLE' });
-    await attachment('w3', { status: 'failed', error: 'boom' });
+    const failedId = await attachment('w3', { status: 'failed', error: 'boom' });
     await attachment('w3', { status: 'expired' });
     await message('r-w3', { reply: 'w3' });
     await resolver()(input('r-w3'));
-    expect(downloads).toEqual([]);
+    expect(downloads).toEqual([failedId]);
     await pool.query("UPDATE line_accounts SET connection_mode='EXTERNAL_MONITOR' WHERE account_id=$1", [accountId]);
     await message('w4', { kind: 'image' });
     await attachment('w4', { status: 'queued' });
     await message('r-w4', { reply: 'w4' });
     await resolver()(input('r-w4'));
-    expect(downloads).toEqual([]);
+    expect(downloads).toEqual([failedId]);
   });
 
   it('adds one nested reply line and no further level', async () => {

@@ -81,6 +81,7 @@ export const JAPANESE_DESKTOP_COPY_PART8: Partial<Record<keyof typeof ENGLISH_DE
   unknownError: '不明なエラー',
   recordsTemporarilyUnavailable: '記録を一時的に利用できません',
   workRecordCategories: '作業記録のカテゴリ',
+  agentRecords: 'Agent 記録',
   systemRecords: 'システム記録',
   systemErrors: 'システムエラー',
   loadingSystemRecords: 'システム記録を読み込み中…',

@@ -17,6 +17,11 @@ export interface TaskChatControl {
   context(matches: readonly TaskChatMatch[]): Promise<string>;
   /** The chat job of the message waits in the queue. The tasks wake after it ended. */
   expectJob(source: TaskChatSource, matches: readonly TaskChatMatch[]): void;
+  /**
+   * The tasks wake now for a message whose chat job ended (the same wake that `onJobStatus` runs for an expected job).
+   * `chatAnswered` is true when the job completed. It holds no memory: the caller (the conversation Turn) finds the matches in the database.
+   */
+  wakeAfterJob(source: TaskChatSource, matches: readonly TaskChatMatch[], chatAnswered: boolean): Promise<void>;
   /** A message of a direct chat without a chat job waits for the end of the turn. */
   holdForTurn(source: TaskChatSource, matches: readonly TaskChatMatch[]): void;
   /** No chat job answers the message: the rules wake the tasks now (rules mode). */
@@ -76,6 +81,10 @@ export class TaskChatLink implements TaskChatControl {
   expectJob(source: TaskChatSource, matches: readonly TaskChatMatch[]): void {
     if (this.jobs.size >= PENDING_MAX) { const oldest = this.jobs.keys().next(); if (!oldest.done) this.jobs.delete(oldest.value); }
     this.jobs.set(messageKeyText(source), { sources: [{ source, matches }] });
+  }
+
+  wakeAfterJob(source: TaskChatSource, matches: readonly TaskChatMatch[], chatAnswered: boolean): Promise<void> {
+    return this.wake(source, matches, chatAnswered);
   }
 
   holdForTurn(source: TaskChatSource, matches: readonly TaskChatMatch[]): void {

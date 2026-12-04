@@ -73,7 +73,18 @@ export type PreviewRecord = {
 };
 
 export type PreviewRequester = { senderId: number };
-export type PreviewAuthority = { lookup(attachmentId: string, requester: PreviewRequester): Promise<PreviewRecord | null> };
+/** Preview file of a not-ready External Monitor image attachment (reduced original or thumbnail). */
+export type PreviewSourceRecord = {
+  sourceStatus: string;
+  sourceKind: string | null;
+  thumbnailRelativePath: string | null;
+  thumbnailSha256: string | null;
+};
+export type PreviewAuthority = {
+  lookup(attachmentId: string, requester: PreviewRequester): Promise<PreviewRecord | null>;
+  /** Source row with the preview file. Used only for an attachment that is not ready. */
+  lookupPreview?(attachmentId: string, requester: PreviewRequester): Promise<PreviewSourceRecord | null>;
+};
 
 export type PreviewCapability = {
   token: string;
@@ -349,8 +360,10 @@ export class AttachmentPreviewService {
     try {
       const record = await abortable(this.#authority.lookup(attachmentId, requester), readSignal);
       if (readSignal.aborted || this.#shutDown || !record || record.attachmentId !== attachmentId || record.accountId !== key.accountId
-        || record.chatType !== key.chatType || record.chatId !== key.chatId || record.status !== 'ready'
-        || record.kind !== 'image' || !record.relativePath || !record.sha256 || !/^[0-9a-f]{64}$/i.test(record.sha256)
+        || record.chatType !== key.chatType || record.chatId !== key.chatId || record.kind !== 'image') return null;
+      // An attachment that is not ready shows its preview file, if it has one. The ready path below is not used for it.
+      if (record.status !== 'ready') return await this.#readPreviewFile(attachmentId, requester, maxBytes, readSignal);
+      if (!record.relativePath || !record.sha256 || !/^[0-9a-f]{64}$/i.test(record.sha256)
         || record.sizeBytes === null || record.sizeBytes <= 0 || record.sizeBytes > maxBytes) return null;
       const cacheKey = record.sha256.toLowerCase();
       const cached = await this.#readImageCache(cacheKey, record.sizeBytes, maxBytes, readSignal);
@@ -395,6 +408,34 @@ export class AttachmentPreviewService {
       return null;
     }
     finally { signal?.removeEventListener('abort', abort); this.#activeImageReads.delete(controller); }
+  }
+
+  /**
+   * Reads the preview file of a not-ready image attachment with the same checks as a ready file.
+   * A preview that fails a check serves nothing. It does not change the attachment row and does not use the image cache.
+   */
+  async #readPreviewFile(attachmentId: string, requester: PreviewRequester, maxBytes: number, signal: AbortSignal): Promise<{ bytes: Buffer; mimeType: string } | null> {
+    const lookup = this.#authority.lookupPreview;
+    if (!lookup) return null;
+    const preview = await abortable(lookup.call(this.#authority, attachmentId, requester), signal);
+    if (signal.aborted || this.#shutDown || !preview || preview.sourceStatus !== 'thumb_ready'
+      || (preview.sourceKind !== 'original_preview' && preview.sourceKind !== 'thumbnail')
+      || !preview.thumbnailRelativePath || !preview.thumbnailSha256 || !/^[0-9a-f]{64}$/i.test(preview.thumbnailSha256)) return null;
+    let source: Awaited<ReturnType<typeof openManagedBlob>>;
+    try { source = await openManagedBlob(this.#root, preview.thumbnailRelativePath, signal); }
+    catch (error) {
+      if (!isMissingFileError(error)) throw error;
+      return null;
+    }
+    if (!source) return null;
+    let bytes: Buffer | null;
+    try { bytes = await readHeldBytes(source, maxBytes, signal); }
+    finally { await source.close(); }
+    if (signal.aborted || this.#shutDown || !bytes) return null;
+    if (createHash('sha256').update(bytes).digest('hex') !== preview.thumbnailSha256.toLowerCase()) return null;
+    const format = imageFormat(bytes);
+    if (!format || rejectsActivePrefix(bytes) || !imageDimensionsAreSafe(bytes, format)) return null;
+    return { bytes, mimeType: format.mimeType };
   }
 
   async #readImageCache(key: string, expectedSize: number, maxBytes: number, signal?: AbortSignal): Promise<Buffer | null> {
@@ -614,8 +655,17 @@ export class AttachmentPreviewService {
   }
 }
 
-export function createRepositoryPreviewAuthority(repository: { getAttachment(attachmentId: string): Promise<PreviewRecord | null> }): PreviewAuthority {
-  return { lookup: (attachmentId) => repository.getAttachment(attachmentId) };
+export function createRepositoryPreviewAuthority(repository: { getAttachment(attachmentId: string): Promise<PreviewRecord | null>;
+  getExternalAttachmentSource?(attachmentId: string): Promise<PreviewSourceRecord | null> }): PreviewAuthority {
+  const lookupSource = repository.getExternalAttachmentSource?.bind(repository);
+  return {
+    lookup: (attachmentId) => repository.getAttachment(attachmentId),
+    ...(lookupSource ? { lookupPreview: async (attachmentId: string) => {
+      const source = await lookupSource(attachmentId);
+      return source ? { sourceStatus: source.sourceStatus, sourceKind: source.sourceKind,
+        thumbnailRelativePath: source.thumbnailRelativePath, thumbnailSha256: source.thumbnailSha256 } : null;
+    } } : {}),
+  };
 }
 
 export function bindAttachmentPreview(service: AttachmentPreviewService, senderId: number): { openAttachment(attachmentId: string): Promise<boolean> } {

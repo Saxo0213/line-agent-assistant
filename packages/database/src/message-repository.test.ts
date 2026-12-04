@@ -64,7 +64,10 @@ describe('bounded exact attachment state reads', () => {
     expect(select).toContain("FROM attachments a JOIN messages m");
     const projection = "CASE WHEN a.status='queued' AND a.error = ANY($6::text[]) THEN a.error END AS block_reason";
     expect(select).toContain(projection);
-    expect(select.replace(projection, '')).not.toMatch(/relative_path|sha256|error|secret/i);
+    // The preview_kind projection tests thumbnail_relative_path only as a NULL condition; it never selects the path.
+    const previewKind = /CASE WHEN a\.status <> 'ready' AND a\.kind = 'image' THEN \(SELECT s\.source_kind FROM external_attachment_sources s\s+WHERE s\.attachment_id = a\.attachment_id AND s\.source_status = 'thumb_ready' AND s\.thumbnail_relative_path IS NOT NULL\s+AND s\.source_kind IN \('original_preview','thumbnail'\)\) END AS preview_kind/;
+    expect(select).toMatch(previewKind);
+    expect(select.replace(projection, '').replace(previewKind, '')).not.toMatch(/relative_path|sha256|error|secret/i);
     expect(statements).toEqual(['BEGIN READ ONLY', "SET LOCAL statement_timeout = '2000ms'", select, 'COMMIT']);
     await expect(repository.listAttachmentStates({ accountId: 'account-A', chatType: 'group', chatId: 'chat-A' }, Array(226).fill(id))).rejects.toThrow(/225/);
     expect(statements).toHaveLength(4);

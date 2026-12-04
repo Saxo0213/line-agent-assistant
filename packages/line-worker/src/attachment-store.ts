@@ -11,7 +11,7 @@ import {
 } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
-export type ChatType = "direct" | "group" | "room";
+export type ChatType = "direct" | "group" | "room" | "community";
 
 export interface AttachmentIdentity {
   readonly accountId: string;
@@ -257,7 +257,7 @@ function isSenderSegment(segment: string): boolean {
 /**
  * True when the managed relative path has a layout that buildAttachmentLocation() makes in the primary store.
  * Direct chats: accounts/<id>/direct/<id>/<YYYY>/<MM>/<id-message>/<sha256>/<file> (9 segments).
- * Group and room chats: accounts/<id>/<group|room>/<id>/<sender>/<local time and id-message>/<sha256>/<file> (8 segments).
+ * Group, room and community chats: accounts/<id>/<group|room|community>/<id>/<sender>/<local time and id-message>/<sha256>/<file> (8 segments).
  * The 9-segment dated layout is also accepted for group and room chats because older versions stored them that way.
  */
 export function isPrimaryAttachmentRelativePath(relativePath: string): boolean {
@@ -265,7 +265,7 @@ export function isPrimaryAttachmentRelativePath(relativePath: string): boolean {
   const fileName = segments.at(-1);
   if (fileName === undefined || (segments.length !== 8 && segments.length !== 9)) return false;
   if (segments[0] !== "accounts" || !ENCODED_ID_SEGMENT.test(segments[1]!)
-    || !["direct", "group", "room"].includes(segments[2]!) || !ENCODED_ID_SEGMENT.test(segments[3]!)) return false;
+    || !["direct", "group", "room", "community"].includes(segments[2]!) || !ENCODED_ID_SEGMENT.test(segments[3]!)) return false;
   if (segments.length === 9) {
     if (!/^\d{4}$/.test(segments[4]!) || !/^(?:0[1-9]|1[0-2])$/.test(segments[5]!) || !ENCODED_ID_SEGMENT.test(segments[6]!)) return false;
   } else if (segments[2] === "direct" || !isSenderSegment(segments[4]!) || !LOCAL_MESSAGE_SEGMENT.test(segments[5]!)) return false;
@@ -293,7 +293,7 @@ export function buildAttachmentLocation(input: {
   const chat = encodeStableId(input.identity.chatId);
   const message = encodeStableId(input.identity.messageId);
   encodeStableId(input.identity.externalAttachmentId);
-  if (!(["direct", "group", "room"] as const).includes(input.identity.chatType)) {
+  if (!(["direct", "group", "room", "community"] as const).includes(input.identity.chatType)) {
     throw new AttachmentStoreError("INVALID_ID", "Unsupported chat type");
   }
   const sanitizedDisplayFileName = sanitizeAttachmentFilename(input.originalFileName);

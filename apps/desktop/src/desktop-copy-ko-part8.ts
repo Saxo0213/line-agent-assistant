@@ -82,6 +82,7 @@ export const KOREAN_DESKTOP_COPY_PART8 = {
   unknownError: '알 수 없는 오류',
   recordsTemporarilyUnavailable: '기록을 일시적으로 사용할 수 없습니다.',
   workRecordCategories: '작업 기록 분류',
+  agentRecords: 'Agent 기록',
   systemRecords: '시스템 기록',
   systemErrors: '시스템 오류',
   loadingSystemRecords: '시스템 기록 불러오는 중…',

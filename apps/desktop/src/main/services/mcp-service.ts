@@ -20,6 +20,24 @@ import {
   ReplyItemSkipInputSchema,
   isReplyPlanToolName,
   type ReplyPlanToolName,
+  START_WORKER_TOOL_NAME,
+  LIST_WORKERS_TOOL_NAME,
+  STOP_WORKER_TOOL_NAME,
+  StartWorkerToolInputSchema,
+  ListWorkersToolInputSchema,
+  StopWorkerToolInputSchema,
+  isAgentWorkerToolName,
+  type AgentWorkerToolName,
+  SAVE_MEMORY_TOOL_NAME,
+  SEARCH_MEMORY_TOOL_NAME,
+  RATE_MEMORY_TOOL_NAME,
+  MANAGE_SKILL_TOOL_NAME,
+  SEARCH_SKILLS_TOOL_NAME,
+  SET_SESSION_STATE_TOOL_NAME,
+  CHECKPOINT_SESSION_TOOL_NAME,
+  SKILL_ACTIONS,
+  isAgentMemoryToolName,
+  type AgentMemoryToolName,
   TODO_LIST_TOOL_NAME,
   TODO_ADD_TOOL_NAME,
   TODO_UPDATE_TOOL_NAME,
@@ -104,6 +122,9 @@ import {
   type AgentTaskToolName,
   CODEX_ASSIST_TOOL_NAME,
   CodexAssistToolInputSchema,
+  DELETE_FILES_TOOL_NAME,
+  DeleteFilesToolInputSchema,
+  type DeleteFilesOutput,
 } from '@line-agent/contracts';
 import {
   agentTaskCallerOf,
@@ -119,6 +140,9 @@ import {
   type MessageRepository,
   type TodoRepository,
   queryAgentRoomHistory,
+  runAgentMemoryTool,
+  type AgentMemoryToolResult,
+  type MemoryEmbedder,
 } from '@line-agent/database';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
@@ -128,6 +152,7 @@ import {
   type InternalMcpCapability,
   type InternalMcpObservation,
 } from './internal-mcp-capabilities.js';
+import { deleteFilesInFolders, type TrashItem, type WritableFolder } from './agent-delete-files.js';
 import type { McpReplyPlanAccess } from './reply-plan-service.js';
 import type { AgentApprovalBroker } from './agent-approval-broker.js';
 import type { AttachmentStorageService } from './attachment-storage-service.js';
@@ -616,25 +641,51 @@ export const REPLY_PLAN_TOOL_DEFINITION = {
   description:
     'Lists the points that your reply must answer. Call it before you answer when the message has more than one point or the reply needs tools. ' +
     'Each point has at most 80 characters, at most 8 points. A new call replaces the open points; answered and skipped points stay. ' +
+    'A point is a string, or an object with `text` and `dependsOn` (the 1-based positions of earlier points in the same list that must be answered first). ' +
     'It returns each point with `itemId`, `seq` and `status`.',
   inputSchema: {
     type: 'object',
     additionalProperties: false,
-    properties: { items: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', minLength: 1, maxLength: 80 } } },
+    properties: {
+      items: {
+        type: 'array', minItems: 1, maxItems: 8,
+        items: {
+          anyOf: [
+            { type: 'string', minLength: 1, maxLength: 80 },
+            {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                text: { type: 'string', minLength: 1, maxLength: 80 },
+                dependsOn: { type: 'array', maxItems: 8, items: { type: 'integer', minimum: 1, maximum: 8 } },
+              },
+              required: ['text'],
+            },
+          ],
+        },
+      },
+    },
     required: ['items'],
   },
+  _meta: { 'anthropic/alwaysLoad': true },
 } as const;
 export const REPLY_ITEM_TOOL_DEFINITION = {
   name: REPLY_ITEM_TOOL_NAME,
   description:
     'Sends the answer of one point at once to the chat as its own message. Call it as soon as the answer is ready. `text` is at most 1000 characters. ' +
-    'It returns `{"sent":true}` after LINE confirmed the send, or an error code: job_not_running, item_not_found, item_not_open, send_failed.',
+    'It returns `{"sent":true}` after LINE confirmed the send, or an error code: job_not_running, item_not_found, item_not_open, send_failed, dropped (a newer plan replaced this reply: the text was not sent).',
   inputSchema: {
     type: 'object',
     additionalProperties: false,
-    properties: { itemId: { type: 'string' }, text: { type: 'string', minLength: 1, maxLength: 1000 } },
+    properties: {
+      itemId: { type: 'string' },
+      text: { type: 'string', minLength: 1, maxLength: 1000 },
+      initiated: { type: 'boolean', description: 'Set true when this part adds a related topic that the person did not ask for.' },
+      replyTo: { type: 'string', description: 'The id shown as [#id] before a message of this Turn. The answer then quotes that message. Without it the answer follows the current message.' },
+    },
     required: ['itemId', 'text'],
   },
+  _meta: { 'anthropic/alwaysLoad': true },
 } as const;
 export const REPLY_ITEM_SKIP_TOOL_DEFINITION = {
   name: REPLY_ITEM_SKIP_TOOL_NAME,
@@ -645,8 +696,156 @@ export const REPLY_ITEM_SKIP_TOOL_DEFINITION = {
     properties: { itemId: { type: 'string' }, reason: { type: 'string', minLength: 1, maxLength: 200 } },
     required: ['itemId', 'reason'],
   },
+  _meta: { 'anthropic/alwaysLoad': true },
 } as const;
 const REPLY_PLAN_TOOL_DEFINITIONS = [REPLY_PLAN_TOOL_DEFINITION, REPLY_ITEM_TOOL_DEFINITION, REPLY_ITEM_SKIP_TOOL_DEFINITION] as const;
+
+/** Offered only to a Codex main Agent job of a LINE direct chat (the gate is in McpTokenRepository). A worker job has none of them. */
+export const START_WORKER_TOOL_DEFINITION = {
+  name: START_WORKER_TOOL_NAME,
+  description:
+    'Starts one worker that does long work in the background: running commands, searching files, running external programs. ' +
+    '`title` is a short name, at most 80 characters. `task` is the complete instruction, at most 4000 characters; the worker knows nothing else about this chat. ' +
+    'It returns `{"workerId":"..."}` at once. The result of the worker comes to you in a new turn. ' +
+    'The error code `worker_limit` means that this chat has 3 open workers already (queued or running). The start then fails: it does not wait for a free slot.',
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      title: { type: 'string', minLength: 1, maxLength: 80 },
+      task: { type: 'string', minLength: 1, maxLength: 4000 },
+    },
+    required: ['title', 'task'],
+  },
+  _meta: { 'anthropic/alwaysLoad': true },
+} as const;
+export const LIST_WORKERS_TOOL_DEFINITION = {
+  name: LIST_WORKERS_TOOL_NAME,
+  description: 'Lists the workers of this chat, newest first. Each worker has `workerId`, `title`, `status` (queued, running, completed, failed, cancelled, interrupted) and its times.',
+  inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+  _meta: { 'anthropic/alwaysLoad': true },
+} as const;
+export const STOP_WORKER_TOOL_DEFINITION = {
+  name: STOP_WORKER_TOOL_NAME,
+  description: 'Stops one worker of this chat. It returns `{"workerId":"...","status":"cancelled"}`, or the status that the worker has already. The error code `not_found` means that this chat has no such worker.',
+  inputSchema: { type: 'object', additionalProperties: false, properties: { workerId: { type: 'string' } }, required: ['workerId'] },
+  _meta: { 'anthropic/alwaysLoad': true },
+} as const;
+const WORKER_TOOL_DEFINITIONS = [START_WORKER_TOOL_DEFINITION, LIST_WORKERS_TOOL_DEFINITION, STOP_WORKER_TOOL_DEFINITION] as const;
+
+/** The worker service behind start_worker, list_workers and stop_worker (AgentWorkerService satisfies it). */
+export interface McpWorkerAccess {
+  start(parentJobId: string, title: string, task: string): Promise<{ ok: true; workerId: string } | { ok: false; code: string }>;
+  list(chat: { accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string }): Promise<Array<{ workerId: string; title: string; status: string;
+    createdAt: Date; startedAt: Date | null; endedAt: Date | null }>>;
+  stop(chat: { accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string }, workerId: string): Promise<{ ok: true; workerId: string; status: string } | { ok: false; code: string }>;
+}
+
+/**
+ * Offered only to a job that has a principal (a direct-chat LINE job, an Agent room job); the gate is in McpTokenRepository. The owner of a
+ * memory or a skill is the principal of the job: no tool has an owner argument.
+ */
+export const AGENT_MEMORY_TOOL_DEFINITIONS = [
+  {
+    name: SAVE_MEMORY_TOOL_NAME,
+    description:
+      'Saves one fact, preference or decision of the person as a long-term memory. Write a statement (at most 500 characters). Add tags in the language of the person and in English. ' +
+      'It returns `saved`, or `duplicate: true` with the memory that exists already.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        text: { type: 'string', minLength: 1, maxLength: 500 },
+        tags: { type: 'array', maxItems: 8, items: { type: 'string', minLength: 1, maxLength: 32 } },
+        scope: { type: 'string', minLength: 1, maxLength: 64, description: 'A topic name. Default `general`.' },
+      },
+      required: ['text'],
+    },
+    _meta: { 'anthropic/alwaysLoad': true },
+  },
+  {
+    name: SEARCH_MEMORY_TOOL_NAME,
+    description: 'Finds the saved memories of the person that match a query. `limit` is at most 20, default 5. Each result has an `id`.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: { query: { type: 'string', minLength: 1, maxLength: 200 }, limit: { type: 'integer', minimum: 1, maximum: 20 } },
+      required: ['query'],
+    },
+    _meta: { 'anthropic/alwaysLoad': true },
+  },
+  {
+    name: RATE_MEMORY_TOOL_NAME,
+    description: 'Rates one memory by `id`. Use `helpful: true` when the memory helped. Use `helpful: false` when the memory is wrong or old, for example after the person corrects you.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: { id: { type: 'string' }, helpful: { type: 'boolean' } },
+      required: ['id', 'helpful'],
+    },
+    _meta: { 'anthropic/alwaysLoad': true },
+  },
+  {
+    name: MANAGE_SKILL_TOOL_NAME,
+    description:
+      'Manages the skills of the person. A skill holds the steps and the notes of one workflow. `create` and `update` need `name` (kebab-case), `description` (when to use it) and `content` (steps and notes, at most 4000 characters). ' +
+      '`list` shows the index; `list` with `name` shows the full skill. `remove`, `pin`, `unpin`, `archive` and `restore` need `name`. Call `search_skills` before `create`.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: [...SKILL_ACTIONS] },
+        name: { type: 'string', minLength: 1, maxLength: 64 },
+        description: { type: 'string', minLength: 1, maxLength: 300 },
+        content: { type: 'string', minLength: 1, maxLength: 4000 },
+      },
+      required: ['action'],
+    },
+    _meta: { 'anthropic/alwaysLoad': true },
+  },
+  {
+    name: SEARCH_SKILLS_TOOL_NAME,
+    description: 'Finds the skills of the person that match a query. It returns the full steps. `limit` is at most 20, default 5.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: { query: { type: 'string', minLength: 1, maxLength: 200 }, limit: { type: 'integer', minimum: 1, maximum: 20 } },
+      required: ['query'],
+    },
+    _meta: { 'anthropic/alwaysLoad': true },
+  },
+  {
+    name: SET_SESSION_STATE_TOOL_NAME,
+    description: 'Asks the app to pause this conversation after this turn. Call it with `state: "suspended"` when the person pauses or ends the topic.',
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: { state: { type: 'string', enum: ['suspended'] } },
+      required: ['state'],
+    },
+    _meta: { 'anthropic/alwaysLoad': true },
+  },
+  {
+    name: CHECKPOINT_SESSION_TOOL_NAME,
+    // Port of the CliTalkAgent description (mcp_bridge.rs). The app finds the caller from the job: the tool has no argument.
+    description:
+      '宣告你目前這個任務段落已經完成、沒有待續事項。系統**不會立刻**重置對話——只會掛上旗標，在你下次閒置時（既有的 idle reaper 判斷）才真正翻頁：' +
+      '把這段對話精華蒸餾進記憶、切斷 resume 鏈，下次發話時以乾淨狀態接續（脈絡靠記憶注入救回）。' +
+      '這是主動版的 Auto-Slim：省下段落之間不必要的脈絡疊加，而不是等到肥了才被動瘦身。' +
+      '若因為 session 太年輕（回合數不足）或冷卻中而被拒絕，回應會清楚說明是哪一個護欄擋下、為什麼，你可以據此判斷該不該晚點再試。',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+    _meta: { 'anthropic/alwaysLoad': true },
+  },
+] as const;
+
+/** Memory tools: `false` never offers them. An object sets the options; the tools are offered to a job that has a principal. */
+export type McpAgentMemoryOptions = false | {
+  /** The Dice threshold of the duplicate check of save_memory. Absent means the default of the database package. */
+  duplicateThreshold?: () => number | undefined | Promise<number | undefined>;
+  /** The cosine threshold of search_memory, read at each call. Absent or undefined: the default of the database package. */
+  vectorMinMargin?: () => number | undefined | Promise<number | undefined>;
+  /** The local embedder of the app. Absent: save_memory and search_memory use the word similarity only. */
+  embedder?: MemoryEmbedder;
+  /**
+   * checkpoint_session: sets the checkpoint flag of the live resident process of the job and checks the guards (Turn count, cooldown, live
+   * process). Absent: the tool refuses with `no_resident`. The result is the refusal (a real code and a message) or `ok`.
+   */
+  checkpoint?: (jobId: string) => Promise<{ ok: true } | { ok: false; code: 'no_resident' | 'too_few_turns' | 'cooldown'; message: string }>;
+};
 const SEND_TOOLS =[LIST_SEND_TARGETS_TOOL_DEFINITION, SEND_TO_TARGET_TOOL_DEFINITION] as const;
 
 /**
@@ -1025,13 +1224,18 @@ export interface McpServiceOptions {
   codexAssist?: { run(input: CodexAssistInput): Promise<CodexAssistResult> };
   /** Download folders behind list/add/set/remove_chat_download_folder(s); absent means the tools are never offered. */
   chatFolders?: AgentChatFolderHandler;
+  /**
+   * The files tool delete_files. `writableFolders` returns the folders that the job may write now (read again for every list and every call);
+   * `trash` moves a file to the Recycle Bin. Absent means the tool is never offered.
+   */
+  deleteFiles?: { writableFolders(jobId: string): Promise<WritableFolder[]>; trash: TrashItem };
   /** Clock for schedule conveniences such as once.inMinutes (tests). */
   now?: () => Date;
   chatResources?: McpChatResourceReader;
   /** Local file access behind read_message_attachment; absent means the tool is never offered. */
   /** The prepared run directory and file-read grant of a running Agent job (late wiring to the Agent service). */
   jobFileAccess?: (jobId: string) => { workspacePath: string; fileRead: boolean } | null;
-  attachments?: Pick<MessageAttachmentAccess, 'recoverFromLocalDownloads' | 'resolveReadyPath'>;
+  attachments?: Pick<MessageAttachmentAccess, 'recoverFromLocalDownloads' | 'resolveReadyPath' | 'downloadById' | 'registerDownloadWait'>;
   /** The summary rules behind get_summary_guide and set_summary_guide; absent means the tools are never offered. */
   summaryGuide?: McpSummaryGuideAccess;
   /** The chat rules behind get_chat_rules and set_chat_rules; absent means the tools are never offered. */
@@ -1042,9 +1246,32 @@ export interface McpServiceOptions {
   todos?: McpTodoAccess;
   /** The reply plan behind reply_plan, reply_item and reply_item_skip; absent means the tools are never offered. */
   replyPlan?: McpReplyPlanAccess;
+  /** The workers behind start_worker, list_workers and stop_worker; absent means the tools are never offered. */
+  workers?: McpWorkerAccess;
+  /** The memory, skill and Dialogue State tools. Absent means on with the default options; `false` means they are never offered. */
+  agentMemory?: McpAgentMemoryOptions;
   /** Returns the current authenticated LOGIN binding; archive queries fail closed when absent. */
   getLiveLoginBinding?: (accountId: string) => Promise<WorkerBinding | null>;
 }
+
+/** Internal-only delete_files: offered only to a job that has at least one writable folder. */
+export const DELETE_FILES_TOOL_DEFINITION = {
+  name: DELETE_FILES_TOOL_NAME,
+  description: 'Moves files to the Recycle Bin. Give 1 to 20 absolute file paths. '
+    + 'Each file must be in a folder that this job can write: a writable project folder, or the folder of this chat. '
+    + 'This tool deletes files only, not folders. '
+    + 'It does not delete the rule files of the chat folder: AGENTS.md, CLAUDE.md, rules/, .claude/ and .codex/ (status protected). '
+    + 'The result gives one status for each path: deleted, outside_writable, protected, not_found, not_file or failed.',
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['paths'],
+    properties: {
+      paths: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 1024 },
+        description: 'Absolute paths of the files to delete.' },
+    },
+  },
+} as const;
 
 /** Internal-only codex_assist: offered to the desktop operator, the Primary Admin and a task run (the principal gate is in McpTokenRepository). */
 export const CODEX_ASSIST_TOOL_DEFINITION = {
@@ -1446,7 +1673,9 @@ export class McpService {
     }), signal);
     return readMessageAttachmentForJob(
       { getAttachment: (attachmentId) => messages.getAttachment(attachmentId), recoverFromLocalDownloads: (attachmentId) => access.recoverFromLocalDownloads(attachmentId),
-        resolveReadyPath: (attachmentId) => access.resolveReadyPath(attachmentId) },
+        resolveReadyPath: (attachmentId) => access.resolveReadyPath(attachmentId),
+        ...(access.downloadById ? { downloadById: (attachmentId: string, downloadSignal?: AbortSignal) => access.downloadById!(attachmentId, downloadSignal) } : {}),
+        ...(access.registerDownloadWait ? { registerDownloadWait: (jobId: string, attachmentId: string) => access.registerDownloadWait!(jobId, attachmentId) } : {}) },
       { attachmentId: authorized.attachmentId, displayName: authorized.displayName, jobId: context.jobId, fileAccess: this.options.jobFileAccess?.(context.jobId) ?? null }, signal);
   }
 
@@ -1507,6 +1736,41 @@ export class McpService {
       if (error instanceof McpDomainError && (error.code === 'PERMISSION_DENIED' || error.code === 'SCOPE_DENIED')) return notPermitted;
       throw error;
     }
+  }
+
+  /**
+   * delete_files. Audit before effect, like send_to_target (authorize in the short transaction, run after the commit):
+   * 1. The short transaction checks the principal, resolves the writable folders again (the paths of the model are never trusted),
+   *    and commits one audit row with the number of requested paths. A job without a writable folder gets PERMISSION_DENIED.
+   * 2. After the commit, the files go to the Recycle Bin outside the transaction. A cancelled call or a released job starts no
+   *    further deletion.
+   * 3. A second audit row (best effort) holds the number of deleted files. A row holds no path and no file content.
+   */
+  private async callDeleteFiles(
+    rawArguments: Record<string, unknown>,
+    context: Extract<InternalAgentExecutionContext, { sourceType: 'job' }>,
+    capability: InternalMcpCapability,
+    signal: AbortSignal,
+  ): Promise<DeleteFilesOutput> {
+    const access = this.options.deleteFiles;
+    if (!access) throw new McpDomainError('SCOPE_DENIED', 'The file tools are unavailable.');
+    const parsed = DeleteFilesToolInputSchema.safeParse(rawArguments);
+    const authorized = await this.track(() => this.options.tokens.executeForInternalAgent<{ principalId: string; writableFolders: WritableFolder[]; paths: string[] }>({
+      context, toolName: DELETE_FILES_TOOL_NAME, signal,
+      execute: async ({ principalId }) => {
+        if (!parsed.success) throw new McpDomainError('INVALID_INPUT', parsed.error.issues[0]?.message ?? 'Invalid arguments.');
+        const writableFolders = await access.writableFolders(context.jobId).catch(() => []);
+        if (writableFolders.length === 0) throw new McpDomainError('PERMISSION_DENIED', 'This Agent job has no writable folder.');
+        return { data: { principalId, writableFolders, paths: parsed.data.paths }, resultCount: parsed.data.paths.length };
+      },
+    }), signal);
+    const output = await deleteFilesInFolders({ paths: authorized.paths, writableFolders: authorized.writableFolders, trash: access.trash,
+      shouldStop: () => signal.aborted || !this.internalCapabilities.isLive(capability) });
+    await this.options.tokens.recordAudit({
+      tokenId: null, principalId: authorized.principalId, initiator: 'internal_agent', action: 'TOOL_CALLED', toolName: DELETE_FILES_TOOL_NAME,
+      accountScopes: [], grantVersion: null, disposition: 'ALLOWED', resultCount: output.counts.deleted,
+    }).catch(() => undefined);
+    return output;
   }
 
   /**
@@ -1737,7 +2001,7 @@ export class McpService {
   /**
    * reply_plan, reply_item and reply_item_skip. The job (a LINE job in a direct chat, not free mode) is re-checked and audited inside the
    * short authorization transaction, which gives the chat of the job. The plan work and the LINE send run after it commits. A refusal keeps
-   * its real code (invalid_argument, job_not_running, item_not_found, item_not_open, send_failed).
+   * its real code (invalid_argument, job_not_running, item_not_found, item_not_open, send_failed, dropped, not_current_item, plan_closed).
    */
   private async callReplyTool(
     toolName: ReplyPlanToolName,
@@ -1758,19 +2022,110 @@ export class McpService {
     if (toolName === REPLY_PLAN_TOOL_NAME) {
       const parsed = ReplyPlanInputSchema.safeParse(rawArguments);
       if (!parsed.success) return invalid(parsed.error);
+      const refusal = replies.planRefusal?.(context.jobId);
+      if (refusal) return refusal;
       const items = await replies.plan({ jobId: context.jobId, accountId: chat.accountId, chatId: chat.chatId, items: parsed.data.items });
       return { data: { toolName, items } };
     }
     if (toolName === REPLY_ITEM_TOOL_NAME) {
       const parsed = ReplyItemInputSchema.safeParse(rawArguments);
       if (!parsed.success) return invalid(parsed.error);
-      const result = await replies.answer({ jobId: context.jobId, itemId: parsed.data.itemId, text: parsed.data.text });
+      const result = await replies.answer({ jobId: context.jobId, itemId: parsed.data.itemId, text: parsed.data.text,
+        ...(parsed.data.initiated ? { initiated: true } : {}), ...(parsed.data.replyTo ? { replyTo: parsed.data.replyTo } : {}) });
       return 'error' in result ? result : { data: { toolName, ...result } };
     }
     const parsed = ReplyItemSkipInputSchema.safeParse(rawArguments);
     if (!parsed.success) return invalid(parsed.error);
     const result = await replies.skip({ jobId: context.jobId, itemId: parsed.data.itemId, reason: parsed.data.reason });
     return 'error' in result ? result : { data: { toolName, ...result } };
+  }
+
+  /**
+   * start_worker, list_workers and stop_worker. The job (a Codex main Agent job of a LINE direct chat) is re-checked and audited inside the short
+   * authorization transaction, which gives the chat of the job. The worker work runs after it commits. A refusal keeps its real code
+   * (invalid_argument, worker_limit, not_found).
+   */
+  private async callWorkerTool(
+    toolName: AgentWorkerToolName,
+    rawArguments: Record<string, unknown>,
+    context: Extract<InternalAgentExecutionContext, { sourceType: 'job' }>,
+    signal: AbortSignal,
+  ): Promise<{ data: Record<string, unknown> } | { error: { code: string; message: string } }> {
+    const workers = this.options.workers;
+    if (!workers) throw new McpDomainError('SCOPE_DENIED', 'The worker tools are unavailable.');
+    const own = await this.track(() => this.options.tokens.executeForInternalAgent<{ accountId: string; chatId: string }>({
+      context, toolName, signal,
+      execute: async ({ ownChat }) => {
+        if (!ownChat) throw new McpDomainError('SCOPE_DENIED', 'The worker tools are unavailable.');
+        return { data: { accountId: ownChat.accountId, chatId: ownChat.chatId }, resultCount: 0 };
+      },
+    }), signal);
+    const chat = { accountId: own.accountId, chatType: 'direct' as const, chatId: own.chatId };
+    const invalid = (error: { issues: ReadonlyArray<{ message: string }> }) => ({ error: { code: 'invalid_argument', message: error.issues[0]?.message ?? 'Invalid arguments.' } });
+    if (toolName === START_WORKER_TOOL_NAME) {
+      const parsed = StartWorkerToolInputSchema.safeParse(rawArguments);
+      if (!parsed.success) return invalid(parsed.error);
+      const started = await workers.start(context.jobId, parsed.data.title, parsed.data.task);
+      return started.ok ? { data: { toolName, workerId: started.workerId } }
+        : { error: { code: started.code, message: 'This chat has 3 open workers. Wait for a worker to end, or stop one.' } };
+    }
+    if (toolName === LIST_WORKERS_TOOL_NAME) {
+      const parsed = ListWorkersToolInputSchema.safeParse(rawArguments);
+      if (!parsed.success) return invalid(parsed.error);
+      const listed = await workers.list(chat);
+      return { data: { toolName, workers: listed.map((worker) => ({ workerId: worker.workerId, title: worker.title, status: worker.status,
+        createdAt: worker.createdAt.toISOString(), startedAt: worker.startedAt?.toISOString() ?? null, endedAt: worker.endedAt?.toISOString() ?? null })) } };
+    }
+    const parsed = StopWorkerToolInputSchema.safeParse(rawArguments);
+    if (!parsed.success) return invalid(parsed.error);
+    const stopped = await workers.stop(chat, parsed.data.workerId);
+    return stopped.ok ? { data: { toolName, workerId: stopped.workerId, status: stopped.status } }
+      : { error: { code: stopped.code, message: 'This chat has no such worker.' } };
+  }
+
+  /**
+   * save_memory, search_memory, rate_memory, manage_skill, search_skills and set_session_state. The principal is
+   * derived from the job row inside the authorization transaction (a job without a principal is refused and audited there). The tool runs in
+   * that same transaction. A refusal of the tool keeps its real code.
+   */
+  private async callAgentMemoryTool(
+    toolName: AgentMemoryToolName,
+    rawArguments: Record<string, unknown>,
+    context: Extract<InternalAgentExecutionContext, { sourceType: 'job' }>,
+    signal: AbortSignal,
+  ): Promise<AgentMemoryToolResult> {
+    const config = this.options.agentMemory;
+    if (config === false) throw new McpDomainError('SCOPE_DENIED', 'The memory tools are unavailable.');
+    // The thresholds are read at each call, so a settings change applies without a restart. A failed read means the code default.
+    const threshold = await Promise.resolve(config?.duplicateThreshold?.()).catch(() => undefined);
+    const vectorMinMargin = await Promise.resolve(config?.vectorMinMargin?.()).catch(() => undefined);
+    const written: string[] = [];
+    const outcome = await this.track(() => this.options.tokens.executeForInternalAgent<AgentMemoryToolResult>({
+      context, toolName, signal,
+      execute: async ({ client, memoryActor }) => {
+        if (!memoryActor) throw new McpDomainError('SCOPE_DENIED', 'The memory tools are unavailable.');
+        if (toolName === CHECKPOINT_SESSION_TOOL_NAME) {
+          // The flag is on the live resident process, not in the database: the app checks the guards and sets it.
+          const checked = config?.checkpoint ? await config.checkpoint(memoryActor.jobId)
+            : { ok: false as const, code: 'no_resident' as const, message: 'There is no resident process to checkpoint.' };
+          const outcome: AgentMemoryToolResult = checked.ok ? { data: { toolName, requested: true } } : { error: { code: checked.code, message: checked.message } };
+          return { data: outcome, resultCount: checked.ok ? 1 : 0 };
+        }
+        const { result, events } = await runAgentMemoryTool(client, memoryActor, toolName, rawArguments,
+          { ...(threshold === undefined ? {} : { duplicateThreshold: threshold }), ...(vectorMinMargin === undefined ? {} : { vectorMinMargin }),
+            ...(config?.embedder ? { embedder: config.embedder } : {}) });
+        written.push(...events.map((type) => `${type} ${memoryActor.jobId.slice(0, 8)}`));
+        return 'error' in result
+          ? { data: result, resultCount: 0, ...(result.error.code === 'invalid_argument' ? { refused: 'INVALID_INPUT' as const } : {}) }
+          : { data: result, resultCount: 1 };
+      },
+    }), signal);
+    // One `[conv]` line for each event, after the call. No text and no MID: the event type and the short job id only.
+    for (const entry of written) {
+      const [type, job] = entry.split(' ');
+      try { console.info(`[conv] event=${type} job=${job}`); } catch { /* A diagnostic never changes the call. */ }
+    }
+    return outcome;
   }
 
   /** todo_list on the external endpoint: read only, limited to the authorized accounts. */
@@ -2671,14 +3026,16 @@ export class McpService {
         return { httpStatus: 200, body: { jsonrpc: '2.0', id, result: {} } };
       }
       if (rpc.method === 'tools/list') {
-        const { permissions, roomHistory, lineSend, chatFolders, chatFolderScope, forwardToSession, summaryGuideWrite, chatRules, chatNotes, todoTools, replyTools, taskCaller, codexAssist } = await verify();
+        const { permissions, roomHistory, lineSend, chatFolders, chatFolderScope, forwardToSession, summaryGuideWrite, chatRules, chatNotes, todoTools, replyTools, workerTools, memoryTools, taskCaller, codexAssist } = await verify();
         await finalCheck(null);
         this.internalCapabilities.observe(capability, 'tools_listed');
         // Listing is only a hint of the current permissions; tools/call re-resolves them and is the authority.
         const tools: Array<McpToolDefinition | typeof AGENT_ROOM_HISTORY_TOOL_DEFINITION | typeof REQUEST_PERMISSION_TOOL_DEFINITION
           | (typeof SEND_TOOLS)[number] | (typeof SCHEDULE_TOOLS)[number] | (typeof CHAT_FOLDER_TOOLS)[number] | (typeof OWN_CHAT_FOLDER_TOOLS)[number] | typeof READ_MESSAGE_ATTACHMENT_TOOL_DEFINITION
           | typeof FORWARD_TO_SESSION_TOOL_DEFINITION | typeof GET_SUMMARY_GUIDE_TOOL_DEFINITION | typeof SET_SUMMARY_GUIDE_TOOL_DEFINITION
-          | typeof GET_CHAT_RULES_TOOL_DEFINITION | typeof SET_CHAT_RULES_TOOL_DEFINITION | typeof GET_CHAT_NOTES_TOOL_DEFINITION | typeof UPDATE_CHAT_NOTES_TOOL_DEFINITION | (typeof TODO_TOOL_DEFINITIONS)[TodoToolName] | (typeof REPLY_PLAN_TOOL_DEFINITIONS)[number] | (typeof ADMIN_TASK_TOOLS)[number] | (typeof JOB_TASK_TOOLS)[number] | typeof CODEX_ASSIST_TOOL_DEFINITION> = allowedTools(permissions);
+          | typeof GET_CHAT_RULES_TOOL_DEFINITION | typeof SET_CHAT_RULES_TOOL_DEFINITION | typeof GET_CHAT_NOTES_TOOL_DEFINITION | typeof UPDATE_CHAT_NOTES_TOOL_DEFINITION | (typeof TODO_TOOL_DEFINITIONS)[TodoToolName] | (typeof REPLY_PLAN_TOOL_DEFINITIONS)[number] | (typeof WORKER_TOOL_DEFINITIONS)[number] | (typeof AGENT_MEMORY_TOOL_DEFINITIONS)[number] | (typeof ADMIN_TASK_TOOLS)[number] | (typeof JOB_TASK_TOOLS)[number] | typeof CODEX_ASSIST_TOOL_DEFINITION | typeof DELETE_FILES_TOOL_DEFINITION> = allowedTools(permissions);
+        // delete_files goes only to a job that has a writable folder now; tools/call resolves the folders again.
+        if (this.options.deleteFiles && (await this.options.deleteFiles.writableFolders(capability.jobId).catch(() => [])).length > 0) tools.push(DELETE_FILES_TOOL_DEFINITION);
         // codex_assist goes only to the desktop operator, the Primary Admin and a task run, and only when the bridge can run it.
         if (this.options.codexAssist && codexAssist === true) tools.push(CODEX_ASSIST_TOOL_DEFINITION);
         // The task tools go only to a principal that may call at least one of them: the admin tools to the admin principals, the job tools to a task job.
@@ -2694,6 +3051,8 @@ export class McpService {
         if (this.options.chatNotes && chatNotes === true) tools.push(GET_CHAT_NOTES_TOOL_DEFINITION, UPDATE_CHAT_NOTES_TOOL_DEFINITION);
         if (this.options.todos) tools.push(...todoTools.map((name) => TODO_TOOL_DEFINITIONS[name]));
         if (this.options.replyPlan && replyTools === true) tools.push(...REPLY_PLAN_TOOL_DEFINITIONS);
+        if (this.options.workers && workerTools === true) tools.push(...WORKER_TOOL_DEFINITIONS);
+        if (this.options.agentMemory !== false && memoryTools === true) tools.push(...AGENT_MEMORY_TOOL_DEFINITIONS);
         if (this.options.chatRules && chatRules === true) tools.push(GET_CHAT_RULES_TOOL_DEFINITION, SET_CHAT_RULES_TOOL_DEFINITION);
         if (capability.approval && this.options.approvalBroker) tools.push(REQUEST_PERMISSION_TOOL_DEFINITION);
         this.internalCapabilities.recordToolList(capability, tools);
@@ -2804,6 +3163,26 @@ export class McpService {
           return { httpStatus: 200, body: { jsonrpc: '2.0', id, result: {
             content: [{ type: 'text', text: JSON.stringify(replied.data) }], structuredContent: replied.data, isError: false } } };
         }
+        if (typeof params.name === 'string' && isAgentWorkerToolName(params.name)) {
+          // Like send_to_target, a start that already committed is reported, not turned into an error by a late release.
+          const worked = await this.callWorkerTool(params.name, rawCallArgs, context, signal);
+          if ('error' in worked) {
+            return { httpStatus: 200, body: { jsonrpc: '2.0', id, result: {
+              content: [{ type: 'text', text: JSON.stringify({ error: worked.error }) }], isError: true } } };
+          }
+          return { httpStatus: 200, body: { jsonrpc: '2.0', id, result: {
+            content: [{ type: 'text', text: JSON.stringify(worked.data) }], structuredContent: worked.data, isError: false } } };
+        }
+        if (typeof params.name === 'string' && isAgentMemoryToolName(params.name)) {
+          // Like update_chat_notes, a write that already committed is reported, not turned into an error by a late release.
+          const handled = await this.callAgentMemoryTool(params.name, rawCallArgs, context, signal);
+          if ('error' in handled) {
+            return { httpStatus: 200, body: { jsonrpc: '2.0', id, result: {
+              content: [{ type: 'text', text: JSON.stringify({ error: handled.error }) }], isError: true } } };
+          }
+          return { httpStatus: 200, body: { jsonrpc: '2.0', id, result: {
+            content: [{ type: 'text', text: JSON.stringify(handled.data) }], structuredContent: handled.data, isError: false } } };
+        }
         if (params.name === GET_CHAT_RULES_TOOL_NAME) {
           const rules = await this.callGetChatRules(context, signal);
           await finalCheck(GET_CHAT_RULES_TOOL_NAME);
@@ -2859,6 +3238,11 @@ export class McpService {
           }
           return { httpStatus: 200, body: { jsonrpc: '2.0', id, result: {
             content: [{ type: 'text', text: JSON.stringify(scheduled.data) }], structuredContent: scheduled.data, isError: false } } };
+        }
+        if (params.name === DELETE_FILES_TOOL_NAME) {
+          const deleted = await this.callDeleteFiles(rawCallArgs, context, capability, signal);
+          return { httpStatus: 200, body: { jsonrpc: '2.0', id, result: {
+            content: [{ type: 'text', text: JSON.stringify(deleted) }], structuredContent: deleted as unknown as Record<string, unknown>, isError: false } } };
         }
         if (isChatDownloadFolderToolName(params.name)) {
           const folders = await this.callChatFolderTool(params.name, rawCallArgs, context, signal);

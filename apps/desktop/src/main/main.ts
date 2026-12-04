@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, Notification, protocol, screen, session, shell, Tray, utilityProcess } from 'electron';
 import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
 import { access, mkdir } from 'node:fs/promises';
 import path from 'node:path';
@@ -21,9 +22,10 @@ import { createMainWindowOptions } from './main-window-options.js';
 import { createWindowGeometryPersistence, readWindowGeometry } from './window-geometry.js';
 import { isAllowedNavigation, rendererContentSecurityPolicy } from './security.js';
 import { agentBridgeEnabled, isPackagedHeadlessSmoke, registerMainWindowReadyDisplay } from './startup-mode.js';
-import { resolveCodexPermissionHook, resolveDatabaseMigrations, resolveJobHost, resolveSkillsDirectory, resolveWorkerEntry } from './resources.js';
+import { resolveClaudeToolHook, resolveCodexPermissionHook, resolveDatabaseMigrations, resolveJobHost, resolveSkillsDirectory, resolveWorkerEntry } from './resources.js';
 import { BootstrapSettings, bootstrapFromEnvironment } from './services/bootstrap-settings.js';
-import { SecretStore } from './services/secret-store.js';
+import { DpapiUserSecretBackend, SecretStore } from './services/secret-store.js';
+import { OfficialThumbKeyService } from './services/local-cache/official-thumb-key-service.js';
 import { ChromeLtsmService } from './services/chrome-ltsm-service.js';
 import { createOperationalAuditRuntime } from './services/operational-audit-runtime.js';
 import { createOperationalAudit, type OperationalAudit } from './services/operational-audit.js';
@@ -101,6 +103,7 @@ const workerEntry = resolveWorkerEntry(app.isPackaged, appDir, process.resources
 const migrationDirectory = resolveDatabaseMigrations(app.isPackaged, appDir, process.resourcesPath);
 const jobHostFile = resolveJobHost(app.isPackaged, appDir, process.resourcesPath);
 const codexPermissionHookFile = resolveCodexPermissionHook(app.isPackaged, appDir, process.resourcesPath);
+const claudeToolHookFile = resolveClaudeToolHook(app.isPackaged, appDir, process.resourcesPath);
 let service: DesktopServiceFacade = createDisconnectedFacade();
 let connectedService: DesktopServiceFacade | undefined;
 let operationalAudit: OperationalAudit | undefined;
@@ -193,13 +196,17 @@ async function initializeLocaleSettings(): Promise<void> {
 let windowGeometryPersistence: ReturnType<typeof createWindowGeometryPersistence> | undefined;
 let tray: Tray | null = null;
 let relaunchScheduled = false;
+// No connected service means no Agent job and no LINE send exist, so the app counts as idle. The update service and `--when-idle` commands share it.
+const isAppIdle = async () => connectedService?.isIdle ? connectedService.isIdle() : { idle: true, reason: null };
 const lifecycle = createDesktopLifecycle({ starting: true,
+  isIdle: isAppIdle,
+  reportWaiting: (reason) => console.info(`[desktop-lifecycle] waiting-idle reason=${reason}`),
   hide: () => window?.hide(),
   closeServices: () => shutdownServices([
     () => (connectedService ?? service).shutdown(),
     stopEmbeddedServer,
   ]),
-  relaunch: () => { relaunchScheduled = true; app.relaunch({ execPath: process.execPath, args: process.argv.slice(1).filter((argument) => argument !== '--quit' && argument !== '--restart') }); },
+  relaunch: () => { relaunchScheduled = true; app.relaunch({ execPath: process.execPath, args: process.argv.slice(1).filter((argument) => argument !== '--quit' && argument !== '--restart' && argument !== '--when-idle') }); },
   reportEvent: (event, command) => console.info(`[desktop-lifecycle] ${event.replaceAll('-', '_')} command=${command}`),
   reportFailure: persistLifecycleFailure,
   // Services have already drained. Do not route this through app.quit(): Electron's
@@ -287,6 +294,11 @@ async function initializeServices(): Promise<void> {
       catch (error) { audit.failure(diagnosticFailure('native_reader', 'persist', error)); throw error; }
     },
   });
+  // The thumbnail key of the official LINE account. DPAPI seals it. A new LINE build makes it invalid.
+  const officialThumbKeys = new OfficialThumbKeyService({
+    settings, secret: new DpapiUserSecretBackend(),
+    currentBuildVersion: async () => (await officialBuildTrust.state()).lastObserved?.version ?? null,
+  });
   const createOfficialSnapshotImporter = () => createJsOfficialSnapshotImporter({ packaged: app.isPackaged,
     appPath: app.getAppPath(), resourcesPath: process.resourcesPath, localAppData: process.env.LOCALAPPDATA,
     admission: mainExternalSourceProbeAdmission, buildTrust: officialBuildTrust });
@@ -299,12 +311,16 @@ async function initializeServices(): Promise<void> {
     reportRuntimeFailure(officialSnapshotImporterFailure ? { ...failure, detail: `reader:${officialSnapshotImporterFailure}` } : failure);
   }
   await refreshProcessPath().catch(() => undefined);
+  const segmentResume: NonNullable<Parameters<typeof createConnectedFacade>[0]['segmentResume']> = {};
   const bridge = new AgentCliBridge({ enabled: agentBridgeEnabled(process.env), resolveWorkspaceRoots: async () => [await workspaceAuthority.current()], runner: new NodeProcessRunner({ hostFile: jobHostFile }),
-    validateResumeSession: (request) => agents.validateResumeSession(request),
+    // A segment job resumes its own thread (known in memory only); every other resume is checked against the stored sessions.
+    validateResumeSession: async (request) => (await segmentResume.check?.(request)) ?? agents.validateResumeSession(request),
     spillDirectory: path.join(app.getPath('userData'), 'agent', 'spawn-args'),
     accountsDirectory: path.join(app.getPath('userData'), 'llm-accounts'),
     // The hook of Codex member jobs runs as plain Node through the app executable (ELECTRON_RUN_AS_NODE=1).
     codexPermissionHook: { runtime: process.execPath, script: codexPermissionHookFile, runtimeIsElectron: true },
+    // The hook of Claude LINE jobs. A missing script file means the jobs run without the hook.
+    ...(existsSync(claudeToolHookFile) ? { claudeToolHook: { runtime: process.execPath, script: claudeToolHookFile, runtimeIsElectron: true } } : {}),
     maxResidents: MAX_INTERNAL_MCP_CAPABILITIES - 3 });
   environmentBridge = bridge;
   startupCleanup.add(() => bridge.shutdown());
@@ -350,7 +366,9 @@ async function initializeServices(): Promise<void> {
   const agentUpgradeNotice = await prepareAgentUpgradeNotice({ file: path.join(app.getPath('userData'), 'agent', 'upgrade-notice.json'),
     version: app.getVersion(), listSessionIds: () => agents.listExternalSessionIds(),
     onError: (error) => audit.failure(diagnosticFailure('agent', 'persist', error)) });
-  const connected = await createConnectedFacade({ pool, workers, agent: bridge, workspaceAuthority, attachmentRoot: bootstrap.attachmentRoot, agentUpgradeNotice,
+  const connected = await createConnectedFacade({ pool, workers, agent: bridge, segmentResume, workspaceAuthority, attachmentRoot: bootstrap.attachmentRoot, agentUpgradeNotice,
+    // delete_files moves files to the Windows Recycle Bin; it never unlinks.
+    trashItem: (target) => shell.trashItem(target),
     accountsDirectory: path.join(app.getPath('userData'), 'llm-accounts'),
     // A click on a message-rule notification shows and focuses the main window, then asks the renderer to open the chat.
     forwardNotify: createForwardNotifier({ Notification, onError: (error) => audit.failure(diagnosticFailure('agent', 'execute', error)),
@@ -405,9 +423,10 @@ async function initializeServices(): Promise<void> {
       // This path opens only the Web Store page of the LINE extension.
       openStore: async (url) => { if (url !== CHROME_EXTENSION_STORE_URL) throw new Error('Unsupported URL'); await shell.openExternal(url); },
     },
-    closePoolOnShutdown: true, runMigrations: false, contentReprojection: true, officialBuildTrust,
+    closePoolOnShutdown: true, runMigrations: false, contentReprojection: true, officialBuildTrust, officialThumbKeys,
     skillsDirectory: resolveSkillsDirectory(app.isPackaged, appDir, process.resourcesPath),
     userSkillsDirectory: path.join(app.getPath('userData'), 'skills'),
+    memoryEmbedder: { packaged: app.isPackaged, modelsDirectory: path.join(app.getPath('userData'), 'models') },
     ...(officialSnapshotImporter ? { officialSnapshotImporter } : {}),
     ...(officialSnapshotImporter && process.env.LOCALAPPDATA
       ? { externalImportProgressPath: path.join(process.env.LOCALAPPDATA, 'LINEJS', 'js-external-imports', 'first-import-progress.json') } : {}),
@@ -556,8 +575,7 @@ async function createWindow(setupOnly = false) {
   });
   updateCheck ??= createUpdateCheckService({ currentVersion: app.getVersion(), fetch: (url, init) => net.fetch(url, init),
     canAutoInstall: app.isPackaged, packaged: app.isPackaged, getUpdater: loadAppUpdater, prepareInstall: () => lifecycle.prepareExit(),
-    // No connected service means no Agent job and no LINE send exist, so the app counts as idle.
-    isIdle: async () => connectedService?.isIdle ? connectedService.isIdle() : { idle: true, reason: null },
+    isIdle: isAppIdle,
     onAutoInstall: reportAutoInstallEvent,
     store: createFileUpdateCheckStore(path.join(app.getPath('userData'), 'update-check.json')),
     openExternal: (url) => shell.openExternal(url),
@@ -743,7 +761,7 @@ if (!hasSingleInstanceLock) {
 } else {
   app.on('second-instance', (_event, commandLine) => {
     console.info('[desktop-lifecycle] second_instance_received');
-    routeSecondInstance(commandLine.slice(1), (command) => lifecycle.request(command), () => {
+    routeSecondInstance(commandLine.slice(1), (command, requestOptions) => lifecycle.request(command, requestOptions), () => {
       if (!window) return;
       if (window.isMinimized()) window.restore();
       window.show();

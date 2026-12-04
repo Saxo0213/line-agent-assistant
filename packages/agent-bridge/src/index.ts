@@ -5,8 +5,8 @@ import {basename,join} from 'node:path';
 import {AgentRunRequestSchema, toolApprovalMode, type AgentEvent,type AgentProvider,type AgentRunRequest,type ResumeSessionValidationResult} from '@line-agent/contracts';
 import {AuthController,type AuthStatus} from './auth.js';
 import {accountCredentialFile} from './account-directory.js';
-import {accountEnvironment,buildChildEnvironment,CLAUDE_GIT_BASH_PATH_ENV,gitBashPath,type AccountEnv,type AccountRef} from './child-environment.js';
-import {claudeArguments,ClaudeEvents,claudeResidentArguments,claudeResumeNotFound} from './claude.js';
+import {accountEnvironment,buildChildEnvironment,CLAUDE_BASH_FOREGROUND_MAX_MS,CLAUDE_GIT_BASH_PATH_ENV,gitBashPath,type AccountEnv,type AccountRef} from './child-environment.js';
+import {claudeArguments,ClaudeEvents,claudeResidentArguments,claudeResumeNotFound,type ClaudeToolHook} from './claude.js';
 import {codexArguments,codexResumeNotFound,CodexEvents,ELECTRON_RUN_AS_NODE_ENV,isValidCodexModel,type CodexPermissionHook} from './codex.js';
 import {extensionEnvironment} from './extensions.js';
 import {projectInstructionDigest} from './project-instructions.js';
@@ -15,11 +15,14 @@ import {AssistError,codexAssistArguments,listGeneratedImages,type AssistRequest,
 import {isAuthenticationDiagnostic} from './failure.js';
 export {providerFailureResetAt} from './failure.js';
 export {isValidCodexModel} from './codex.js';
+export {effectiveRunAccess} from './run-access.js';
+export type {RunAccess} from './run-access.js';
 export type {CodexPermissionHook} from './codex.js';
+export type {ClaudeToolHook} from './claude.js';
 import {isWithin,WindowsExecutableResolver,type ExecutableResolver,type ResolvedExecutable} from './executable-resolver.js';
 import {parseJsonl} from './jsonl.js';
 import {NodeProcessRunner,type ProcessRunner,type RunningProcess} from './process-runner.js';
-import {ResidentHost,type ResidentAutonomousReply,type ResidentCapacityExceeded,type ResidentCloseReason,type ResidentReaped,type ResidentTurnEvent} from './resident.js';
+import {ResidentHost,type ResidentAutonomousReply,type ResidentCapacityExceeded,type ResidentCloseReason,type ResidentInfo,type ResidentReaped,type ResidentSteerResult,type ResidentSubagentEvent,type ResidentTurnEvent} from './resident.js';
 import {redactSensitive} from './redact.js';
 import {spillClaudeArguments} from './spill.js';
 
@@ -48,6 +51,11 @@ export interface BridgeOptions {
    * `runtimeIsElectron` so that the child gets ELECTRON_RUN_AS_NODE=1. Without it, a Codex member job runs chat-only.
    */
   codexPermissionHook?:CodexPermissionHook&{runtimeIsElectron?:boolean};
+  /**
+   * The PreToolUse hook of Claude LINE jobs (claude-tool-hook.mjs). When `runtimeIsElectron` is set, the hook command itself sets
+   * ELECTRON_RUN_AS_NODE=1, so the Claude child and its tools keep their own environment. Without this option, a job runs without the hook.
+   */
+  claudeToolHook?:ClaudeToolHook;
 }
 /** Options of one resident Claude turn. */
 export interface ResidentTurnOptions {
@@ -100,6 +108,10 @@ export class AgentCliBridge {
   private readonly auth:AuthController;
   private readonly jobs=new Map<string,Job>();
   private closing=false;
+  /** True when a Codex member job can start its permission hook; without it such a job runs chat-only. */
+  hasCodexPermissionHook():boolean {
+    return this.options.codexPermissionHook!==undefined;
+  }
   private shutdownPromise:Promise<void>|undefined;
   private readonly children=new Set<RunningProcess>();
   private readonly operations=new Set<Promise<unknown>>();
@@ -135,10 +147,11 @@ export class AgentCliBridge {
   private spillClaude(args:string[]):string[] {
     return this.options.spillDirectory?spillClaudeArguments(args,this.options.spillDirectory):args;
   }
-  /** Git Bash path for the Claude child only. The child environment filter removes CLAUDE_* variables, so it goes through `extraEnv`. */
-  private claudeGitBashEnvironment():Record<string,string> {
+  /** Extra environment for the Claude child only: the foreground Bash time cap, and the Git Bash path. The child environment filter removes CLAUDE_* variables, so these go through `extraEnv`. */
+  private claudeChildExtraEnvironment():Record<string,string> {
     const path=gitBashPath(this.options.environment ?? process.env,candidate=>{try {return statSync(candidate).isFile();} catch {return false;}});
-    return path?{[CLAUDE_GIT_BASH_PATH_ENV]:path}:{};
+    const cap=String(CLAUDE_BASH_FOREGROUND_MAX_MS);
+    return {BASH_DEFAULT_TIMEOUT_MS:cap,BASH_MAX_TIMEOUT_MS:cap,...(path?{[CLAUDE_GIT_BASH_PATH_ENV]:path}:{})};
   }
   onAuthStatus(listener:(status:AuthStatus)=>void):()=>void {
     this.authStatusListeners.add(listener);
@@ -247,6 +260,16 @@ export class AgentCliBridge {
     if(limits.idleMs!==undefined) this.host.setIdleMs(limits.idleMs);
   }
   hasResident(key:string):boolean {return this.host.has(key);}
+  /** Write a user line (with the uuid) into the running resident turn of this job. See ResidentHost.steer. */
+  steerResident(key:string,jobId:string,text:string,uuid:string):ResidentSteerResult {return this.host.steer(key,jobId,text,uuid);}
+  /** Write the interrupt request into the running resident turn of this job. The turn ends with an `interrupted` event; the process stays. */
+  interruptResident(key:string,jobId:string):boolean {return this.host.interrupt(key,jobId);}
+  /** Kill and remove the resident process of one key. The job status is not changed. (Same as resetResidents with an exact-key predicate.) */
+  resetResident(key:string):void {this.host.reset(key);}
+  /** The snapshots of the live resident processes whose key the predicate accepts (checkpoint_session reads the Turn count here). */
+  residentInfos(predicate:(key:string)=>boolean):ResidentInfo[] {return this.host.infosWhere(predicate);}
+  /** Sets the checkpoint flag of a live resident process (in memory). The next idle reap reports it. Returns false when it is not live. */
+  armResidentCheckpoint(key:string,nowMs:number):boolean {return this.host.armCheckpoint(key,nowMs);}
   /** Kill and remove each resident that the predicate accepts. Returns the number of residents. */
   resetResidents(predicate:(key:string)=>boolean):number {return this.host.resetWhere(key=>predicate(key));}
   /** Mark each accepted resident stale; a resident without a running turn or key lock is removed now. Returns the number of residents. */
@@ -259,6 +282,8 @@ export class AgentCliBridge {
   onResidentReaped(listener:(event:ResidentReaped)=>void):()=>void {return this.host.onReaped(listener);}
   /** Listener for the result of a turn that no LINEJS job started (a background sub-agent finished). The texts are ready to deliver. */
   onAutonomousReply(listener:(event:ResidentAutonomousReply)=>void):()=>void {return this.host.onAutonomous(listener);}
+  /** Listener for the background sub-agents of resident Claude processes: started, ended, and interrupted when the process closes. */
+  onSubagentEvent(listener:(event:ResidentSubagentEvent)=>void):()=>void {return this.host.onSubagent(listener);}
   /** Set the check that tells if a resident key has a chat to deliver to. Without a target, an autonomous result is dropped. */
   setRelayTarget(hasTarget:(key:string)=>boolean):void {this.host.setRelayTarget(hasTarget);}
   /**
@@ -459,10 +484,10 @@ export class AgentCliBridge {
       const hookOptions=codexHook?{permissionHook:{runtime:codexHook.runtime,script:codexHook.script}}:{};
       const child=this.runner.start({
         ...(Object.keys(accountEnv).length?{accountEnv}:{}),
-        file:executable.file, args:[...executable.prefixArgs,...(executionRequest.provider==='codex'?codexArguments(executionRequest,workspace,hookOptions):this.spillClaude(claudeArguments(executionRequest)))],
+        file:executable.file, args:[...executable.prefixArgs,...(executionRequest.provider==='codex'?codexArguments(executionRequest,workspace,hookOptions):this.spillClaude(claudeArguments(executionRequest,{toolHook:this.options.claudeToolHook})))],
         cwd:workspace, input:request.prompt, env, ...(executionRequest.mcp?{mcpToken:executionRequest.mcp.token}:{}),
         ...(()=>{
-          const extraEnv={...(executionRequest.extensions?extensionEnvironment(executionRequest):{}),...(executionRequest.provider==='claude'?this.claudeGitBashEnvironment():{}),
+          const extraEnv={...(executionRequest.extensions?extensionEnvironment(executionRequest):{}),...(executionRequest.provider==='claude'?this.claudeChildExtraEnvironment():{}),
             ...(codexHook?.runtimeIsElectron&&executionRequest.provider==='codex'&&toolApprovalMode(executionRequest.tools)==='policy'?{[ELECTRON_RUN_AS_NODE_ENV]:'1'}:{})};
           return Object.keys(extraEnv).length?{extraEnv}:{};
         })(),
@@ -564,9 +589,9 @@ export class AgentCliBridge {
       const prepared=await this.prepare(input,slot,'claude');
       if(!prepared.ok) {yield prepared.event;return;}
       const {job,request,workspace,executionRequest,executable,accountEnv}=prepared;
-      const args=[...executable.prefixArgs,...this.spillClaude(claudeResidentArguments(executionRequest,{systemPrompt:turn.systemPrompt,model:turn.model,mcpEndpoint:turn.mcpEndpoint ?? undefined}))];
+      const args=[...executable.prefixArgs,...this.spillClaude(claudeResidentArguments(executionRequest,{systemPrompt:turn.systemPrompt,model:turn.model,mcpEndpoint:turn.mcpEndpoint ?? undefined,toolHook:this.options.claudeToolHook}))];
       const extensionEnv=executionRequest.extensions?extensionEnvironment(executionRequest):{};
-      const gitBashEnv=this.claudeGitBashEnvironment();
+      const gitBashEnv=this.claudeChildExtraEnvironment();
       const argsHash=residentArgsHash(args,executionRequest.resumeSessionId,workspace,gitBashEnv[CLAUDE_GIT_BASH_PATH_ENV] ?? '',extensionEnv,accountEnv);
       release=await this.host.lockKey(turn.key);
       if(job.cancelled || this.closing) {yield {type:'cancelled'};return;}
@@ -592,16 +617,38 @@ export class AgentCliBridge {
       const residentChild=this.host.child(turn.key);
       if(residentChild) job.child=residentChild;
       job.finishLaunch();
-      const parser=new ClaudeEvents();
+      // One parser for each CLI turn of this job: a `segment_result` ends the first CLI turn and the steered text starts a second one.
+      let parser=new ClaudeEvents();
+      let startedSeen=false;
       let terminal:AgentEvent|undefined;
       let end:Extract<ResidentTurnEvent,{type:'end'}>|undefined;
-      const withActivity=(event:AgentEvent):AgentEvent=>event.type==='failed'?{...event,hadToolActivity:parser.hadToolActivity,hadEffectiveOutput:parser.hadEffectiveOutput}:event;
+      // The activity flags and the usage cover every CLI turn of the job (the parsers before a segment, plus the current one).
+      let earlierTool=false,earlierOutput=false;
+      let earlierUsage:{inputTokens:number;outputTokens:number}|undefined;
+      const withActivity=(event:AgentEvent):AgentEvent=>event.type==='failed'?{...event,hadToolActivity:earlierTool||parser.hadToolActivity,hadEffectiveOutput:earlierOutput||parser.hadEffectiveOutput}:event;
       for await(const item of this.host.runTurn({key:turn.key,jobId:request.jobId,message:request.prompt,timeoutMs:turn.timeoutMs,stallMs:turn.stallMs,cancelled:()=>job.cancelled})) {
         if(item.type==='end') {end=item;continue;}
+        if(item.type==='steer_echo') {yield {type:'steer_echo',uuid:item.uuid};continue;}
+        if(item.type==='segment_result') {
+          for(const event of parser.accept(item.value)) if(event.type==='completed') {
+            if(event.usage) earlierUsage={inputTokens:(earlierUsage?.inputTokens??0)+event.usage.inputTokens,outputTokens:(earlierUsage?.outputTokens??0)+event.usage.outputTokens};
+            yield {type:'segment_completed',finalText:event.finalText};
+          }
+          earlierTool||=parser.hadToolActivity;
+          earlierOutput||=parser.hadEffectiveOutput;
+          parser=new ClaudeEvents();
+          continue;
+        }
         for(const event of parser.accept(item.value)) {
           if(event.type==='completed' || event.type==='failed') terminal??=event;
-          else yield event.type==='started'?{...event,workspacePath:workspace}:event;
+          else if(event.type==='started') {
+            if(!startedSeen) {startedSeen=true;yield {...event,workspacePath:workspace};}
+          } else yield event;
         }
+      }
+      if(terminal?.type==='completed'&&earlierUsage) {
+        const last=terminal.usage;
+        terminal={...terminal,usage:{inputTokens:earlierUsage.inputTokens+(last?.inputTokens??0),outputTokens:earlierUsage.outputTokens+(last?.outputTokens??0)}};
       }
       // Every branch below resets the entry before it yields when the entry must not stay.
       owns=false;
@@ -625,14 +672,22 @@ export class AgentCliBridge {
           yield withActivity(terminal);
           break;
         }
-        case 'stalled':
+        case 'stalled': {
           // The old turn can still write lines. The next turn must not get them.
           this.host.reset(turn.key);
-          yield withActivity(failed('TURN_STALLED',`No CLI output for ${Math.round((end.stalledMs ?? turn.stallMs)/1000)}s.`));
+          const stalledFailure=withActivity(failed('TURN_STALLED',`No CLI output for ${Math.round((end.stalledMs ?? turn.stallMs)/1000)}s.`));
+          yield stalledFailure.type==='failed'&&end.unechoedSteers?.length?{...stalledFailure,unechoedSteers:end.unechoedSteers}:stalledFailure;
           break;
-        case 'timeout':
+        }
+        case 'timeout': {
           this.host.reset(turn.key);
-          yield withActivity(failed('TIMEOUT','The CLI did not finish in time.'));
+          const timeoutFailure=withActivity(failed('TIMEOUT','The CLI did not finish in time.'));
+          yield timeoutFailure.type==='failed'&&end.unechoedSteers?.length?{...timeoutFailure,unechoedSteers:end.unechoedSteers}:timeoutFailure;
+          break;
+        }
+        case 'interrupted':
+          // The interrupt is no failure: the process and its session stay.
+          yield {type:'interrupted'};
           break;
         default: {
           // 'ended' (or a missing end event): the process ended or the entry was closed.
@@ -661,12 +716,12 @@ export class AgentCliBridge {
 }
 
 export {AuthController} from './auth.js';
-export type {ResidentCapacityExceeded,ResidentAutonomousReply,ResidentCloseReason,ResidentReaped} from './resident.js';
+export type {ResidentSteerResult,ResidentCapacityExceeded,ResidentAutonomousReply,ResidentCloseReason,ResidentInfo,ResidentReaped,ResidentSubagentEvent} from './resident.js';
 export {classifyAutonomous,planRelay,shouldRelay} from './relay.js';
 export {EXTENSION_ENV_PREFIX,claudeExtensionPlan,codexExtensionPlan,extensionEnvironment} from './extensions.js';
-export {claudeArguments,claudeIsTaskNotification,claudeIsTurnActivity,claudeResidentArguments,claudeResultOf,claudeToolArguments,claudeUserTurnLine} from './claude.js';
+export {claudeArguments,claudeIsTaskNotification,claudeIsTurnActivity,claudeResidentArguments,claudeResultOf,claudeToolArguments,claudeUserTurnLine,interruptRequestLine,isUserEcho} from './claude.js';
 export {gitBashPath} from './child-environment.js';
-export {projectInstructionDigest} from './project-instructions.js';
+export {projectInstructionDigest,NO_LOCAL_FILE_MEMORY_RULE,withNoLocalFileMemoryRule,ensureNoLocalFileMemoryRule} from './project-instructions.js';
 export {homeDirectoryFrom,slimReason,transcriptBytes} from './transcript.js';
 export type {AutoSlimOptions} from './transcript.js';
 export {fnv1a64,spillClaudeArguments} from './spill.js';

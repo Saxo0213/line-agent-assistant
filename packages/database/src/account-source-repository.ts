@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
+import { PROVIDER_LOCK_ORDER, providerLockOrderSql } from './agent-sessions.js';
 
 export type AccountSourceProvider = 'claude' | 'codex';
 export type AccountSourceKind = 'system' | 'managed';
@@ -218,6 +219,10 @@ export class AccountSourceRepository {
       if (row.kind === 'system') return 'system';
       const busy = await client.query("SELECT 1 FROM agent_jobs WHERE account_source_id = $1 AND status IN ('queued','running') LIMIT 1", [sourceId]);
       if (busy.rowCount) return 'in_use';
+      // The rows of many chats are locked in one fixed order first (chat, then the provider lock order), so a stop or `/new` that locks the provider
+      // rows of one chat in the same order cannot wait for this transaction in a cycle.
+      await client.query(`SELECT 1 FROM agent_sessions WHERE account_source_id = $1 ORDER BY source_type, chat_type, chat_id, ${providerLockOrderSql('$2')} FOR UPDATE`,
+        [sourceId, [...PROVIDER_LOCK_ORDER]]);
       await client.query('UPDATE agent_sessions SET account_source_id = NULL, external_session_id = NULL, updated_at = now() WHERE account_source_id = $1', [sourceId]);
       await client.query('DELETE FROM agent_account_sources WHERE source_id = $1', [sourceId]);
       return 'removed';

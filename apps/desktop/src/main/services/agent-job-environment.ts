@@ -1,21 +1,38 @@
 import { mkdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
+import { ensureNoLocalFileMemoryRule } from '@line-agent/agent-bridge';
 import type { AgentRunExtensions, AgentToolPolicy } from '@line-agent/contracts';
 import { deriveToolPolicy, type JobPolicy } from '@line-agent/database';
 import type { AgentExecutionLevel } from '@line-agent/contracts';
 import type { MemberToolState } from './agent-member-permission.js';
+import type { WritableFolder } from './agent-delete-files.js';
 import type { ChatFolderService } from './chat-folders.js';
 import type { ChatRulesService } from './chat-rules-service.js';
+import type { NetworkDriveMapper } from './network-drive-path.js';
 
 /** Who asked. `admin` is the Primary Admin (an operator job counts as admin); every other asker is a member. */
 export type JobRequester = 'admin' | 'member';
 /** The 發問者 line of a LINE job prompt. */
 export const REQUESTER_LINES: Record<JobRequester, string> = { admin: '發問者：主要管理者', member: '發問者：成員' };
 
+/** What one run can do, from the real tool policy and permissions of the job (the values that choose the provider tools). */
+export interface SpeakerCapabilities {
+  fileRead: boolean;
+  fileWrite: boolean;
+  /** The job has at least one writable folder, so `delete_files` is offered. */
+  deleteFiles: boolean;
+  /** Local commands: Bash or PowerShell. */
+  localCommands: boolean;
+  /** The job may query the messages of its chat. */
+  chatHistory: boolean;
+}
+
 export type AgentJobPlan =
   | { ok: true; workspacePath: string; tools: AgentToolPolicy; extensions?: AgentRunExtensions;
     /** Who asked, from the durable job policy: the Primary Admin (and the operator) or a member. */
-    requester?: 'admin' | 'member' }
+    requester?: 'admin' | 'member';
+    /** What this run can do; used by the 「本輪發話者」 block of a group or room job. */
+    speaker?: SpeakerCapabilities }
   | { ok: false; code: string; message: string };
 
 /** Main-owned decision of where a job runs and which provider tools it gets; consumed by agent-service. */
@@ -34,6 +51,8 @@ export interface AgentJobEnvironmentDependencies {
   folders: Pick<ChatFolderService, 'resolve'>;
   /** The chat's /folder bindings, re-validated now (missing or relocated folders already left out and audited). */
   resolveProjectFolders?(key: { accountId: string; chatType: string; chatId: string }): Promise<Array<{ path: string; mode: 'READ' | 'READ_WRITE' }>>;
+  /** UNC path -> mapped drive-letter form, for the tool policy that goes to the provider. Absent: UNC paths stay as they are. */
+  mapNetworkDrives?: NetworkDriveMapper;
   workspace: { current(): Promise<string> };
   /** Per-chat Agent rules: synced at the start of a chat-folder job, protected until its end. */
   chatRules?: Pick<ChatRulesService, 'begin' | 'end'>;
@@ -51,6 +70,23 @@ function withProjectDirs(tools: AgentToolPolicy, projectDirs: AgentToolPolicy['p
   return projectDirs.length === 0 ? tools
     : { ...tools, fileRead: true, fileWrite: tools.fileWrite || projectDirs.some((dir) => dir.writable), projectDirs,
       ...(!tools.fileWrite && projectDirs.some((dir) => dir.writable) ? { ownFolderReadOnly: true } : {}) };
+}
+
+/**
+ * What a run can do. The values follow the provider tool choice: file tools need the level to allow writes, local commands need
+ * `localTools` and a level above read_only, delete_files needs a writable folder (a writable project folder, or the chat folder
+ * with chat_folder.write ALLOW), and the chat history needs a record-query permission.
+ */
+export function speakerCapabilities(policy: Pick<JobPolicy, 'permissions'>, tools: AgentToolPolicy): SpeakerCapabilities {
+  const writes = tools.level !== 'read_only';
+  const { permissions } = policy;
+  return {
+    fileRead: tools.fileRead,
+    fileWrite: tools.fileWrite && writes,
+    deleteFiles: writes && (permissions['chat_folder.write'] === 'ALLOW' || tools.projectDirs.some((dir) => dir.writable)),
+    localCommands: tools.localTools && writes,
+    chatHistory: permissions['records.query_current_chat'] === 'ALLOW' || permissions['records.query_all_chats'] === 'ALLOW',
+  };
 }
 
 const fail = (code: string, message: string): AgentJobPlan => ({ ok: false, code, message });
@@ -72,8 +108,16 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
 
   async prepare(jobId: string, topLayer?: string): Promise<AgentJobPlan> {
     const resolved: { policy: JobPolicy | null } = { policy: null };
+    // Best effort: CLAUDE.md of the Agent workspace root holds the "no local file memory" rule (the spec names the workspace CLAUDE.md).
+    // The result decides nothing: the bridge puts the same rule into the system prompt of every Claude run. A link or a read-only file stays as it is.
+    try { ensureNoLocalFileMemoryRule(await realpath(await this.dependencies.workspace.current())); } catch { /* best effort */ }
     const prepared = await this.prepareWorkspace(jobId, topLayer, resolved);
-    const plan: AgentJobPlan = prepared.ok ? { ...prepared, requester: extensionsEligible(resolved.policy) ? 'admin' : 'member' } : prepared;
+    const plan: AgentJobPlan = prepared.ok
+      ? { ...prepared, requester: extensionsEligible(resolved.policy) ? 'admin' : 'member',
+        // Only a group or room job has the 「本輪發話者」 block.
+        ...(resolved.policy && (resolved.policy.chatType === 'group' || resolved.policy.chatType === 'room')
+          ? { speaker: speakerCapabilities(resolved.policy, prepared.tools) } : {}) }
+      : prepared;
     if (!plan.ok || !this.dependencies.resolveExtensions || !extensionsEligible(resolved.policy)) return plan;
     // Extras are an addition: if they cannot be read the job still runs with exactly the tools it had before.
     let extensions: AgentRunExtensions | null = null;
@@ -97,6 +141,20 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
   }
 
   /**
+   * The project folders as the provider gets them. A UNC folder that a mapped drive covers becomes the drive-letter path (Claude CLI
+   * ignores a UNC `--add-dir`) and keeps the UNC path as `aliasPath`. One drive lookup per call; no mapping keeps the UNC path.
+   */
+  private async providerDirs(dirs: AgentToolPolicy['projectDirs']): Promise<AgentToolPolicy['projectDirs']> {
+    if (!this.dependencies.mapNetworkDrives || !dirs.some((dir) => dir.path.startsWith('\\\\'))) return dirs;
+    let mapped: Map<string, string>;
+    try { mapped = await this.dependencies.mapNetworkDrives(dirs.map((dir) => dir.path)); } catch { return dirs; }
+    return dirs.map((dir) => {
+      const drivePath = mapped.get(dir.path);
+      return drivePath ? { ...dir, path: drivePath, aliasPath: dir.path } : dir;
+    });
+  }
+
+  /**
    * The project folders of a job's chat that the job may read, with the same rule `prepare` uses to mount them (the principal, the
    * project_folder.read permission and the re-validated binding). Empty when nothing is mounted or the job cannot be resolved.
    */
@@ -106,6 +164,26 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
       if (!policy || policy.principal.kind === 'unresolved') return [];
       const level = await this.dependencies.getExecutionLevel?.() ?? 'workspace_write';
       return (await this.projectDirs(policy, level)).map((dir) => dir.path);
+    } catch { return []; }
+  }
+
+  /**
+   * The folders of the job that it may write now, for delete_files: the writable project folders (the same rule `prepare` uses to
+   * mount them) and the folder of the job's own chat when chat_folder.write is ALLOW and the level allows writes. Read again for
+   * every call. Empty for an operator, a task, an unresolved job, or when nothing can be resolved.
+   */
+  async writableFolders(jobId: string): Promise<WritableFolder[]> {
+    try {
+      const policy = await this.dependencies.resolvePolicy(jobId);
+      if (!policy || (policy.principal.kind !== 'admin' && policy.principal.kind !== 'user')
+        || policy.accountId === null || policy.chatType === null || policy.chatId === null) return [];
+      const level = await this.dependencies.getExecutionLevel?.() ?? 'workspace_write';
+      const folders: WritableFolder[] = (await this.projectDirs(policy, level)).filter((dir) => dir.writable).map((dir) => ({ path: dir.path, chatFolder: false }));
+      if (policy.permissions['chat_folder.write'] === 'ALLOW' && level !== 'read_only') {
+        try { folders.push({ path: (await this.dependencies.folders.resolve(policy.accountId, policy.chatType, policy.chatId, 'system:agent-job')).path, chatFolder: true }); }
+        catch { /* The chat folder is unavailable: only the project folders stay. */ }
+      }
+      return folders;
     } catch { return []; }
   }
 
@@ -152,7 +230,7 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
       }
       if (policy.principal.kind === 'admin' && policy.chatType === 'direct') {
         return { ok: true, workspacePath: topLayer ?? await realpath(await this.dependencies.workspace.current()),
-          tools: withProjectDirs(tools, await this.projectDirs(policy, level)) };
+          tools: withProjectDirs(tools, await this.providerDirs(await this.projectDirs(policy, level))) };
       }
       if (policy.accountId === null || policy.chatType === null || policy.chatId === null) {
         return fail('JOB_POLICY_UNRESOLVED', 'The Agent job permissions could not be resolved.');
@@ -165,7 +243,7 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
       // Whitelisted users never get it.
       if (policy.principal.kind === 'admin') {
         return { ok: true, workspacePath: own.path, tools: withProjectDirs({ ...protectedTools, workspaceRootDir: await realpath(await this.dependencies.workspace.current()) },
-          await this.projectDirs(policy, level)) };
+          await this.providerDirs(await this.projectDirs(policy, level))) };
       }
       // Linked group folders are read-only mounts: given only with chat_folder.read ALLOW.
       const mayReadChatFolder = policy.permissions['chat_folder.read'] === 'ALLOW';
@@ -175,7 +253,7 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
           linkedReadDirs.push((await this.dependencies.folders.resolve(policy.accountId, linked.chatType, linked.chatId, 'system:agent-job')).path);
         }
       }
-      const projectDirs = await this.projectDirs(policy, level);
+      const projectDirs = await this.providerDirs(await this.projectDirs(policy, level));
       const withLinked = linkedReadDirs.length > 0 ? { ...protectedTools, fileRead: true, linkedReadDirs } : protectedTools;
       const memberTools = withProjectDirs(withLinked, projectDirs);
       // File read tools that exist only for project folders must not read the chat folder itself.

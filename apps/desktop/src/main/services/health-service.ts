@@ -351,18 +351,21 @@ export class HealthService {
     const limit = bind(query.limit + 1);
     const result = await this.pool.query<{ job_id: string; account_id: string | null; chat_type: 'direct' | 'group' | 'room' | null;
       chat_id: string | null; provider: AgentProvider; prompt: string; status: AgentJobSummary['status']; created_at: Date;
-      started_at: Date | null; completed_at: Date | null; reply_preview: string | null; origin: 'agent_room' | 'line_admin_direct' | 'schedule' | null; cursor_created_at: string;
+      started_at: Date | null; completed_at: Date | null; reply_preview: string | null; origin: 'agent_room' | 'line_admin_direct' | 'schedule' | 'worker' | null; cursor_created_at: string;
+      parent_job_id: string | null;
       attachments: Array<{ name: string; size: number; kind: 'image' | 'file' }> | null }>(
       `WITH shared AS (${sharedAdminChatSql} LIMIT 1)
        SELECT j.job_id, j.account_id, j.chat_type, j.chat_id, j.provider, j.prompt, j.status, j.created_at, j.started_at, j.completed_at,
          to_char(j.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
          CASE WHEN char_length(output.final_text) > 240 THEN left(output.final_text, 239) || '…' ELSE output.final_text END AS reply_preview,
          CASE WHEN j.source_type = 'schedule' THEN 'schedule'
+           WHEN j.source_type = 'worker' THEN 'worker'
            WHEN j.account_id IS NULL THEN 'agent_room'
            WHEN EXISTS (SELECT 1 FROM shared s WHERE s.account_id=j.account_id AND j.chat_type='direct' AND j.chat_id=s.admin_mid AND j.source_type='line')
            THEN 'line_admin_direct' END AS origin,
-         j.attachments
+         j.attachments, w.parent_job_id
        FROM agent_jobs j LEFT JOIN agent_outputs output ON output.job_id=j.job_id
+         LEFT JOIN agent_workers w ON w.job_id=j.job_id AND w.kind='app_worker'
        WHERE ${where.length ? where.join(' AND ') : 'true'}
        ORDER BY j.created_at DESC, j.job_id DESC LIMIT ${limit}`,
       parameters,
@@ -376,6 +379,7 @@ export class HealthService {
       ...(row.completed_at ? { completedAt: row.completed_at.toISOString() } : {}),
       ...(row.reply_preview !== null ? { replyPreview: row.reply_preview } : {}),
       ...(row.origin ? { origin: row.origin } : {}),
+      ...(row.parent_job_id ? { parentJobId: row.parent_job_id } : {}),
       ...(row.attachments?.length ? { attachments: row.attachments.map((item) => ({ name: item.name, size: item.size, kind: item.kind })) } : {}) }));
     const last = pageRows[pageRows.length - 1];
     return { jobs, nextCursor: hasMore && last ? { createdAt: last.cursor_created_at, jobId: last.job_id } : null };

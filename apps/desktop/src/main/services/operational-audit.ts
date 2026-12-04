@@ -13,7 +13,7 @@ export const AUDIT_ACTIONS = [
   'worker_operation_error', 'line_catalog_refresh', 'runtime_error',
   'album_photo_download', 'line_ingest_slow_upstream', 'line_ingest_slow_main',
   'free_mode_judge', 'free_mode_interrupt', 'bridge_message_verify', 'app_auto_update', 'chat_rules_restored',
-  'agent_reply_audit',
+  'agent_reply_audit', 'local_media_cache_extract',
 ] as const;
 export type AuditAction = typeof AUDIT_ACTIONS[number];
 export const AUDIT_INITIATORS = ['user', 'system', 'worker'] as const;
@@ -47,7 +47,8 @@ export const AUDIT_RESULT_CODES = ['worker_stopped', 'secret_removed', 'agent_au
   'catalog_refresh_recovered', 'free_mode_judge_reply', 'free_mode_judge_no_reply', 'free_mode_interrupted',
   'free_mode_interrupt_refused_urgency', 'free_mode_interrupt_refused_limit', 'free_mode_interrupt_refused_not_running',
   'BRIDGE_VERIFY_MATCH', 'BRIDGE_VERIFY_MISMATCH', 'BRIDGE_VERIFY_NOT_IN_STORE', 'BRIDGE_VERIFY_NATIVE_INCOMPLETE',
-  'BRIDGE_VERIFY_STORE_INCOMPLETE', 'BRIDGE_VERIFY_IDENTITY_MATCH', 'allowed', 'blocked', 'judge_unavailable'] as const;
+  'BRIDGE_VERIFY_STORE_INCOMPLETE', 'BRIDGE_VERIFY_IDENTITY_MATCH',
+  'LOCAL_CACHE_READY', 'LOCAL_CACHE_NOT_CACHED', 'LOCAL_CACHE_HMAC_FAILED', 'LOCAL_CACHE_KEY_MISSING', 'LOCAL_CACHE_FORMAT_INVALID', 'LOCAL_CACHE_THUMB_READY', 'allowed', 'blocked', 'judge_unavailable'] as const;
 export type AuditResultCode = typeof AUDIT_RESULT_CODES[number];
 
 export interface AuditEvent {

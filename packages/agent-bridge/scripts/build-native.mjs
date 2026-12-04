@@ -13,6 +13,8 @@ const output=fileURLToPath(new URL('../dist/native/',import.meta.url));
 mkdirSync(output,{recursive:true});
 // The PreToolUse hook of Codex member jobs is a plain script; it ships next to the job host.
 copyFileSync(fileURLToPath(new URL('../native/codex-permission-hook.mjs',import.meta.url)),join(output,'codex-permission-hook.mjs'));
+// The PreToolUse hook of Claude LINE jobs ships next to the job host too.
+copyFileSync(fileURLToPath(new URL('../native/claude-tool-hook.mjs',import.meta.url)),join(output,'claude-tool-hook.mjs'));
 execFileSync(compiler,['/nologo','/target:exe','/platform:x64','/optimize+',`/out:${join(output,'JobHost.exe')}`,fileURLToPath(new URL('../native/JobHost.cs',import.meta.url))],{
   shell:false,windowsHide:true,stdio:'inherit',env:{SystemRoot:systemRoot,TEMP:process.env.TEMP,TMP:process.env.TMP},
 });

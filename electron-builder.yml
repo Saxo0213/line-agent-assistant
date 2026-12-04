@@ -26,6 +26,8 @@ files:
   - assets/icons/*
   - package.json
   - '!**/*.map'
+  # The memory embedder worker ships in resources/memory-embedder (scripts/stage-resources.mjs), next to its native module, not in app.asar.
+  - '!dist/memory-embedder-worker.mjs'
   - '!**/ltsm.wasm'
   - '!**/ltsmSandbox.js'
   - '!**/line-chrome/ltsm{,/**/*}'

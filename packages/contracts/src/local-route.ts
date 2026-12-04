@@ -36,8 +36,19 @@ export function isAgentTaskQueueKey(key: { accountId: string | null; chatType?: 
   return key.accountId === null && key.chatType === 'task';
 }
 
+/**
+ * Account-less queue key of app worker runs (migration 159, source_type 'worker'). It is not the room, not the schedule queue and not the
+ * task queue. The queue allows AGENT_WORKER_LIMITS.running jobs at the same time. The key exists only in memory; job rows store NULL columns.
+ */
+export interface AgentWorkerQueueKey { accountId: null; chatType: 'worker'; chatId: null }
+export const AGENT_WORKER_QUEUE_KEY: Readonly<AgentWorkerQueueKey> = Object.freeze({ accountId: null, chatType: 'worker', chatId: null });
+
+export function isAgentWorkerQueueKey(key: { accountId: string | null; chatType?: string | null }): key is AgentWorkerQueueKey {
+  return key.accountId === null && key.chatType === 'worker';
+}
+
 export function isAgentRoomKey(key: { accountId: string | null; chatType?: string | null }): key is AgentRoomKey {
-  return key.accountId === null && key.chatType !== 'schedule' && key.chatType !== 'task';
+  return key.accountId === null && key.chatType !== 'schedule' && key.chatType !== 'task' && key.chatType !== 'worker';
 }
 
 export function localAgentRoomKey(accountId: string): ConversationKey {

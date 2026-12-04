@@ -1,16 +1,20 @@
 import { randomUUID } from 'node:crypto';
-import { diagnosticFailure, toolApprovalMode, type SafeDiagnostic } from '@line-agent/contracts';
-import { AGENT_ROOM_KEY, AGENT_SCHEDULE_QUEUE_KEY, AGENT_TASK_QUEUE_KEY, isAgentScheduleQueueKey, isAgentTaskQueueKey, type AgentTaskStatus, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN, AgentProviderSchema, type AgentAttachmentUpload, type AgentEvent, type AgentProvider, type AgentRunRequest, type WritableConversationKey } from '@line-agent/contracts';
+import { diagnosticFailure, toolApprovalMode, type ResumeSessionValidationResult, type SafeDiagnostic } from '@line-agent/contracts';
+import { runSegments, SegmentJobState, type SegmentPlanPort, type SegmentRunnerDeps } from './codex-segments.js';
+import { AGENT_ROOM_KEY, AGENT_SCHEDULE_QUEUE_KEY, AGENT_TASK_QUEUE_KEY, AGENT_WORKER_LIMITS, AGENT_WORKER_QUEUE_KEY, isAgentScheduleQueueKey, isAgentTaskQueueKey, isAgentWorkerQueueKey, type AgentTaskStatus, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN, AgentProviderSchema, type AgentAttachmentUpload, type AgentEvent, type AgentProvider, type AgentRunRequest, type WritableConversationKey } from '@line-agent/contracts';
+import { fileDownloadedPrompt } from './attachment-follow-up.js';
 import { AgentAttachmentError, DEFAULT_ATTACHMENT_PROMPT, attachmentPromptSection, removeJobAttachments, resolveStoredAttachments, storeAttachments, validateUploads, type ResolvedAttachment } from './agent-attachments.js';
 import { projectFolderPromptSection } from './project-folder-prompt.js';
 import type { AgentReplyPlanPort } from './reply-plan-service.js';
+import { unansweredPrompt, type TurnReviewInput } from './conversation/turn-review.js';
+import { ReplySectionStream } from './reply-section-stream.js';
 import { AGENT_TASK_SESSION_LOST_LINE } from './agent-task-prompt.js';
-import { FREE_MODE_NO_REPLY, routeKeyFor, type AgentRepository, type AgentTaskSession, type TaskJobRequest, type AgentJob, type AgentJobStatusProjection, type ClaimedAgentJob, type AgentQueueKey, type PendingFailureInput, type PendingTurn, type RouteDecision, type SessionKey } from '@line-agent/database';
+import { FREE_MODE_NO_REPLY, isSessionDistillRequestId, memoryPrincipalId, routeKeyFor, type AgentRepository, type AgentTaskSession, type TaskJobRequest, type AgentJob, type AgentJobStatusProjection, type ClaimedAgentJob, type AgentQueueKey, type PendingFailureInput, type PendingTurn, type RouteDecision, type SessionKey } from '@line-agent/database';
 import type { WorkspaceAuthority } from './workspace-authority.js';
 import { splitDeliveryText } from './delivery-service.js';
 import { personaPromptSection } from './agent-persona.js';
-import type { ReplyContextResolver } from './agent-reply-context.js';
-import type { ResidentReaped, ResidentTurnOptions } from '@line-agent/agent-bridge';
+import type { ReplyContext, ReplyContextResolver } from './agent-reply-context.js';
+import { effectiveRunAccess, type ResidentReaped, type ResidentSteerResult, type ResidentSubagentEvent, type ResidentTurnOptions } from '@line-agent/agent-bridge';
 import { decideSelfHeal, emptyReplyFailure, isBlankCompletion, markAfterSelfHeal, needsLineSendCheck, type FailedAgentEvent, type SelfHealContext } from './agent-self-heal.js';
 import { formatIdentityBlock, withAgentRoomHistoryHint, withIdentityBlock, withMcpSkill, withOutputChannel, type JobIdentityView } from './mcp-skill.js';
 import { buildTranscript, withTranscriptPreamble } from './agent-transcript.js';
@@ -18,9 +22,15 @@ import { agentUpgradeNoticeText, type AgentUpgradeNotice } from './agent-upgrade
 import { buildResidentPrompt, parseResidentKey, residentIdentity, residentKey, type ResidentIdentity } from './agent-resident.js';
 import { isScheduledRunRequestId } from './agent-schedule-service.js';
 import { REQUESTER_LINES, type AgentJobEnvironment, type AgentJobPlan } from './agent-job-environment.js';
+import { formatSpeakerBlock } from './speaker-block.js';
 import { AgentFailoverTurns, ALL_SOURCES_EXHAUSTED_TEXT, NO_AVAILABLE_SOURCE_TEXT, type FailoverTurnContext, type FailoverTurnStore } from './agent-failover-turns.js';
+import { renderReplanPrompt, STALLED_TURN_LINE } from './conversation/turn-prompt.js';
+import { executeMemoryCommand, type MemoryCommand } from './memory-command.js';
 /** Plan texts T6 and T7 (CliTalkAgent ChatAvailabilityCode user messages); defined in agent-failover-turns.ts. */
 export { ALL_SOURCES_EXHAUSTED_TEXT, NO_AVAILABLE_SOURCE_TEXT };
+/** The tool policy of a distill run: read only, no file tool, no web tool, no approval prompt. */
+const DISTILL_RUN_TOOLS: AgentRunRequest['tools'] = { localTools: false, fileRead: false, fileWrite: false, linkedReadDirs: [], projectDirs: [],
+  workspaceRootDir: null, level: 'read_only', webTools: false, interactiveApproval: false, approvalMode: 'none' };
 const SCHEDULE_CONTEXT_UNAVAILABLE = '（排程資料讀取失敗：請依上列卡片盡力完成，並在回覆說明缺少什麼。）';
 
 /** Main-owned source of per-job LINEJS MCP capabilities for built-in Agents. */
@@ -63,8 +73,11 @@ export const MCP_STATUS_MESSAGES = {
   not_loaded: 'MCP 未載入',
 } as const;
 export const MCP_OBSERVATION_TIMEOUT_MS = 10_000;
-/** The system line before the messages of a job that the turn gate released with the mark `stalled`. */
-export const STALLED_TURN_LINE = '[LINEJS: the person stopped in the middle and is silent. Answer the clear parts now. Ask in one short line for the missing part. Keep the reply short.]';
+// The system line before the messages of a job that the turn gate released with the mark `stalled`. One definition, shared with the conversation runtime.
+export { STALLED_TURN_LINE };
+
+/** Longest time between the release of a turn and the claim of its job. After this time the turn messages are not shown to a later job. */
+export const TURN_MESSAGES_TTL_MS = 120_000;
 
 /** The CLI account source that a run uses (the `account` field of the run request). */
 export type AgentAccountRef = NonNullable<AgentRunRequest['account']>;
@@ -83,7 +96,7 @@ export interface AgentFailover {
   };
   pendingTurns: {
     findByJob(jobId: string): Promise<PendingTurn | null>;
-    recordFailure(input: PendingFailureInput): Promise<PendingTurn | null>;
+    recordFailure(input: PendingFailureInput): Promise<PendingTurn | null | 'cancelled'>;
     markExhausted(pendingId: string): Promise<boolean>;
   };
   /** Sends a notice text to the LINE chat of the job (provider switch, no source). A failure never fails the job. */
@@ -106,6 +119,14 @@ export interface AgentRunner {
   /** One turn on a resident Claude process (one process per session key). */
   runResident?(request: AgentRunRequest, turn: ResidentTurnOptions): AsyncIterable<AgentEvent>;
   hasResident?(key: string): boolean;
+  /** Writes a user line (with the uuid) into the running resident turn of the job. See ResidentHost.steer. */
+  steerResident?(key: string, jobId: string, text: string, uuid: string): ResidentSteerResult;
+  /** Writes the interrupt request into the running resident turn of the job. False when the job runs no turn on a live process. */
+  interruptResident?(key: string, jobId: string): boolean;
+  /** Kills and removes the resident process of one key. The job status does not change. */
+  resetResident?(key: string): void;
+  /** True when a Codex member job can start its permission hook. Absent means false: such a job is treated as chat-only. */
+  hasCodexPermissionHook?(): boolean;
   /** Kills and removes each resident that the predicate accepts. */
   resetResidents?(predicate: (key: string) => boolean): number;
   /** Marks each accepted resident stale: an idle one closes now, a busy one at the end of its turn. */
@@ -116,10 +137,36 @@ export interface AgentRunner {
   onResidentCapacityExceeded?(listener: (event: { key: string; live: number; max: number }) => void): (() => void) | void;
   /** Subscribes to the idle reap of a resident process (Auto-Slim input). Returns the unsubscribe function. */
   onResidentReaped?(listener: (event: ResidentReaped) => void): (() => void) | void;
+  /** The snapshots of the live resident processes whose key the predicate accepts (checkpoint_session reads the Turn count). */
+  residentInfos?(predicate: (key: string) => boolean): Array<{ key: string; turnsCompleted: number; currentJobId: string | undefined; openSubagents?: number }>;
+  /** Sets the checkpoint flag of a live resident process (in memory). False when the process is not live. */
+  armResidentCheckpoint?(key: string, nowMs: number): boolean;
   /** Subscribes to the result of a resident turn that no job started. The texts are ready to deliver. */
   onAutonomousReply?(listener: (event: { key: string; texts: string[] }) => void): (() => void) | void;
   /** Sets the check that tells if a resident key has a chat to deliver an autonomous reply to. */
   setRelayTarget?(hasTarget: (key: string) => boolean): void;
+  /** Subscribes to the background sub-agents of resident Claude processes (started, ended, interrupted). Returns the unsubscribe function. */
+  onSubagentEvent?(listener: (event: ResidentSubagentEvent) => void): (() => void) | void;
+}
+
+/** The part of AgentWorkerRepository that the Claude sub-agent registration uses. */
+export interface AgentWorkerStore {
+  register(input: { parentJobId: string; externalId: string; title: string; task: string }): Promise<{ workerId: string; kind: string; status: string }>;
+  finishByExternalId(parentJobId: string, externalId: string, status: 'completed' | 'failed', failureCode: string | null): Promise<{ workerId: string; kind: string; status: string } | null>;
+  interruptOpenByParent(parentJobId: string): Promise<number>;
+}
+
+/**
+ * What the run of an app worker job (agent_workers, source_type 'worker') tells the worker service. AgentWorkerService implements it.
+ * Both calls never throw into the job.
+ */
+export interface AgentWorkerRunHooks {
+  /** The worker job was claimed: its row becomes running. */
+  started(jobId: string): Promise<void>;
+  /** ANY job ended (the pump calls it at the end of every job, with its final status). A worker job closes its worker row; any other job changes nothing. */
+  ended(jobId: string, status: AgentJob['status']): Promise<void>;
+  /** Settles every worker report that waits (the chain rule of the file follow-up). The pump calls it after `ended` of every job, and the start of the app calls it. */
+  settle(): Promise<void>;
 }
 
 /** The reads and writes of a task run on the task rows (AgentTaskRepository satisfies it). */
@@ -132,8 +179,24 @@ export interface AgentTaskStore {
   finishWakeForJob(jobId: string, state: 'done' | 'failed', error?: string): Promise<boolean>;
 }
 
+/** The part of TurnReviewService that AgentService uses. */
+export interface AgentTurnReviewPort {
+  /** Reviews one Turn after the earlier reviews of its Session. Resolves to the unanswered points (empty on a failure). Never throws. */
+  review(input: TurnReviewInput): Promise<readonly string[]>;
+  /** Stops new reviews and waits for the reviews in progress (bounded). */
+  drain(): Promise<void>;
+}
+
 /** Options of the resident Claude path. */
 export interface AgentServiceResidentOptions {
+  /** The agent_workers rows (docs/architecture/agent-workers.md). Without it a Claude sub-agent is not registered. */
+  workers?: AgentWorkerStore;
+  /** The app worker runs (docs/architecture/agent-workers.md). Without it a worker job still runs; its row and its report are not handled. */
+  workerRuns?: AgentWorkerRunHooks;
+  /** The app.log line writer of the `[worker]` lines. Default console.info. A line never has task text, a MID or a chat id. */
+  workerLog?: (line: string) => void;
+  /** The automatic attachment attempt limit (settings). A failed attachment settles for the download-complete continuation when its retries reach it. Default 3. */
+  attachmentAutoAttemptLimit?: () => number;
   /** The task rows. Without it a task job fails with TASK_UNAVAILABLE. */
   tasks?: AgentTaskStore;
   /** Timeout of one resident turn. Default 900 000 ms. */
@@ -178,7 +241,13 @@ export interface AgentServiceResidentOptions {
    * Sends the text of one step of a running LINE job at once as its own message (an interim segment). True only when LINE confirmed
    * the send. It never throws into the job. Without it no interim segment is sent.
    */
-  sendInterimText?: (input: { jobId: string; text: string; firstOfRun: boolean }) => Promise<boolean>;
+  sendInterimText?: (input: { jobId: string; text: string; firstOfRun: boolean; kind?: 'answer' | 'progress' }) => Promise<boolean>;
+  /** The queued sends of a job that is interrupted or cancelled are not sent (the send in progress finishes). */
+  dropQueuedSends?: (jobId: string) => void;
+  /** A steer echo makes the absorbed message the subject (the message that the sends answer) of the job: this segment and the later sends. */
+  setJobSubject?: (jobId: string, messageId: string) => void;
+  /** The Output Gate (design 14): checked before the final text of a Turn job makes delivery rows. `drop` makes none. */
+  outputGate?: { check(jobId: string): Promise<'send' | 'drop'> };
   /** True when the job is a free-mode job. A free-mode job sends no interim segment. A throw counts as true. */
   isFreeModeJob?: (jobId: string) => Promise<boolean>;
   /**
@@ -187,17 +256,114 @@ export interface AgentServiceResidentOptions {
    * text and the open points go into one follow-up turn. After a plan exists the job sends no interim segment.
    */
   replyPlan?: AgentReplyPlanPort;
+  /**
+   * The Turn review (Dialogue State Manager). After a completed direct-chat job that has a Turn, it runs in the background: it writes the
+   * Dialogue State and returns the points of the message that the reply did not answer. It never throws and never blocks the job or the queue.
+   */
+  turnReview?: AgentTurnReviewPort;
+  /**
+   * The Session side of a job made from a conversation Turn (agent_jobs.turn_id). `claimed` runs when the job starts, `ended` once when
+   * the Turn is over (the job is final and no continuation job is queued or running). Without it a Turn job still runs from its Turn;
+   * no Session state changes. A throw is a diagnostic; it never changes the job. conversation/conversation-runtime-port.ts implements it.
+   */
+  conversationTurns?: ConversationTurnsPort;
+  /**
+   * Segment mode (spec 14): the setting `conversation_segment_mode`, read once at the start of a job. Without it no job runs in segments.
+   * A throw counts as 'codex'. Only a Codex job runs in segments ('all' does not change that: the Claude resident process has no segment rule).
+   */
+  segmentMode?: () => Promise<'codex' | 'all'>;
+  /** The points of the reply plan, for the segment runner. Needed together with `segmentMode` and the segment methods of `replyPlan`. */
+  segmentItems?: SegmentRunnerDeps['items'];
+  /** The full text of the message that a supplement point came from (segment mode). */
+  itemSourceText?: (accountId: string, messageId: string) => Promise<string | null>;
 }
 
-/** The most interim segments of one run and the most characters of one segment. */
-export const INTERIM_MAX_SEGMENTS = 3;
+/** One job of a conversation Turn, as the Session side needs it. */
+export interface ConversationTurnJob { jobId: string; turnId: string; accountId: string; chatId: string }
+export interface ConversationTurnsPort {
+  claimed(job: ConversationTurnJob): Promise<{ messageIds: string[] } | null>;
+  /** `status` is the final status of the last job of the Turn. */
+  ended(job: ConversationTurnJob & { status?: 'completed' | 'failed' | 'cancelled' | 'interrupted' }): Promise<void>;
+  /**
+   * LINE confirmed one reply segment of the job (an interim segment or a reply_item answer). `segment` labels it (no text). The first segment moves
+   * the Session from PROCESSING to RESPONDING; every segment writes RESPONSE_STREAMING. A failure is a diagnostic; it never changes the job.
+   */
+  segmentSent?(job: ConversationTurnJob, segment: string, meta?: { initiated?: boolean; itemSeq?: number }): Promise<void>;
+  /**
+   * Starts the active generation of the job (one per execution of the job). base_version is the highest version of the in_turn messages of the Turn.
+   * An active generation that a run before a crash left is ended as failed first. Null when the Turn is not the active Turn of an open Session.
+   */
+  startGeneration?(job: ConversationTurnJob): Promise<TurnGenerationRef | null>;
+  /**
+   * The next generation of a REPLAN (same job, same execution): Session INTERRUPTING to PROCESSING, a new active generation, the job prompt
+   * refreshed from the Turn. `turnText` is the whole Turn as text; `toolActions` are the allowed tool calls of the job. Null when the Session is not
+   * interrupting for this job (a stop or a close came first): the job does not run again.
+   */
+  replanGeneration?(job: ConversationTurnJob): Promise<{ generation: TurnGenerationRef; turnText: string; toolActions: string[] } | null>;
+  /** Ends the generation. Nothing changes when it is not active any more (the Interrupt Controller ended it). `endReason` is the cause code. */
+  endGeneration?(generation: TurnGenerationRef, status: 'completed' | 'failed' | 'cancelled', endReason: string | null): Promise<void>;
+  /** The status of the newest generation of the job, or null when it has none. */
+  latestGeneration?(jobId: string): Promise<{ status: 'active' | 'completed' | 'replanned' | 'cancelled' | 'failed' } | null>;
+  /** The Agent read the steered messages into its turn (steer echo): they are in the Turn now and absorbed_version rises. One transaction. */
+  steerEchoed?(job: ConversationTurnJob, generation: TurnGenerationRef | null, messageIds: readonly string[]): Promise<void>;
+  /** The steered messages got no echo: verdict `queue`; they stay pending and become the next Turn. */
+  steerNotEchoed?(job: ConversationTurnJob, messageIds: readonly string[]): Promise<void>;
+}
+
+/** The active generation of a Turn job, as the pump keeps it. */
+export interface TurnGenerationRef { id: string; sessionId: string }
+
+/** What the Interrupt Controller calls on the running job (docs: 14a Turn Interrupt Port). */
+export interface TurnInterruptPort {
+  steer(jobId: string, text: string, messageIds: readonly string[]): Promise<'accepted' | 'too_late' | 'unsupported'>;
+  /** Resolves after the run of the job stopped. 2 s without `interrupted` resets the resident process. The job status does not change. */
+  interrupt(jobId: string, action?: 'REPLAN' | 'CANCEL'): Promise<void>;
+  /** After a CANCEL committed: stops the worker jobs among the cancelled job ids (the database cancelled their rows in the same transaction). */
+  stopWorkers?(jobIds: readonly string[]): Promise<void>;
+  /** True when the chat of the job shares the provider session with the Agent room and a room job runs. */
+  roomBusy(jobId: string): Promise<boolean>;
+  /** True when the job runs in segment mode now (a Codex direct-chat job): an INSERT adds points to its plan instead of a steer. */
+  isSegmentJob?(jobId: string): boolean;
+  /**
+   * Segment mode INSERT: adds one point for each message to the plan of the running job and moves the messages into the Turn (the steer echo effects).
+   * `text` is the message text (the point takes its first 80 characters; null for an attachment only). `fullText` is the full prompt text of the
+   * message (marker, attachment paths) that the item segment shows. `too_late`: the runner read its final list already. A throw gives QUEUE.
+   */
+  addItems?(jobId: string, messages: ReadonlyArray<{ messageId: string; text: string | null; fullText: string }>): Promise<'accepted' | 'too_late' | 'unsupported'>;
+}
+
+/** The line before a steered message. */
+export const STEER_LINE = '[LINEJS: new message during your reply]';
+/** Time between the interrupt request and the reset of the resident process. */
+export const INTERRUPT_RESET_MS = 2000;
+/** Longest wait for the stop of the run after the reset of the resident process. */
+export const INTERRUPT_STOP_WAIT_MS = 5000;
+
+/** True when the promise resolved within `ms`; false at the time limit. The timer never keeps the process alive. */
+async function settlesWithin(promise: Promise<void>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([promise.then(() => true), new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), ms); timer.unref?.(); })]);
+  } finally { if (timer !== undefined) clearTimeout(timer); }
+}
+
+/** The most characters of one interim message. There is no limit on the number of messages: the send queue of the chat spaces them. */
 export const INTERIM_MAX_CHARS = 1000;
 interface InterimState {
   /** The number of segments that were handed to the send (sent or not). It blocks the self-heal replay. */
   tried: number;
+  /** The number of interim segments of the current generation. A segment_completed text does not count. */
+  counted: number;
   /** The text of each segment that LINE confirmed, in order. */
   sent: string[];
   free: boolean | undefined;
+  /** A steer echo came: the next segment of the job is an answer and goes before the queued progress segments. */
+  answerNext?: boolean;
+}
+/** The sections of the current step that LINE confirmed, and whether a section of the step was not sent (the later ones wait). */
+interface SectionStep {
+  sent: string[];
+  blocked: boolean;
 }
 
 /**
@@ -222,6 +388,28 @@ export function withoutInterimSegments(finalText: string, sent: readonly string[
     if (head && rest.startsWith(head)) rest = rest.slice(head.length).trimStart();
   }
   return rest.trim();
+}
+
+/**
+ * The live state of a running Turn job (memory only, live job only): the resident key of its run, the steers that wait for their echo
+ * (uuid to message ids), its active generation and the waiters of interruptTurn. The entry exists from the start of the run to the end of the job.
+ */
+interface LiveTurn {
+  /** The resident key of a Claude resident run; null for a run that is not resident (Codex): steer is unsupported. */
+  residentKey: string | null;
+  steers: Map<string, string[]>;
+  generation: TurnGenerationRef | null;
+  /** True while an attempt iterates the events of the run. */
+  running: boolean;
+  /** True after interruptTurn reset the resident process: the failure that this causes is the interrupt, not a failure of the job. */
+  resetForInterrupt: boolean;
+  stopWaiters: Array<() => void>;
+  /** The code of the failure that ended the run (the end reason of the generation). */
+  failureCode: string | null;
+  /** Segment mode: the state of the segment runner (thread id, intake switch, lock). Null when the job does not run in segments. */
+  segment: SegmentJobState | null;
+  /** The interim segment counters of the run (tried > 0: the plan segment sent text). Set for a segment job only. */
+  interim?: { tried: number };
 }
 export const RESIDENT_TURN_TIMEOUT_MS = 900_000;
 export const RESIDENT_STALL_MS = 120_000;
@@ -280,13 +468,22 @@ const identity = (key: AgentQueueKey) => JSON.stringify([key.accountId, key.chat
 /** Concurrent scheduled runs. Raising it also needs the one-running index of migration 072 and the claim query changed. */
 export const SCHEDULE_MAX_CONCURRENT_RUNS = 1;
 /** Concurrency slot: a LINE account's, the shared Agent room's own, or the scheduled runs' own (neither belongs to an account). */
-const slotOf = (key: AgentQueueKey): string => key.accountId ?? (isAgentScheduleQueueKey(key) ? 'agent-schedule\u0000' : isAgentTaskQueueKey(key) ? 'agent-task\u0000' : 'agent-room\u0000');
+const slotOf = (key: AgentQueueKey): string => key.accountId ?? (isAgentScheduleQueueKey(key) ? 'agent-schedule\u0000' : isAgentTaskQueueKey(key) ? 'agent-task\u0000'
+  : isAgentWorkerQueueKey(key) ? 'agent-worker\u0000' : 'agent-room\u0000');
 const SCHEDULE_IDENTITY = identity(AGENT_SCHEDULE_QUEUE_KEY);
 /** Concurrent task runs. Raising it also needs the one-running index of migration 126 and the claim query changed. */
 export const TASK_MAX_CONCURRENT_RUNS = 1;
 const TASK_IDENTITY = identity(AGENT_TASK_QUEUE_KEY);
-/** A queue with its own slot: scheduled runs and task runs neither wait for nor take a provider slot of the room or a LINE chat. */
-const hasOwnSlot = (key: AgentQueueKey): boolean => isAgentScheduleQueueKey(key) || isAgentTaskQueueKey(key);
+/** Concurrent app worker runs (the limit of the claim query of the worker queue). */
+export const WORKER_MAX_CONCURRENT_RUNS = AGENT_WORKER_LIMITS.running;
+const WORKER_IDENTITY = identity(AGENT_WORKER_QUEUE_KEY);
+/** The pump of the worker queue has one lane for each concurrent run. A lane has its own pump and its own entry in activeJobs. */
+const workerLaneId = (lane: number): string => `${WORKER_IDENTITY}#${lane}`;
+const isWorkerLaneId = (id: string): boolean => id.startsWith(`${WORKER_IDENTITY}#`);
+/** A queue with its own slot: scheduled runs, task runs and worker runs neither wait for nor take a provider slot of the room or a LINE chat. */
+const hasOwnSlot = (key: AgentQueueKey): boolean => isAgentScheduleQueueKey(key) || isAgentTaskQueueKey(key) || isAgentWorkerQueueKey(key);
+/** The most runs that one queue with its own slot allows at the same time. */
+const ownSlotLimit = (key: AgentQueueKey): number => isAgentWorkerQueueKey(key) ? WORKER_MAX_CONCURRENT_RUNS : isAgentTaskQueueKey(key) ? TASK_MAX_CONCURRENT_RUNS : SCHEDULE_MAX_CONCURRENT_RUNS;
 const jobFence = (key: AgentQueueKey, jobId: string) => JSON.stringify([identity(key), jobId]);
 
 export class AgentService {
@@ -300,17 +497,42 @@ export class AgentService {
   private reservedProviderSlots = 0;
   private refillPromise: Promise<void> | undefined;
   private refillPending = false;
+  /**
+   * The chat-level hold of the starts (`/stop`, a reset, the direct turn gate). It only stops the admission of new claims of the chat: the pump
+   * checks it before it claims. It never cancels a job that was claimed already.
+   */
   private readonly stopping = new Map<string, number>();
-  private readonly stoppingJobs = new Map<string, number>();
+  /**
+   * The cancellation set, keyed by job id (job id to the time of the mark). Every path that cancels a job in the database (reset, `/stop`,
+   * `stopJob`, shutdown) marks the job ids here after the database change and before the physical cancel. The pump checks the mark of its own job
+   * in the preparation and, without an await in between, immediately before the provider launch: a marked job never launches.
+   */
+  private readonly cancelledJobs = new Map<string, number>();
+  /**
+   * The completion promise of each job that a pump claimed, keyed by job id. It resolves when the execution of that job in the pump ends: the
+   * job launched and finished, or it was skipped as cancelled. `resetChat`, `stopChat` and `stopJob` wait for exactly the jobs they stopped with
+   * it. The pump promise is not used for that: the same pump goes on to claim a newer job, and waiting for the pump would wait for that job.
+   */
+  private readonly jobCompletions = new Map<string, { promise: Promise<void>; resolve: () => void }>();
   /** Chats whose next claim folds all queued followers of the lead (the direct turn gate released a held turn). */
   private readonly foldNextClaim = new Set<string>();
   /** Chats whose next claim gets the stalled line (the direct turn gate released a turn where the person stopped in the middle). */
   private readonly stalledNextClaim = new Set<string>();
+  /** Per chat: the held messages without a job that the next claim of the chat shows to its job (the direct turn gate). The entry ends at the claim or after `TURN_MESSAGES_TTL_MS`. */
+  private readonly turnMessagesNextClaim = new Map<string, { ids: readonly string[]; at: number }>();
+  /** Per job: the turn messages of the job. The entry ends when the job ends. */
+  private readonly turnMessagesByJob = new Map<string, readonly string[]>();
   private readonly shutdownAbortController = new AbortController();
   private shuttingDown = false;
+  /** The Turn reviews in progress (they run in the background). */
+  private readonly reviews = new Set<Promise<unknown>>();
   /** Per resident key: the last completed LINE job that ran on it. An autonomous reply goes to the chat of this job. A room job never sets it. */
   private readonly relayAnchors = new Map<string, string>();
+  /** Per Turn job that runs now: the live state for steer, interrupt and the generation. */
+  private readonly liveTurns = new Map<string, LiveTurn>();
   private readonly retrying = new Set<string>();
+  /** The tail of the sub-agent registration writes. applySubagentEvent never rejects. */
+  private workerEvents: Promise<void> = Promise.resolve();
   /** Per-account lane for reactions of jobs that have no active execution; entries exist only while non-empty. */
   /** The turn lifecycle after a quota, logout or rate-limit failure; set only when the failover has a turn store. */
   private readonly failoverTurns: AgentFailoverTurns | undefined;
@@ -380,27 +602,94 @@ export class AgentService {
 
   /**
    * An interim segment: the text of a step that a tool call follows, sent at once to the chat of a LINE job as its own message.
-   * Only a LINE job that is not a free-mode job takes part; a task, schedule or Agent room job never sends one. At most
-   * INTERIM_MAX_SEGMENTS per run. The send checks that the job still runs. A failure never fails the job. A confirmed segment is
-   * stored in the event log of the job and in the run state, so the final reply does not repeat it and the stored output holds it.
+   * Only a LINE job that is not a free-mode job takes part; a task, schedule or Agent room job never sends one. There is no limit on the
+   * number of segments: the send goes into the one send queue of the chat and waits for its turn and for the send result. A failure never
+   * fails the job. A confirmed segment is stored in the event log of the job and in the run state, so the final reply does not repeat it
+   * and the stored output holds it.
    */
-  private async sendInterimSegment(job: ClaimedAgentJob, rawText: string, state: InterimState): Promise<void> {
+  private async sendInterimSegment(job: ClaimedAgentJob, rawText: string, state: InterimState): Promise<string | undefined> {
     const send = this.residentOptions.sendInterimText;
-    if (!send || job.sourceType !== 'line' || state.tried >= INTERIM_MAX_SEGMENTS || this.shuttingDown) return;
+    if (!send || job.sourceType !== 'line' || this.shuttingDown) return undefined;
     const text = interimSegmentText(rawText);
-    if (text === undefined) return;
+    if (text === undefined) return undefined;
+    try {
+      if (state.free === undefined) state.free = await (this.residentOptions.isFreeModeJob?.(job.jobId) ?? Promise.resolve(false)).catch(() => true);
+      if (state.free) return undefined;
+      // After a plan exists each answer goes out with reply_item; a text before a tool call is not sent a second time.
+      if (await this.residentOptions.replyPlan?.hasPlan(job.jobId)) return undefined;
+      return await this.deliverInterim(job, text, state) ? text : undefined;
+    } catch (error) { this.reportFailure('execute', error, job.jobId); return undefined; }
+  }
+
+  /** The kind of the next send of the job: the first one after a steer echo is an answer. The flag is used up here. */
+  private takeSendKind(state: InterimState): 'answer' | 'progress' {
+    const kind = state.answerNext ? 'answer' : 'progress';
+    state.answerNext = false;
+    return kind;
+  }
+
+  /** The send of one message through the send queue of the chat. True when LINE confirmed. */
+  private async deliverInterim(job: ClaimedAgentJob, text: string, state: InterimState): Promise<boolean> {
+    const send = this.residentOptions.sendInterimText;
+    if (!send) return false;
+    state.tried++;
+    state.counted++;
+    if (!await send({ jobId: job.jobId, text, firstOfRun: state.tried === 1, kind: this.takeSendKind(state) })) return false;
+    state.sent.push(text);
+    const event: AgentEvent = { type: 'interim_text', text };
+    await this.agents.appendEvent(job.jobId, event);
+    await this.onEvent?.(job.jobId, event);
+    await this.notifyTurnSegment(job, `interim:${state.tried}`);
+    return true;
+  }
+
+  /** The queued sends of the job are not sent (the job is interrupted or cancelled). */
+  private dropQueuedSends(jobId: string): void {
+    try { this.residentOptions.dropQueuedSends?.(jobId); } catch (error) { this.reportFailure('execute', error, jobId); }
+  }
+
+  /**
+   * The text of a `segment_completed` event (the result of a turn that ended no job: a steer had no echo yet): sent once through the same delivery
+   * path as an interim segment (the send queue of the chat). A reply plan does not skip it. A long text goes out in parts
+   * (splitDeliveryText), never cut. A free-mode job sends nothing. A failure never fails the job.
+   */
+  private async sendCompletedSegment(job: ClaimedAgentJob, rawText: string, state: InterimState, sectionStream?: ReplySectionStream, sectionStep?: SectionStep): Promise<void> {
+    // The result is a boundary: the section split of the step starts again after it (the step text is in this result).
+    sectionStream?.reset();
+    if (sectionStep) { sectionStep.sent = []; sectionStep.blocked = false; }
+    const send = this.residentOptions.sendInterimText;
+    if (!send || job.sourceType !== 'line' || this.shuttingDown) return;
+    // Only the part that LINE did not confirm yet goes out: the sections and segments that were sent are removed (the rule of the final text).
+    const trimmed = withoutInterimSegments(rawText.trim(), [...state.sent, ...(this.residentOptions.replyPlan?.sentTexts(job.jobId) ?? [])]);
+    if (!trimmed || trimmed === FREE_MODE_NO_REPLY) return;
     try {
       if (state.free === undefined) state.free = await (this.residentOptions.isFreeModeJob?.(job.jobId) ?? Promise.resolve(false)).catch(() => true);
       if (state.free) return;
-      // After a plan exists each answer goes out with reply_item; a text before a tool call is not sent a second time.
-      if (await this.residentOptions.replyPlan?.hasPlan(job.jobId)) return;
-      state.tried++;
-      if (!await send({ jobId: job.jobId, text, firstOfRun: state.tried === 1 })) return;
-      state.sent.push(text);
-      const event: AgentEvent = { type: 'interim_text', text };
-      await this.agents.appendEvent(job.jobId, event);
-      await this.onEvent?.(job.jobId, event);
+      for (const part of splitDeliveryText(trimmed)) {
+        if (this.shuttingDown) return;
+        state.tried++;
+        if (!await send({ jobId: job.jobId, text: part, firstOfRun: state.tried === 1, kind: this.takeSendKind(state) })) return;
+        state.sent.push(part);
+        const event: AgentEvent = { type: 'interim_text', text: part };
+        await this.agents.appendEvent(job.jobId, event);
+        await this.onEvent?.(job.jobId, event);
+        await this.notifyTurnSegment(job, `segment:${state.tried}`);
+      }
     } catch (error) { this.reportFailure('execute', error, job.jobId); }
+  }
+
+  /**
+   * Sends the complete sections of a step in order, each one through sendInterimSegment. It stops at the first section that LINE did not
+   * confirm (too long, plan, failure): that section and the later ones stay in the text of the step, so the order is kept and
+   * the later interim_text and the final text send them. A section that was held counts as accepted.
+   */
+  private async sendSections(job: ClaimedAgentJob, sections: readonly string[], step: SectionStep, state: InterimState): Promise<void> {
+    for (const section of sections) {
+      if (step.blocked) return;
+      const accepted = section.length <= INTERIM_MAX_CHARS ? await this.sendInterimSegment(job, section, state) : undefined;
+      if (accepted === undefined) { step.blocked = true; return; }
+      step.sent.push(accepted);
+    }
   }
 
   /**
@@ -420,6 +709,108 @@ export class AgentService {
         return true;
       });
     } catch (error) { this.reportFailure('execute', error, job.jobId); }
+  }
+
+  /** Registers the attachments that a job still waits for (agent_attachment_waits). A failure is a diagnostic and never changes the job. */
+  async registerAttachmentWaits(jobId: string, attachmentIds: readonly string[]): Promise<void> {
+    try { await this.agents.registerAttachmentWaits(jobId, attachmentIds); }
+    catch (error) { this.reportFailure('persist', error, jobId); }
+  }
+
+  /**
+   * The download-complete continuation. It lists the open waits whose attachment is settled (ready, expired, or failed with the automatic retries used
+   * up; all waits, or the waits of one attachment or one job). For the waits of one job it follows the continuation chain of the job to its last job:
+   * - The last job is completed or failed: ONE continuation job of the last job (enqueueContinuation, kind 'attachment', prompt `[LINEJS: file downloaded]`).
+   *   The job and the wait rows (handled_at, continuation_job_id) are written in one transaction, so a wait is handled once, also after a restart.
+   * - The last job is cancelled: the waits are dropped.
+   * - The last job has not ended (queued, running, interrupted) and is not the job of the waits: the waits move to the last job and settle when it ends.
+   * - The job of the waits has not ended: the waits stay open until it ends.
+   * When the queue refuses the continuation (authority, a new job in the chain, no open row) the waits are dropped, unless the chain grew meanwhile
+   * (then it tries again, three times at most). A failed last job that has failover work waiting (failoverWaiting) keeps its slot: the waits stay open.
+   * An error leaves the waits open. It never throws.
+   */
+  async settleAttachmentWaits(filter: { jobId?: string; attachmentId?: string } = {}): Promise<void> {
+    if (this.shuttingDown) return;
+    try {
+      const settled = await this.agents.listSettledAttachmentWaits(filter, this.residentOptions.attachmentAutoAttemptLimit?.() ?? 3);
+      const byJob = new Map<string, typeof settled>();
+      for (const wait of settled) byJob.set(wait.jobId, [...(byJob.get(wait.jobId) ?? []), wait]);
+      for (const [waitJobId, waits] of byJob) {
+        try { await this.settleWaitsOfJob(waitJobId, waits); }
+        catch (error) { this.reportFailure('execute', error, waitJobId); }
+      }
+    } catch (error) { this.reportFailure('execute', error); }
+  }
+
+  /**
+   * The end of a job for the worker service: a worker job closes its row; then the waiting worker reports settle (not while the app shuts down:
+   * the report of a worker that the shutdown interrupted is sent after the next start). A failure is a diagnostic; it never throws.
+   */
+  private async endWorkerJob(jobId: string, status: AgentJob['status']): Promise<void> {
+    const hooks = this.residentOptions.workerRuns;
+    if (!hooks) return;
+    try {
+      await hooks.ended(jobId, status);
+      if (!this.shuttingDown) await hooks.settle();
+    } catch (error) { this.reportFailure('execute', error, jobId); }
+  }
+
+  private async settleWaitsOfJob(waitJobId: string, waits: Awaited<ReturnType<AgentRepository['listSettledAttachmentWaits']>>): Promise<void> {
+    const ids = waits.map((wait) => wait.attachmentId);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const tail = await this.agents.attachmentChainTail(waitJobId);
+      if (!tail || tail.status === 'cancelled') { await this.agents.markAttachmentWaitsHandled(waitJobId, ids); return; }
+      if (tail.status !== 'completed' && tail.status !== 'failed') {
+        if (tail.jobId !== waitJobId) await this.agents.moveAttachmentWaits(waitJobId, tail.jobId, ids);
+        return;
+      }
+      // A failed job whose failover work waits keeps its continuation slot. The waits stay open and settle when the failover job ends.
+      if (tail.status === 'failed' && await this.agents.failoverWaiting(tail.jobId)) return;
+      const target = await this.agents.getJob(tail.jobId);
+      if (!target || target.sourceType !== 'line' || !target.accountId || !target.chatType || !target.chatId) { await this.agents.markAttachmentWaitsHandled(waitJobId, ids); return; }
+      const queued = await this.agents.enqueueContinuation({ originJobId: tail.jobId, prompt: fileDownloadedPrompt(waits), kind: 'attachment',
+        attachmentWaits: { jobId: waitJobId, attachmentIds: ids } });
+      if (queued) {
+        this.publishLifecycle(queued);
+        this.kick({ accountId: target.accountId, chatType: target.chatType, chatId: target.chatId });
+        return;
+      }
+      const again = await this.agents.attachmentChainTail(waitJobId);
+      if (again && again.jobId !== tail.jobId) continue;
+      // A refusal because failover work started meanwhile leaves the waits open.
+      if (tail.status === 'failed' && await this.agents.failoverWaiting(tail.jobId)) return;
+      await this.agents.markAttachmentWaitsHandled(waitJobId, ids);
+      return;
+    }
+  }
+
+  /**
+   * The Turn review of a completed direct-chat job that has a Turn. It starts in the background (the reply and the queue do not wait) and is
+   * tracked in `reviews`. The review writes the Dialogue State. When the job has no reply plan and is not itself a follow-up turn, the points
+   * that the reply did not answer go into ONE follow-up turn (the mechanism of checkReplyPlan). A failure here never changes the completed job.
+   */
+  private startTurnReview(job: ClaimedAgentJob, queueKey: AgentQueueKey, output: string): void {
+    const review = this.residentOptions.turnReview;
+    if (!review || this.shuttingDown || job.sourceType !== 'line' || job.chatType !== 'direct' || !job.turnId) return;
+    const turnId = job.turnId;
+    const userTexts = [job.prompt, ...(job.foldedJobs ?? []).map((folded) => folded.prompt)];
+    const task = (async () => {
+      // Free mode jobs have no reviewed Turn. A follow-up turn (the continuation of a completed job) carries an internal prompt, not a message.
+      if (await (this.residentOptions.isFreeModeJob?.(job.jobId) ?? Promise.resolve(false))) return;
+      const origin = job.retryOfJobId ? await this.agents.getJob(job.retryOfJobId) : null;
+      const followUpTurn = origin?.status === 'completed';
+      if (followUpTurn) return;
+      const points = await review.review({ jobId: job.jobId, turnId, userTexts, replyText: output });
+      if (points.length === 0 || this.shuttingDown) return;
+      // A job with a reply plan keeps the check of `finish` for its points.
+      if (await this.residentOptions.replyPlan?.hasPlan(job.jobId)) return;
+      const queued = await this.agents.enqueueContinuation({ originJobId: job.jobId, prompt: unansweredPrompt(points), followUp: true });
+      if (!queued) return;
+      this.publishLifecycle(queued);
+      this.kick(queueKey);
+    })().catch((error: unknown) => this.reportFailure('execute', error, job.jobId));
+    this.reviews.add(task);
+    void task.finally(() => this.reviews.delete(task));
   }
 
   private reportFailure(stage: SafeDiagnostic['stage'], error?: unknown, jobId?: string): void {
@@ -447,6 +838,39 @@ export class AgentService {
         if (added) await this.onCompleted?.(anchor);
       } catch (error) { this.reportFailure('persist', error, anchor); }
     }
+  }
+
+  /**
+   * Registers a background Claude sub-agent of a LINE main Agent job (agent_workers) and closes it when it ends or its process closes.
+   * Registration is a diagnostic target only: a failure here never changes a job and never throws.
+   */
+  handleSubagentEvent(event: ResidentSubagentEvent): Promise<void> {
+    // One chain: an `ended` event never runs before the `started` write of the same task.
+    const run = this.workerEvents.then(() => this.applySubagentEvent(event));
+    this.workerEvents = run;
+    return run;
+  }
+
+  private async applySubagentEvent(event: ResidentSubagentEvent): Promise<void> {
+    const workers = this.residentOptions.workers;
+    // The `interrupted` event also writes during the shutdown (the pool is still open then); the start of the app interrupts what is left.
+    if (!workers || (this.shuttingDown && event.type !== 'interrupted')) return;
+    const log = (line: string): void => { try { (this.residentOptions.workerLog ?? ((text: string) => console.info(text)))(line); } catch { /* A log failure changes nothing. */ } };
+    const short = (id: string): string => id.slice(0, 8);
+    try {
+      if (event.type === 'started') {
+        const worker = await workers.register({ parentJobId: event.jobId, externalId: event.taskId, title: event.title.slice(0, 80), task: event.task.slice(0, 4000) });
+        log(`[worker] start id=${short(worker.workerId)} kind=${worker.kind} status=${worker.status} chars=${event.task.length}`);
+      } else if (event.type === 'ended') {
+        const worker = await workers.finishByExternalId(event.jobId, event.taskId, event.status, event.failureCode ?? null);
+        if (worker) log(`[worker] end id=${short(worker.workerId)} kind=${worker.kind} status=${worker.status} chars=${event.chars}`);
+      } else {
+        for (const jobId of event.jobIds) {
+          const count = await workers.interruptOpenByParent(jobId);
+          if (count > 0) log(`[worker] end job=${short(jobId)} kind=claude_subagent status=interrupted count=${count}`);
+        }
+      }
+    } catch (error) { this.reportFailure('persist', error, event.type === 'interrupted' ? undefined : event.jobId); }
   }
 
   /** One diagnostic for a self-heal. The detail is a bounded slug: the failure code of the first attempt. */
@@ -500,24 +924,43 @@ export class AgentService {
     try { this.bridge.markResidentsStale?.(() => true); } catch { /* A resident that stays is replaced by the arguments hash check. */ }
   }
 
-  /** Resets the resident processes of a chat; the Agent room and the admin-direct chat are one pair while the room shares that chat. */
-  private async resetResidentsOfChat(key: AgentQueueKey): Promise<void> {
-    if (!this.bridge.resetResidents || hasOwnSlot(key)) return;
+  /**
+   * Resets the resident processes of a chat after a `/stop`, a `/new` or a UI action; the Agent room and the admin-direct chat are one pair while the
+   * room shares that chat. `recorded` are the job ids that the application of the command cancelled (recorded with the command).
+   * A resident process stops only when it serves one of the recorded jobs, or when it is idle (no job runs on its queue). It never stops while a job
+   * that is not recorded runs on the chat or on the shared room: that process serves another job (for example a job of a newer Session). The check
+   * and the reset run with no await between them. The caller gives `recorded` only when the command has a record: an old command with no record
+   * stops no resident process. No generation is compared.
+   */
+  private async resetResidentsOfChat(key: AgentQueueKey, recorded: ReadonlySet<string>): Promise<boolean> {
+    if (!this.bridge.resetResidents || hasOwnSlot(key)) return false;
     try {
-      const identities: ResidentIdentity[] = [residentIdentity(key)];
-      const isRoom = key.accountId === null;
-      if (isRoom) {
+      const targets: Array<{ resident: ResidentIdentity; queueId: string }> = [{ resident: residentIdentity(key), queueId: identity(key) }];
+      if (key.accountId === null) {
         const admin = (await this.agents.describeJobIdentity({ sourceType: 'ui', accountId: null, chatType: null, chatId: null }).catch(() => null))?.admin;
-        if (admin) identities.push(residentIdentity({ accountId: admin.accountId, chatType: 'direct', chatId: admin.chatId }));
+        if (admin) {
+          const adminKey = { accountId: admin.accountId, chatType: 'direct' as const, chatId: admin.chatId };
+          targets.push({ resident: residentIdentity(adminKey), queueId: identity(adminKey) });
+        }
       } else if (await this.agents.sharesAgentRoomHistory({ sourceType: 'line', accountId: key.accountId, chatType: key.chatType, chatId: key.chatId }).catch(() => false)) {
-        identities.push(['ui']);
+        targets.push({ resident: ['ui'], queueId: identity(AGENT_ROOM_KEY) });
       }
-      const wanted = new Set(identities.map((identity) => JSON.stringify(identity)));
-      this.bridge.resetResidents((residentKeyText) => {
+      // From here on there is no await: the jobs that run now decide.
+      const servingOther = targets.some((target) => {
+        const active = this.activeJobs.get(target.queueId);
+        return active !== undefined && !recorded.has(active);
+      });
+      if (servingOther) return false;
+      const wanted = new Set(targets.map((target) => JSON.stringify(target.resident)));
+      const accepts = (residentKeyText: string): boolean => {
         const parsed = parseResidentKey(residentKeyText);
         return parsed !== null && wanted.has(JSON.stringify(parsed.identity));
-      });
-    } catch (error) { this.reportFailure('execute', error); }
+      };
+      // A process with open sub-agents is reset too (the sub-agents stop); the caller then answers that something was stopped.
+      const hadSubagents = (this.bridge.residentInfos?.(accepts) ?? []).some((info) => (info.openSubagents ?? 0) > 0);
+      this.bridge.resetResidents(accepts);
+      return hadSubagents;
+    } catch (error) { this.reportFailure('execute', error); return false; }
   }
 
   /** The run directory and file-read grant of a job that is running now. Null when the job has no active execution or it is ending. */
@@ -562,12 +1005,91 @@ export class AgentService {
       projection.sourceMessageId, 'AMAZING', 'queued');
   }
 
+  /**
+   * True from the claim of the job until its pump has ended the Turn (the pump removes the job after its finally block). The Session
+   * settle step of the port uses it: it never ends the Turn of a job that is still in a pump.
+   */
+  isJobActive(jobId: string): boolean {
+    for (const active of this.activeJobs.values()) if (active === jobId) return true;
+    return false;
+  }
+
+  /**
+   * `/記憶` of a person in the one-to-one chat: the reply text. The principal is the account and the MID of the sender (never text).
+   * It reads and hides only the memories of that principal.
+   */
+  async memoryCommand(person: { accountId: string; mid: string }, command: MemoryCommand): Promise<string> {
+    return executeMemoryCommand({
+      list: (principalId, limit, offset) => this.agents.listPrivateMemories(principalId, limit, offset),
+      count: (principalId) => this.agents.countPrivateMemories(principalId),
+      archive: (principalId, id) => this.agents.archiveMemory(principalId, id),
+    }, memoryPrincipalId(person.accountId, person.mid), command);
+  }
+
+  /** The memory, skill index and Dialogue State blocks for one run of a job; an empty string for a job without a principal. A failure adds nothing. */
+  private async memorySectionOf(jobId: string): Promise<string> {
+    if (typeof this.agents.memoryInjection !== 'function') return '';
+    try { return await this.agents.memoryInjection(jobId); } catch (error) { this.reportFailure('prepare', error, jobId); return ''; }
+  }
+
+  /** The Turn of a LINE job that has a turn_id, in the form of the Session port; null for any other job. */
+  private turnRef(job: { jobId: string; sourceType: string; turnId?: string | null; accountId?: string | null; chatId?: string | null }): ConversationTurnJob | null {
+    if (job.sourceType !== 'line' || !job.turnId || !job.accountId || !job.chatId) return null;
+    return { jobId: job.jobId, turnId: job.turnId, accountId: job.accountId, chatId: job.chatId };
+  }
+
+  /** A reply segment of a Turn job was confirmed by LINE. A failure is a diagnostic; the job runs on. */
+  private async notifyTurnSegment(job: ClaimedAgentJob, segment: string): Promise<void> {
+    const port = this.residentOptions.conversationTurns;
+    const ref = this.turnRef(job);
+    if (!port?.segmentSent || !ref) return;
+    try { await port.segmentSent(ref, segment); } catch (error) { this.reportFailure('persist', error, job.jobId); }
+  }
+
+  /** The job of a Turn starts. A failure is a diagnostic; the job runs on. */
+  private async notifyTurnClaimed(job: ClaimedAgentJob): Promise<void> {
+    const port = this.residentOptions.conversationTurns;
+    const ref = this.turnRef(job);
+    if (!port || !ref) return;
+    try { await port.claimed(ref); } catch (error) { this.reportFailure('persist', error, job.jobId); }
+  }
+
+  /**
+   * The job of a Turn is final. The port decides under the Session lock if the Turn is over: a queued or running continuation, or failover
+   * work that waits (pending row, rate-limit retry), keeps it open. A job that the app interrupted never ends its Turn here:
+   * the restart decides (settleConversationTurns).
+   */
+  private async notifyTurnEnded(job: ClaimedAgentJob, status: 'completed' | 'failed' | 'cancelled'): Promise<void> {
+    const port = this.residentOptions.conversationTurns;
+    const ref = this.turnRef(job);
+    if (!port || !ref) return;
+    try { await port.ended({ ...ref, status }); } catch (error) { this.reportFailure('persist', error, job.jobId); }
+  }
+
+  /** A stop drops the open points of the whole scope (the job and the job that it continues). A failure is a diagnostic. */
+  private async dropOpenPointsOnStop(jobId: string): Promise<void> {
+    try { await this.residentOptions.replyPlan?.dropOpenPoints?.(jobId); } catch (error) { this.reportFailure('persist', error, jobId); }
+  }
+
+  /** A job that was cancelled while queued: its Turn ends when the job has a turn_id (the port checks for a continuation). */
+  private async endCancelledQueuedTurn(jobId: string): Promise<void> {
+    if (!this.residentOptions.conversationTurns) return;
+    try {
+      const job = await this.agents.getJob(jobId);
+      const ref = job ? this.turnRef(job) : null;
+      if (!job || !ref || job.status !== 'cancelled') return;
+      await this.residentOptions.conversationTurns.ended({ ...ref, status: 'cancelled' });
+    } catch (error) { this.reportFailure('persist', error, jobId); }
+  }
+
   /** A cancelled job that never reached an execution (it was still queued) already showed AMAZING: show FUN. */
   private reactCancelledQueued(projection: AgentJobStatusProjection): void {
-    if (projection.sourceType !== 'line' || projection.status !== 'cancelled'
-      || !projection.sourceMessageId || !LINE_MESSAGE_ID.test(projection.sourceMessageId)) return;
-    // A claimed job is finished by its pump, whose finally block sends the cancelled reaction.
+    if (projection.sourceType !== 'line' || projection.status !== 'cancelled') return;
+    // A claimed job is finished by its pump, whose finally block sends the cancelled reaction and ends its Turn.
     for (const jobId of this.activeJobs.values()) if (jobId === projection.jobId) return;
+    // A queued job of a Turn that is cancelled before its claim ends the Turn here.
+    void this.endCancelledQueuedTurn(projection.jobId);
+    if (!projection.sourceMessageId || !LINE_MESSAGE_ID.test(projection.sourceMessageId)) return;
     this.enqueueDetachedReaction(projection.jobId,
       { accountId: projection.accountId, chatType: projection.chatType, chatId: projection.chatId },
       projection.sourceMessageId, 'FUN', 'cancelled');
@@ -597,21 +1119,50 @@ export class AgentService {
     });
   }
 
+  /** False from `closeStartGate` until `openStartGate`: no pump starts, so no job is claimed. The kicks that come meanwhile are kept. */
+  private startGateOpen = true;
+  private readonly gatedKicks = new Map<string, AgentQueueKey>();
+
+  /**
+   * Closes the start gate (the start-up restart pass of the conversation runtime is not finished). While it is closed, `kick` only
+   * remembers the queue; no job is claimed. The facade closes the gate right after it builds the service.
+   */
+  closeStartGate(): void { this.startGateOpen = false; }
+
+  /** Opens the start gate and kicks every queue that asked for a start meanwhile. */
+  openStartGate(): void {
+    this.startGateOpen = true;
+    const keys = [...this.gatedKicks.values()];
+    this.gatedKicks.clear();
+    for (const key of keys) this.kick(key);
+  }
+
   kick(key: AgentQueueKey): void {
     if (this.shuttingDown) return;
-    const id = identity(key);
+    if (!this.startGateOpen) { this.gatedKicks.set(identity(key), key); return; }
+    // The worker queue runs WORKER_MAX_CONCURRENT_RUNS jobs at the same time: one pump (lane) for each. The claim query holds the limit.
+    if (isAgentWorkerQueueKey(key)) {
+      for (let lane = 0; lane < WORKER_MAX_CONCURRENT_RUNS; lane += 1) this.startPump(key, workerLaneId(lane));
+      return;
+    }
+    this.startPump(key, identity(key));
+  }
+
+  private startPump(key: AgentQueueKey, id: string): void {
     if (this.pumps.has(id)) return;
     let madeProgress = false;
-    const pump = Promise.resolve().then(async () => { madeProgress = await this.pump(key); }).finally(() => {
+    const pump = Promise.resolve().then(async () => { madeProgress = await this.pump(key, id); }).finally(() => {
       this.pumps.delete(id);
       if (madeProgress) this.refillQueued();
     });
     this.pumps.set(id, pump);
   }
 
-  /** Running Agent room / LINE jobs. Scheduled runs and task runs have their own slots and never count against the global provider limit. */
+  /** Running Agent room / LINE jobs. Scheduled runs, task runs and worker runs have their own slots and never count against the global provider limit. */
   private providerSlotsInUse(): number {
-    return this.activeJobs.size - (this.activeJobs.has(SCHEDULE_IDENTITY) ? 1 : 0) - (this.activeJobs.has(TASK_IDENTITY) ? 1 : 0);
+    let own = 0;
+    for (const id of this.activeJobs.keys()) if (id === SCHEDULE_IDENTITY || id === TASK_IDENTITY || isWorkerLaneId(id)) own += 1;
+    return this.activeJobs.size - own;
   }
 
   /** Reclaims bounded batches from the durable queue after startup/recovery. */
@@ -628,7 +1179,7 @@ export class AgentService {
         const accountSlots = (this.activeAccountSlots.get(slotOf(key)) ?? 0)
           + (this.reservedAccountSlots.get(slotOf(key)) ?? 0)
           + (selectedByAccount.get(slotOf(key)) ?? 0);
-        if (accountSlots >= (scheduled ? (isAgentTaskQueueKey(key) ? TASK_MAX_CONCURRENT_RUNS : SCHEDULE_MAX_CONCURRENT_RUNS) : this.maxConcurrentPerAccount)) continue;
+        if (accountSlots >= (scheduled ? ownSlotLimit(key) : this.maxConcurrentPerAccount)) continue;
         this.kick(key);
         selectedByAccount.set(slotOf(key), (selectedByAccount.get(slotOf(key)) ?? 0) + 1);
         if (!scheduled) available -= 1;
@@ -640,12 +1191,40 @@ export class AgentService {
     while (this.pumps.size) await Promise.all([...this.pumps.values()]);
   }
 
+  /** Marks jobs as cancelled (after the database cancelled them, before the physical cancel). A mark of a job that never runs is dropped after 10 minutes. */
+  private markJobsCancelled(jobIds: Iterable<string>): void {
+    const now = Date.now();
+    for (const [jobId, at] of this.cancelledJobs) if (now - at > 10 * 60_000) this.cancelledJobs.delete(jobId);
+    for (const jobId of jobIds) { this.cancelledJobs.set(jobId, now); this.dropQueuedSends(jobId); }
+  }
+
+  private isJobCancelled(jobId: string): boolean { return this.cancelledJobs.has(jobId); }
+
+  /** The pump claimed the job: its completion promise starts. */
+  private registerJobCompletion(jobId: string): void {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => { resolve = done; });
+    this.jobCompletions.set(jobId, { promise, resolve });
+  }
+
+  /** The execution of the job in the pump ended (finished, or skipped as cancelled): its completion promise resolves. */
+  private completeJob(jobId: string): void {
+    const completion = this.jobCompletions.get(jobId);
+    this.jobCompletions.delete(jobId);
+    completion?.resolve();
+  }
+
+  /** The completion promise of one job (call it in the same step that finds the job to stop). A job that no pump claimed has none: it is done. */
+  private jobCompletion(jobId: string): Promise<void> { return this.jobCompletions.get(jobId)?.promise ?? Promise.resolve(); }
+
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
     this.failoverTurns?.dispose();
     this.stopScheduler();
     this.shutdownAbortController.abort();
     const active = [...this.activeJobs.values()];
+    // A job that is still in its preparation must not launch after the shutdown started.
+    this.markJobsCancelled(active);
     const errors: unknown[] = [];
     const collect = (results: PromiseSettledResult<unknown>[]) => {
       for (const result of results) if (result.status === 'rejected') errors.push(result.reason);
@@ -654,10 +1233,12 @@ export class AgentService {
       // Physical process ownership is independent of persistence. Always tear
       // down the process tree even when recording cancellation failed.
       for (const jobId of active) this.releaseMcp(jobId);
-      collect(await Promise.allSettled(active.map((jobId) => this.bridge.cancel(jobId))));
+      // The shutdown is not a stop by the user: the jobs become `interrupted` (as after a crash) and the restart rule decides. The status changes
+      // BEFORE the physical stop, so the end of the run (a `cancelled` event of the bridge) finds a job that is not running and writes nothing.
       collect(await Promise.allSettled(active.map(async (jobId) => {
-        const projection = await this.agents.cancelJob(jobId); if (projection) this.publishLifecycle(projection);
+        const projection = await this.agents.interruptJob(jobId); if (projection) this.publishLifecycle(projection);
       })));
+      collect(await Promise.allSettled(active.map((jobId) => this.bridge.cancel(jobId))));
       try { await this.idle(); } catch (error) { errors.push(error); }
     })();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -666,6 +1247,9 @@ export class AgentService {
       new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(true), this.maxShutdownWaitMs); }),
     ]);
     if (timer) clearTimeout(timer);
+    // The Turn reviews run in the background: stop new ones and wait (bounded) for the ones in progress, then for their follow-up steps.
+    try { await this.residentOptions.turnReview?.drain(); } catch (error) { errors.push(error); }
+    await Promise.race([Promise.allSettled([...this.reviews]), new Promise<void>((resolve) => setTimeout(resolve, 1000).unref?.())]);
     if (expired) errors.push(new Error('Agent shutdown timed out while provider ownership remains quarantined'));
     if (errors.length) throw new AggregateError(errors, 'Agent shutdown encountered cleanup errors');
   }
@@ -718,45 +1302,353 @@ export class AgentService {
     this.kick(AGENT_TASK_QUEUE_KEY);
     return result;
   }
-  /** Resolves true when a queued or running job was cancelled. */
-  async stopChat(key: AgentQueueKey): Promise<boolean> {
+  /**
+   * Resolves true when a queued or running job was cancelled.
+   * `options` with `jobIds`: the jobs that the application of the stop already cancelled in the database (the Session transaction of `/stop`, or of the
+   * UI stop). Only these jobs are stopped physically; no other job of the chat is cancelled. `replay` is true for a retry of a `/stop` that was applied.
+   * `options` with `commandMessageId` (a chat without a Session): AgentRepository.applyChatStop applies the command in one transaction (or returns the
+   * recorded jobs of an applied command) and gives the jobs.
+   * Without options (a call that is no command) the stop cancels the queued and running jobs of the chat now, and those are its recorded jobs.
+   * The resident cleanup stops only a resident process that serves one of these jobs, or that is idle (resetResidentsOfChat).
+   */
+  async stopChat(key: AgentQueueKey, options?: { jobIds: readonly string[]; replay: boolean } | { commandMessageId: string }): Promise<boolean> {
+    let scope: { jobIds: readonly string[]; replay: boolean } | undefined;
+    if (options && 'commandMessageId' in options) {
+      if (key.accountId === null || isAgentScheduleQueueKey(key) || isAgentTaskQueueKey(key) || isAgentWorkerQueueKey(key)) return false;
+      scope = await this.agents.applyChatStop(key, options.commandMessageId);
+    } else scope = options;
     const id = identity(key);
     this.holdStarts(id);
     try {
-      const cancelled = await this.agents.cancelConversationJobs(key) ?? [];
+      const cancelled = scope ? await this.agents.listJobProjections(scope.jobIds) : await this.agents.cancelConversationJobs(key) ?? [];
+      // The job ids that the database cancelled are marked first (a job in its preparation never launches); the physical stop follows the
+      // result: only the active job that was cancelled. The completion promise of that job is taken now, with no await between: the wait below
+      // is for the end of exactly this job, not for the pump (the pump goes on to a newer job).
+      const cancelledIds = new Set(cancelled.map((projection) => projection.jobId));
+      this.markJobsCancelled(cancelledIds);
+      // The failover timers of these jobs are cleared (memory only; the database state is the guard).
+      this.failoverTurns?.cancelTimersOf([...cancelledIds]);
       const active = this.activeJobs.get(id);
-      if (active) this.releaseMcp(active);
-      const physicalCancellation = active ? this.bridge.cancel(active) : undefined;
+      const stopActive = active !== undefined && cancelledIds.has(active);
+      const stoppedJob = stopActive ? this.jobCompletion(active) : undefined;
+      if (stopActive) this.releaseMcp(active);
+      const physicalCancellation = stopActive ? this.bridge.cancel(active) : undefined;
+      // The workers of the chat were cancelled in the same database transaction: a worker job that runs now stops with them.
+      const workerStop = this.stopRunningWorkerJobs(cancelledIds);
       for (const projection of cancelled) { this.publishLifecycle(projection); this.reactCancelledQueued(projection); }
       if (physicalCancellation) await physicalCancellation;
-      await this.resetResidentsOfChat(key);
-      await this.pumps.get(id);
-      return cancelled.length > 0 || active !== undefined;
+      await workerStop.cancellations;
+      const stoppedSubagents = await this.resetResidentsOfChat(key, cancelledIds);
+      if (stoppedJob) await stoppedJob;
+      await workerStop.ended;
+      // A `/stop` that only stopped sub-agents (no job) is still a stop: the caller must not answer "nothing to stop".
+      return cancelled.length > 0 || stopActive || stoppedSubagents;
     } finally { this.releaseStarts(id, key); }
   }
 
+  /**
+   * Stops the worker jobs that run now and are in the set (the database cancelled them already). The completion promises are taken in the same
+   * step that finds the jobs (no await between). `cancellations` resolves when the owned processes have exited; `ended` when the pumps ended the jobs.
+   */
+  private stopRunningWorkerJobs(jobIds: ReadonlySet<string>): { cancellations: Promise<unknown>; ended: Promise<unknown> } {
+    const running: string[] = [];
+    for (const [id, jobId] of this.activeJobs) if (isWorkerLaneId(id) && jobIds.has(jobId)) running.push(jobId);
+    const ended = running.map((jobId) => this.jobCompletion(jobId));
+    for (const jobId of running) this.releaseMcp(jobId);
+    return { cancellations: Promise.all(running.map((jobId) => this.bridge.cancel(jobId))), ended: Promise.all(ended) };
+  }
+
+  /** Stops the worker jobs that run now. The database cancelled them already (stop_worker); the queued ones never launch (the mark). */
+  async stopWorkerJobs(jobIds: readonly string[]): Promise<void> {
+    const ids = new Set(jobIds);
+    this.markJobsCancelled(ids);
+    const stop = this.stopRunningWorkerJobs(ids);
+    await stop.cancellations;
+    await stop.ended;
+  }
+
   async stopJob(key: AgentQueueKey, jobId: string): Promise<boolean> {
-    const fence = jobFence(key, jobId);
-    this.holdJobStart(fence);
-    let cancelled: AgentJobStatusProjection | null;
-    try { cancelled = await this.agents.cancelJobForKey(key, jobId); }
-    catch (error) { this.releaseJobStart(fence); throw error; }
-    if (!cancelled) {
-      this.releaseJobStart(fence);
-      return false;
-    }
+    const cancelled = await this.agents.cancelJobForKey(key, jobId);
+    if (!cancelled) return false;
+    // Marked after the database change and before the physical cancel: a job in its preparation never launches. The completion promise of the
+    // job is taken in the same step that finds it active (no await between); the wait is for the end of this job, never for the pump.
+    this.markJobsCancelled([jobId]);
     const id = identity(key);
-    const pump = this.pumps.get(id);
-    if (pump) void pump.then(() => this.releaseJobStart(fence), () => this.releaseJobStart(fence));
-    else this.releaseJobStart(fence);
-    if (this.activeJobs.get(id) === jobId) {
+    const stoppedJob = this.activeJobs.get(id) === jobId ? this.jobCompletion(jobId) : undefined;
+    if (stoppedJob) {
       this.releaseMcp(jobId);
       const physicalCancellation = this.bridge.cancel(jobId);
       this.publishLifecycle(cancelled);
       await physicalCancellation;
-      await pump;
+      await stoppedJob;
     } else { this.publishLifecycle(cancelled); this.reactCancelledQueued(cancelled); }
     return true;
+  }
+
+  /** The Turn Interrupt Port of the Interrupt Controller (14a): the three methods below under the names of the port. */
+  turnInterruptPort(): TurnInterruptPort {
+    return { steer: (jobId, text, messageIds) => this.steerTurn(jobId, text, messageIds), interrupt: (jobId, action) => this.interruptTurn(jobId, action),
+      stopWorkers: (jobIds) => this.stopWorkerJobs(jobIds), roomBusy: (jobId) => this.roomBusyForJob(jobId),
+      isSegmentJob: (jobId) => this.isSegmentJob(jobId), addItems: (jobId, messages) => this.addItems(jobId, messages) };
+  }
+
+  /** True when the job runs in segment mode now. */
+  isSegmentJob(jobId: string): boolean { return !!this.liveTurns.get(jobId)?.segment; }
+
+  /**
+   * Segment mode INSERT (spec 14): adds one point for each message to the plan and moves the messages into the Turn (the effects of a steer echo).
+   * It runs inside the lock of the runner. A supplement that comes during the plan segment waits for its end: with a plan it joins the plan;
+   * with no plan (a normal reply) the result is `too_late`. `too_late` also when the runner read its final list. A throw before the points
+   * exist gives QUEUE in the controller.
+   */
+  async addItems(jobId: string, messages: ReadonlyArray<{ messageId: string; text: string | null; fullText: string }>): Promise<'accepted' | 'too_late' | 'unsupported'> {
+    const live = this.liveTurns.get(jobId);
+    const segment = live?.segment;
+    const replyPlan = this.residentOptions.replyPlan;
+    if (!live || !segment || !replyPlan?.addItemsFromMessages) return 'unsupported';
+    return segment.locked(async () => {
+      if (!await segment.waitPlanPhase() || !segment.accepting) return 'too_late';
+      const job = await this.agents.getJob(jobId);
+      if (!job || job.status !== 'running' || !job.accountId || !job.chatId) return 'too_late';
+      // The chat of the running job: a continuation job has no point of its own yet, so the points cannot give it.
+      await replyPlan.addItemsFromMessages!(jobId, messages.map((message) => ({ messageId: message.messageId, text: message.text })),
+        { accountId: job.accountId, chatId: job.chatId });
+      for (const message of messages) segment.sourceTexts.set(message.messageId, message.fullText);
+      // The messages join the Turn now (state in_turn, supplied messages, job prompt, absorbed_version). A failure is a diagnostic: the points exist.
+      try {
+        const ref = this.turnRef({ jobId, sourceType: job.sourceType, turnId: job.turnId ?? null, accountId: job.accountId, chatId: job.chatId });
+        if (ref) await this.residentOptions.conversationTurns?.steerEchoed?.(ref, live.generation, messages.map((message) => message.messageId));
+      } catch (error) { this.reportFailure('persist', error, jobId); }
+      return 'accepted';
+    });
+  }
+
+  /**
+   * Writes a message into the running turn of a Turn job. Only a Claude resident run takes it ('accepted'); a run that is not resident (Codex)
+   * is 'unsupported'; a job that does not run a turn now is 'too_late' (the bridge also answers 'too_late' when the result is taken already).
+   * The text gets the line STEER_LINE first. The uuid of the write maps to the message ids in memory until the echo (or the failure) comes.
+   */
+  async steerTurn(jobId: string, text: string, messageIds: readonly string[]): Promise<'accepted' | 'too_late' | 'unsupported'> {
+    const live = this.liveTurns.get(jobId);
+    if (!live || !live.running) return 'too_late';
+    if (live.residentKey === null || !this.bridge.steerResident) return 'unsupported';
+    const uuid = randomUUID();
+    let result: ResidentSteerResult;
+    try { result = this.bridge.steerResident(live.residentKey, jobId, `${STEER_LINE}\n${text}`, uuid); }
+    catch (error) { this.reportFailure('execute', error, jobId); return 'unsupported'; }
+    // No await between the write and this line: the echo event cannot come before the mapping exists.
+    if (result === 'accepted') live.steers.set(uuid, [...messageIds]);
+    return result;
+  }
+
+  /**
+   * Stops the running turn of a Turn job and resolves after the run stopped: the `interrupted` event, another end of the run, or the reset of the
+   * resident process. The interrupt request goes first. When the bridge refuses it, or the run gives no end within INTERRUPT_RESET_MS, the resident
+   * process is reset. The job status never changes here (the caller changed the database before). A run that is not resident is not touched.
+   */
+  async interruptTurn(jobId: string, action?: 'REPLAN' | 'CANCEL'): Promise<void> {
+    // The queued sends of the old generation and its pending delivery rows go first: nothing of a replaced or stopped generation reaches LINE,
+    // and the pump reads the `interrupted` event in time (a queue gap never holds the 2 s of the reset).
+    this.dropQueuedSends(jobId);
+    await this.cancelPendingDeliveries(jobId);
+    const live = this.liveTurns.get(jobId);
+    if (!live || !live.running) return;
+    if (live.residentKey === null) {
+      // A run that is not resident (Codex) has no interrupt request. A cancelled generation stops it like `/stop`: the physical cancel of the run.
+      if ((await this.turnLatestGeneration(jobId))?.status !== 'cancelled' || !this.isJobActive(jobId)) return;
+      const stoppedJob = this.jobCompletion(jobId);
+      // A segment job: a segment that sent content runs to its end (the job row is cancelled, so its later sends are refused; the runner drops
+      // the open points at the next segment check). Only a segment that sent nothing is cancelled physically.
+      if (live.segment && await this.segmentSentContent(jobId, live)) {
+        await settlesWithin(stoppedJob, INTERRUPT_STOP_WAIT_MS);
+        return;
+      }
+      this.markJobsCancelled([jobId]);
+      this.releaseMcp(jobId);
+      try { await this.bridge.cancel(jobId); } catch (error) { this.reportFailure('execute', error, jobId); }
+      await settlesWithin(stoppedJob, INTERRUPT_STOP_WAIT_MS);
+      return;
+    }
+    const key = live.residentKey;
+    const stopped = new Promise<void>((resolve) => { live.stopWaiters.push(resolve); });
+    const reset = (): void => {
+      live.resetForInterrupt = true;
+      try {
+        if (this.bridge.resetResident) this.bridge.resetResident(key);
+        else this.bridge.resetResidents?.((candidate) => candidate === key);
+      } catch (error) { this.reportFailure('execute', error, jobId); }
+    };
+    let requested = false;
+    try { requested = this.bridge.interruptResident?.(key, jobId) ?? false; } catch (error) { this.reportFailure('execute', error, jobId); }
+    if (!requested) reset();
+    else if (!await settlesWithin(stopped, INTERRUPT_RESET_MS)) reset();
+    // After a reset the run ends at once; the wait is bounded so a stuck run never holds the caller.
+    await settlesWithin(stopped, INTERRUPT_STOP_WAIT_MS);
+    // A CANCEL also resets a process that has open sub-agents: they stop and their notification is not relayed to the chat.
+    if (action === 'CANCEL') {
+      try {
+        if ((this.bridge.residentInfos?.((candidate) => candidate === key) ?? []).some((info) => (info.openSubagents ?? 0) > 0)) {
+          if (this.bridge.resetResident) this.bridge.resetResident(key);
+          else this.bridge.resetResidents?.((candidate) => candidate === key);
+        }
+      } catch (error) { this.reportFailure('execute', error, jobId); }
+    }
+  }
+
+  /**
+   * True when the running segment of a segment job sent content to LINE (or may have). Plan segment: interim text was handed to the send since
+   * the segment started. Item segment: the current point (read by its id) has the send marker. Closing segment: a point of the scope got the
+   * send marker since the segment started. Between segments nothing runs. A read failure counts as true.
+   */
+  private async segmentSentContent(jobId: string, live: LiveTurn): Promise<boolean> {
+    const replyPlan = this.residentOptions.replyPlan;
+    const info = replyPlan?.segmentInfo?.(jobId);
+    const segment = live.segment;
+    if (!info || !segment) return true;
+    if (info.phase === 'plan') return (live.interim?.tried ?? 0) > segment.interimAtSegmentStart;
+    if (info.phase === 'between') return false;
+    const items = this.residentOptions.segmentItems;
+    try {
+      if (info.phase === 'item') return (await items?.get(info.itemId!))?.sendTriedAt != null;
+      const scope = await items?.scopeJobIds(jobId) ?? [jobId];
+      return (await items?.list(scope) ?? []).some((item) => item.sendTriedAt !== null && item.sendTriedAt.getTime() >= segment.segmentStartedAt);
+    } catch (error) { this.reportFailure('persist', error, jobId); return true; }
+  }
+
+  /**
+   * True when the chat of the job shares the provider session with the Agent room (the shared admin chat) and a room job runs now.
+   * An error counts as true: the caller then queues the message instead of writing it into a session that a room job may use.
+   */
+  async roomBusyForJob(jobId: string): Promise<boolean> {
+    try {
+      const job = await this.agents.getJob(jobId);
+      if (!job || job.sourceType !== 'line' || !this.activeJobs.has(identity(AGENT_ROOM_KEY))) return false;
+      return await this.agents.sharesAgentRoomHistory({ sourceType: 'line', accountId: job.accountId, chatType: job.chatType, chatId: job.chatId });
+    } catch (error) { this.reportFailure('execute', error, jobId); return true; }
+  }
+
+  /** The `pending` delivery rows of a replaced or stopped generation become `cancelled` (the Output Gate rule). A failure is a diagnostic. */
+  private async cancelPendingDeliveries(jobId: string): Promise<void> {
+    if (typeof this.agents.cancelPendingDeliveries !== 'function') return;
+    try { await this.agents.cancelPendingDeliveries(jobId); } catch (error) { this.reportFailure('persist', error, jobId); }
+  }
+
+  /** Wakes the callers of interruptTurn: the run of the job stopped. */
+  private notifyStopped(live: LiveTurn): void {
+    for (const wake of live.stopWaiters.splice(0)) wake();
+  }
+
+  /** Starts the generation of the job (the Session port). A failure is a diagnostic: the job runs without a generation (the Output Gate sends). */
+  private async startTurnGeneration(job: ClaimedAgentJob): Promise<TurnGenerationRef | null> {
+    const port = this.residentOptions.conversationTurns;
+    const ref = this.turnRef(job);
+    if (!port?.startGeneration || !ref) return null;
+    try { return await port.startGeneration(ref); } catch (error) { this.reportFailure('persist', error, job.jobId); return null; }
+  }
+
+  /** The status of the newest generation of the job. A failure is a diagnostic and gives null. */
+  private async turnLatestGeneration(jobId: string): Promise<{ status: string } | null> {
+    const port = this.residentOptions.conversationTurns;
+    if (!port?.latestGeneration) return null;
+    try { return await port.latestGeneration(jobId); } catch (error) { this.reportFailure('persist', error, jobId); return null; }
+  }
+
+  /**
+   * The services of the segment runner for one job. The time limits: a segment ends at the Codex timeout plus 60 s, never after the
+   * time limit of the whole job (maxExecutionMs from the start of the job). When that limit is over before a segment starts, the job
+   * ends on the normal TIMEOUT path.
+   */
+  private segmentDeps(job: ClaimedAgentJob, execution: ActiveExecution, codexTimeoutMs: number, jobStartedAt: number): SegmentRunnerDeps {
+    const replyPlan = this.residentOptions.replyPlan as unknown as SegmentPlanPort;
+    const sourceText = this.residentOptions.itemSourceText;
+    return {
+      jobId: job.jobId,
+      run: (request) => this.bridge.run(request, { timeoutMs: codexTimeoutMs }),
+      plan: replyPlan,
+      items: this.residentOptions.segmentItems!,
+      // The full text of a supplement message (with its attachment paths) is in memory; any other point reads the stored message.
+      ...(sourceText && job.accountId ? { sourceMessageText: async (_jobId: string, messageId: string) =>
+        this.liveTurns.get(job.jobId)?.segment?.sourceTexts.get(messageId) ?? await sourceText(job.accountId!, messageId) } : {}),
+      latestGenerationStatus: async () => ((await this.turnLatestGeneration(job.jobId))?.status ?? null) as Awaited<ReturnType<SegmentRunnerDeps['latestGenerationStatus']>>,
+      ...(this.residentOptions.outputGate ? { outputGateCheck: () => this.residentOptions.outputGate!.check(job.jobId) } : {}),
+      shouldStop: () => execution.deadlineExceeded || this.isJobCancelled(job.jobId),
+      beforeSegment: () => {
+        const now = Date.now();
+        const limit = jobStartedAt + this.maxExecutionMs;
+        if (now >= limit) {
+          if (!execution.deadlineExceeded) {
+            execution.deadlineExceeded = true;
+            this.releaseMcp(job.jobId);
+            execution.deadlineCancellation = this.bridge.cancel(job.jobId);
+            void execution.deadlineCancellation.catch(() => undefined);
+          }
+          return false;
+        }
+        // The send count of the new segment starts here (the stop rule reads what the running segment sent).
+        const state = this.liveTurns.get(job.jobId);
+        if (state?.segment) { state.segment.segmentStartedAt = now; state.segment.interimAtSegmentStart = state.interim?.tried ?? 0; }
+        execution.deadlineAt = Math.min(now + codexTimeoutMs + 60_000, limit);
+        this.scheduleScheduler();
+        return true;
+      },
+      ...(this.residentOptions.setJobSubject ? { setSubject: async (messageId: string | null) => {
+        try {
+          // null: back to the first Turn message (the job source message when the Turn list is unknown).
+          const target = messageId ?? (await this.agents.listJobMessageIds(job.jobId))[0] ?? job.sourceMessageId;
+          if (target) this.residentOptions.setJobSubject!(job.jobId, target);
+        } catch (error) { this.reportFailure('execute', error, job.jobId); }
+      } } : {}),
+      report: (error) => this.reportFailure('execute', error, job.jobId),
+    };
+  }
+
+  /**
+   * The resume check of a segment job (the bridge calls it for every run with a resume id). A running job whose resume id is the thread
+   * id of its own segment run is valid. Any other request gets null: the caller then asks the stored-session check.
+   */
+  async validateResumeSegment(request: AgentRunRequest): Promise<ResumeSessionValidationResult | null> {
+    const live = this.liveTurns.get(request.jobId);
+    if (!live?.segment || !request.resumeSessionId || live.segment.threadId !== request.resumeSessionId) return null;
+    if ((await this.agents.getJob(request.jobId))?.status !== 'running') return null;
+    return { status: 'valid' };
+  }
+
+  /** Ends the generation at the end of the job. The job status maps to the generation status; the Interrupt Controller may have ended it before. */
+  private async endTurnGeneration(job: ClaimedAgentJob, generation: TurnGenerationRef, status: AgentJobStatusProjection['status'] | undefined, failureCode: string | null): Promise<void> {
+    const port = this.residentOptions.conversationTurns;
+    if (!port?.endGeneration) return;
+    const [mapped, reason]: ['completed' | 'failed' | 'cancelled', string | null] = status === 'completed' ? ['completed', null]
+      : status === 'cancelled' ? ['cancelled', 'cancelled'] : status === 'interrupted' ? ['failed', 'interrupted'] : ['failed', failureCode ?? 'run_ended'];
+    try { await port.endGeneration(generation, mapped, reason); } catch (error) { this.reportFailure('persist', error, job.jobId); }
+  }
+
+  /** The steer echo: the Agent read the messages of the uuid. The messages join the Turn (one transaction in the port); then the uuid is forgotten. */
+  private async handleSteerEcho(job: ClaimedAgentJob, live: LiveTurn | undefined, uuid: string, interim: InterimState): Promise<void> {
+    const messageIds = live?.steers.get(uuid);
+    if (!live || !messageIds) return;
+    // The next segment of the job answers the steer: it goes before the queued progress segments of the chat.
+    interim.answerNext = true;
+    // The absorbed message is the subject of this segment and of the later sends of the job (the first message of the steer).
+    const subject = messageIds[0];
+    if (subject) {
+      try { this.residentOptions.setJobSubject?.(job.jobId, subject); } catch (error) { this.reportFailure('execute', error, job.jobId); }
+    }
+    try {
+      const ref = this.turnRef(job);
+      if (ref) await this.residentOptions.conversationTurns?.steerEchoed?.(ref, live.generation, messageIds);
+    } catch (error) { this.reportFailure('persist', error, job.jobId); }
+    finally { live.steers.delete(uuid); }
+  }
+
+  /** The turn failed before the echo of these steers: their messages get the verdict `queue` and stay pending (the next Turn). */
+  private async queueUnechoedSteers(job: ClaimedAgentJob, live: LiveTurn, uuids: readonly string[]): Promise<void> {
+    const messageIds = uuids.flatMap((uuid) => live.steers.get(uuid) ?? []);
+    for (const uuid of uuids) live.steers.delete(uuid);
+    if (messageIds.length === 0) return;
+    try {
+      const ref = this.turnRef(job);
+      if (ref) await this.residentOptions.conversationTurns?.steerNotEchoed?.(ref, messageIds);
+    } catch (error) { this.reportFailure('persist', error, job.jobId); }
   }
 
   async retryJob(key: AgentQueueKey, jobId: string): Promise<boolean> {
@@ -792,19 +1684,33 @@ export class AgentService {
     return this.agents.listRoomJobEvents(jobId);
   }
 
-  async resetChat(key: AgentQueueKey, commandMessageId?: string): Promise<void> {
+  /**
+   * The physical part of `/new` and of the UI "new session". The database part is already one transaction that cancelled the jobs and raised the
+   * generation (ConversationService.closeForCommand for a direct chat with a Session, `options.jobIds` are its job ids; AgentRepository.
+   * resetConversationForMessage for a command of another chat; resetGeneration for a UI action without a command). A retry of an applied command only
+   * stops its recorded jobs and cleans the residents again.
+   */
+  async resetChat(key: AgentQueueKey, commandMessageId?: string, options: { jobIds?: readonly string[] } = {}): Promise<void> {
     // Scheduled runs have no session to reset; resetting their queue only stops what is queued or running.
     if (isAgentScheduleQueueKey(key)) { await this.stopChat(key); return; }
     // A task run has no chat session to reset: its session belongs to its task. This must never reset the Agent room.
     if (isAgentTaskQueueKey(key)) return;
+    // A worker run has no chat session to reset either: its workers are cancelled with the chat that started them.
+    if (isAgentWorkerQueueKey(key)) return;
     const id = identity(key);
     this.holdStarts(id);
     try {
       const committed: AgentJobStatusProjection[] = [];
-      if (commandMessageId && key.accountId !== null) {
+      // True when the jobs of this reset are recorded with an application. An old command with no record stops no resident process.
+      let recordedKnown = true;
+      if (options.jobIds !== undefined && key.accountId !== null) {
+        committed.push(...await this.agents.listJobProjections(options.jobIds));
+      }
+      else if (commandMessageId && key.accountId !== null) {
         const reset = await this.agents.resetConversationForMessage(key, commandMessageId);
         if (reset.result === 'stale') return;
         committed.push(...reset.cancelledJobs);
+        recordedKnown = reset.recorded;
       }
       else {
         const resets = await Promise.all(AgentProviderSchema.options.flatMap((provider) =>
@@ -812,20 +1718,37 @@ export class AgentService {
           [this.agents.resetGeneration({ ...key, provider, sourceType: key.accountId === null ? 'ui' : 'line' })]));
         for (const reset of resets) committed.push(...reset.cancelledJobs);
       }
+      // The physical stop follows the database result: only a job that this call cancelled in the database is stopped. A running job of a newer
+      // generation (a new message after the first run of `/new`, while the command is retried) is not in the result and stays alive.
+      const cancelledIds = new Set(committed.map((projection) => projection.jobId));
+      // The job ids that the database cancelled are marked first: a job of this result that is still in its preparation never launches.
+      this.markJobsCancelled(cancelledIds);
+      // The failover timers of these jobs are cleared (memory only; the database state is the guard).
+      this.failoverTurns?.cancelTimersOf([...cancelledIds]);
       const active = this.activeJobs.get(id);
-      if (active) this.releaseMcp(active);
-      const physicalCancellation = active ? this.bridge.cancel(active) : undefined;
+      const stopActive = active !== undefined && cancelledIds.has(active);
+      // The completion promises of the stopped jobs are taken here, in the same step that finds the jobs (no await between). The wait at the
+      // end is for the end of exactly these jobs, never for a pump: the pump goes on to claim a newer job, and that wait would be for it.
+      const stoppedJobs: Promise<void>[] = [];
+      if (stopActive) stoppedJobs.push(this.jobCompletion(active));
+      if (stopActive) this.releaseMcp(active);
+      const physicalCancellation = stopActive ? this.bridge.cancel(active) : undefined;
       // The room and the admin's direct chat share one conversation: a reset on either side also cancels the other
       // side's jobs, and a running one is a live provider process that must be stopped here too.
-      const otherIds = new Set<string>();
       const otherCancellations: Promise<void>[] = [];
+      // The workers of the chat were cancelled in the same database transaction: a worker job that runs now stops with them.
+      const workerStop = this.stopRunningWorkerJobs(cancelledIds);
+      otherCancellations.push(workerStop.cancellations.then(() => undefined));
+      stoppedJobs.push(workerStop.ended.then(() => undefined));
       for (const projection of committed) {
+        // A worker job has its own lanes: stopRunningWorkerJobs found it above.
+        if (projection.sourceType === 'worker') continue;
         const ownerId = identity(projection.sourceType === 'ui' ? AGENT_ROOM_KEY : projection.sourceType === 'schedule' ? AGENT_SCHEDULE_QUEUE_KEY
           : projection.sourceType === 'task' ? AGENT_TASK_QUEUE_KEY
           : { accountId: projection.accountId, chatType: projection.chatType, chatId: projection.chatId });
         const otherActive = ownerId === id ? undefined : this.activeJobs.get(ownerId);
         if (otherActive === projection.jobId) {
-          otherIds.add(ownerId);
+          stoppedJobs.push(this.jobCompletion(otherActive));
           this.releaseMcp(otherActive);
           otherCancellations.push(this.bridge.cancel(otherActive));
         }
@@ -833,9 +1756,10 @@ export class AgentService {
       for (const projection of committed) { this.publishLifecycle(projection); this.reactCancelledQueued(projection); }
       if (physicalCancellation) await physicalCancellation;
       await Promise.all(otherCancellations);
-      await this.resetResidentsOfChat(key);
-      await this.pumps.get(id);
-      for (const ownerId of otherIds) await this.pumps.get(ownerId);
+      // Only a resident process that serves a recorded job, or an idle one, stops; a process that serves another job (a newer Session) stays.
+      if (recordedKnown) await this.resetResidentsOfChat(key, cancelledIds);
+      // Wait only for the end of the jobs that this call stopped (taken above): a job of a newer generation keeps running.
+      await Promise.all(stoppedJobs);
     } finally { this.releaseStarts(id, key); }
   }
 
@@ -845,22 +1769,14 @@ export class AgentService {
   holdQueue(key: AgentQueueKey): void { this.holdStarts(identity(key)); }
 
   /** Ends one `holdQueue`. With `foldQueued` the next claim of the chat folds all queued followers of the lead into its run. */
-  releaseQueue(key: AgentQueueKey, options: { foldQueued?: boolean; stalled?: boolean } = {}): void {
+  releaseQueue(key: AgentQueueKey, options: { foldQueued?: boolean; stalled?: boolean; turnMessageIds?: readonly string[] } = {}): void {
     const id = identity(key);
+    if (options.turnMessageIds && options.turnMessageIds.length > 0) this.turnMessagesNextClaim.set(id, { ids: options.turnMessageIds, at: Date.now() });
+    else this.turnMessagesNextClaim.delete(id);
     if (options.foldQueued === true) this.foldNextClaim.add(id);
     // The mark is for the next claim of the chat only: that job gets the stalled line in its run prompt.
     if (options.stalled === true) this.stalledNextClaim.add(id); else this.stalledNextClaim.delete(id);
     this.releaseStarts(id, key);
-  }
-
-  private holdJobStart(fence: string): void {
-    this.stoppingJobs.set(fence, (this.stoppingJobs.get(fence) ?? 0) + 1);
-  }
-
-  private releaseJobStart(fence: string): void {
-    const count = this.stoppingJobs.get(fence);
-    if (count === 1) this.stoppingJobs.delete(fence);
-    else if (count !== undefined) this.stoppingJobs.set(fence, count - 1);
   }
 
   private releaseStarts(id: string, key: AgentQueueKey): void {
@@ -879,16 +1795,16 @@ export class AgentService {
     return { runningJobId: this.activeJobs.get(identity(key)) ?? null };
   }
 
-  private async pump(key: AgentQueueKey): Promise<boolean> {
-    const id = identity(key);
+  /** `id` is the identity of the pump: the identity of the key, or the lane id of the worker queue (activeJobs and pumps use it). */
+  private async pump(key: AgentQueueKey, id: string = identity(key)): Promise<boolean> {
     const scheduledQueue = hasOwnSlot(key);
     let madeProgress = false;
     while (true) {
       if (this.shuttingDown || this.stopping.has(id)) return madeProgress;
       const accountSlots = (this.activeAccountSlots.get(slotOf(key)) ?? 0)
         + (this.reservedAccountSlots.get(slotOf(key)) ?? 0);
-      if (accountSlots >= (scheduledQueue ? (isAgentTaskQueueKey(key) ? TASK_MAX_CONCURRENT_RUNS : SCHEDULE_MAX_CONCURRENT_RUNS) : this.maxConcurrentPerAccount)) return madeProgress;
-      // Scheduled runs and task runs use only their own slot: they neither wait for nor take a provider slot of the room or a LINE chat.
+      if (accountSlots >= (scheduledQueue ? ownSlotLimit(key) : this.maxConcurrentPerAccount)) return madeProgress;
+      // Scheduled runs, task runs and worker runs use only their own slot: they neither wait for nor take a provider slot of the room or a LINE chat.
       if (!scheduledQueue && this.providerSlotsInUse() + this.reservedProviderSlots >= this.maxConcurrentExecutions) {
         return madeProgress;
       }
@@ -903,7 +1819,11 @@ export class AgentService {
         throw error;
       }
       this.foldNextClaim.delete(id);
-      const stalledTurn = this.stalledNextClaim.delete(id) && job?.sourceType === 'line';
+      // A job with a turn_id takes nothing from the memory maps: its text, mark and files come from its Turn (migration 149).
+      const stalledTurn = this.stalledNextClaim.delete(id) && job?.sourceType === 'line' && !job.turnId;
+      const pendingTurn = this.turnMessagesNextClaim.get(id);
+      this.turnMessagesNextClaim.delete(id);
+      if (job && job.sourceType === 'line' && !job.turnId && pendingTurn && Date.now() - pendingTurn.at <= TURN_MESSAGES_TTL_MS) this.turnMessagesByJob.set(job.jobId, pendingTurn.ids);
       if (!job) {
         releaseProviderReservation();
         this.releaseAccountReservation(slotOf(key));
@@ -911,17 +1831,21 @@ export class AgentService {
       }
       madeProgress = true;
       this.activeJobs.set(id, job.jobId);
+      this.registerJobCompletion(job.jobId);
       this.activeAccountSlots.set(slotOf(key), (this.activeAccountSlots.get(slotOf(key)) ?? 0) + 1);
       releaseProviderReservation();
       this.releaseAccountReservation(slotOf(key));
       if (this.shuttingDown) {
         try {
+          this.markJobsCancelled([job.jobId]);
           this.releaseMcp(job.jobId);
-          const [physical, projection] = await Promise.allSettled([this.bridge.cancel(job.jobId), this.agents.cancelJob(job.jobId)]);
+          // A job that was claimed while the app shuts down never launched: it becomes interrupted (the restart rule decides), not cancelled.
+          const [physical, projection] = await Promise.allSettled([this.bridge.cancel(job.jobId), this.agents.interruptJob(job.jobId)]);
           if (projection.status === 'fulfilled' && projection.value) this.publishLifecycle(projection.value);
           void physical;
         } finally {
           this.activeJobs.delete(id);
+          this.completeJob(job.jobId);
           const accountCount = (this.activeAccountSlots.get(slotOf(key)) ?? 1) - 1;
           if (accountCount > 0) this.activeAccountSlots.set(slotOf(key), accountCount);
           else this.activeAccountSlots.delete(slotOf(key));
@@ -949,6 +1873,10 @@ export class AgentService {
       const tasks = this.residentOptions.tasks;
       let taskSession: AgentTaskSession | null = null;
       try {
+        // A worker job was claimed: its worker row becomes running. A failure is a diagnostic; the job runs on.
+        if (job.sourceType === 'worker') {
+          await Promise.resolve(this.residentOptions.workerRuns?.started(job.jobId)).catch((error: unknown) => this.reportFailure('persist', error, job.jobId));
+        }
         if (job.sourceType === 'task') {
           // A closed task runs nothing: the job is cancelled and its wake ends as failed (task_closed).
           let closed = false;
@@ -975,8 +1903,11 @@ export class AgentService {
             continue;
           }
         }
+        // The Session of the Turn goes QUEUED -> PROCESSING (a continuation job of the same Turn takes the Session over).
+        await this.notifyTurnClaimed(job);
         let effectivePrompt = job.prompt;
-        if (this.resolvePromptContext) {
+        // A worker job has no MCP and no `/mcp` prompt: its prompt is the task text of the main Agent.
+        if (this.resolvePromptContext && job.sourceType !== 'worker') {
           try {
             const enriched = await this.resolvePromptContext({
               jobId: job.jobId,
@@ -1023,12 +1954,19 @@ export class AgentService {
           }
           continue;
         }
-        const plan = prepared;
+        // A distill run (a schedule-queue job of the memory distill) is a background read-only one-shot: no file tool, no web tool, no extra MCP
+        // server, and no LINEJS MCP tool (see the MCP block below). The app saves the facts from its output.
+        const distillRun = isSessionDistillRequestId(job.sourceRequestId);
+        const { extensions: preparedExtensions, ...preparedBase } = prepared;
+        const plan: typeof prepared = distillRun ? { ...preparedBase, tools: DISTILL_RUN_TOOLS } : prepared;
+        void preparedExtensions;
         foldWorkspace = plan.workspacePath;
         // A room job reads and writes the session the claim fixed for it (the admin-direct session while shared, else its own);
         // every other job uses its chat's session. A scheduled run has NO session (see below).
         // A task run has no agent_sessions key either: its session is the row of its task (read below).
-        const scheduledRun = job.sourceType === 'schedule' || job.sourceType === 'task';
+        const scheduledRun = job.sourceType === 'schedule' || job.sourceType === 'task' || job.sourceType === 'worker';
+        // A scheduled run and a worker run are one-shot runs with no resident process and no chat Turn settings.
+        const isolatedRun = job.sourceType === 'schedule' || job.sourceType === 'worker';
         const initialSessionKey = scheduledRun ? undefined : job.sessionKey ?? { ...key, provider: job.provider, sourceType: job.sourceType } as SessionKey;
         const initialGeneration = job.sessionGeneration ?? job.generation;
         // The CLI account source of the run (P4, decision D13; P5 routing, plan D21). A failed lookup or binding fails the job: it never runs on another account.
@@ -1044,7 +1982,9 @@ export class AgentService {
         const failover = this.residentOptions.failover;
         if (accountSources) {
           try {
-            if (failover && await failover.routing.enabled()) {
+            // A worker job always runs on Codex: no provider switch (the router could pick Claude with more permission). When Codex is not
+            // available the run fails with its real error code.
+            if (failover && job.sourceType !== 'worker' && await failover.routing.enabled()) {
               const pending = scheduledRun ? null : await failover.pendingTurns.findByJob(job.jobId);
               routingPending = pending && pending.activeJobId === job.jobId ? pending : null;
               const decision = await failover.routing.routeFor({ job, ...(initialSessionKey ? { sessionKey: initialSessionKey } : {}),
@@ -1103,7 +2043,7 @@ export class AgentService {
               const userText = [job.prompt, ...foldedJobs.map((folded) => folded.prompt)].join('\n');
               const recorded = await failover.pendingTurns.recordFailure({ originJobId: job.jobId, lineageKey: routeKeyFor(initialSessionKey), userText,
                 provider: job.provider, sourceId: null, hadToolActivity: false, hadEffectiveOutput: false, error: routingFailure.text });
-              if (recorded) await failover.pendingTurns.markExhausted(recorded.pendingId);
+              if (recorded && recorded !== 'cancelled') await failover.pendingTurns.markExhausted(recorded.pendingId);
             } catch (error) { this.reportFailure('persist', error, job.jobId); }
           }
           const event: AgentEvent = { type: 'failed', code: routingFailure.code, message: routingFailure.text, retryable: true };
@@ -1163,24 +2103,34 @@ export class AgentService {
           ...(taskSession?.externalSessionId ? { resumeSessionId: taskSession.externalSessionId } : {}) };
 
         const current = await this.agents.getJob(job.jobId);
-        if (this.stopping.has(id) || this.stoppingJobs.has(jobFence(key, job.jobId)) || current?.status !== 'running') {
+        // The job's own state decides, never the chat hold (`stopping` only stops new claims): the database status, and the cancellation mark.
+        if (this.isJobCancelled(job.jobId) || current?.status !== 'running') {
           if (current?.status === 'running') { const projection = await this.agents.cancelJobForKey(key, job.jobId); if (projection) this.publishLifecycle(projection); }
           continue;
         }
         // Claude LINE and room jobs run on a resident process; schedule runs and Codex keep the one-shot path.
-        const resident = job.provider === 'claude' && job.sourceType !== 'schedule' && sessionKey !== undefined
+        const resident = job.provider === 'claude' && !isolatedRun && sessionKey !== undefined
           && typeof this.bridge.runResident === 'function';
         let runRequest = request;
         // The 發問者 line of a LINE job : run request only.
         const requesterLine = job.sourceType === 'line' && plan.requester ? REQUESTER_LINES[plan.requester] : null;
+        // The 「本輪發話者」 block of a group or room job: built for each run from the tool policy of this run, in the run request only.
+        // File and command access come from the final provider configuration of this run (provider, sandbox, allowed tools), not from the policy alone.
+        const speakerBlockOf = (identity: JobIdentityView | null, mcp: boolean): string | null => {
+          if (job.sourceType !== 'line' || (job.chatType !== 'group' && job.chatType !== 'room') || !plan.requester || !plan.speaker) return null;
+          const access = effectiveRunAccess(job.provider, request, { mcp, codexPermissionHook: this.bridge.hasCodexPermissionHook?.() ?? false });
+          return formatSpeakerBlock({ name: identity?.current?.askerName ?? null, requester: plan.requester, abilities: { ...plan.speaker, ...access } });
+        };
         // A Codex one-shot job of a chat or the room (not a schedule): the resident turn timeout, the chat's model, and a retry without resume.
-        const codexOneShot = job.provider === 'codex' && job.sourceType !== 'schedule';
+        const codexOneShot = job.provider === 'codex' && !isolatedRun;
         const codexTimeoutMs = codexOneShot ? this.residentOptions.residentTurnTimeoutMs ?? RESIDENT_TURN_TIMEOUT_MS : undefined;
         let residentTurn: ResidentTurnOptions | undefined;
         const residentParts: { skill: string | null; mcp: boolean; historyEligible: boolean; identity: JobIdentityView | null; visiblePrompt: string } =
           { skill: null, mcp: false, historyEligible: false, identity: null, visiblePrompt: request.prompt };
         // True when the identity lookup says that the chat of this job is the direct chat of the Primary Admin with the Agent account.
         let adminDirectIdentity = false;
+        // How a one-shot run wraps the text of the job (identity, skill, output channel). Without the MCP launch the text stays as it is.
+        let wrapVisible: (text: string) => string = (text) => text;
         if (resident && sessionKey) {
           const mcpEndpoint = this.mcpLauncher?.endpoint?.() ?? null;
           const launcher = this.mcpLauncher;
@@ -1227,7 +2177,8 @@ ${scheduleContext}` : request.prompt;
             await this.agents.appendEvent(job.jobId, initial).catch((error: unknown) => this.reportFailure('persist', error, job.jobId));
             await this.onEvent?.(job.jobId, initial);
           }
-        } else if (this.mcpLauncher) {
+        } else if (this.mcpLauncher && !distillRun && job.sourceType !== 'worker') {
+          // A worker job gets no MCP launch: no LINE send tool, no worker tool and no other LINEJS tool. It does local work only.
           let launch: { endpoint: string; token: string } | null = null;
           try {
             const skill = await this.mcpLauncher.skill();
@@ -1253,9 +2204,10 @@ ${scheduleContext}` : request.prompt;
               const visible = scheduleContext ? `${request.prompt}
 
 ${scheduleContext}` : request.prompt;
-              const userText = withIdentityBlock(historyEligible ? withAgentRoomHistoryHint(visible) : visible,
-                [identityBlock, requesterLine].filter((line): line is string => !!line).join('\n') || null);
-              runRequest = { ...request, prompt: withMcpSkill(skill, withOutputChannel(userText, job.sourceType)), mcp: launch };
+              const identityLines = [identityBlock, requesterLine, speakerBlockOf(identityView, true)].filter((line): line is string => !!line).join('\n') || null;
+              // The wrapping of the job text (skill, output channel, identity). A REPLAN generation wraps its own text the same way.
+              wrapVisible = (text) => withMcpSkill(skill, withOutputChannel(withIdentityBlock(historyEligible ? withAgentRoomHistoryHint(text) : text, identityLines), job.sourceType));
+              runRequest = { ...request, prompt: wrapVisible(visible), mcp: launch };
             }
           } catch (error) { this.reportFailure('prepare', error, job.jobId); launch = null; }
           const initial: AgentEvent = launch
@@ -1281,11 +2233,34 @@ ${scheduleContext}` : request.prompt;
           if (personaSection) { residentPersonaSection = personaSection; if (!residentTurn) runRequest = { ...runRequest, prompt: `${runRequest.prompt}${personaSection}` }; }
         }
         // The quoted message of a LINE reply: run request only, before the attachment section. A failure never fails the job.
+        // For a Turn job: the prompt before the quote and Turn sections, and the sections after them (a one-shot run only). A self-heal
+        // attempt on a fresh session builds the prompt again from these with a new Turn context.
+        const ownAttachmentFiles = attachmentFiles;
+        let promptBeforeReply = runRequest.prompt;
+        // The same prompt part for another job text (a REPLAN generation): wrapping, project folders, persona. Only a one-shot run adds the last two here.
+        const beforeReplyOf = (visible: string): string => `${wrapVisible(visible)}${residentTurn ? '' : `${projectFolderSection}${residentPersonaSection}`}`;
+        let oneShotTail = '';
+        // A continuation that resumes a session attaches only the Turn messages that no earlier job of the Turn supplied on this provider session
+        // (job_supplied_messages: message_id and version; no time comparison).
+        const turnContextFor = (sessionIsNew: boolean): { turnId: string; attachCurrent: boolean; earlier: boolean; includeText: boolean;
+          onlyUnsupplied?: { provider: string; generation: number } } | undefined =>
+          job.turnId ? { turnId: job.turnId, attachCurrent: !job.retryOfJobId || sessionIsNew, earlier: sessionIsNew, includeText: !!job.retryOfJobId && sessionIsNew,
+            ...(job.retryOfJobId && !sessionIsNew ? { onlyUnsupplied: { provider: job.provider, generation: job.generation } } : {}) } : undefined;
         if (job.sourceType === 'line' && job.accountId && job.chatType && job.chatId && job.sourceMessageId && this.resolveReplyContext) {
+          // A provider session that is new (no session to resume and no live process, or a switch of provider) gets the earlier Turns.
+          // This is attempt 1; a self-heal attempt on a fresh session asks again below.
+          const sessionIsNew = switchedFrom !== undefined
+            || (!request.resumeSessionId && !(residentTurn && this.bridge.hasResident?.(residentTurn.key)));
+          // The first run of a Turn job attaches the files of its Turn. A continuation that resumes a live session does not attach them again.
+          const turnRun = turnContextFor(sessionIsNew);
           try {
             const reply = await this.resolveReplyContext({ jobId: job.jobId, accountId: job.accountId, chatType: job.chatType, chatId: job.chatId,
-              messageId: job.sourceMessageId, workspacePath: plan.workspacePath, provider: job.provider });
+              messageId: job.sourceMessageId, workspacePath: plan.workspacePath, provider: job.provider,
+              ...(turnRun ? { turn: turnRun } : {}),
+              ...(!turnRun && this.turnMessagesByJob.has(job.jobId) ? { turnMessageIds: this.turnMessagesByJob.get(job.jobId)! } : {}) });
             if (reply) {
+              // A file that is still downloading after the wait does not block the job. The continuation delivers it when it settles.
+              if (reply.pendingAttachmentIds && reply.pendingAttachmentIds.length > 0) await this.registerAttachmentWaits(job.jobId, reply.pendingAttachmentIds);
               residentReplySection = reply.section;
               if (!residentTurn) runRequest = { ...runRequest, prompt: `${runRequest.prompt}${reply.section}` };
               if (reply.files.length > 0) { attachmentFiles = [...attachmentFiles, ...reply.files]; replyFilesWorkspace = plan.workspacePath; }
@@ -1308,7 +2283,7 @@ ${scheduleContext}` : request.prompt;
           const section = await waitingSessionsSection(job.accountId).catch((error: unknown) => { this.reportFailure('prepare', error, job.jobId); return ''; });
           if (section) {
             if (residentTurn) residentWaitingSessionsSection = section;
-            else runRequest = { ...runRequest, prompt: `${runRequest.prompt}${section}` };
+            else { runRequest = { ...runRequest, prompt: `${runRequest.prompt}${section}` }; oneShotTail += section; }
           }
         }
         // The work note of the chat: a normal LINE job only (not a scheduled run). Run request only, after every other section.
@@ -1319,18 +2294,35 @@ ${scheduleContext}` : request.prompt;
             .catch((error: unknown) => { this.reportFailure('prepare', error, job.jobId); return ''; });
           if (section) {
             if (residentTurn) residentChatNotesSection = section;
-            else runRequest = { ...runRequest, prompt: `${runRequest.prompt}${section}` };
+            else { runRequest = { ...runRequest, prompt: `${runRequest.prompt}${section}` }; oneShotTail += section; }
           }
         }
+        // The memory, skill index and Dialogue State blocks of a job with a principal (direct chat of a person, Agent room). Last section of
+        // the run message, never in the system prompt. A rebuild of the prompt reads them again.
+        const memorySection = await this.memorySectionOf(job.jobId);
+        if (memorySection && !residentTurn) runRequest = { ...runRequest, prompt: `${runRequest.prompt}${memorySection}` };
+        // The run prompt of a Turn job for a given Turn context (reply). A self-heal attempt on a fresh session uses it with a new context.
+        const attachmentSectionOf = (reply: ReplyContext | null): string => {
+          const files = [...ownAttachmentFiles, ...(reply?.files ?? [])];
+          return files.length > 0 ? attachmentPromptSection(job.provider, files) : '';
+        };
+        let rebuildPrompt: ((reply: ReplyContext | null, freshMemorySection: string) => string) | undefined;
+        // promptBeforeReply changes for a REPLAN generation (its own job text).
+        if (!residentTurn) rebuildPrompt = (reply, freshMemorySection) => `${promptBeforeReply}${reply?.section ?? ''}${attachmentSectionOf(reply)}${oneShotTail}${freshMemorySection}`;
         if (residentTurn) {
-          const built = buildResidentPrompt({ sourceType: job.sourceType === 'ui' ? 'ui' : 'line', ...residentParts, requesterLine,
+          const residentSpeakerBlock = speakerBlockOf(residentParts.identity, residentParts.mcp);
+          const built = buildResidentPrompt({ sourceType: job.sourceType === 'ui' ? 'ui' : 'line', ...residentParts, requesterLine, speakerBlock: residentSpeakerBlock,
             projectFolderSection, personaSection: residentPersonaSection, replySection: residentReplySection, attachmentSection: residentAttachmentSection,
-            waitingSessionsSection: residentWaitingSessionsSection, chatNotesSection: residentChatNotesSection });
+            waitingSessionsSection: residentWaitingSessionsSection, chatNotesSection: residentChatNotesSection, memorySection });
+          rebuildPrompt = (reply, freshMemorySection) => buildResidentPrompt({ sourceType: job.sourceType === 'ui' ? 'ui' : 'line', ...residentParts, requesterLine, speakerBlock: residentSpeakerBlock,
+            projectFolderSection, personaSection: residentPersonaSection, replySection: reply?.section ?? '', attachmentSection: attachmentSectionOf(reply),
+            waitingSessionsSection: residentWaitingSessionsSection, chatNotesSection: residentChatNotesSection, memorySection: freshMemorySection }).message;
           // CliTalkAgent prompt_user_with_session_context: a new process without a session to resume gets the recent turns in front of the message.
           // It is computed once here, so the second attempt of a self-heal sends the same message.
           let message = built.message;
+          // A Turn job takes its earlier content from the earlier-Turns section of the Turn context, not from the transcript preamble.
           try {
-            if (switchedFrom) {
+            if (job.turnId) { /* no preamble */ } else if (switchedFrom) {
               // A provider or source switch starts a new generation with nothing to resume: the turns of the previous generation come first.
               message = withTranscriptPreamble(message, buildTranscript(await this.agents.listTranscriptEvents({ jobId: job.jobId, generation: sessionGeneration, from: switchedFrom })));
             } else if (!request.resumeSessionId && !this.bridge.hasResident?.(residentTurn.key)) {
@@ -1349,7 +2341,7 @@ ${scheduleContext}` : request.prompt;
           residentTurn = { ...residentTurn, ...(built.systemPrompt ? { systemPrompt: built.systemPrompt } : {}), ...(model ? { model } : {}) };
           runRequest = { ...request, prompt: message };
         }
-        if (codexOneShot && switchedFrom && !runRequest.resumeSessionId) {
+        if (codexOneShot && switchedFrom && !runRequest.resumeSessionId && !job.turnId) {
           try {
             runRequest = { ...runRequest, prompt: withTranscriptPreamble(runRequest.prompt,
               buildTranscript(await this.agents.listTranscriptEvents({ jobId: job.jobId, generation: sessionGeneration, from: switchedFrom }))) };
@@ -1365,6 +2357,8 @@ ${scheduleContext}` : request.prompt;
         execution.fileAccess = { workspacePath: plan.workspacePath, fileRead: plan.tools.fileRead };
         // A resident job has its own turn timeout; this deadline is only a backstop above it.
         execution.deadlineAt = Date.now() + (residentTurn ? 2 * residentTurn.timeoutMs + 60_000 : codexTimeoutMs !== undefined ? codexTimeoutMs + 60_000 : this.maxExecutionMs);
+        // The start of the job for the time limit of a segment job (maxExecutionMs). A REPLAN does not reset it.
+        const jobStartedAt = Date.now();
         execution.nextHeartbeatAt = Date.now() + this.statusRotationIntervalMs;
         this.executions.set(job.jobId, execution);
         this.startScheduler();
@@ -1380,17 +2374,152 @@ ${scheduleContext}` : request.prompt;
         // agent-self-heal.ts forbids it. The failure of attempt 1 is held back: nothing is stored, no reaction is sent for it.
         let attempt = 1;
         let healed = false;
+        // Set once when a worker job found its row cancelled and asked for the physical stop.
+        let strayStopSent = false;
         let attemptRequest = runRequest;
+        // The memory section inside attemptRequest.prompt (always the last part). Every attempt reads the blocks again.
+        let heldMemorySection = memorySection;
         let heldFailure: FailedAgentEvent | undefined;
         // Interim segments of this run (the text of a step that a tool call follows). Kept across the attempts of the run.
-        const interim: InterimState = { tried: 0, sent: [], free: undefined };
+        const interim: InterimState = { tried: 0, counted: 0, sent: [], free: undefined };
+        // Sections of the step text of a Claude run: a complete section is sent while the Agent writes the rest of the reply.
+        const sectionStream = new ReplySectionStream();
+        const sectionStep: SectionStep = { sent: [], blocked: false };
+        // A Turn job: its live state (steer, interrupt) and its generation. One generation per execution of the job: the attempts of the
+        // self-heal loop below share it. A continuation job or a failover job is another execution and starts its own.
+        let live: LiveTurn | undefined;
+        if (this.turnRef(job)) {
+          live = { residentKey: residentTurn?.key ?? null, steers: new Map(), generation: null, running: false, resetForInterrupt: false, stopWaiters: [], failureCode: null, segment: null };
+          this.liveTurns.set(job.jobId, live);
+          live.generation = await this.startTurnGeneration(job);
+          // Segment mode (spec 14): a Codex job of a direct LINE chat that has the reply tools runs as plan, item and closing segments.
+          // The setting is read once here. A read that fails means 'codex'. 'all' does not enable Claude: only Codex runs in segments.
+          const replyPort = this.residentOptions.replyPlan;
+          if (live.generation && codexOneShot && job.sourceType === 'line' && job.chatType === 'direct' && runRequest.mcp !== undefined
+            && this.residentOptions.segmentMode && this.residentOptions.segmentItems && this.residentOptions.conversationTurns
+            && replyPort?.beginSegmentMode && replyPort.closePlanSegment && replyPort.setCurrentItem && replyPort.setClosingSegment && replyPort.endSegmentMode && replyPort.answerOf
+            && replyPort.planCalled && replyPort.segmentInfo && replyPort.addItemsFromMessages
+            && !(await (this.residentOptions.isFreeModeJob?.(job.jobId) ?? Promise.resolve(false)).catch(() => true))) {
+            let mode: 'codex' | 'all' = 'codex';
+            try { mode = await this.residentOptions.segmentMode(); } catch (error) { this.reportFailure('prepare', error, job.jobId); }
+            if (mode === 'codex' || mode === 'all') { live.segment = new SegmentJobState(); live.interim = interim; }
+          }
+        }
+        // The job ends as cancelled. The projection is the row that this call cancelled, or (the Interrupt Controller or a stop cancelled the row in
+        // its own transaction before) the stored cancelled row. The `cancelled` event is written once (`append`: false when the caller wrote it),
+        // then the lifecycle, the cancel reaction (FUN) and the failover step. `execution.terminal` keeps the end of the job from doing them again.
+        const endAsCancelled = async (options: { append: boolean; event?: AgentEvent }): Promise<void> => {
+          this.dropQueuedSends(job.jobId);
+          let projection = await this.agents.cancelJob(job.jobId);
+          if (!projection) {
+            const stored = (await this.agents.listJobProjections([job.jobId]))[0];
+            projection = stored?.status === 'cancelled' ? stored : null;
+          }
+          if (!projection || execution.terminal) return;
+          const cancelledEvent: AgentEvent = options.event ?? { type: 'cancelled' };
+          if (options.append) await this.agents.appendEvent(job.jobId, cancelledEvent);
+          // A stop drops the open points of the whole scope (the job and the job it continues) of a segment job, on every cancelled end.
+          if (live?.segment) await this.dropOpenPointsOnStop(job.jobId);
+          execution.terminal = true;
+          this.publishLifecycle(projection);
+          this.sendReaction(execution, 'FUN', 'cancelled');
+          await this.onEvent?.(job.jobId, cancelledEvent);
+          if (this.failoverTurns && turnContext) await this.failoverTurns.afterCancelled(turnContext);
+        };
+        // The prompt of an attempt for the Turn of the job (a run on a fresh session after a self-heal, or a REPLAN generation): the Turn context is read
+        // again and the prompt is built again from the parts of the job. `replan`: the text of the Turn is in the prompt already.
+        const rebuildTurnAttempt = async (sessionIsNew: boolean, freshMemory: string, replan = false): Promise<void> => {
+          const rebuild = rebuildPrompt;
+          if (!job.turnId || !rebuild) return;
+          let reply: ReplyContext | null = null;
+          if (this.resolveReplyContext && job.accountId && job.chatType && job.chatId && job.sourceMessageId) {
+            const turn = { ...turnContextFor(sessionIsNew)!, ...(replan ? { includeText: false } : {}) };
+            reply = await this.resolveReplyContext({ jobId: job.jobId, accountId: job.accountId, chatType: job.chatType, chatId: job.chatId,
+              messageId: job.sourceMessageId, workspacePath: plan.workspacePath, provider: job.provider, turn });
+            if (reply && reply.files.length > 0) replyFilesWorkspace = plan.workspacePath;
+            if (reply?.pendingAttachmentIds && reply.pendingAttachmentIds.length > 0) await this.registerAttachmentWaits(job.jobId, reply.pendingAttachmentIds);
+          }
+          const images = job.provider === 'codex' ? [...ownAttachmentFiles, ...(reply?.files ?? [])].filter((item) => item.kind === 'image').map((item) => item.absolutePath) : [];
+          attemptRequest = { ...attemptRequest, prompt: rebuild(reply, freshMemory), ...(images.length > 0 ? { imagePaths: images } : {}) };
+        };
+        // The REPLAN generation (same job, same execution). The Session port starts the next generation and gives the Turn text; the open points of the
+        // replaced plan are dropped; the prompt is the REPLAN text in the normal wrapping (identity, skill, persona, Turn files). The interrupted turn
+        // bound no session id. False when the job cannot run again (a stop or a close came first): the job then ends on the normal path.
+        let replanNext = false;
+        const startReplan = async (): Promise<boolean> => {
+          const ref = this.turnRef(job);
+          const port = this.residentOptions.conversationTurns;
+          if (!live || !ref || !port?.replanGeneration || !rebuildPrompt || (await this.agents.getJob(job.jobId))?.status !== 'running') return false;
+          let next: Awaited<ReturnType<NonNullable<ConversationTurnsPort['replanGeneration']>>>;
+          try { next = await port.replanGeneration(ref); } catch (error) { this.reportFailure('persist', error, job.jobId); return false; }
+          if (!next) return false;
+          live.generation = next.generation;
+          live.resetForInterrupt = false;
+          // The steers of the old generation got no echo: their messages return to the queue (the new generation read the whole Turn already).
+          await this.queueUnechoedSteers(job, live, [...live.steers.keys()]);
+          // Each generation has its own cap of interim segments; `tried` stays (it blocks the self-heal replay).
+          interim.counted = 0;
+          const replyPlan = this.residentOptions.replyPlan;
+          try { await replyPlan?.dropOpenPoints?.(job.jobId); } catch (error) { this.reportFailure('persist', error, job.jobId); }
+          const answeredPoints = await (replyPlan?.answeredPoints?.(job.jobId) ?? Promise.resolve([] as string[])).catch(() => [] as string[]);
+          const replanText = renderReplanPrompt({ turnText: next.turnText, sentParts: [...interim.sent, ...(replyPlan?.sentTexts(job.jobId) ?? [])],
+            answeredPoints, toolActions: next.toolActions });
+          if (residentTurn) residentParts.visiblePrompt = replanText; else promptBeforeReply = beforeReplyOf(replanText);
+          const freshMemory = await this.memorySectionOf(job.jobId);
+          heldMemorySection = freshMemory;
+          const sessionIsNew = !attemptRequest.resumeSessionId && !(residentTurn && this.bridge.hasResident?.(residentTurn.key));
+          await rebuildTurnAttempt(sessionIsNew, freshMemory, true);
+          // The Turn messages of this generation are supplied now (the REPLAN messages have a new row).
+          if (typeof this.agents.recordSuppliedTurnMessages === 'function') {
+            await this.agents.recordSuppliedTurnMessages(job.jobId).catch((error: unknown) => this.reportFailure('persist', error, job.jobId));
+          }
+          return true;
+        };
+        // The newest generation of the job is not active (14a): the job does not complete and the text of the result is not sent. True when the run
+        // loop must stop. `replanned`: the next generation runs (replanNext). `cancelled`: the job ends as cancelled. The queued sends and the pending
+        // delivery rows of the old generation are dropped. The check runs at `interrupted`, at `completed`, and again after the Output Gate wait.
+        const stopForInactiveGeneration = async (): Promise<boolean> => {
+          if (!live?.generation) return false;
+          const status = (await this.turnLatestGeneration(job.jobId))?.status;
+          if (status !== 'cancelled' && status !== 'replanned') return false;
+          this.notifyStopped(live);
+          this.dropQueuedSends(job.jobId);
+          await this.cancelPendingDeliveries(job.jobId);
+          if (status === 'replanned') { execution.terminalPending = false; replanNext = true; return true; }
+          execution.terminalPending = true;
+          this.releaseMcp(job.jobId);
+          await endAsCancelled({ append: true });
+          return true;
+        };
         do {
+        sectionStream.reset();
+        sectionStep.sent = [];
+        sectionStep.blocked = false;
         heldFailure = undefined;
+        replanNext = false;
         pendingSession = undefined;
-        const events = residentTurn && this.bridge.runResident ? this.bridge.runResident(attemptRequest, residentTurn)
+        // The last check before the provider launch. There is no await between this line and the start of the run below, so a job that a reset,
+        // `/stop` or `stopJob` cancelled while it was in its preparation (the database row is cancelled, the mark is set) never launches. The
+        // job then ends as cancelled (the end of the job reads the database status).
+        if (this.isJobCancelled(job.jobId)) break;
+        const segmentState = live?.segment ?? null;
+        const events = segmentState ? runSegments(this.segmentDeps(job, execution, codexTimeoutMs ?? RESIDENT_TURN_TIMEOUT_MS, jobStartedAt), segmentState, attemptRequest)
+          : residentTurn && this.bridge.runResident ? this.bridge.runResident(attemptRequest, residentTurn)
           : this.bridge.run(attemptRequest, ...(codexTimeoutMs !== undefined ? [{ timeoutMs: codexTimeoutMs }] : []));
+        if (live) live.running = true;
+        try {
         for await (let event of events) {
           if (execution.deadlineExceeded) break;
+          if (live && event.type === 'failed') {
+            // Steers without an echo return to the queue (verdict `queue`, state pending): they become the next Turn, also when the run heals.
+            if (event.unechoedSteers?.length) await this.queueUnechoedSteers(job, live, event.unechoedSteers);
+            // The reset of interruptTurn ends the run with a failure: that is the interrupt, not a failure of the job.
+            if (live.resetForInterrupt) event = { type: 'interrupted' };
+          }
+          // One rule for a generation that is not active (14a): at an `interrupted` event, at a `completed` event (the result came together with the
+          // REPLAN or CANCEL), and at the failure that the reset of interruptTurn caused. The check runs BEFORE completeJob: the job never completes
+          // then, and the text of the result is not sent. `cancelled`: the job ends as cancelled. `replanned`: the next generation runs.
+          if (live?.generation && (event.type === 'interrupted' || event.type === 'completed') && await stopForInactiveGeneration()) break;
           // A blank final text is valid for a job that sent at least one answer with reply_item: the answers are the reply.
           if (residentTurn && isBlankCompletion(event) && !(this.residentOptions.replyPlan?.sentTexts(job.jobId).length)) event = emptyReplyFailure();
           // A segment that was sent (or tried) already is a LINE side effect: the run is never replayed, so no segment is sent twice.
@@ -1399,6 +2528,8 @@ ${scheduleContext}` : request.prompt;
             && await this.shouldSelfHeal(job.jobId, event, execution.deadlineExceeded)) { heldFailure = event; break; }
           // CliTalkAgent should_retry_without_resume (decision D7): a Codex thread that is gone gets ONE more attempt without resume, under the D1 send rule.
           if (event.type === 'failed' && (codexOneShot || taskId !== null) && attempt === 1 && event.code === 'RESUME_NOT_FOUND' && attemptRequest.resumeSessionId !== undefined
+            // A segment job heals only when the first segment lost the stored thread. A later segment that cannot resume ends the job with this code.
+            && (live?.segment?.segmentsRun ?? 0) <= 1
             && (await this.agents.getJob(job.jobId))?.status === 'running'
             && await this.shouldSelfHeal(job.jobId, event, execution.deadlineExceeded)) { heldFailure = event; break; }
           if (event.type === 'failed' && healed) event = markAfterSelfHeal(event);
@@ -1412,14 +2543,71 @@ ${scheduleContext}` : request.prompt;
           if (event.type === 'failed' && event.code === 'RESUME_NOT_FOUND' && tasks && taskId !== null && attemptRequest.resumeSessionId !== undefined) {
             await tasks.clearSession(taskId, attemptRequest.resumeSessionId).catch((error: unknown) => this.reportFailure('persist', error, job.jobId));
           }
-          if (event.type === 'completed' || event.type === 'failed' || event.type === 'cancelled') { execution.terminalPending = true; this.releaseMcp(job.jobId); }
-          if ((await this.agents.getJob(job.jobId))?.status !== 'running') continue;
-          if (event.type === 'interim_text') {
-            await this.sendInterimSegment(job, event.text, interim);
+          if (live && (event.type === 'interrupted' || event.type === 'completed' || event.type === 'failed' || event.type === 'cancelled')) this.notifyStopped(live);
+          if (event.type === 'interrupted') {
+            this.dropQueuedSends(job.jobId);
+            // An interrupt is no failure: it never goes to self-heal or failover. A cancelled or replanned generation was handled above.
+            // An interrupt that no generation explains: the run is over without a result, so the job fails.
+            if ((await this.agents.getJob(job.jobId))?.status === 'running') {
+              const failEvent: AgentEvent = { type: 'failed', code: 'INTERRUPTED', message: 'The Agent run was interrupted.', retryable: false };
+              if (live) live.failureCode = failEvent.code;
+              await this.agents.appendEvent(job.jobId, failEvent);
+              const projection = await this.agents.failJob(job.jobId);
+              if (projection) { execution.terminal = true; this.publishLifecycle(projection); this.sendReaction(execution, 'SAD', 'failed'); await this.onEvent?.(job.jobId, failEvent); }
+            }
+            break;
+          }
+          // A `completed` event keeps the MCP grant until the Output Gate wait is over: a REPLAN that commits in the wait runs the job again.
+          if (event.type === 'completed' || event.type === 'failed' || event.type === 'cancelled') {
+            execution.terminalPending = true;
+            if (event.type !== 'completed') this.releaseMcp(job.jobId);
+          }
+          if ((await this.agents.getJob(job.jobId))?.status !== 'running') {
+            // A worker job whose row was cancelled without a physical stop (a cancel path that only knows job ids) must not run on.
+            if (job.sourceType === 'worker' && !strayStopSent && event.type !== 'completed' && event.type !== 'failed' && event.type !== 'cancelled') {
+              strayStopSent = true;
+              void this.bridge.cancel(job.jobId).catch(() => undefined);
+            }
             continue;
+          }
+          if (event.type === 'text_delta' && job.provider === 'claude' && job.sourceType === 'line') {
+            await this.sendSections(job, sectionStream.push(event.text), sectionStep, interim);
+          }
+          if (event.type === 'interim_text') {
+            // The step ends: the last section goes out, then only the part of the step text that no section carried.
+            if (job.provider === 'claude' && job.sourceType === 'line') await this.sendSections(job, sectionStream.end(), sectionStep, interim);
+            const rest = withoutInterimSegments(event.text, sectionStep.sent);
+            sectionStep.sent = [];
+            sectionStep.blocked = false;
+            if (rest) await this.sendInterimSegment(job, rest, interim);
+            continue;
+          }
+          if (event.type === 'steer_echo') { await this.handleSteerEcho(job, live, event.uuid, interim); continue; }
+          // The result of a turn that ended no job: sent once, outside the cap and the reply plan check. The run goes on (the turn lock stays).
+          if (event.type === 'segment_completed') { await this.sendCompletedSegment(job, event.finalText, interim, sectionStream, sectionStep); continue; }
+          // The final text and the Output Gate (design 14): the final text of a replaced or stopped generation makes no delivery row. A gate failure sends
+          // (the old path). The gate can wait for a judgment that commits REPLAN or CANCEL, so the generation is read AGAIN after it (14a): a job whose
+          // newest generation is not active at `completed` is not completed. This runs before the event is stored, the session is bound and the MCP grant ends.
+          let completedOutput: { output: string; finalParts: string[] } | undefined;
+          if (event.type === 'completed') {
+            // The segments sent during the run are not sent again. The stored output holds the whole reply, so the transcript shows all of it.
+            // The answers of reply_item are segments too: they come after the text sent before the plan, in send order.
+            const sentSegments = [...interim.sent, ...(this.residentOptions.replyPlan?.sentTexts(job.jobId) ?? [])];
+            const remainder = sentSegments.length > 0 ? withoutInterimSegments(event.finalText, sentSegments) : event.finalText;
+            const output = sentSegments.length > 0 ? [...sentSegments, remainder].filter(Boolean).join('\n\n') : event.finalText;
+            let finalParts = splitDeliveryText(remainder);
+            if (job.turnId && finalParts.length > 0 && this.residentOptions.outputGate
+              && await this.residentOptions.outputGate.check(job.jobId).catch((error: unknown) => { this.reportFailure('execute', error, job.jobId); return 'send' as const; }) === 'drop') finalParts = [];
+            if (live?.generation && await stopForInactiveGeneration()) break;
+            this.releaseMcp(job.jobId);
+            completedOutput = { output, finalParts };
           }
           await this.agents.appendEvent(job.jobId, event);
           if (event.type === 'started') {
+            // The provider run started: the Turn messages of this job are supplied now (a later job on this provider session skips them).
+            if (job.turnId && typeof this.agents.recordSuppliedTurnMessages === 'function') {
+              await this.agents.recordSuppliedTurnMessages(job.jobId).catch((error: unknown) => this.reportFailure('persist', error, job.jobId));
+            }
             if (event.workspacePath) pendingSession = { externalSessionId: event.externalSessionId, workspacePath: event.workspacePath };
             await this.onEvent?.(job.jobId, event);
           } else if (event.type === 'completed') {
@@ -1430,23 +2618,21 @@ ${scheduleContext}` : request.prompt;
             else if (pendingSession && tasks && taskId !== null && taskSession) {
               await tasks.bindSession(taskId, job.provider, pendingSession.externalSessionId, taskSession.generation);
             }
-            // The segments sent during the run are not sent again. The stored output holds the whole reply, so the transcript shows all of it.
-            // The answers of reply_item are segments too: they come after the text sent before the plan, in send order.
-            const sentSegments = [...interim.sent, ...(this.residentOptions.replyPlan?.sentTexts(job.jobId) ?? [])];
-            const remainder = sentSegments.length > 0 ? withoutInterimSegments(event.finalText, sentSegments) : event.finalText;
-            const output = sentSegments.length > 0 ? [...sentSegments, remainder].filter(Boolean).join('\n\n') : event.finalText;
-            const projection = await this.agents.completeJob(job.jobId, output, splitDeliveryText(remainder), job.creationEpoch ?? 0);
+            const { output, finalParts } = completedOutput!;
+            const projection = await this.agents.completeJob(job.jobId, output, finalParts, job.creationEpoch ?? 0);
             if (projection) {
               execution.terminal = true;
               if (residentTurn && job.sourceType === 'line') this.relayAnchors.set(residentTurn.key, job.jobId);
               this.publishLifecycle(projection);
-              this.sendReaction(execution, 'LOVE', 'completed');
+              this.sendReaction(execution, 'UNDO', 'completed');
               await this.onEvent?.(job.jobId, event);
               await this.onCompleted?.(job.jobId);
               await this.checkReplyPlan(job, key);
+              this.startTurnReview(job, key, output);
               if (this.failoverTurns && turnContext) await this.failoverTurns.afterCompleted(turnContext);
             }
           } else if (event.type === 'failed') {
+            if (live) live.failureCode = event.code;
             const projection = await this.agents.failJob(job.jobId);
             if (projection) {
               execution.terminal = true;
@@ -1457,15 +2643,27 @@ ${scheduleContext}` : request.prompt;
               if (this.failoverTurns && turnContext) await this.failoverTurns.afterFailure(turnContext, event);
             }
           } else if (event.type === 'cancelled') {
-            const projection = await this.agents.cancelJob(job.jobId);
-            if (projection) {
-              execution.terminal = true;
-              this.publishLifecycle(projection);
-              this.sendReaction(execution, 'FUN', 'cancelled');
-              await this.onEvent?.(job.jobId, event);
-              if (this.failoverTurns && turnContext) await this.failoverTurns.afterCancelled(turnContext);
-            }
+            await endAsCancelled({ append: false, event });
           } else await this.onEvent?.(job.jobId, event);
+        }
+        } finally {
+          if (live) { live.running = false; this.notifyStopped(live); }
+        }
+        if (replanNext) {
+          // The run of the replanned generation is over. A replanned generation does not complete the job, sends no final text, writes no reaction and
+          // does not end the Turn: the same job runs again with the REPLAN prompt (the loop condition). Only the last generation completes the job.
+          if (!execution.deadlineExceeded && await startReplan()) continue;
+          // The job cannot run again. A cancelled row ends as cancelled; a running row fails: the Session is not interrupting for it any more.
+          // After the deadline the code below the loop ends the job.
+          replanNext = false;
+          if (!execution.deadlineExceeded && (await this.agents.getJob(job.jobId))?.status === 'running') {
+            const failEvent: AgentEvent = { type: 'failed', code: 'REPLAN_UNAVAILABLE', message: 'The Agent run could not start again after the change.', retryable: false };
+            if (live) live.failureCode = failEvent.code;
+            await this.agents.appendEvent(job.jobId, failEvent);
+            const projection = await this.agents.failJob(job.jobId);
+            if (projection) { execution.terminal = true; this.publishLifecycle(projection); this.sendReaction(execution, 'SAD', 'failed'); await this.onEvent?.(job.jobId, failEvent); }
+          }
+          break;
         }
         if (heldFailure && (residentTurn || codexOneShot || taskId !== null) && !execution.deadlineExceeded && (await this.agents.getJob(job.jobId))?.status === 'running') {
           // Attempt 2: reset this key only, forget the stored provider session id, and run without a resume id.
@@ -1480,14 +2678,29 @@ ${scheduleContext}` : request.prompt;
           if (tasks && taskId !== null && attemptRequest.resumeSessionId !== undefined) {
             await tasks.clearSession(taskId, attemptRequest.resumeSessionId).catch((error: unknown) => this.reportFailure('persist', error, job.jobId));
           }
+          // A segment job starts again on a new thread at the plan segment. The points of the failed try (none was sent) are dropped.
+          if (live?.segment) {
+            live.segment.reset();
+            try { await this.residentOptions.replyPlan?.dropOpenPoints?.(job.jobId); } catch (error) { this.reportFailure('persist', error, job.jobId); }
+          }
           const { resumeSessionId: _dropped, ...withoutResume } = attemptRequest;
           void _dropped;
           // A task run that lost its session: the prompt was built for a resumed session (no full requirement), so the retry says so first.
           attemptRequest = taskId !== null ? { ...withoutResume, prompt: `${AGENT_TASK_SESSION_LOST_LINE}\n\n${withoutResume.prompt}` } : withoutResume;
+          // The memory, skill index and Dialogue State blocks of this attempt: read again for every job, with or without a Turn.
+          const freshMemory = await this.memorySectionOf(job.jobId);
+          const withoutMemory = heldMemorySection !== '' && attemptRequest.prompt.endsWith(heldMemorySection)
+            ? attemptRequest.prompt.slice(0, -heldMemorySection.length) : attemptRequest.prompt;
+          attemptRequest = { ...attemptRequest, prompt: `${withoutMemory}${freshMemory}` };
+          heldMemorySection = freshMemory;
+          // A Turn job on a fresh session: the Turn context is built again for this attempt (current Turn text and files, earlier Turns).
+          if (job.turnId && rebuildPrompt && this.resolveReplyContext && job.accountId && job.chatType && job.chatId && job.sourceMessageId) {
+            try { await rebuildTurnAttempt(true, freshMemory); } catch (turnError) { this.reportFailure('prepare', turnError, job.jobId); }
+          }
           attempt = 2;
           healed = true;
         } else heldFailure = undefined;
-        } while (heldFailure);
+        } while (heldFailure || replanNext);
         if (execution.deadlineExceeded) {
           await execution.deadlineCancellation;
           const timeoutEvent: AgentEvent = { type: 'failed', code: 'TIMEOUT', message: 'Agent execution timed out.', retryable: false };
@@ -1500,7 +2713,8 @@ ${scheduleContext}` : request.prompt;
               if (this.failoverTurns && turnContext) await this.failoverTurns.afterFailure(turnContext, timeoutEvent);
             }
           }
-        } else if (!execution.terminal) {
+        } else if (!execution.terminal && !(this.shuttingDown && this.isJobCancelled(job.jobId))) {
+          // A shutdown stop is marked here and written as `interrupted` by shutdown(); it is never a failure.
           const projection = await this.agents.failJob(job.jobId);
           if (projection) {
             execution.terminal = true;
@@ -1532,6 +2746,7 @@ ${scheduleContext}` : request.prompt;
       } finally {
         // Best effort: quoted files of a LINE job are deleted at the end of the job and never change its result.
         if (replyFilesWorkspace) await removeJobAttachments(replyFilesWorkspace, job.jobId).catch(() => undefined);
+        this.turnMessagesByJob.delete(job.jobId);
         // A protected job must leave the chat's rule files as it found them (restores and audits otherwise).
         await this.environment.finish?.(job.jobId).catch(() => undefined);
         const current = await this.agents.getJob(job.jobId).catch(() => null);
@@ -1543,6 +2758,8 @@ ${scheduleContext}` : request.prompt;
         }
         if (current && !execution.terminal) {
           if (current.status === 'cancelled') {
+            // The row was cancelled outside the run loop (the Interrupt Controller or a stop): the open points of a segment job go here too.
+            if (this.liveTurns.get(job.jobId)?.segment) await this.dropOpenPointsOnStop(job.jobId);
             execution.terminal = true;
             this.sendReaction(execution, 'FUN', 'cancelled');
             if (this.failoverTurns && turnContext) await this.failoverTurns.afterCancelled(turnContext);
@@ -1556,12 +2773,36 @@ ${scheduleContext}` : request.prompt;
             this.sendReaction(execution, 'SAD', 'failed');
           } else if (current.status === 'completed') {
             execution.terminal = true;
-            this.sendReaction(execution, 'LOVE', 'completed');
+            this.sendReaction(execution, 'UNDO', 'completed');
           }
+        }
+        // The generation of a Turn job ends with the job: after the final text went out (onCompleted ran in the loop), before the Turn ends.
+        // A generation that the Interrupt Controller ended (replanned, cancelled) stays as it is.
+        const liveTurn = this.liveTurns.get(job.jobId);
+        this.liveTurns.delete(job.jobId);
+        if (liveTurn) {
+          this.notifyStopped(liveTurn);
+          if (liveTurn.generation) await this.endTurnGeneration(job, liveTurn.generation, current?.status, liveTurn.failureCode ?? (execution.deadlineExceeded ? 'TIMEOUT' : null));
         }
         // A continuation job that ended on a path without the turn lifecycle (early failure, fallback failJob, interrupt) settles its row here.
         if (this.failoverTurns && current && (current.status === 'completed' || current.status === 'failed' || current.status === 'cancelled' || current.status === 'interrupted')) {
           await this.failoverTurns.settleLeftover(job.jobId, current.status);
+        }
+        // The attachments that this job waited for: the ones that are settled now go to ONE download-complete continuation. It runs after
+        // checkReplyPlan and the failover steps (they queue their continuation first) and before the Turn ends (so the Turn sees the continuation).
+        if (current && (current.status === 'completed' || current.status === 'failed' || current.status === 'cancelled')) {
+          // No jobId filter: the waits of an earlier job of the chain settle too (a failed origin whose failover job ended, an interrupted job whose restart continuation ended).
+          await this.settleAttachmentWaits();
+        }
+        // Any job end: a worker job closes its worker row, then every waiting worker report is settled (no job filter, like the attachment waits).
+        if (current && current.status !== 'queued' && current.status !== 'running') await this.endWorkerJob(job.jobId, current.status);
+        // Order of the end of a job: (1) completeJob / failJob, (2) checkReplyPlan queues the follow-up job, (3) the failover steps queue a
+        // continuation (afterFailure, settleLeftover), (4) only now the Turn ends. activeJobs keeps the job until after this block, so the
+        // periodic settle (isJobActive) cannot end the Turn between (1) and (2).
+        // The Turn is over when its last job is final (the port checks for a continuation and for failover work that waits).
+        // An interrupted job does not end it: the app is stopping and the restart decides.
+        if (current && (current.status === 'completed' || current.status === 'failed' || current.status === 'cancelled')) {
+          await this.notifyTurnEnded(job, current.status);
         }
         if (foldedJobs.length > 0) await this.settleFoldedJobs(job.jobId, foldedJobs, foldWorkspace);
         this.releaseMcp(job.jobId);
@@ -1573,6 +2814,9 @@ ${scheduleContext}` : request.prompt;
         // The owned provider process has exited before run() finishes; keep the
         // global slot until any deadline-triggered cancellation confirms exit.
         this.activeJobs.delete(id);
+        this.cancelledJobs.delete(job.jobId);
+        // The execution of this job ended (launched and finished, or skipped as cancelled): whoever stopped it can go on.
+        this.completeJob(job.jobId);
         const accountCount = (this.activeAccountSlots.get(slotOf(key)) ?? 1) - 1;
         if (accountCount > 0) this.activeAccountSlots.set(slotOf(key), accountCount);
         else this.activeAccountSlots.delete(slotOf(key));
@@ -1649,7 +2893,7 @@ ${scheduleContext}` : request.prompt;
       this.publishLifecycle(projection);
       if (projection.sourceType !== 'line' || !projection.sourceMessageId || !LINE_MESSAGE_ID.test(projection.sourceMessageId)) continue;
       const reaction: { reaction: AgentReaction; phase: Exclude<AgentReactionPhase, 'queued' | 'running'> } | null =
-        projection.status === 'completed' ? { reaction: 'LOVE', phase: 'completed' }
+        projection.status === 'completed' ? { reaction: 'UNDO', phase: 'completed' }
         : projection.status === 'failed' ? { reaction: 'SAD', phase: 'failed' }
         : projection.status === 'cancelled' ? { reaction: 'FUN', phase: 'cancelled' }
         : projection.status === 'interrupted' ? { reaction: 'OMG', phase: 'interrupted' } : null;

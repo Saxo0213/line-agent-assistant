@@ -18,7 +18,16 @@ const INTERNAL_MCP_PREFIX = 'mcp__linejs__';
 /** Files that a member may never change in the top of the chat folder (`.claude` anywhere and `rules/` are checked in the function). */
 const PROTECTED_FILES = new Set(['agents.md', 'claude.md']);
 
-type Evidence = (target: string, root: string) => Promise<WritePathEvidence | null>;
+/**
+ * The one list of protected paths inside a chat folder, given as the path segments below the folder: AGENTS.md and CLAUDE.md at the top,
+ * everything under rules/ (top), and `.claude` or `.codex` at any depth. The write tools and delete_files both use it.
+ */
+export function isProtectedChatFolderPath(segments: readonly string[]): boolean {
+  const lower = segments.map((part) => part.toLowerCase());
+  return lower.includes('.claude') || lower.includes('.codex') || lower[0] === 'rules' || (lower.length === 1 && PROTECTED_FILES.has(lower[0]!));
+}
+
+type Evidence =(target: string, root: string) => Promise<WritePathEvidence | null>;
 
 const norm = (value: string) => (process.platform === 'win32' ? value.toLowerCase() : value);
 function inside(target: string, root: string): string[] | null {
@@ -86,8 +95,7 @@ async function pathAllowed(state: MemberToolState, chatFolder: string, requested
   if (chatSegments) {
     if (kind === 'read') return state.permissions['chat_folder.read'] === 'ALLOW';
     if (state.permissions['chat_folder.write'] !== 'ALLOW') return false;
-    const lower = chatSegments.map((part) => part.toLowerCase());
-    return !(lower.includes('.claude') || lower.includes('.codex') || lower[0] === 'rules' || (lower.length === 1 && PROTECTED_FILES.has(lower[0]!)));
+    return !isProtectedChatFolderPath(chatSegments);
   }
   for (const folder of state.folders) {
     const folderEvidence = await resolveEvidence(join(evidence.resolvedTarget), folder.path);

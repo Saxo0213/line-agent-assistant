@@ -108,6 +108,19 @@ describe('AgentCliBridge.runResident',()=>{
     await bridge.shutdown();
   });
 
+  it('keeps the tool activity of a segment when the second CLI turn times out',async()=>{
+    const toolLine={type:'assistant',session_id:'s1',message:{content:[{type:'tool_use',id:'t1',name:'Read',input:{}}]}};
+    const {bridge,fakes}=setup((fake,count)=>{if(count===1) fake.line(toolLine);});
+    const run=collect(bridge.runResident(job('job-1'),turnOptions({timeoutMs:900})));
+    await until(()=>fakes[0]?.writes.length===1);
+    expect(bridge.steerResident('resident-1','job-1','more','u-1')).toBe('accepted');
+    fakes[0]!.line(ok);
+    const events=await run;
+    expect(events.some(event=>event.type==='segment_completed')).toBe(true);
+    expect(events.at(-1)).toMatchObject({type:'failed',code:'TIMEOUT',hadToolActivity:true,unechoedSteers:['u-1']});
+    await bridge.shutdown();
+  });
+
   it('fails with TURN_STALLED and resets the entry',async()=>{
     const {bridge,specs,fakes}=setup(()=>{});
     const events=await collect(bridge.runResident(job('job-1'),turnOptions({stallMs:60})));

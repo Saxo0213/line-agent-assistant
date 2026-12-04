@@ -6,6 +6,8 @@ import {codexExtensionPlan,codexWebSearchOverrides} from './extensions.js';
 
 /** Codex features that run commands or read local files. A job without the local tools permission runs with all of them off. */
 export const CODEX_LOCAL_FEATURES=['shell_tool','unified_exec','computer_use','browser_use','browser_use_external','code_mode_host','view_image','multi_agent'] as const;
+/** Codex features that can save facts in local files. They are off for every run. */
+export const CODEX_MEMORY_FEATURES=['memories','chronicle'] as const;
 /** Codex features that stay off for a member job even when the member has local tools. */
 // `code_mode_host` is not in the list: Codex 0.163 finds and calls its shell and MCP tools through it, so the tools fail while it is off.
 const CODEX_MEMBER_OFF_FEATURES=['computer_use','browser_use','browser_use_external','multi_agent'] as const;
@@ -28,6 +30,16 @@ function codexHookArguments(endpoint:string,hook:CodexPermissionHook):string[] {
   const command=`$o = ([string]($input | & ${quote(hook.runtime)} ${quote(hook.script)} ${quote(endpoint)} | Out-String)).Trim(); if ($o.StartsWith('{')) { $o } else { ${quote(denyOutput)} }`;
   return ['-c',`hooks.PreToolUse=[{matcher="*",hooks=[{type="command",command=${JSON.stringify(command)}}]}]`,'--dangerously-bypass-hook-trust'];
 }
+/**
+ * The Codex sandbox of a run. A member job (`policy`) never gets danger-full-access. A run that may not write its own folder
+ * (`ownFolderReadOnly`) stays read-only, and no writable project folder is added to a read-only sandbox.
+ */
+export function codexSandboxMode(tools:AgentRunRequest['tools'],policy:boolean,chatOnly:boolean):'read-only'|'workspace-write'|'danger-full-access' {
+  const level=tools.level ?? 'workspace_write';
+  if(chatOnly||!tools.fileWrite||tools.ownFolderReadOnly||level==='read_only') return 'read-only';
+  if(policy) return 'workspace-write';
+  return level==='full'&&!(tools.projectDirs??[]).some(dir=>!dir.writable)?'danger-full-access':'workspace-write';
+}
 export function codexArguments(request:AgentRunRequest,workspace:string,options:{permissionHook?:CodexPermissionHook}={}) {
   // A member job (approval mode `policy`): the app answers every tool call from the current permissions through a PreToolUse hook.
   // Without the hook or the MCP endpoint the app cannot answer, so the job runs chat-only.
@@ -39,16 +51,16 @@ export function codexArguments(request:AgentRunRequest,workspace:string,options:
   const level=request.tools.level ?? 'workspace_write';
   // A read-only project folder cannot be protected inside danger-full-access, so such a job runs in workspace-write instead.
   // A member job never runs in danger-full-access: file changes need file write and the hook checks every file.
-  const sandbox=policy
-    ?chatOnly||!request.tools.fileWrite||request.tools.ownFolderReadOnly||level==='read_only'?'read-only':'workspace-write'
-    :chatOnly||!request.tools.fileWrite||request.tools.ownFolderReadOnly||level==='read_only'?'read-only':level==='full'&&!(request.tools.projectDirs??[]).some(dir=>!dir.writable)?'danger-full-access':'workspace-write';
+  const sandbox=codexSandboxMode(request.tools,policy,chatOnly);
   // A member job keeps the shell tool (the hook allows only the commands the member may run) when the member has a file or local permission.
   const memberShell=policy&&!chatOnly&&(request.tools.fileRead||request.tools.fileWrite||request.tools.localTools);
   // Every member job keeps the code mode host (see above); it also keeps MCP tools working when the shell is off.
   const offFeatures:readonly string[]=policy&&!chatOnly
     ?[...(memberShell?[]:['shell_tool','unified_exec']),'view_image',...(request.tools.localTools?[]:CODEX_MEMBER_OFF_FEATURES)]
     :chatOnly?CODEX_LOCAL_FEATURES:[];
-  const disabled=offFeatures.flatMap(feature=>['--disable',feature]);
+  // Local memory features of Codex stay off for every run, whatever the default. `-c features.<name>=false` is used, not `--disable <name>`:
+  // Codex 0.163 fails the run with "Unknown feature flag" for an unknown `--disable` name, and ignores an unknown `-c features.<name>` key.
+  const disabled=[...offFeatures.flatMap(feature=>['--disable',feature]),...CODEX_MEMORY_FEATURES.flatMap(feature=>['-c',`features.${feature}=false`])];
   // `--add-dir` (an exec-level option, so it also precedes `resume`) adds writable roots to the workspace-write sandbox only; reading is never limited by directory.
   const writableDirs=sandbox==='workspace-write'?(request.tools.projectDirs??[]).filter(dir=>dir.writable).flatMap(dir=>['--add-dir',dir.path]):[];
   const images=codexImageArguments(request);

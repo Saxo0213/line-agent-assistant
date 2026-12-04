@@ -34,7 +34,7 @@ describe('terminal state publication ordering', () => {
     const job = { jobId: 'shutdown-claim', accountId: null, chatType: null, chatId: null, provider: 'codex' as const,
       prompt: 'work', workspacePath: 'C:\\trusted', generation: 0, status: 'running' as const,
       sourceType: 'ui' as const, sourceMessageId: null, sourceRequestId: 'shutdown-request', creationEpoch: null, revision: '100' };
-    const repository = { async claimNext() { entered(); return pendingClaim; }, async cancelJob() { return { ...job, status: 'cancelled' as const, revision: '101' }; } };
+    const repository = { async claimNext() { entered(); return pendingClaim; }, async interruptJob() { return { ...job, status: 'interrupted' as const, revision: '101' }; } };
     let runs = 0; let cancels = 0;
     const service = newAgentService(repository as unknown as AgentRepository, { current: async () => 'C:\\trusted' }, {
       async *run() { runs++; }, async cancel() { cancels++; throw new Error('cancel failed'); },
@@ -248,7 +248,7 @@ describe('LINE execution reactions', () => {
   it.each([
     { event: { type: 'failed' as const, code: 'PROVIDER_ERROR', message: 'no', retryable: false }, reaction: 'SAD' },
     { event: { type: 'cancelled' as const }, reaction: 'FUN' },
-    { event: { type: 'completed' as const, finalText: 'done' }, reaction: 'LOVE' },
+    { event: { type: 'completed' as const, finalText: 'done' }, reaction: 'UNDO' },
   ])('uses $reaction for a persisted LINE terminal state', async ({ event, reaction }) => {
     let claimed = false;
     const job = { jobId: `reaction-${reaction}`, accountId: 'a', chatType: 'direct' as const, chatId: `chat-${reaction}`,
@@ -302,7 +302,7 @@ describe('LINE execution reactions', () => {
     releaseHeartbeat();
     await tick();
 
-    expect([...reactions]).toEqual(['NICE', 'LOVE']);
+    expect([...reactions]).toEqual(['NICE', 'UNDO']);
   });
 
   it('shares one scheduler across active LINE jobs and rotates their heartbeat reactions', async () => {
@@ -354,10 +354,10 @@ describe('LINE execution reactions', () => {
       release();
       await service.idle();
       for (let attempt = 0; attempt < 8; attempt++) await Promise.resolve();
-      expect([...reactions]).toEqual(['LOVE', 'LOVE']);
+      expect([...reactions]).toEqual(['UNDO', 'UNDO']);
       expect(vi.getTimerCount()).toBe(0);
       await vi.advanceTimersByTimeAsync(10_000);
-      expect([...reactions]).toEqual(['LOVE', 'LOVE']);
+      expect([...reactions]).toEqual(['UNDO', 'UNDO']);
     } finally {
       release();
       await service.idle();
@@ -1047,7 +1047,8 @@ database('AgentService on real PostgreSQL', () => {
     service.kick(key('shutdown')); await until(() => started);
     await service.shutdown();
     expect(cancelCalled).toBe(true);
-    expect((await agents.getJob(input.jobId!))?.status).toBe('cancelled');
+    // The app shutdown is not a stop by the user: the job is interrupted, so the restart rule decides.
+    expect((await agents.getJob(input.jobId!))?.status).toBe('interrupted');
   });
   it('still cancels physical jobs when shutdown persistence fails', async () => {
     await messages.ingestAndRoute(envelope('shutdown-db-failure'), route);
@@ -1058,7 +1059,7 @@ database('AgentService on real PostgreSQL', () => {
       async cancel() { cancelCalled = true; release(); },
     });
     service.kick(key('shutdown-db-failure')); await until(() => started);
-    const cancellation = vi.spyOn(agents, 'cancelJob').mockRejectedValue(new Error('database unavailable'));
+    const cancellation = vi.spyOn(agents, 'interruptJob').mockRejectedValue(new Error('database unavailable'));
     try {
       // Reporting the persistence error is allowed; skipping owned-process cleanup is not.
       await service.shutdown().catch(() => undefined);
@@ -1327,6 +1328,6 @@ database('AgentService on real PostgreSQL', () => {
     const parts = await agents.listDeliveries(input.jobId!);
     expect(parts.length).toBeGreaterThan(1);
     expect(parts.every((part) => part.text.length <= 4900)).toBe(true);
-    expect(parts.map((part) => part.text).join('')).toBe(output);
+    expect(parts.map((part) => part.text).join('').replaceAll('【接續】\n', '')).toBe(output);
   });
 });

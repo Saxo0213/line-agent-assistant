@@ -28,13 +28,62 @@ describe('delivery composition', () => {
     expect(JSON.stringify(stored)).not.toMatch(/private-prompt|private-path|private-message|private-exception/);
     await service.shutdown();
   });
+  it('sendInterim commits the send-attempt marker before the send, and does not send when the marker fails', async () => {
+    const order: string[] = [];
+    let markerFails = false;
+    const repository = {
+      async getJob() { return { jobId: 'j', accountId: 'account', chatType: 'direct' as const, chatId: 'chat', provider: 'codex' as const, prompt: 'work',
+        workspacePath: 'C:\\trusted', generation: 0, status: 'running' as const, sourceType: 'line' as const, sourceMessageId: 'm', sourceRequestId: null, creationEpoch: 4 }; },
+      async listDeliveries() { return []; }, async claimLineDelivery() { return null; },
+      async markDeliveryUnknown() { return true; }, async markDeliverySent() { return true; },
+      async markJobSendTried() { order.push('marker'); if (markerFails) throw new Error('marker failed'); },
+    };
+    const service = new DeliveryService(repository, {
+      async binding() { return { accountId: 'account', workerInstanceId: 'instance', controlEpoch: 4, mode: 'ACTIVE_CONTROL' as const }; },
+      async send(command) { order.push('send'); return { type: 'sendResult' as const, accountId: 'account', workerInstanceId: 'instance', controlEpoch: 4,
+        requestId: command.requestId, status: 'unknown' as const, messageId: null, error: null }; },
+    });
+    // An unknown result still leaves the marker that was committed before the send.
+    expect(await service.sendInterim('j', 'first part', true)).toBe(false);
+    expect(order).toEqual(['marker', 'send']);
+    markerFails = true;
+    expect(await service.sendInterim('j', 'second part', false)).toBe(false);
+    expect(order).toEqual(['marker', 'send', 'marker']);
+    await service.shutdown();
+  });
+
+  it('sendInterim: an Output Gate drop sends nothing, sets no marker and is told apart from a failure; send goes on', async () => {
+    const order: string[] = [];
+    let decision: 'send' | 'drop' = 'drop';
+    const repository = {
+      async getJob() { return { jobId: 'j', accountId: 'account', chatType: 'direct' as const, chatId: 'chat', provider: 'codex' as const, prompt: 'work',
+        workspacePath: 'C:\\trusted', generation: 0, status: 'running' as const, sourceType: 'line' as const, sourceMessageId: 'm', sourceRequestId: null, creationEpoch: 4 }; },
+      async listDeliveries() { return []; }, async claimLineDelivery() { return null; },
+      async markDeliveryUnknown() { return true; }, async markDeliverySent() { return true; },
+      async markJobSendTried() { order.push('marker'); },
+    };
+    const gate = { async check(jobId: string) { order.push(`gate:${jobId}`); return decision; } };
+    const service = new DeliveryService(repository, {
+      async binding() { return { accountId: 'account', workerInstanceId: 'instance', controlEpoch: 4, mode: 'ACTIVE_CONTROL' as const }; },
+      async send(command) { order.push('send'); return { type: 'sendResult' as const, accountId: 'account', workerInstanceId: 'instance', controlEpoch: 4,
+        requestId: command.requestId, status: 'sent' as const, messageId: 'line-1', error: null }; },
+    }, async () => true, undefined, undefined, gate);
+    expect(await service.sendInterimOutcome('j', 'text', true)).toBe('dropped');
+    expect(await service.sendInterim('j', 'text', true)).toBe(false);
+    expect(order).toEqual(['gate:j', 'gate:j']);
+    decision = 'send';
+    expect(await service.sendInterimOutcome('j', 'text', true)).toBe('sent');
+    expect(order.slice(2)).toEqual(['gate:j', 'marker', 'send']);
+    await service.shutdown();
+  });
+
   it('splits long output deterministically and balances code fences', () => {
     const source = '```ts\n' + 'x'.repeat(120) + '\n```';
     const parts = splitDeliveryText(source, 60);
     expect(parts.length).toBeGreaterThan(1);
     expect(parts.every((part) => part.length <= 60)).toBe(true);
     expect(parts.every((part) => (part.match(/```/g) ?? []).length % 2 === 0)).toBe(true);
-    expect(parts.join('').replaceAll('```ts\n', '').replaceAll('\n```', '')).toContain('x'.repeat(120));
+    expect(parts.join('').replaceAll('【接續】\n', '').replaceAll('```ts\n', '').replaceAll('\n```', '')).toContain('x'.repeat(120));
   });
   it('balances a code fence embedded between prose sections', () => {
     const parts = splitDeliveryText('before\n```ts\n' + 'x'.repeat(120) + '\n```\nafter', 60);
@@ -95,6 +144,38 @@ describe('delivery composition', () => {
 
     expect(sendCalls).toBe(1);
     expect(deliveryStatus).toBe('sent');
+  });
+
+  it('claims no delivery while the restart gate is closed, and scans all pending deliveries when it opens', async () => {
+    let status: 'pending' | 'sent' = 'pending'; let claims = 0;
+    const claimed: ClaimedLineDelivery = { deliveryId: 'd', jobId: 'j', partIndex: 0, text: 'answer', idempotencyKey: 'j:0',
+      status: 'sending', lineMessageId: null, accountId: 'account', chatType: 'group', chatId: 'real-chat', controlEpoch: 4 };
+    const repository = {
+      async getJob() { return { jobId: 'j', accountId: 'account', chatType: 'group' as const, chatId: 'real-chat',
+        provider: 'codex' as const, prompt: 'work', workspacePath: 'C:\\trusted', generation: 0, status: 'completed' as const,
+        sourceType: 'line' as const, sourceMessageId: 'm', sourceRequestId: null, creationEpoch: 4 }; },
+      async listDeliveries() { return [{ ...claimed, status }]; },
+      async listPendingLineDeliveryJobs(_account: string | undefined, after: string | undefined) { return status === 'pending' && !after ? ['j'] : []; },
+      async claimLineDelivery() { claims++; return status === 'pending' ? claimed : null; },
+      async markDeliveryUnknown() { return true; },
+      async markDeliverySent() { status = 'sent'; return true; },
+    };
+    const service = new DeliveryService(repository, {
+      async binding() { return { accountId: 'account', workerInstanceId: 'instance', controlEpoch: 4, mode: 'ACTIVE_CONTROL' as const }; },
+      async send(command) {
+        return { type: 'sendResult' as const, accountId: 'account', workerInstanceId: command.workerInstanceId,
+          controlEpoch: command.controlEpoch, requestId: command.requestId, status: 'sent' as const, messageId: 'line-message', error: null };
+      },
+    });
+    service.closeGate();
+    await service.recoverPending('account');
+    await service.deliverCompletedJob('j');
+    expect(claims).toBe(0);
+    service.openGate();
+    const isSent = (): boolean => status === ('sent' as string);
+    for (let tries = 0; tries < 50 && !isSent(); tries++) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(isSent()).toBe(true);
+    await service.shutdown();
   });
 
   it('does not claim a pending delivery until the worker acknowledges ACTIVE_CONTROL', async () => {

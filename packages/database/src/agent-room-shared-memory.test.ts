@@ -4,7 +4,9 @@ import type { Pool } from 'pg';
 import { AGENT_ROOM_KEY, type AgentRunRequest, type InboundEnvelope } from '@line-agent/contracts';
 import { AccountRepository } from './account-repository.js';
 import { AdminRepository } from './admin-repository.js';
+import { memoryPrincipalId, resolveAgentMemoryActor } from './agent-memory-actor.js';
 import { AgentRepository, resolveRoomSessionTarget, type ClaimedAgentJob } from './agent-repository.js';
+import { chatQueueLockKey } from './agent-sessions.js';
 import { MessageRepository } from './message-repository.js';
 import { createTestDatabase } from './test-database.js';
 
@@ -71,6 +73,88 @@ database('Agent room shares conversation memory with the admin direct chat', () 
     await drain();
     await pool.query("UPDATE line_accounts SET mode = 'ACTIVE_CONTROL' WHERE account_id = $1", [AGENT]);
     await setBinding(true);
+  });
+
+  it('enqueueContinuation of a shared room job and the /new of the admin chat cannot deadlock: the retry waits for the chat queue lock, then finds the origin cancelled (round 11)', async () => {
+    await pool.query('DELETE FROM agent_sessions');
+    await agents.enqueueUiJob(request('codex'));
+    const room = (await agents.claimNext(AGENT_ROOM_KEY))!;
+    expect(room.sessionKey).toMatchObject({ ...adminKey, sourceType: 'line' });
+    await agents.failJob(room.jobId);
+    const newCommand = await pool.connect();
+    try {
+      // The /new of the admin chat: the chat queue lock, then the provider session rows (it cancels the room job only after that).
+      await newCommand.query('BEGIN');
+      await newCommand.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [chatQueueLockKey(AGENT, ADMIN_MID)]);
+      await agents.lockChatProviderSessions(newCommand, adminKey);
+      let settled = false;
+      const retry = agents.enqueueContinuation({ originJobId: room.jobId, prompt: 'again' }).finally(() => { settled = true; });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(settled).toBe(false);
+      // Now the /new cancels the room job (waits for no lock that the retry holds) and commits.
+      expect((await agents.cancelSharedRoomJobs(newCommand, adminKey)).map((item) => item.jobId)).toEqual([room.jobId]);
+      await newCommand.query('COMMIT');
+      expect(await retry).toBeNull();
+      expect((await pool.query('SELECT 1 FROM agent_jobs WHERE retry_of_job_id = $1', [room.jobId])).rowCount).toBe(0);
+    } finally {
+      await newCommand.query('ROLLBACK').catch(() => undefined);
+      newCommand.release();
+    }
+  });
+
+  it('the room claim locks the provider session row before the candidate job row (round 12)', async () => {
+    await pool.query('DELETE FROM agent_sessions');
+    await pool.query("INSERT INTO agent_sessions (chat_type, chat_id, provider, source_type) VALUES ('direct', $1, 'codex', 'line')", [ADMIN_MID]);
+    const queued = await agents.enqueueUiJob(request('codex'));
+    const holder = await pool.connect();
+    const probe = await pool.connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query("SELECT 1 FROM agent_sessions WHERE chat_type = 'direct' AND chat_id = $1 AND provider = 'codex' AND source_type = 'line' FOR UPDATE", [ADMIN_MID]);
+      let settled = false;
+      const claiming = agents.claimNext(AGENT_ROOM_KEY).finally(() => { settled = true; });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(settled).toBe(false);
+      // The claim waits for the session row and holds no job row yet.
+      await probe.query('BEGIN');
+      await expect(probe.query('SELECT 1 FROM agent_jobs WHERE job_id = $1 FOR UPDATE NOWAIT', [queued.jobId])).resolves.toBeDefined();
+      await probe.query('ROLLBACK');
+      await holder.query('COMMIT');
+      const claimed = await claiming;
+      expect(claimed?.jobId).toBe(queued.jobId);
+      expect(claimed?.sessionKey).toMatchObject({ ...adminKey, provider: 'codex', sourceType: 'line' });
+    } finally {
+      await holder.query('ROLLBACK').catch(() => undefined);
+      await probe.query('ROLLBACK').catch(() => undefined);
+      holder.release(); probe.release();
+    }
+  });
+
+  it('the room claim returns the free second job of another provider while a cancel holds the first job', async () => {
+    await pool.query('DELETE FROM agent_sessions');
+    const firstJob = await agents.enqueueUiJob(request('codex'));
+    const secondJob = await agents.enqueueUiJob(request('claude'));
+    const canceling = await pool.connect();
+    try {
+      await canceling.query('BEGIN');
+      await canceling.query('SELECT 1 FROM agent_jobs WHERE job_id = $1 FOR UPDATE', [firstJob.jobId]);
+      const claimed = await agents.claimNext(AGENT_ROOM_KEY);
+      expect(claimed?.jobId).toBe(secondJob.jobId);
+      expect(claimed?.sessionKey).toMatchObject({ ...adminKey, provider: 'claude', sourceType: 'line' });
+    } finally {
+      await canceling.query('ROLLBACK').catch(() => undefined);
+      canceling.release();
+    }
+  });
+
+  it('the memory principal of a room job is the Primary Admin also while the Agent account is PAUSED', async () => {
+    const queued = await agents.enqueueUiJob(request('codex'));
+    const expected = { principalId: memoryPrincipalId(AGENT, ADMIN_MID), accountId: AGENT, jobId: queued.jobId };
+    expect(await resolveAgentMemoryActor(pool, queued.jobId)).toMatchObject(expected);
+    await pool.query("UPDATE line_accounts SET mode = 'PAUSED' WHERE account_id = $1", [AGENT]);
+    expect(await resolveAgentMemoryActor(pool, queued.jobId)).toMatchObject(expected);
+    await setBinding(false);
+    expect(await resolveAgentMemoryActor(pool, queued.jobId)).toBeNull();
   });
 
   it('selects the admin-direct session only with an Agent, its admin binding, an unpaused account and the admin chat', async () => {
@@ -291,9 +375,10 @@ database('Agent room shares conversation memory with the admin direct chat', () 
 
     // A group or whitelisted-user reset leaves the room's queued and running jobs alone.
     const queued = await agents.enqueueUiJob(request('codex'));
-    for (const chat of [{ accountId: AGENT, chatType: 'group' as const, chatId: 'g1' }, { accountId: AGENT, chatType: 'direct' as const, chatId: 'mid-friend' }]) {
+    // The reset cancels the failed job of its own chat (a failed job of the last minutes counts as failover work that waits, round 9) and nothing else.
+    for (const [chat, ownJob] of [[{ accountId: AGENT, chatType: 'group' as const, chatId: 'g1' }, groupId], [{ accountId: AGENT, chatType: 'direct' as const, chatId: 'mid-friend' }, friendId]] as const) {
       const reset = await agents.resetGeneration({ ...chat, provider: 'codex', sourceType: 'line' });
-      expect(reset.cancelledJobIds).toEqual([]);
+      expect(reset.cancelledJobIds).toEqual([ownJob]);
     }
     expect((await agents.getJob(queued.jobId))?.status).toBe('queued');
     expect((await agents.getJob(room.jobId))?.status).toBe('running');

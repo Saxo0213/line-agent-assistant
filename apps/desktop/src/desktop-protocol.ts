@@ -3,7 +3,7 @@ import { ATTACHMENT_BLOCK_REASONS, SafeDiagnosticSchema, StoredAttachmentPageSch
 import { ConversationKeySchema, GeneratedPreviewSchema, MentionRangeSchema, MessageContentSchema, normalizeMentionRanges, SticonRangeSchema, StickerDescriptorSchema } from '@line-agent/contracts';
 
 const AttachmentBlockReasonSchema = z.enum(ATTACHMENT_BLOCK_REASONS);
-const AttachmentSchema = z.strictObject({ id: z.uuid(), kind: z.enum(['image', 'video', 'audio', 'file']), name: z.string(), mimeType: z.string(), sizeBytes: z.number().int().nonnegative(), status: z.string(), canRetryManually: z.boolean().optional(), blockReason: AttachmentBlockReasonSchema.optional() });
+const AttachmentSchema = z.strictObject({ id: z.uuid(), kind: z.enum(['image', 'video', 'audio', 'file']), name: z.string(), mimeType: z.string(), sizeBytes: z.number().int().nonnegative(), status: z.string(), canRetryManually: z.boolean().optional(), blockReason: AttachmentBlockReasonSchema.optional(), previewKind: z.enum(['original_preview', 'thumbnail']).optional() });
 export const MessageReactionSchema = z.strictObject({
   kind: z.enum(['NICE', 'LOVE', 'FUN', 'AMAZING', 'SAD', 'OMG', 'PAID']),
   productId: z.string().regex(/^[0-9a-f]{24}$/).optional(),
@@ -43,7 +43,8 @@ export const TimelineMessageSchema = z.preprocess((value) => {
 export const MessagePageSchema = z.strictObject({ messages: z.array(TimelineMessageSchema).max(100), olderCursor: z.string().nullable() });
 export const AttachmentStateSchema = z.strictObject({ attachmentId: z.uuid(), messageId: z.string().min(1),
   kind: z.enum(['image', 'video', 'audio', 'file']), name: z.string(), mimeType: z.string(), sizeBytes: z.number().int().nonnegative(),
-  status: z.string(), canRetryManually: z.boolean(), blockReason: AttachmentBlockReasonSchema.nullable().optional() });
+  status: z.string(), canRetryManually: z.boolean(), blockReason: AttachmentBlockReasonSchema.nullable().optional(),
+  previewKind: z.enum(['original_preview', 'thumbnail']).nullable().optional() });
 export const AttachmentStateListSchema = z.array(AttachmentStateSchema).max(225);
 export const WorkRecordSchema = z.strictObject({
   id: z.string().min(1), title: z.string(), status: z.enum(['todo', 'doing', 'waiting', 'done']), key: ConversationKeySchema,
@@ -64,7 +65,7 @@ const SystemActionLabel = z.enum(['系統操作失敗', '系統啟動', '系統�
   'Codex 登出', 'Claude 登出', '外部監控設定變更', '系統紀錄儲存失敗', '系統紀錄儲存恢復', '系統作業', '圖片下載', '影片下載',
   '語音下載', '檔案下載', '附件下載', 'LINE 操作失敗', 'LINE 聯絡人／群組清單更新', '新增使用者（好友授權）', '新增使用者：確認 LINE 好友關係',
   '新增使用者：加入 LINE 好友', '新增使用者：重新確認好友', '新增使用者：授權預檢', '新增使用者：寫入白名單', '相簿照片下載',
-  '自由模式回覆判斷', '自由模式中斷回覆', '下載橋接訊息驗證', '自動更新', '聊天室規則檔已還原', 'Agent 回覆稽核',
+  '自由模式回覆判斷', '自由模式中斷回覆', '下載橋接訊息驗證', '自動更新', '聊天室規則檔已還原', 'Agent 回覆稽核', '本機快取收集',
   'LINE 訊息延遲（LINE 至本機）', 'LINE 訊息延遲（本機佇列／寫入）']);
 const SystemPhaseLabel = z.enum(['已提出', '已完成', '失敗', '已記錄']);
 const AttachmentStatusLabel = z.enum(['等待下載', '下載中', '已完成', '已過期', '重試中', '下載失敗']);

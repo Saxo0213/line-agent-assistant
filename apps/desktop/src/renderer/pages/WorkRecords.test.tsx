@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React from 'react';
 import { cleanup, fireEvent, render as renderUi, screen, waitFor } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { URL as NodeURL } from 'node:url';
 import type { DesktopApi } from '../../preload/api.js';
@@ -13,6 +13,11 @@ function renderAtLocale(ui: React.ReactNode, locale: 'en' | 'zh-TW' | 'ja' | 'ko
   return renderUi(<LocaleProvider value={value}>{ui}</LocaleProvider>);
 }
 const render = (ui: React.ReactNode) => renderAtLocale(ui);
+
+// The Agent records tab is the default; the system tab tests start on the remembered 系統紀錄 tab.
+beforeEach(() => {
+  try { window.localStorage.setItem('line-agent:work-records-tab', 'activity'); } catch { /* ignore */ }
+});
 
 afterEach(() => {
   cleanup();
@@ -107,7 +112,7 @@ describe('WorkRecords system tabs', () => {
     cleanup();
     window.localStorage.setItem('line-agent:work-records-tab', 'bogus');
     render(<WorkRecords api={api} onOpen={vi.fn()} headingRef={React.createRef()} />);
-    expect(screen.getByRole('tab', { name: '系統紀錄' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: 'Agent 紀錄' }).getAttribute('aria-selected')).toBe('true');
   });
 
   it('splits an error row into date/time, record (with reference) and operation (with recovery) columns', async () => {
@@ -168,8 +173,9 @@ describe('WorkRecords system tabs', () => {
     expect(errorTab.classList.contains('active')).toBe(true);
     expect(api.listSystemErrors).toHaveBeenCalledTimes(1);
     fireEvent.keyDown(errorTab, { key: 'Home' });
-    await waitFor(() => expect(activityTab.getAttribute('aria-selected')).toBe('true'));
-    fireEvent.keyDown(activityTab, { key: 'End' });
+    const agentTab = screen.getByRole('tab', { name: 'Agent 紀錄' });
+    await waitFor(() => expect(agentTab.getAttribute('aria-selected')).toBe('true'));
+    fireEvent.keyDown(agentTab, { key: 'End' });
     await waitFor(() => expect(errorTab.getAttribute('aria-selected')).toBe('true'));
   });
 

@@ -64,7 +64,7 @@ describe('AgentService folded jobs', () => {
     expect(lifecycle).toContainEqual(['f2', 'completed']);
     for (const [jobId, messageId] of [['lead', '101'], ['f1', '102'], ['f2', '103']] as const) {
       expect(reactions).toContainEqual([jobId, messageId, 'NICE']);
-      expect(reactions).toContainEqual([jobId, messageId, 'LOVE']);
+      expect(reactions).toContainEqual([jobId, messageId, 'UNDO']);
     }
   });
 });

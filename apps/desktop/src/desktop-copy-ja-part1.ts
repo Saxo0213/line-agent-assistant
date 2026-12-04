@@ -11,7 +11,7 @@ export const JAPANESE_DESKTOP_COPY_PART1: Partial<Record<keyof typeof ENGLISH_DE
   arg0Preview: '{arg0} のプレビュー',
   lineReactionAmazing: 'AMAZING',
   alternating: '（交互に表示）',
-  lineReactionLove: 'LOVE',
+  lineReactionRemoved: 'リアクションを削除',
   lineReactionSad: 'SAD',
   lineReactionFun: 'FUN',
   lineReactionOmg: 'OMG',

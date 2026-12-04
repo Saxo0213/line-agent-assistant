@@ -91,6 +91,24 @@ export async function createJsOfficialSnapshotImporter(input: Readonly<{
       if (!verdict.identity) throw new Error('reader_inventory_result_invalid');
       return mapOfficialIdentityRead(verdict.identity, verdict.candidateCount);
     },
+    async readThumbKey(request) {
+      if (request.signal.aborted) throw new Error('reader_cancelled');
+      const requestId = randomUUID().replaceAll('-', '');
+      const markerStore = new FileOwnerReadyMarkerStore(requestRoot, requestId, ensurePrivateDirectory);
+      await ensurePrivateDirectory(requestRoot);
+      return controller.readThumbKeyHandshake({
+        bridgePath: resources.bridgePath,
+        requestRoot,
+        requestId,
+        deadlineUnixMs: Date.now() + REQUEST_STARTUP_TIMEOUT_MS,
+        mainIdentity,
+        markerStore,
+        inspectProcess,
+        thumbBlocks: request.thumbBlocks,
+        signal: request.signal,
+        ...(input.buildTrust ? { buildTrust: input.buildTrust } : {}),
+      });
+    },
     async readOfficialSnapshot(request) {
       if (request.signal.aborted) throw new Error('reader_cancelled');
       const requestId = randomUUID().replaceAll('-', '');

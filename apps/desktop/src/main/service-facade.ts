@@ -32,11 +32,14 @@ export type TimelineMessage = {
   recalledText?: string | null | undefined;
   /** Set when the message was edited at LINE (edit marker or a stored earlier version); `versions` are the earlier texts, oldest first. */
   edited?: { editedAt: string | null; versions: Array<{ text: string; until: string }> } | null | undefined;
-  attachments: { id: string; kind: 'image' | 'video' | 'audio' | 'file'; name: string; mimeType: string; sizeBytes: number; status: string; canRetryManually?: boolean | undefined; blockReason?: AttachmentBlockReason | undefined }[];
+  attachments: { id: string; kind: 'image' | 'video' | 'audio' | 'file'; name: string; mimeType: string; sizeBytes: number; status: string; canRetryManually?: boolean | undefined; blockReason?: AttachmentBlockReason | undefined;
+    /** Set for a not-ready image that has a preview file. The file itself is read by Main only. */
+    previewKind?: 'original_preview' | 'thumbnail' | undefined }[];
 };
 export type MessagePage = { messages: TimelineMessage[]; olderCursor: string | null };
 export type AttachmentState = { attachmentId: string; messageId: string; kind: TimelineMessage['attachments'][number]['kind'];
-  name: string; mimeType: string; sizeBytes: number; status: string; canRetryManually: boolean; blockReason?: AttachmentBlockReason | null | undefined };
+  name: string; mimeType: string; sizeBytes: number; status: string; canRetryManually: boolean; blockReason?: AttachmentBlockReason | null | undefined;
+  previewKind?: 'original_preview' | 'thumbnail' | null | undefined };
 export type FriendRow = { mid: string; name: string; avatarAvailable: boolean; hasConversation: boolean };
 export type MessageReader = { mid: string; name: string; readAt: string };
 export type WorkRecord = { id: string; title: string; status: 'todo' | 'doing' | 'waiting' | 'done'; key: ConversationKey; messageIds: string[]; attachmentIds: string[]; updatedAt: string };

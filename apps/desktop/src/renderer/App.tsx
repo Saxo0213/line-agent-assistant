@@ -8,7 +8,6 @@ import { type LineLoginView } from './pages/LineLogin.js';
 import { Conversations } from './pages/Conversations.js';
 import { AgentRoom } from './pages/AgentRoom.js';
 import { Search } from './pages/Search.js';
-import { Jobs } from './pages/Jobs.js';
 import { Todos } from './pages/Todos.js';
 import { Schedules } from './pages/Schedules.js';
 import { Tasks } from './pages/Tasks.js';
@@ -24,7 +23,7 @@ import { UpdatePrompt } from './UpdatePrompt.js';
 import { ConnectionAlert } from './ConnectionAlert.js';
 import { LocalePreferenceSchema, type LocalePreference, type LocaleSnapshot } from '../locale.js';
 
-export type Page = 'conversations' | 'assistant' | 'schedules' | 'tasks' | 'search' | 'todos' | 'jobs' | 'settings';
+export type Page = 'conversations' | 'assistant' | 'schedules' | 'tasks' | 'search' | 'todos' | 'settings';
 const LAST_PAGE_KEY = 'linejs.lastPage';
 const readStoredPage = (): string | null => {
   try { return window.localStorage.getItem(LAST_PAGE_KEY); } catch { return null; }
@@ -41,9 +40,9 @@ const readInitialSettingsTab = (): SettingsTabId => {
 };
 // An explicit open of a specific tab (a redirect, not a user click inside Settings) also becomes the remembered tab.
 const openedTab = (tab: SettingsTabId): SettingsTabId => { storeSettingsTab(tab); return tab; };
-const links: { id: Page; key: 'chats' | 'assistant' | 'agentNavigation' | 'schedules' | 'tasks' | 'search' | 'todos' | 'jobs' | 'settings' }[] = [
+const links: { id: Page; key: 'chats' | 'assistant' | 'agentNavigation' | 'schedules' | 'tasks' | 'search' | 'todos' | 'settings' }[] = [
   { id: 'conversations', key: 'chats' }, { id: 'assistant', key: 'agentNavigation' }, { id: 'schedules', key: 'schedules' }, { id: 'tasks', key: 'tasks' }, { id: 'search', key: 'search' },
-  { id: 'todos', key: 'todos' }, { id: 'jobs', key: 'jobs' }, { id: 'settings', key: 'settings' },
+  { id: 'todos', key: 'todos' }, { id: 'settings', key: 'settings' },
 ];
 /** Alt+1..4 keep their pages when a link is added to the sidebar. */
 const ALT_SHORTCUT_PAGES: readonly Page[] = ['conversations', 'assistant', 'schedules', 'search'];
@@ -347,8 +346,7 @@ export function App({ api = window.lineAgent }: { api?: DesktopApi }) {
           onOpenChat={(todo) => { const key = keyOf({ accountId: todo.accountId, chatType: todo.chatType, chatId: todo.chatId });
             if (!conversationsRef.current.some((item) => !item.localOnly && keyOf(item) === key)) return;
             setAllAccountsSearchScope(false); setConversationAccountOverrideId(todo.accountId); setSelected(key); setJumpMessageId(todo.sourceMessageId); setPage('conversations'); }} />}
-        {page === 'jobs' && <Jobs api={api} jobs={snapshot.jobs} headingRef={heading} onNotice={setToast} />}
-        {page === 'settings' && <Settings api={api} defaultProvider={snapshot.defaultProvider} providers={snapshot.providers} agentAccountSources={snapshot.agentAccountSources} agentAutoFailoverEnabled={snapshot.agentAutoFailoverEnabled} addFriendBasisEnabled={snapshot.addFriendBasisEnabled === true} accounts={snapshot.accounts} components={snapshot.components} initialTab={settingsInitialTab} live={lineLogin} conversations={snapshot.conversations} headingRef={heading} onNotice={setToast} onOpenWorkConversation={(key) => { setAllAccountsSearchScope(false); setConversationAccountOverrideId(null); setViewAccountId(key.accountId); setSelected(keyOf(key)); setPage('conversations'); }} />}
+        {page === 'settings' && <Settings api={api} defaultProvider={snapshot.defaultProvider} providers={snapshot.providers} agentAccountSources={snapshot.agentAccountSources} agentAutoFailoverEnabled={snapshot.agentAutoFailoverEnabled} addFriendBasisEnabled={snapshot.addFriendBasisEnabled === true} accounts={snapshot.accounts} components={snapshot.components} initialTab={settingsInitialTab} live={lineLogin} conversations={snapshot.conversations} jobs={snapshot.jobs} headingRef={heading} onNotice={setToast} onOpenWorkConversation={(key) => { setAllAccountsSearchScope(false); setConversationAccountOverrideId(null); setViewAccountId(key.accountId); setSelected(keyOf(key)); setPage('conversations'); }} />}
       </main>
     </div>
     {toast && <div role="status" className="system-toast">{generatedMessageText(toast)}</div>}

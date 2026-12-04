@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { AgentTaskRepository, ChatNotesError, ChatNotesRepository, ConversationReplyItemsRepository, ScheduleForwardRepository, TodoError, TodoRepository } from '@line-agent/database';
+import { AgentMemoryRepository, AgentSkillRepository, AgentTaskRepository, ChatNotesError, ChatNotesRepository, ConversationReplyItemsRepository, ConversationRepository, ScheduleForwardRepository, TodoError, TodoRepository } from '@line-agent/database';
 import { ReplyPlanService } from './services/reply-plan-service.js';
 import { ChatNotesService } from './services/chat-notes-service.js';
 import { ScheduleForwardService } from './services/schedule-forward-service.js';
@@ -9,7 +9,7 @@ import { resolveManagedAttachment } from './security.js';
 import type { ForwardNotify } from './services/forward-notifier.js';
 import type { Pool } from 'pg';
 import type {
-  AgentEvent, AgentProvider, AgentRunRequest, ConversationKey, DiagnosticIdentity, IpcEvent, IpcRequest, IpcResult, LineWorkerCommand,
+  AgentEvent, AgentProvider, AgentRunRequest, ResumeSessionValidationResult, ConversationKey, DiagnosticIdentity, IpcEvent, IpcRequest, IpcResult, LineWorkerCommand,
   LineWorkerEvent, WorkerBinding, ComponentHealth, LineServerErrorCode, LineTransportKind, ChromeLtsmUnavailableStatus,
 } from '@line-agent/contracts';
 import { CHROME_EXTENSION_STORE_URL, CHROME_LTSM_UNAVAILABLE_CODE, resolveLineTransport, type ContactRelation } from '@line-agent/contracts';
@@ -20,12 +20,12 @@ import { mkdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { AGENT_PERMISSIONS, AGENT_ROOM_KEY, DEFAULT_AGENT_RESIDENT_LIMITS, AGENT_SCHEDULE_QUEUE_KEY, AGENT_TASK_QUEUE_KEY, DEFAULT_AGENT_STATUS_ICONS, DEFAULT_DOWNLOAD_BRIDGE_INTERVALS, NativeAttachmentDescriptorSchema, NativeStickerMetadataSchema, isLocalAgentRoom, isWritableChatType, isLineServerErrorCode, lineResultErrorMessage, relationAddServerError, talkServerError } from '@line-agent/contracts';
+import { AGENT_PERMISSIONS, AGENT_ROOM_KEY, DEFAULT_AGENT_RESIDENT_LIMITS, AGENT_SCHEDULE_QUEUE_KEY, AGENT_TASK_QUEUE_KEY, AGENT_WORKER_QUEUE_KEY, DEFAULT_AGENT_STATUS_ICONS, DEFAULT_DOWNLOAD_BRIDGE_INTERVALS, NativeAttachmentDescriptorSchema, NativeStickerMetadataSchema, isLocalAgentRoom, isWritableChatType, isLineServerErrorCode, lineResultErrorMessage, relationAddServerError, talkServerError } from '@line-agent/contracts';
 import {
-  AccountRepository, AdminRepository, AgentPermissionError, AgentExtensionsRepository, AgentPermissionRepository, AGENT_RUNTIME_DEFAULTS, AgentRepository, AgentScheduleError, AgentScheduleRepository, resolveAccountRef, resolveSendTarget, resolveJobPolicy, isGroupAdmin, resolveUserPermissions, deriveToolPolicy, FREE_MODE_MEMBER_ID, AlbumNotificationTaskRepository, ChatAlbumCatalogRepository, type AlbumNotificationTaskChat, type AlbumNotificationTaskErrorCode, walkAlbumTaskMessagePages, AutoResponderRepository, ExternalMonitorRepository, FriendWhitelistRepository, McpDomainError, McpTokenRepository, MessageRepository, memberCardAddable, AttachmentStorageRepository, bridgeNativeEnvelope, nativeMessageText, ProjectFolderRepository, RoomFreeModeRepository, ExternalSessionRepository, SettingsRepository, ProviderQuotaRepository, AccountSourceRepository, PendingTurnRepository, effectiveDefaultId, normalizedFallbackOrder, migrate, parseLineStickerDescriptor,
+  AccountRepository, AdminRepository, AgentPermissionError, AgentExtensionsRepository, AgentPermissionRepository, AGENT_RUNTIME_DEFAULTS, AgentRepository, AgentWorkerRepository, AgentScheduleError, AgentScheduleRepository, resolveAccountRef, resolveSendTarget, resolveJobPolicy, isGroupAdmin, resolveUserPermissions, deriveToolPolicy, FREE_MODE_MEMBER_ID, AlbumNotificationTaskRepository, ChatAlbumCatalogRepository, type AlbumNotificationTaskChat, type AlbumNotificationTaskErrorCode, walkAlbumTaskMessagePages, AutoResponderRepository, ExternalMonitorRepository, FriendWhitelistRepository, McpDomainError, McpTokenRepository, MessageRepository, memberCardAddable, AttachmentStorageRepository, bridgeNativeEnvelope, nativeMessageText, ProjectFolderRepository, RoomFreeModeRepository, ExternalSessionRepository, SettingsRepository, ProviderQuotaRepository, AccountSourceRepository, PendingTurnRepository, effectiveDefaultId, normalizedFallbackOrder, migrate, parseLineStickerDescriptor,
   CONVERSATION_PICTURE_SQL, NAME_RESOLUTION_GROUP_COLUMNS, nativeReactions, ownMessageSql, PEER_CONTACT_JOIN, SENDER_CONTACT_JOIN, SENDER_NAME_SQL, SENDER_PICTURE_SQL, conversationPictureSql, senderNameSql, senderPictureSql,
 } from '@line-agent/database';
-import type { Attachment, BridgeVerificationCounts, ExternalDirectPollInput, ExternalDirectPollResult, ExternalObservation } from '@line-agent/database';
+import type { Attachment, BridgeVerificationCounts, FailoverScope, ExternalDirectPollInput, ExternalDirectPollResult, ExternalObservation } from '@line-agent/database';
 import type { DesktopServiceFacade, TimelineMessage, WorkRecord } from './service-facade.js';
 import { FRIEND_LIST_LIMIT, MESSAGE_READER_LIMIT } from '../desktop-protocol.js';
 import { PRIMARY_ADMIN_LINE_LOGIN_ENABLED } from '../primary-admin-line-login.js';
@@ -36,18 +36,33 @@ import { boundedSticonRawSql, projectSticons } from './sticon-projection.js';
 import { AccountSupervisor, isTokenLoginRejection, LineService } from './services/line-service.js';
 import { ProviderFailoverProbe } from './services/provider-failover-probe.js';
 import type { AgentUpgradeNotice } from './services/agent-upgrade-notice.js';
-import { AgentService, type AgentFailover, type AgentRunner, type InternalMcpLauncher } from './services/agent-service.js';
+import { AgentWorkerService } from './services/agent-worker-service.js';
+import { AgentService, type AgentFailover, type AgentRunner, type ConversationTurnsPort, type InternalMcpLauncher } from './services/agent-service.js';
 import { AgentScheduleService } from './services/agent-schedule-service.js';
 import { AgentTaskService } from './services/agent-task-service.js';
 import { FreeModeService } from './services/free-mode-service.js';
 import { TodoJudgeService } from './services/todo-judge-service.js';
 import { JevTodoJudge } from './services/jev-todo-judge.js';
 import { JevTurnJudge } from './services/jev-turn-judge.js';
+import { JevMidTurnJudge } from './services/jev-mid-turn-judge.js';
+import { InterruptController, type TurnInterruptPort } from './services/conversation/interrupt-controller.js';
 import { DirectTurnGate, type TurnJudgment, type TurnVerdict } from './services/direct-turn-gate.js';
 import { TaskChatLink } from './services/task-chat-link.js';
+import { ConversationService } from './services/conversation/conversation-service.js';
+import { createRestartGate } from './services/conversation/restart-gate.js';
+import { LocalMemoryEmbedder } from './memory-embedder.js';
+import { resolveMemoryEmbedderWorker } from './resources.js';
+import { createPeriodicTask } from './services/conversation/periodic-task.js';
+import { OutputGate } from './services/conversation/output-gate.js';
+import { SessionDistillService } from './services/conversation/session-distill.js';
+import { TurnReviewService } from './services/conversation/turn-review.js';
+import { createCheckpointService } from './services/conversation/checkpoint.js';
+import { handleResidentReaped } from './services/conversation/resident-reap.js';
+import { createConversationTurnsPort, settleConversationTurns, type ConversationRuntimePortDeps } from './services/conversation/conversation-runtime-port.js';
+import { createConversationWiring } from './services/conversation/conversation-wiring.js';
 import { TodoCommandService } from './services/todo-command.js';
 import { CodexAssistService } from './services/codex-assist-service.js';
-import { createReplyContextResolver } from './services/agent-reply-context.js';
+import { createReplyContextResolver, createSteerAttachmentPreparer } from './services/agent-reply-context.js';
 import { PERSONA_DESCRIPTION_SETTING, PERSONA_LIVELINESS_SETTING, readGlobalPersona, resolveEffectivePersona } from './services/agent-persona.js';
 import { defaultProjectPathPolicy } from './services/project-folder-path.js';
 import { ProjectFolderService, ProjectFolderUiError } from './services/project-folder-service.js';
@@ -56,6 +71,7 @@ import { createAgentScheduleTargetResolver } from './services/agent-schedule-tar
 import { AgentAttachmentError } from './services/agent-attachments.js';
 import { composeSummaryGuide, loadLinejsMcpSkill, loadLinejsSummarySkill, readChatSummaryRule, resetLinejsSummarySkill, saveLinejsSummarySkill } from './services/mcp-skill.js';
 import { AgentJobEnvironmentService } from './services/agent-job-environment.js';
+import { mapNetworkDrivePaths } from './services/network-drive-path.js';
 import { AgentExtensionsService, AgentExtensionsServiceError, BackendSecretCodec } from './services/agent-extensions-service.js';
 import { defaultImportLocations, type AgentExtensionImportLocations } from './services/agent-extension-import.js';
 import { ChatFolderError, ChatFolderService } from './services/chat-folders.js';
@@ -87,6 +103,9 @@ import { bridgeDiagnosticFailure } from './services/official-download-bridge/err
 import { OfficialDownloadBridgeDownloader, randomIntervalMs } from './services/official-download-bridge/bridge-download.js';
 import { BRIDGE_VERIFY_RESULT_CODES, bridgeGateThreshold, isBridgeGateOpen, type BridgeKind, type BridgeVerifyResult } from './services/official-download-bridge/bridge-verification.js';
 import { createBridgeAttachmentStore } from './services/official-download-bridge/bridge-attachment-store.js';
+import type { OfficialThumbKeyService } from './services/local-cache/official-thumb-key-service.js';
+import { OfficialThumbKeyProbe } from './services/local-cache/official-thumb-key-probe.js';
+import { OfficialCacheCollector, defaultOfficialCacheRoot, type LocalCacheResultCode } from './services/local-cache/official-cache-collector.js';
 import { FriendEnrollmentService } from './services/friend-enrollment-service.js';
 import { OwnQrService } from './services/own-qr-service.js';
 import { UpdateCommandService, adminNoticeCoveredByCommand, type UpdateControl } from './services/update-command-service.js';
@@ -237,6 +256,11 @@ export interface ConnectedFacadeOptions {
   accountsDirectory?: string;
   /** The one-time notice for the first resumed job of a session that existed before an app version change. */
   agentUpgradeNotice?: AgentUpgradeNotice;
+  /**
+   * The resume check of segment jobs. The facade sets `check` when the Agent service exists. The main process calls it in the resume
+   * validation of the bridge: a result means the check decided; null means the stored-session check decides.
+   */
+  segmentResume?: { check?: (request: AgentRunRequest) => Promise<ResumeSessionValidationResult | null> };
   attachmentBrokerHelperPath?: string;
   /** App-managed empty directory used as the working directory of the free-mode judge. */
   freeModeJudgeDirectory?: string;
@@ -275,6 +299,8 @@ export interface ConnectedFacadeOptions {
   previewPresenter?: PreviewPresenter;
   beforeMcpListen?: () => void | Promise<void>;
   mcpHttpPort?: number;
+  /** Moves a file to the Recycle Bin (Electron `shell.trashItem`) for the MCP tool delete_files. Absent means the tool is never offered. */
+  trashItem?: (path: string) => Promise<void>;
   /** Injectable local MCP client config paths; production defaults use APPDATA/CODEX_HOME/USERPROFILE. */
   mcpLocalClientPaths?: { claudeDesktop?: string; codex?: string };
   /** Injectable sources of the Agent extension import and the seal for their secrets; production uses the user's config files and DPAPI. */
@@ -288,6 +314,11 @@ export interface ConnectedFacadeOptions {
   skillsDirectory?: string;
   /** Editable Skills directory under userData; holds the editable copy of linejs-summary. */
   userSkillsDirectory?: string;
+  /**
+   * The local memory embedder (step P4). `packaged` selects the worker file (resolveMemoryEmbedderWorker); `modelsDirectory` holds the model
+   * files (userData/models). Absent: no embedder is made and the memory uses the word similarity only.
+   */
+  memoryEmbedder?: { packaged: boolean; modelsDirectory: string };
   officialSnapshotImporter?: OfficialSnapshotImporter;
   /** Reason code of a failed reader bootstrap. Used only when `officialSnapshotImporter` is missing. */
   officialSnapshotImporterFailure?: ExternalMonitorFailureDetail;
@@ -297,6 +328,8 @@ export interface ConnectedFacadeOptions {
   externalMonitorDiagnosticPath?: string;
   /** Persisted official LINE build trust; drives the Primary Admin build status and signer approval. */
   officialBuildTrust?: OfficialBuildTrustService;
+  /** Sealed thumbnail key of the official LINE account. Without it the collector makes no thumbnail preview. */
+  officialThumbKeys?: OfficialThumbKeyService;
   /** App folder of the Primary Admin download bridge (`ext/`, `profile/`, `login.json`). Absent = the bridge is not available. */
   downloadBridgeRoot?: string;
 }
@@ -318,6 +351,10 @@ export type OfficialSnapshotImporter = {
   verifyOfficialSource?(input: { expectedMid: string; signal: AbortSignal }): Promise<OfficialSourceVerification>;
   /** Read-only identity of the account the official LINE is currently logged in to (active database only). */
   readOfficialIdentity?(input: { signal: AbortSignal; onPhase?(phase: 'locating' | 'reading_identity'): void }): Promise<OfficialIdentityRead>;
+  /** Thumbnail key from the pinned LINE process memory, validated against `thumbBlocks` (2 to 8 blocks of 16 bytes). */
+  readThumbKey?(input: { thumbBlocks: readonly Buffer[]; signal: AbortSignal }): Promise<
+    | Readonly<{ status: 'supported'; key: Buffer; build: Readonly<{ version: string; bytes?: number; sha256: string }> }>
+    | Readonly<{ status: 'unsupported'; errorCode: string }>>;
   readOfficialSnapshot(input: {
     expectedMid: string;
     signal: AbortSignal;
@@ -651,6 +688,9 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   let stopMcpService: () => Promise<void> = async () => undefined;
   let stopMcpHttpServer: () => Promise<void> = async () => undefined;
   let agentService!: AgentService;
+  // The app workers of the Codex main Agent (late bound: the MCP service and the Agent service are built before it).
+  const agentWorkerRepository = new AgentWorkerRepository(options.pool);
+  let agentWorkerService!: AgentWorkerService;
   let stopAgentService: () => Promise<void> = async () => undefined;
   let stopAgentSchedules: () => Promise<void> = async () => undefined;
   let freeMode: FreeModeService | undefined;
@@ -702,8 +742,12 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   monitorDispatchTimer.unref();
   startupCleanup.add(() => clearInterval(monitorDispatchTimer));
   startupCleanup.add(clearMonitorRetry);
+  // Disposes the memory embedder. It is set when the embedder exists. Both close paths call it before AgentService stops, so no caller waits
+  // for the embedder during the drain (an open or a later embed call returns null at once).
+  let disposeMemoryEmbedder: () => Promise<void> = async () => undefined;
   startupCleanup.beforeUnwind(async () => {
     closing = true;
+    await disposeMemoryEmbedder();
     clearMonitorRetry();
     manualMediaAdmission.shutdown();
     externalImportOwner?.abort.abort();
@@ -778,7 +822,21 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     catch (error) { options.audit?.failure({ ...diagnosticFailure('database', 'persist', error), ipcAction }, { accountId, requestId }); }
   };
   const attachmentStorage = new AttachmentStorageRepository(options.pool);
-  const agents = new AgentRepository(options.pool);
+  // One local memory embedder for the injection, the MCP memory tools, the distill save and the backfill. The log has no memory text.
+  const memoryEmbedder = options.memoryEmbedder
+    ? new LocalMemoryEmbedder({
+      workerFile: resolveMemoryEmbedderWorker(options.memoryEmbedder.packaged, path.dirname(fileURLToPath(import.meta.url)), process.resourcesPath),
+      modelsDir: options.memoryEmbedder.modelsDirectory,
+      log: (message, detail) => console.warn(`[memory-embedder] ${message}`, detail ?? '') })
+    : undefined;
+  if (memoryEmbedder) disposeMemoryEmbedder = () => memoryEmbedder.dispose();
+  // The two memory thresholds come from app_settings and are read at each use, so a change applies without a restart.
+  // No value, an invalid value or a failed read gives undefined: the code default applies.
+  const memoryThresholdSettings = new SettingsRepository(options.pool);
+  const readMemoryThresholds = async (): ReturnType<SettingsRepository['getMemoryThresholds']> => memoryThresholdSettings.getMemoryThresholds().catch(() => ({}));
+  const memoryDuplicateThreshold = async (): Promise<number | undefined> => (await readMemoryThresholds()).duplicateThreshold;
+  const memoryVectorMinMargin = async (): Promise<number | undefined> => (await readMemoryThresholds()).vectorMinMargin;
+  const agents = new AgentRepository(options.pool, { ...(memoryEmbedder ? { memoryEmbedder } : {}), memoryVectorMinMargin });
   const providerQuota = new ProviderQuotaRepository(options.pool);
   const accountSources = new AccountSourceRepository(options.pool);
   /** The source of a job (its recorded source when it has one), else the effective default source of the provider. */
@@ -1055,10 +1113,25 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   const todoRepository = new TodoRepository(options.pool);
   // Reply plan of a direct-chat Agent job: the reply tools and AgentService share this one service. The send path (delivery) and the
   // job rows (agents) are read only when a tool runs or a job ends, after both exist.
+  // The Output Gate of the Turn runtime (design 14). The Interrupt Controller sets `outputGateSettle.whenSettled` to its
+  // `whenSettled(sessionId, timeoutMs)` when it is built (below). Until then it resolves at once.
+  const outputGateSettle = { whenSettled: async (_sessionId: string, _timeoutMs: number): Promise<void> => undefined };
+  const outputGate = new OutputGate({ pool: options.pool, settle: (sessionId, timeoutMs) => outputGateSettle.whenSettled(sessionId, timeoutMs) });
   const replyPlan = new ReplyPlanService({ items: new ConversationReplyItemsRepository(options.pool),
     getJob: (jobId) => agents.getJob(jobId),
-    sendInterim: (jobId, text, firstOfRun) => delivery.sendInterim(jobId, text, firstOfRun),
+    turnMessageIds: (jobId) => agents.listJobMessageIds(jobId),
+    sendInterim: async (jobId, text, firstOfRun, subjectMessageId) => {
+      // A reply_item answer goes before the queued progress sends of the chat.
+      const outcome = await delivery.sendInterimOutcome(jobId, text, firstOfRun, 'answer', subjectMessageId);
+      return outcome === 'dropped' ? 'dropped' : outcome === 'sent';
+    },
     appendEvent: (jobId, event) => agents.appendEvent(jobId, event),
+    // The first confirmed answer moves the Session of the Turn to RESPONDING (the port checks the Session under its lock).
+    segmentSent: async (jobId, segment, meta) => {
+      const job = await agents.getJob(jobId);
+      if (!job || job.sourceType !== 'line' || !job.turnId || !job.accountId || !job.chatId) return;
+      await boundTurnsPort().segmentSent?.({ jobId, turnId: job.turnId, accountId: job.accountId, chatId: job.chatId }, segment, meta);
+    },
     report: (error, jobId) => options.audit?.failure(diagnosticFailure('agent', 'execute', error), { jobId }) });
   // Read-only Agent task view (the 任務 page).
   const agentTaskView = new AgentTaskRepository(options.pool);
@@ -1096,6 +1169,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     resolveExtensions: () => agentExtensions.resolveForRun(),
     getExecutionLevel: async () => (await permissionRepository.getExecutionPolicy()).level,
     resolveProjectFolders: async (key) => await projectFolders?.resolveMounts(key) ?? [],
+    mapNetworkDrives: mapNetworkDrivePaths,
     folders: chatFolders, workspace });
   const mcpTokens = new McpTokenRepository(options.pool);
   const getMcpLiveLoginBinding = async (accountId: string): Promise<Bound | null> => {
@@ -1179,17 +1253,30 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   const codexAssist = options.agent.assist
     ? new CodexAssistService({ assist: (request) => options.agent.assist!(request), account: () => quotaAccount('codex'), workspacePath: () => workspace.current().catch(() => null) })
     : undefined;
-  mcpService = new McpService({ pool: options.pool, tokens: mcpTokens, messages, approvalBroker, lineSend: agentLineSend, schedules: agentSchedules, tasks: new AgentTaskRepository(options.pool), chatFolders: attachmentStorageService,
+  // checkpoint_session (port of CliTalkAgent): the Agent says that a task segment is done; the flag sits on the live resident process and the
+  // next idle reap distills and clears the resume id. The guards: a live process, 30 Turns, 3600 s since the last checkpoint of the chat.
+  const checkpoint = createCheckpointService({
+    residentInfos: (predicate) => options.agent.residentInfos?.(predicate) ?? [],
+    arm: (key, nowMs) => options.agent.armResidentCheckpoint?.(key, nowMs) ?? false,
+    now: () => Date.now() });
+  mcpService = new McpService({ pool: options.pool, tokens: mcpTokens, messages, approvalBroker, lineSend: agentLineSend,
+    agentMemory: { checkpoint: (jobId) => checkpoint.request(jobId), duplicateThreshold: memoryDuplicateThreshold, vectorMinMargin: memoryVectorMinMargin, ...(memoryEmbedder ? { embedder: memoryEmbedder } : {}) }, schedules: agentSchedules, tasks: new AgentTaskRepository(options.pool), chatFolders: attachmentStorageService,
     ...(codexAssist ? { codexAssist } : {}),
+    ...(options.trashItem ? { deleteFiles: { writableFolders: (jobId: string) => agentJobEnvironment.writableFolders(jobId), trash: options.trashItem } } : {}),
     externalSessions: externalSessionService, externalAttachmentWorkspace: async () => workspace.current().catch(() => null),
     // attachmentService is created below; read_message_attachment reads it only when an Agent job calls the tool.
     jobFileAccess: (jobId) => agentService.runFileAccess(jobId),
-    attachments: { recoverFromLocalDownloads: (attachmentId) => attachmentService.recoverFromLocalDownloads(attachmentId), resolveReadyPath: (attachmentId) => attachmentService.resolveReadyPath(attachmentId) },
+    attachments: { recoverFromLocalDownloads: (attachmentId) => attachmentService.recoverFromLocalDownloads(attachmentId), resolveReadyPath: (attachmentId) => attachmentService.resolveReadyPath(attachmentId),
+      downloadById: (attachmentId, signal) => attachmentService.downloadById(attachmentId, signal),
+      registerDownloadWait: (jobId, attachmentId) => agentService.registerAttachmentWaits(jobId, [attachmentId]) },
     ...(summaryGuide ? { summaryGuide: { read: summaryGuide.read, write: summaryGuide.write, reset: summaryGuide.reset } } : {}),
     chatRules: { read: (key) => chatRules.read(key), change: (key, change) => chatRules.change(key, change) },
     chatNotes,
     todos: todoRepository,
     replyPlan,
+    // start_worker, list_workers and stop_worker of the Codex main Agent; the worker service is built after the Agent service.
+    workers: { start: (jobId, title, task) => agentWorkerService.start(jobId, title, task), list: (chat) => agentWorkerService.list(chat),
+      stop: (chat, workerId) => agentWorkerService.stop(chat, workerId) },
     onDiagnostic: (diagnostic, identity) => options.audit?.failure(diagnostic, identity),
     ...(chatResourceStore ? { chatResources: createMcpChatResourceArchiveReader(chatResources, diagnostics ? (record) => diagnostics.record(record) : undefined) } : {}),
     getLiveLoginBinding: getMcpLiveLoginBinding,
@@ -1217,7 +1304,6 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   // Register before bind so even a failed listen is unwound.
   stopMcpHttpServer = onceCleanup(() => mcpHttpServer.shutdown());
   startupCleanup.add(stopMcpHttpServer);
-  await agents.recoverInterruptedState();
   await settings.setAppSetting('attachment_root', options.attachmentRoot);
 
   const auditWorkerStop = async (binding: WorkerBinding, stop: () => Promise<void>, initiator: 'user' | 'system' = 'system'): Promise<void> => {
@@ -1508,6 +1594,43 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
           && binding.controlEpoch === noticeBinding.controlEpoch && !!await validateJobNotice(job.jobId, noticeBinding) });
     },
   };
+  // The Session side of a Turn job needs ConversationService, which is built after AgentService. The real port is bound below, before any job can run.
+  let conversationTurnsPort: ConversationTurnsPort | undefined;
+  const boundTurnsPort = (): ConversationTurnsPort => {
+    if (!conversationTurnsPort) throw new Error('The conversation Turn port is not ready.');
+    return conversationTurnsPort;
+  };
+  const conversationTurns: ConversationTurnsPort = { claimed: (job) => boundTurnsPort().claimed(job), ended: (job) => boundTurnsPort().ended(job),
+    segmentSent: async (job, segment, meta) => { await boundTurnsPort().segmentSent?.(job, segment, meta); },
+    // Generations and the steer echo of a running Turn job (P2): the real port decides under the Session lock.
+    startGeneration: async (job) => await boundTurnsPort().startGeneration?.(job) ?? null,
+    replanGeneration: async (job) => await boundTurnsPort().replanGeneration?.(job) ?? null,
+    endGeneration: async (generation, status, endReason) => { await boundTurnsPort().endGeneration?.(generation, status, endReason); },
+    latestGeneration: async (jobId) => await boundTurnsPort().latestGeneration?.(jobId) ?? null,
+    steerEchoed: async (job, generation, messageIds) => { await boundTurnsPort().steerEchoed?.(job, generation, messageIds); },
+    steerNotEchoed: async (job, messageIds) => { await boundTurnsPort().steerNotEchoed?.(job, messageIds); } };
+  // The distill of the memory (port of CliTalkAgent distill_turns): a background read-only run on the schedule queue, saved by the app.
+  // It starts at the idle reap of a resident process and before `/new`; the end of the run is handled in the agent event callback below.
+  const sessionDistill = new SessionDistillService({ pool: options.pool, provider: () => resolveDefaultProvider(settings), workspace,
+    ...(memoryEmbedder ? { embedder: memoryEmbedder } : {}),
+    duplicateThreshold: memoryDuplicateThreshold, vectorMinMargin: memoryVectorMinMargin,
+    kick: () => agentService.kick(AGENT_SCHEDULE_QUEUE_KEY),
+    audit: (line) => options.audit?.failure({ ...diagnosticFailure('agent', 'persist', undefined, 'recovered'), detail: line }),
+    log: (line) => console.info(line) });
+  // Start-up failure: AgentService is stopped by the beforeUnwind step already. The saves in progress end before the pool closes.
+  startupCleanup.add(() => sessionDistill.drain());
+  // The Turn review (Dialogue State Manager): one tool-less judge turn after a completed direct-chat Turn, on the default provider and its
+  // default account, in the empty judge folder (the same wiring as the todo judge). A failure leaves the state unchanged and is audited.
+  const turnReview = new TurnReviewService({ pool: options.pool,
+    ...(options.agent.judge && options.freeModeJudgeDirectory ? { judge: async ({ prompt, systemPrompt, timeoutMs }) => {
+      const provider = await resolveDefaultProvider(settings);
+      const account = await quotaAccount(provider);
+      await mkdir(options.freeModeJudgeDirectory!, { recursive: true });
+      return (await options.agent.judge!({ provider, prompt, systemPrompt, workspacePath: options.freeModeJudgeDirectory!, timeoutMs, account })).text;
+    } } : {}),
+    onError: (error, jobId) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error), { jobId }); },
+    log: (line) => console.info(line) });
+  startupCleanup.add(() => turnReview.drain());
   agentService = new AgentService(agents, workspace, options.agent,
     async (jobId, event) => {
       if (event.type === 'failed' && event.code === 'PROVIDER_LIMIT') await handleProviderQuotaFailure(jobId,event).catch(()=>undefined);
@@ -1526,6 +1649,10 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       }
       if (event.type === 'failed') freeMode?.noteJobFailed(jobId, event.message);
       options.publish?.({ type: 'agentEvent', jobId, event });
+      // The end of a distill run: the app parses the output and saves the facts (a job that is not a distill run changes nothing).
+      if (event.type === 'completed' || event.type === 'failed' || event.type === 'cancelled') {
+        await sessionDistill.handleEvent(jobId, event).catch((error: unknown) => options.audit?.failure(diagnosticFailure('agent', 'persist', error)));
+      }
       if (event.type === 'started' || event.type === 'completed' || event.type === 'failed' || event.type === 'cancelled') {
         await publishSnapshot().catch(() => undefined);
       }
@@ -1545,14 +1672,31 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     // attachmentService is created below; the resolver reads it only when a LINE reply job runs.
     createReplyContextResolver({ database: options.pool, attachments: { resolveReadyPath: (attachmentId) => attachmentService.resolveReadyPath(attachmentId),
       downloadById: (attachmentId, signal) => attachmentService.downloadById(attachmentId, signal) } }),
-    { accountSources, failover, tasks: new AgentTaskRepository(options.pool), ...(options.agentUpgradeNotice ? { upgradeNotice: options.agentUpgradeNotice } : {}), residentTurnTimeoutMs: agentRuntime.turnTimeoutSeconds * 1000, residentStallMs: agentRuntime.turnStallSeconds * 1000,
+    { accountSources, failover, attachmentAutoAttemptLimit: () => conversationSettings.attachmentAutoAttemptLimit, tasks: new AgentTaskRepository(options.pool), ...(options.agentUpgradeNotice ? { upgradeNotice: options.agentUpgradeNotice } : {}), residentTurnTimeoutMs: agentRuntime.turnTimeoutSeconds * 1000, residentStallMs: agentRuntime.turnStallSeconds * 1000,
       // Decision D1: a job with a committed LINE send is never replayed by the self-heal.
       committedLineSends: (jobId) => messages.countJobLineSends(jobId),
+      // The Claude sub-agents of a LINE main Agent job (agent_workers).
+      workers: agentWorkerRepository,
+      // The app workers of a Codex main Agent job: the row at the start and the end of a worker job, and the report of every ended worker.
+      workerRuns: { started: (jobId) => agentWorkerService.started(jobId), ended: (jobId, status) => agentWorkerService.ended(jobId, status), settle: () => agentWorkerService.settle() },
       // An interim segment (the text of a step before a tool call) goes out at once through the delivery path of the final reply.
-      sendInterimText: (input) => delivery.sendInterim(input.jobId, input.text, input.firstOfRun),
+      sendInterimText: (input) => delivery.sendInterim(input.jobId, input.text, input.firstOfRun, input.kind),
+      // A job that is interrupted or cancelled: its queued sends are not sent.
+      dropQueuedSends: (jobId) => delivery.dropQueuedSends(jobId),
+      // A steer echo: the absorbed message is the subject (the reply quote target) of the later sends of the job.
+      setJobSubject: (jobId, messageId) => delivery.setJobSubject(jobId, messageId),
+      outputGate,
       isFreeModeJob: (jobId) => freeModeStore.isFreeModeJob(jobId),
       // The reply plan: a job that sent a reply_item answer is never replayed; the check at the end queues one follow-up turn.
       replyPlan,
+      // Segment mode (spec 14): the setting is read once per job; the runner reads the points and the text of a supplement message.
+      segmentMode: () => settings.getConversationSegmentMode(),
+      segmentItems: new ConversationReplyItemsRepository(options.pool),
+      itemSourceText: async (accountId, messageId) => (await messages.loadTurnMessageContents(accountId, [messageId]))[0]?.text ?? null,
+      // The Turn review: writes the Dialogue State after a completed direct-chat Turn and finds the points that the reply did not answer.
+      turnReview,
+      // The Session side of a job made from a conversation Turn (claim, end of the Turn).
+      conversationTurns,
       // The waiting external sessions in the prompt of the Primary Admin's direct-chat job (forward_to_session).
       waitingSessionsSection: (accountId) => externalSessionService.waitingSessionsSection(accountId),
       // The work note of the chat of a LINE job, as a data block after the prompt.
@@ -1572,6 +1716,9 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
             ? { accountId: job.sessionKey.accountId, chatType: job.sessionKey.chatType, chatId: job.sessionKey.chatId } : null;
         return chat ? await settings.getConversationCodexModel(chat) : null;
       } });
+  // The start gate stays closed (no job is claimed) until the restart gate of the conversation runtime opens (see `restartGate`).
+  agentService.closeStartGate();
+  if (options.segmentResume) options.segmentResume.check = (request) => agentService.validateResumeSegment(request);
   providerQuotaService = new ProviderQuotaService((provider, account) => agentService.queryQuota(provider, account));
   if (options.accountsDirectory) {
     accountSourceService = new AccountSourceService({ repository: accountSources, bridge: options.agent, accountsDirectory: options.accountsDirectory,
@@ -1582,6 +1729,10 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       onDiagnostic: (code, sourceId) => options.audit?.failure({ ...diagnosticFailure('agent', 'execute'), detail: `${code}:${sourceId}` }) });
   }
   agentService.setStatusRotationIntervalSeconds(conversationSettings.agentStatusRotationIntervalSeconds);
+  // The app workers of the Codex main Agent: start_worker, the end of a worker job, and the report of its result to the main Agent.
+  agentWorkerService = new AgentWorkerService({ agents, workers: agentWorkerRepository,
+    publish: (projection) => agentService.publishCommittedStatus(projection), kick: (key) => agentService.kick(key),
+    stopJobs: (jobIds) => agentService.stopWorkerJobs(jobIds), log: (line) => console.info(line) });
   stopAgentService = onceCleanup(() => agentService.shutdown());
   startupCleanup.add(stopAgentService);
   // A closed resident process (reap, reset, exit) gives its MCP token back.
@@ -1591,18 +1742,22 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   options.agent.setRelayTarget?.((key) => agentService.hasRelayTarget(key));
   const unsubscribeAutonomousReply = options.agent.onAutonomousReply?.((event) => { void agentService.relayAutonomousReply(event); });
   if (typeof unsubscribeAutonomousReply === 'function') startupCleanup.add(unsubscribeAutonomousReply);
-  // Auto-Slim (CliTalkAgent stream_json_host.rs reap_idle_sessions): when an idle resident is reaped and its transcript or turn count is
-  // over the limit, forget the stored provider session id, so the next turn starts a new, small session instead of a resume.
+  // A background Claude sub-agent of a LINE main Agent job: register it, close it when it ends, mark it interrupted when its process closes.
+  const unsubscribeSubagent = options.agent.onSubagentEvent?.((event) => { void agentService.handleSubagentEvent(event); });
+  if (typeof unsubscribeSubagent === 'function') startupCleanup.add(unsubscribeSubagent);
+  // The idle and capacity reap of a resident process (CliTalkAgent stream_json_host.rs reap_idle_sessions): Auto-Slim (when its transcript or turn
+  // count is over the limit, forget the stored provider session id, so the next turn starts a new, small session instead of a resume), the
+  // checkpoint of the Agent (the same cut), and the distill of the Turns that were not distilled yet. A failover, a self-heal, a reset and an
+  // exit are not reaps: they do not come here. Every part is best effort.
   const unsubscribeResidentReaped = options.agent.onResidentReaped?.((reaped) => {
-    void (async () => {
-      const reason = slimReason(reaped.turnsCompleted, transcriptBytes(reaped.capturedSessionId, reaped.cwd, homeDirectoryFrom(process.env), undefined, reaped.claudeConfigDir),
-        { enabled: agentRuntime.autoSlimEnabled, maxTurns: agentRuntime.autoSlimMaxTurns, maxBytes: agentRuntime.autoSlimMaxTranscriptBytes });
-      if (reason === undefined || reaped.capturedSessionId === undefined) return;
-      const parsed = parseResidentKey(reaped.key);
-      if (parsed === null) return;
-      const cleared = await agents.clearExternalSession(residentSessionKey(parsed.identity), parsed.generation, reaped.capturedSessionId);
-      options.audit?.failure({ ...diagnosticFailure('agent', 'persist', undefined, 'recovered'), detail: `auto_slim:${reason}:${cleared ? 'cleared' : 'kept'}` });
-    })().catch((error: unknown) => options.audit?.failure(diagnosticFailure('agent', 'persist', error)));
+    void handleResidentReaped(reaped, {
+      slimReason: (event) => slimReason(event.turnsCompleted, transcriptBytes(event.capturedSessionId, reaped.cwd, homeDirectoryFrom(process.env), undefined, reaped.claudeConfigDir),
+        { enabled: agentRuntime.autoSlimEnabled, maxTurns: agentRuntime.autoSlimMaxTurns, maxBytes: agentRuntime.autoSlimMaxTranscriptBytes }),
+      clearExternalSession: (identity, generation, capturedSessionId) => agents.clearExternalSession(residentSessionKey(identity), generation, capturedSessionId),
+      checkpointExecuted: (identity, nowMs) => checkpoint.executed(identity, nowMs),
+      distill: (target) => sessionDistill.distill(target),
+      audit: (detail) => options.audit?.failure({ ...diagnosticFailure('agent', 'persist', undefined, 'recovered'), detail }),
+      now: () => Date.now() }).catch((error: unknown) => options.audit?.failure(diagnosticFailure('agent', 'persist', error)));
   });
   if (typeof unsubscribeResidentReaped === 'function') startupCleanup.add(unsubscribeResidentReaped);
   // A resident spawn at the limit with no reapable resident still runs; the audit gets a diagnostic.
@@ -1625,6 +1780,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   }, options.attachmentRoot, 4, async (attachmentId) => {
     options.publish?.({ type: 'attachmentChanged', attachmentId });
     void publishSnapshot().catch(() => undefined);
+    // A job that waited for this attachment gets ONE download-complete continuation once the attachment is ready, failed or expired (and the job has ended).
+    void agentService.settleAttachmentWaits({ attachmentId }).catch(() => undefined);
   }, (error, identity) => options.audit?.failure(parseSafeDiagnostic(error) ?? diagnosticFailure('attachment', 'execute', error), identity), async (accountId) =>
     (await options.pool.query<{ status: string }>('SELECT status FROM line_accounts WHERE account_id=$1', [accountId])).rows[0]?.status === 'connected',
   Math.random, (result) => recordAttachmentServerResult(options, result),
@@ -1648,7 +1805,26 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     recordVerification: recordBridgeVerification,
   } : undefined,
   // An expired attachment is recovered from the local Downloads folder first. No network is used.
-  { downloadsDir: path.join(homedir(), 'Downloads'), store: createBridgeAttachmentStore({ root: options.attachmentRoot, broker: attachmentBroker }) });
+  { downloadsDir: path.join(homedir(), 'Downloads'), store: createBridgeAttachmentStore({ root: options.attachmentRoot, broker: attachmentBroker }) },
+  // An External Monitor file is taken from the local official LINE data first. The collector only reads that folder.
+  (() => {
+    const cacheRoot = defaultOfficialCacheRoot();
+    if (!cacheRoot) return undefined;
+    return {
+      collector: new OfficialCacheCollector({ cacheRoot, store: createBridgeAttachmentStore({ root: options.attachmentRoot, broker: attachmentBroker }),
+        // A new 16-byte copy for each call. The collector clears it.
+        ...(options.officialThumbKeys ? { thumbKeyProvider: (accountId: string) => options.officialThumbKeys!.getKey(accountId) } : {}) }),
+      // Names only. The detail is the source kind. It never holds a key, an id, a name or a path.
+      recordExtract: (record: { accountId: string; attachmentId: string; correlationId: string; code: LocalCacheResultCode; sourceKind: 'saved' | 'original' | 'original_preview' | 'thumbnail' | null }): void => {
+        if (closing) return;
+        options.audit?.observed('local_media_cache_extract', { initiator: 'system', accountId: record.accountId, requestId: record.attachmentId,
+          correlationId: record.correlationId, resultCode: record.code,
+          diagnostic: { operation: 'attachment', stage: 'read', detail: record.sourceKind ?? 'none', recovery: 'none',
+            category: record.code === 'LOCAL_CACHE_READY' || record.code === 'LOCAL_CACHE_THUMB_READY' ? 'unknown' : record.code === 'LOCAL_CACHE_NOT_CACHED' ? 'unavailable'
+              : record.code === 'LOCAL_CACHE_KEY_MISSING' ? 'authentication_required' : 'invalid_input' } });
+      },
+    };
+  })());
   stopAttachmentService = onceCleanup(() => attachmentService.shutdown());
   startupCleanup.add(stopAttachmentService);
   stopAttachmentStorageService = onceCleanup(() => attachmentStorageService.shutdown());
@@ -1656,6 +1832,33 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   attachmentStorageService.start();
   attachmentService.setAutomaticAttemptLimit(conversationSettings.attachmentAutoAttemptLimit);
   void attachmentService.backfillBlockReasons();
+  // One background sweep of the local official LINE data for External Monitor files that are not ready. It does not block the start.
+  attachmentService.startOfficialCacheSweep();
+  // The thumbnail key of the Primary Admin account is probed at start and again after a LINE build change.
+  // Each run probes at most once for each build. A stored key makes the sweep run once more. Errors stay inside the probe.
+  const cacheRootForProbe = defaultOfficialCacheRoot();
+  if (options.officialThumbKeys && cacheRootForProbe) {
+    const thumbProbeAbort = new AbortController();
+    startupCleanup.add(() => thumbProbeAbort.abort());
+    const thumbProbe = new OfficialThumbKeyProbe({
+      keys: options.officialThumbKeys,
+      reader: () => ensureOfficialSnapshotImporter(),
+      listSources: (accountId, limit) => messages.listRecentExternalThumbnailSources(accountId, limit),
+      cacheRoot: cacheRootForProbe,
+      onKeyReady: () => { if (!closing) attachmentService.startOfficialCacheSweep(); },
+    });
+    const runThumbProbe = (): void => {
+      if (closing) return;
+      void (async () => {
+        const admin = await options.pool.query<{ account_id: string }>("SELECT account_id FROM line_accounts WHERE product_role='PRIMARY_ADMIN' LIMIT 1");
+        const accountId = admin.rows[0]?.account_id;
+        if (accountId) await thumbProbe.probeIfNeeded(accountId, thumbProbeAbort.signal);
+      })().catch(() => undefined);
+    };
+    runThumbProbe();
+    const unsubscribeThumbProbe = options.officialBuildTrust?.onChange(runThumbProbe);
+    if (unsubscribeThumbProbe) startupCleanup.add(unsubscribeThumbProbe);
+  }
   // One repair for every reader of a ready attachment file: a bad file moves its row out of ready and starts a new download.
   const attachmentIntegrity = createAttachmentIntegrity({ repository: messages,
     attemptLimit: () => conversationSettings.attachmentAutoAttemptLimit,
@@ -1940,19 +2143,21 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   // Turn gate of the direct chat: the queued chat jobs of the chat stay held until the person finished the turn (Jev question, else a fixed quiet window).
   const jevTurnJudge = jevSettings ? new JevTurnJudge({ settings: jevSettings, usage: jevUsage,
     onUnavailable: (code) => { options.audit?.failure({ operation: 'agent', stage: 'response', category: code === 'jev_timeout' ? 'timeout' : 'unavailable', recovery: 'retry', detail: code }); } }) : undefined;
+  // The one Jev turn question: the old turn gate and the conversation Session both use it.
+  const judgeTurn = async (key: import('@line-agent/contracts').WritableConversationKey, turnContext: { silenceSeconds: number }): Promise<TurnVerdict | TurnJudgment> => {
+    if (!jevTurnJudge) return 'unavailable';
+    try {
+      const ownMid = (await accounts.getAccount(key.accountId))?.ownMid ?? null;
+      const recent = await messages.listRecentChatMessages({ accountId: key.accountId, chatType: key.chatType, chatId: key.chatId,
+        beforeOccurredAt: new Date(Date.now() + 60_000).toISOString(), excludeMessageId: '', windowMinutes: 30, limit: 12 });
+      if (recent.length === 0) return 'unavailable';
+      const result = await jevTurnJudge.judge(recent.map((row) => ({ occurredAt: new Date(row.occurredAt),
+        sender: ownMid !== null && row.senderId === ownMid ? 'Agent' : row.senderDisplayName || 'person', kind: row.kind, text: row.text ?? '' })), turnContext.silenceSeconds);
+      return result.kind === 'decided' ? { verdict: result.verdict, probability: result.probability } : 'unavailable';
+    } catch { return 'unavailable'; }
+  };
   const directTurnGate = new DirectTurnGate({
-    judge: async (key, turnContext): Promise<TurnVerdict | TurnJudgment> => {
-      if (!jevTurnJudge) return 'unavailable';
-      try {
-        const ownMid = (await accounts.getAccount(key.accountId))?.ownMid ?? null;
-        const recent = await messages.listRecentChatMessages({ accountId: key.accountId, chatType: key.chatType, chatId: key.chatId,
-          beforeOccurredAt: new Date(Date.now() + 60_000).toISOString(), excludeMessageId: '', windowMinutes: 30, limit: 12 });
-        if (recent.length === 0) return 'unavailable';
-        const result = await jevTurnJudge.judge(recent.map((row) => ({ occurredAt: new Date(row.occurredAt),
-          sender: ownMid !== null && row.senderId === ownMid ? 'Agent' : row.senderDisplayName || 'person', kind: row.kind, text: row.text ?? '' })), turnContext.silenceSeconds);
-        return result.kind === 'decided' ? { verdict: result.verdict, probability: result.probability } : 'unavailable';
-      } catch { return 'unavailable'; }
-    },
+    judge: judgeTurn,
     // Local main-process log only: no message text, no MID, no chat id.
     log: (line) => console.info(line),
     hold: (key) => agentService.holdQueue(key),
@@ -1960,6 +2165,212 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     onTurn: (key, turnMessages) => taskChatLink.settleTurn(key, turnMessages),
     onError: (error) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); } });
   startupCleanup.add(() => directTurnGate.dispose());
+  // New LINE jobs that a transaction committed (the ingest path and the conversation RESPOND): publish the status for the UI and show AMAZING once.
+  function publishCommittedLineStatuses(statuses: ReadonlyArray<{ accountId: string; chatType: import('@line-agent/contracts').ConversationKey['chatType']; chatId: string; sourceMessageId: string | null;
+    jobId: string; status: AgentJobStatusProjection['status']; revision: string }>): void {
+    for (const projection of statuses) {
+      if (isWritableChatType(projection.chatType)) {
+        publishAgentJobStatus({ ...projection, chatType: projection.chatType, sourceType: 'line' });
+        // Best effort and detached: a queued LINE job shows AMAZING once; this never blocks or fails ingest.
+        try { agentService.noteQueued({ ...projection, chatType: projection.chatType }); } catch { /* display only */ }
+      }
+    }
+  }
+  // Conversation runtime (design 12-b): the Buffer judge and RESPOND of the direct chats. LineService feeds it the live messages of a direct chat.
+  // The repository writes every conversation event and gives it one `[conv] event=<type>` line (no message text, no MID, no chat id).
+  const conversationRepository = new ConversationRepository(options.pool, { log: (line) => console.info(`[conv] ${line}`) });
+  const conversationWiring = createConversationWiring({ messages, settings, admins, friendWhitelist, workspace, taskChat: taskChatLink,
+    conversations: conversationRepository });
+  // `/stop`, `/new` and the UI actions: the jobs of the chat are cancelled in the database inside the application transaction (with the Session change);
+  // the ids are recorded with the LINE command and returned for the physical stop (AgentService.stopChat and resetChat with the ids).
+  // Lock order: queue lock, Session row (the caller holds both), provider session rows, then the job rows.
+  // `/new` and the UI new session (`includeSharedRoom`) also cancel the jobs of the shared Agent room while the room shares the chat.
+  // The Interrupt Controller (CANCEL of a mid-turn message) uses the same function.
+  const cancelConversationJobs = async (client: import('pg').PoolClient, key: { accountId: string; chatId: string }, cancelOptions?: { includeSharedRoom?: boolean }): Promise<string[]> => {
+    // The close path (`includeSharedRoom`) also creates the missing provider rows here, so the generation bump after the cancel inserts no row.
+    await agents.lockChatProviderSessions(client, { chatType: 'direct', chatId: key.chatId },
+      cancelOptions?.includeSharedRoom ? { create: { accountId: key.accountId } } : undefined);
+    // All jobs of all scopes (the chat, the shared room) first, all pending turns last (lock order: jobs, then pending turns).
+    const pendingScopes: FailoverScope[] = [];
+    const chatJobs = await agents.cancelConversationJobs({ accountId: key.accountId, chatType: 'direct', chatId: key.chatId }, client, pendingScopes);
+    const roomJobs = cancelOptions?.includeSharedRoom ? await agents.cancelSharedRoomJobs(client, key, pendingScopes) : [];
+    await agents.supersedePendingTurns(client, pendingScopes);
+    return [...chatJobs, ...roomJobs].map((item) => item.jobId);
+  };
+  // The Interrupt Controller (design 14): a message that comes while a Turn runs.
+  // The port is late bound: `agentService` is built before this point, but the wrapper reads it at call time (the same pattern as boundTurnsPort).
+  const turnInterruptPort: TurnInterruptPort = {
+    steer: (jobId, text, messageIds) => agentService.turnInterruptPort().steer(jobId, text, messageIds),
+    interrupt: (jobId, action) => agentService.turnInterruptPort().interrupt(jobId, action),
+    stopWorkers: (jobIds) => agentService.stopWorkerJobs(jobIds),
+    roomBusy: (jobId) => agentService.turnInterruptPort().roomBusy(jobId),
+    isSegmentJob: (jobId) => agentService.isSegmentJob(jobId),
+    addItems: (jobId, messages) => agentService.addItems(jobId, messages),
+  };
+  const jevMidTurnJudge = jevSettings ? new JevMidTurnJudge({ settings: jevSettings, usage: jevUsage }) : undefined;
+  // INSERT with an attachment: the files are copied into the job folder (the Turn rule) before the steer; a file that is not ready makes the batch QUEUE.
+  const prepareSteerAttachments = createSteerAttachmentPreparer({ database: options.pool,
+    attachments: { resolveReadyPath: (attachmentId) => attachmentService.resolveReadyPath(attachmentId) } });
+  const interruptController = new InterruptController({
+    prepareAttachments: async (input) => {
+      const access = agentService.runFileAccess(input.jobId);
+      if (!access) return input.messages.some((message) => ['image', 'video', 'audio', 'file'].includes(message.kind)) ? { ready: false } : { ready: true, paths: new Map() };
+      return prepareSteerAttachments({ ...input, workspacePath: access.workspacePath });
+    },
+    repository: conversationRepository, replyItems: new ConversationReplyItemsRepository(options.pool),
+    loadMessages: (accountId, messageIds) => conversationWiring.loadTurnMessages(accountId, messageIds),
+    judge: jevMidTurnJudge ?? { judge: async () => ({ kind: 'unavailable', code: 'jev_not_configured' }) },
+    port: turnInterruptPort, cancelJobs: cancelConversationJobs,
+    log: (line) => console.info(line) });
+  outputGateSettle.whenSettled = (sessionId, timeoutMs) => interruptController.whenSettled(sessionId, timeoutMs);
+  startupCleanup.add(() => interruptController.dispose());
+  const conversation = new ConversationService({
+    interrupt: interruptController,
+    // Gated: no judge starts and no RESPOND runs before the restart gate below is open (messages are stored meanwhile).
+    gated: true,
+    // `/new`: the close (Session closed, generation + 1), the reset (old jobs cancelled, resident stopped), then the distill of the OLD generation
+    // (the command handler of LineService calls it in this order). A job that completed during the reset is in the old generation and is read.
+    distillRetired: async (key, retired) => {
+      for (const provider of ['claude', 'codex'] as const) {
+        const generation = retired[provider];
+        if (generation !== undefined) await sessionDistill.distill({ kind: 'chat', chatId: key.chatId, provider, generation });
+      }
+    },
+    // The close raises the provider session generation (database value) in the closing transaction. With the command message it also marks the
+    // route as applied, so the reset does not raise it again: one `/new` is one increment.
+    cancelJobs: cancelConversationJobs,
+    bumpGeneration: (client, key, commandMessageId) => agents.bumpConversationGeneration(client, key, commandMessageId),
+    repository: conversationRepository, jobs: messages, judge: judgeTurn,
+    resolveAdmission: (key, senderId) => conversationWiring.resolveAdmission(key, senderId),
+    activeBinding: async (accountId) => {
+      const bound = lineService.binding(accountId);
+      return bound ? { workerInstanceId: bound.workerInstanceId, controlEpoch: bound.controlEpoch } : null;
+    },
+    loadTurnMessages: (accountId, messageIds) => conversationWiring.loadTurnMessages(accountId, messageIds),
+    turnContext: (key, messageIds) => conversationWiring.turnContext(key, messageIds),
+    onJobQueued: async (key, jobId, firstMessageId, status, messageIds) => {
+      const chat = { accountId: key.accountId, chatType: 'direct' as const, chatId: key.chatId };
+      // The job status for the UI (and the AMAZING reaction), the same path as a job that the ingest made.
+      const projection = (await agents.listLineJobStatus(chat, [firstMessageId])).find((item) => item.jobId === jobId);
+      if (projection && projection.sourceType === 'line') publishCommittedLineStatuses([projection]);
+      if (status === 'queued') agentService.kick(chat);
+      // A job that failed at its creation (workspace failure) runs no chat: the rules wake the tasks now. A queued job wakes the tasks at its end
+      // (step B5 calls conversationWiring.wakeTurnTasks from the job-end port).
+      else for (const messageId of messageIds) taskChatLink.wakeByRules({ ...chat, messageId });
+    },
+    // A `/new` or UI new session that cancelled an open Turn: the job callback finds a closed Session, so the tasks of the Turn wake here.
+    onTurnEnded: (turn) => conversationWiring.wakeTurnTasks(turn),
+    // Local main-process log only: `[conv]` lines have no message text, no MID and no chat id (the same writer as the reply plan).
+    log: (line) => console.info(line) });
+  startupCleanup.add(() => conversation.dispose());
+  // The Session side of a Turn job. The end of a Turn wakes the tasks of the Turn (the Session is already moved).
+  const conversationPortDeps: ConversationRuntimePortDeps = {
+    repository: conversationRepository, service: conversation, jobs: agents,
+    failoverEnabled: () => failoverRouting.enabled(),
+    isJobActive: (jobId) => agentService.isJobActive(jobId),
+    onTurnEnded: (turn) => conversationWiring.wakeTurnTasks(turn),
+    // A generation that starts judges the messages that came before it existed.
+    interrupt: interruptController,
+    log: (line) => console.info(line) };
+  conversationTurnsPort = createConversationTurnsPort(conversationPortDeps);
+  // The periodic settle (restart: false) starts only after the restart gate is open. One run at a time: a tick skips while the run before it
+  // is not finished. A failure is logged and the interval goes on.
+  const CONVERSATION_SETTLE_INTERVAL_MS = 60_000;
+  let conversationSettleRunning = false;
+  /** The settle run in progress. It never rejects. stopPeriodicWork awaits it. */
+  let conversationSettleRun: Promise<void> | undefined;
+  let conversationSettleTimer: ReturnType<typeof setInterval> | undefined;
+  /** True after stopPeriodicWork: the restart gate may open late, and it must not start the periodic work again. */
+  let periodicWorkStopped = false;
+  function runConversationSettle(): Promise<void> {
+    if (closing || conversationSettleRunning) return Promise.resolve();
+    conversationSettleRunning = true;
+    const run = (async () => {
+      try { await settleConversationTurns(conversationPortDeps, { restart: false }); } catch (error) {
+        console.warn(`[conv] settle failed ${error instanceof Error ? error.name : 'error'}`);
+      } finally { conversationSettleRunning = false; conversationSettleRun = undefined; }
+    })();
+    conversationSettleRun = run;
+    return run;
+  }
+  // After the gate is open: the skill tidy (every day). It runs once at the start, one run at a time; a failure is logged and the next tick
+  // tries again.
+  const skillTidyTask = createPeriodicTask({ name: 'skill tidy', intervalMs: 24 * 3_600_000, run: () => new AgentSkillRepository(options.pool).tidySkills(new Date()),
+    isClosing: () => closing, log: (line) => console.warn(line) });
+  // The backfill of the memory vectors (every 5 minutes, 50 rows at most per run). It does nothing when the embedder is not ready.
+  const memoryBackfillTask = createPeriodicTask({ name: 'memory backfill', intervalMs: 5 * 60_000,
+    run: async () => {
+      if (!memoryEmbedder) return;
+      const result = await new AgentMemoryRepository(options.pool, { embedder: memoryEmbedder }).backfillEmbeddings({ limit: 50 });
+      if (!result.ready) return;
+      if (result.embedded > 0) console.info(`[memory-embedder] backfill embedded=${result.embedded} remaining=${result.remaining}`);
+    },
+    isClosing: () => closing, log: (line) => console.warn(line) });
+  // The one stop of all periodic work that uses the database pool (settle, skill tidy, memory backfill) and of the memory embedder. It stops
+  // every timer, disposes the embedder for good (an open embed call returns null, so a backfill run ends fast), and awaits the run in
+  // progress of each task. Both close paths (start-up failure and normal shutdown) await it before the pool closes.
+  const stopPeriodicWork = async (): Promise<void> => {
+    periodicWorkStopped = true;
+    if (conversationSettleTimer) clearInterval(conversationSettleTimer);
+    conversationSettleTimer = undefined;
+    const ended = [skillTidyTask.stop(), memoryBackfillTask.stop(), conversationSettleRun ?? Promise.resolve()];
+    await memoryEmbedder?.dispose();
+    await Promise.allSettled(ended);
+  };
+  startupCleanup.add(stopPeriodicWork);
+  // The restart gate. Until it is open: the Agent service claims no job (start gate), the conversation service starts no judge and runs no
+  // RESPOND (messages are stored), the delivery service sends nothing, and the periodic settle does not run. The pass: interrupted-state
+  // recovery, pending-turn recovery, the restart settle, the pending commands, the Session recovery. A failed step is retried
+  // with the judge timing (5 fast tries, then every 60 s) from that step on. The gate opens only after the last step succeeded.
+  const restartGate = createRestartGate({
+    steps: [
+      // Running jobs become `interrupted` and `sending` deliveries become `unknown`. It is the first step: every later step reads that state.
+      { name: 'interrupted_state', run: () => agents.recoverInterruptedState().catch((error: unknown) => {
+        options.audit?.failure(diagnosticFailure('agent', 'recover', error));
+        throw error;
+      }) },
+      // Claude sub-agents that were running when the app stopped are interrupted (the app stop could not write them).
+      { name: 'worker_subagents', run: () => agentWorkerRepository.interruptRunningSubagents().then((count) => {
+        if (count > 0) console.info(`[worker] end kind=claude_subagent status=interrupted count=${count}`);
+      }).catch((error: unknown) => {
+        options.audit?.failure(diagnosticFailure('agent', 'recover', error));
+        throw error;
+      }) },
+      // CliTalkAgent PendingFailoverStore load path (TODO 5.8): a turn that was replaying at the restart needs a confirmation.
+      { name: 'pending_turns', run: () => pendingTurnRepository.recoverAfterRestart().catch((error: unknown) => {
+        options.audit?.failure(diagnosticFailure('agent', 'recover', error));
+        throw error;
+      }) },
+      { name: 'settle', run: () => settleConversationTurns(conversationPortDeps, { restart: true }) },
+      // The pending (unapplied) `/stop` and `/new` commands apply here, in arrival order, before the gate opens: no judge, RESPOND or claim has run.
+      // It comes after the settle on purpose: a job that the settle put back to queued is then cancelled by the command that came after it.
+      { name: 'commands', run: () => lineService.applyPendingCommands() },
+      { name: 'recover', run: () => conversation.recover() },
+    ],
+    onOpen: () => {
+      if (periodicWorkStopped) return;
+      conversation.openGate();
+      agentService.openStartGate();
+      delivery.openGate();
+      conversationSettleTimer = setInterval(() => { void runConversationSettle(); }, CONVERSATION_SETTLE_INTERVAL_MS);
+      conversationSettleTimer.unref?.();
+      skillTidyTask.start();
+      // The model loads in the worker; the first backfill run (at once) returns while it is not ready.
+      memoryEmbedder?.start();
+      memoryBackfillTask.start();
+    },
+    // The queued jobs are claimed now (the pumps that asked for a start meanwhile already started). A failed scan is retried until it works.
+    // The attachment waits of jobs that ended before the restart and whose attachment settled meanwhile (a handled wait never runs again).
+    afterOpen: [{ name: 'queued_jobs', run: () => agentService.recoverQueued() }, { name: 'attachment_waits', run: () => agentService.settleAttachmentWaits() },
+      // The workers whose job ended before the restart (interrupted or never written) are closed, and every waiting worker report is settled.
+      { name: 'worker_reports', run: () => agentWorkerService.recover() }],
+    isClosing: () => closing,
+    schedule: (run, delayMs) => {
+      const timer = setTimeout(() => { recoveryTimers.delete(timer); run(); }, delayMs);
+      timer.unref?.();
+      recoveryTimers.add(timer);
+    },
+    log: (line) => console.warn(line) });
   lineService = new LineService(accounts, messages, settings,
     { send: async (command) => { await sendLineCommand(command); } }, agentService, options.secretStore, attachmentService,
     async (envelope, secretCandidate, ownMid, capturedBinding) => {
@@ -1995,15 +2406,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       || await friendEnrollment.classify(envelope, candidate, ownMid)
       || await ownQr.classify(envelope, ownMid)
       || await updateCommand.classify(envelope, ownMid),
-    (statuses) => {
-      for (const projection of statuses) {
-        if (isWritableChatType(projection.chatType)) {
-          publishAgentJobStatus({ ...projection, chatType: projection.chatType, sourceType: 'line' });
-          // Best effort and detached: a queued LINE job shows AMAZING once; this never blocks or fails ingest.
-          try { agentService.noteQueued({ ...projection, chatType: projection.chatType }); } catch { /* display only */ }
-        }
-      }
-    }, permissionCommands,
+    publishCommittedLineStatuses, permissionCommands,
     (changes) => {
       if (closing) return;
       void track(async () => {
@@ -2059,13 +2462,15 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       }
     }, options.appVersion,
     new TodoCommandService({ store: todoRepository, onChanged: () => { if (!closing) options.publish?.({ type: 'todosChanged' }); } }),
-    directTurnGate, taskChatLink);
+    directTurnGate, taskChatLink, conversation);
   lineServiceReady = true;
   delivery = new DeliveryService(agents, {
     binding: (accountId) => options.workers.binding(accountId),
     waitModeAck: (accountId, mode, timeoutMs) => options.workers.waitModeAck(accountId, mode, timeoutMs),
     send: sendLineCommand,
-  }, canWriteLine, (diagnostic, identity) => options.audit?.failure(diagnostic, identity), redactLineText);
+  }, canWriteLine, (diagnostic, identity) => options.audit?.failure(diagnostic, identity), redactLineText, outputGate);
+  // A delivery claim (`pending` → `sending`) before the interrupted-state recovery would be reset to `unknown`: the service waits for the restart gate.
+  delivery.closeGate();
   stopDelivery = onceCleanup(() => delivery.shutdown());
   startupCleanup.add(stopDelivery);
   // Queued jobs are reclaimed only after the MCP listener is bound (see below) so their capability can be minted.
@@ -2438,6 +2843,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       || current.workerInstanceId !== binding.workerInstanceId || current.controlEpoch !== binding.controlEpoch
       || !lineService.isAuthenticatedReady(current) || !options.workers.isCurrentActiveControlBinding(current)) return;
     await delivery.recoverPending(binding.accountId);
+    // The Sessions that waited for a binding judge again. While the restart gate is closed the judge waits for it (ConversationService gate).
+    conversation.bindingRestored(binding.accountId);
     if ((await accounts.getAccount(binding.accountId))?.productRole !== 'AGENT') return;
     if (signal?.aborted || closing || !lineService.isAuthenticatedReady(current)
       || !options.workers.isCurrentActiveControlBinding(current)) return;
@@ -2741,8 +3148,31 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
            AND EXISTS (SELECT 1 FROM line_accounts la WHERE la.account_id=a.account_id AND la.product_role='PRIMARY_ADMIN')
            AND EXISTS (SELECT 1 FROM message_source_provenance p WHERE p.account_id=a.account_id AND p.message_id=a.message_id AND p.origin='EXTERNAL_MONITOR')`,
         [accountId, changed.map((row) => row.chatType), changed.map((row) => row.chatId), changed.map((row) => row.messageId), EXTERNAL_BRIDGE_AUTO_MAX_AGE_MS]);
+      // The bridge verification starts at once. A local success makes the row `ready`. The bridge download then stops at its status guard
+      // (the claim needs `queued` or `failed`).
       for (const row of rows.rows) void attachmentService.verifyNewExternalAttachment(row.attachment_id).catch(() => undefined);
     } catch { /* A queue error must not change monitoring. The row waits for a user click. */ }
+  };
+
+  /**
+   * Local official cache collection for the new External Monitor attachments of the Primary Admin (image, video, audio and file).
+   * It uses the same account, source and new-message conditions as the bridge query above, with more kinds. It runs in parallel with the bridge.
+   * It never runs inside the ingest transaction. Errors never reach the monitor.
+   */
+  const collectNewExternalAttachmentsLocally = async (accountId: string, changed: ReadonlyArray<{ chatType: string; chatId: string; messageId: string }>): Promise<void> => {
+    if (closing || changed.length === 0) return;
+    try {
+      const rows = await options.pool.query<{ attachment_id: string }>(
+        `SELECT a.attachment_id FROM attachments a JOIN messages m ON m.account_id=a.account_id AND m.chat_type=a.chat_type
+           AND m.chat_id=a.chat_id AND m.message_id=a.message_id
+         WHERE a.account_id=$1 AND a.status='queued' AND a.kind IN ('image','video','audio','file') AND a.chat_type IN ('direct','group','room','community')
+           AND (a.chat_type,a.chat_id,a.message_id) IN (SELECT * FROM unnest($2::text[],$3::text[],$4::text[]))
+           AND m.occurred_at >= now() - ($5::integer * interval '1 millisecond')
+           AND EXISTS (SELECT 1 FROM line_accounts la WHERE la.account_id=a.account_id AND la.product_role='PRIMARY_ADMIN')
+           AND EXISTS (SELECT 1 FROM message_source_provenance p WHERE p.account_id=a.account_id AND p.message_id=a.message_id AND p.origin='EXTERNAL_MONITOR')`,
+        [accountId, changed.map((row) => row.chatType), changed.map((row) => row.chatId), changed.map((row) => row.messageId), EXTERNAL_BRIDGE_AUTO_MAX_AGE_MS]);
+      for (const row of rows.rows) void attachmentService.collectFromOfficialCache(row.attachment_id).catch(() => undefined);
+    } catch { /* A collection error must not change monitoring. The row waits for the sweep or a user click. */ }
   };
 
   /**
@@ -2885,6 +3315,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         // Only after the first full round (not the backlog) and only for rows that this commit changed.
         if (poll.dispatchEligible === true && !committed.replayed) {
           void queueNewExternalAttachments(input.accountId, committed.changedMessages);
+          void collectNewExternalAttachmentsLocally(input.accountId, committed.changedMessages);
           void queueBridgeIdentityProof(input.accountId, input.ownMid, committed.changedMessages);
         }
         // The repository commits this cursor atomically with the page. Advance
@@ -3969,9 +4400,13 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       // A task run lives on the task queue (its events are read with the key of that queue).
       const accountLessKey = async (jobId: string) => {
         const sourceType = (await agents.getJob(jobId))?.sourceType;
-        return sourceType === 'schedule' ? AGENT_SCHEDULE_QUEUE_KEY : sourceType === 'task' ? AGENT_TASK_QUEUE_KEY : AGENT_ROOM_KEY;
+        return sourceType === 'schedule' ? AGENT_SCHEDULE_QUEUE_KEY : sourceType === 'task' ? AGENT_TASK_QUEUE_KEY : sourceType === 'worker' ? AGENT_WORKER_QUEUE_KEY : AGENT_ROOM_KEY;
       };
-      if (request.type === 'stopAgentRoomJob') { await agentService.stopJob(await accountLessKey(request.jobId), request.jobId); await publishSnapshot(); return accepted(request.requestId); }
+      if (request.type === 'stopAgentRoomJob') {
+        // A worker job (Agent record origin `worker`) stops through the worker cancellation: the row and the job in one transaction, then the process.
+        if (!await agentWorkerService.stopByJobId(request.jobId)) await agentService.stopJob(await accountLessKey(request.jobId), request.jobId);
+        await publishSnapshot(); return accepted(request.requestId);
+      }
       if (request.type === 'retryAgentRoomJob') {
         if (!await agentService.retryJob(await accountLessKey(request.jobId), request.jobId)) return failure(request.requestId, JOB_NOT_RETRYABLE, JOB_NOT_RETRYABLE_MESSAGE);
         await publishSnapshot(); return accepted(request.requestId);
@@ -3980,15 +4415,45 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         const eventsKey = await accountLessKey(request.jobId);
         const events = eventsKey === AGENT_SCHEDULE_QUEUE_KEY ? await agentService.getScheduleJobEvents(request.jobId)
           : eventsKey === AGENT_TASK_QUEUE_KEY ? await agentService.getJobEvents(AGENT_TASK_QUEUE_KEY, request.jobId)
+          : eventsKey === AGENT_WORKER_QUEUE_KEY ? await agentService.getJobEvents(AGENT_WORKER_QUEUE_KEY, request.jobId)
           : await agentService.getRoomJobEvents(request.jobId);
         return { type: request.type, requestId: request.requestId, ok: true, events };
       }
-      if (request.type === 'stopJob') { await agentService.stopJob(request, request.jobId); await publishSnapshot(); return accepted(request.requestId); }
+      if (request.type === 'stopJob') {
+        // UI stop of a direct chat job is `/stop` for the Session (design 01): pending messages are ignored and the unsent segments are cancelled.
+        // One transaction (queue lock, then Session lock) checks the target, cancels the jobs of the chat in the database and changes the Session: the
+        // target is right when the job is the active job of the open Session or its Turn is the active Turn (a continuation job counts). The physical
+        // stop is for exactly the returned job ids. When the target is not right (a newer Session, a closed Session) the Session stays and only the job stops.
+        if (request.chatType === 'direct') {
+          const job = await agents.getJob(request.jobId);
+          if (job && job.sourceType === 'line' && job.accountId === request.accountId && job.chatId === request.chatId) {
+            const stopped = await conversation.stopForJob({ accountId: request.accountId, chatId: request.chatId }, job.jobId, job.turnId ?? null);
+            if (stopped) {
+              await agentService.stopChat(request, { jobIds: stopped.jobIds, replay: false });
+              await publishSnapshot(); return accepted(request.requestId);
+            }
+          }
+        }
+        await agentService.stopJob(request, request.jobId);
+        // The open workers of the chat stop with the job, the same as in stopForJob (rows and worker jobs in one transaction, then the processes).
+        if (request.chatType === 'direct') await agentWorkerService.stopChatWorkers({ accountId: request.accountId, chatType: 'direct', chatId: request.chatId });
+        await publishSnapshot(); return accepted(request.requestId);
+      }
       if (request.type === 'retryJob') {
         if (!await agentService.retryJob(request, request.jobId)) return failure(request.requestId, JOB_NOT_RETRYABLE, JOB_NOT_RETRYABLE_MESSAGE);
         await publishSnapshot(); return accepted(request.requestId);
       }
-      if (request.type === 'newSession') { await agentService.resetChat(request); await publishSnapshot(); return accepted(request.requestId); }
+      if (request.type === 'newSession') {
+        if (request.chatType === 'direct') {
+          // The UI "new session" of a direct chat is `/new` (design 13). One transaction (queue lock, then Session lock) cancels the jobs of the chat,
+          // closes the Session that is open at lock time and raises the generation. Then the physical stop of exactly the returned jobs, and the
+          // distill of the retired generation.
+          const outcome = await conversation.closeForCommand({ accountId: request.accountId, chatId: request.chatId }, `ui-new:${request.requestId}`, { ui: true });
+          await agentService.resetChat(request, undefined, { jobIds: outcome.jobIds });
+          if (outcome.closed) await conversation.distillRetired(outcome.closed);
+        } else await agentService.resetChat(request);
+        await publishSnapshot(); return accepted(request.requestId);
+      }
       if (request.type === 'getJobEvents') return { type: request.type, requestId: request.requestId, ok: true, events: await agentService.getJobEvents(request, request.jobId) };
       if (request.type === 'searchMessages') {
         const input = request.query;
@@ -4662,7 +5127,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       if (target.type === 'attachment') {
         const item = await messages.getAttachment(target.attachmentId);
         if (!item || item.accountId !== target.accountId || item.chatType !== target.chatType || item.chatId !== target.chatId
-          || item.kind !== 'image' || item.status !== 'ready') return serve(null);
+          || item.kind !== 'image') return serve(null);
+        // A not-ready image gets its preview file from the preview service, or nothing when it has none.
         return serve(lineMedia.attachmentSource(target.attachmentId, target));
       }
       if (target.type === 'albumPhoto') return serve(lineMedia.albumPhotoSource(target.albumId, target.photoId, target));
@@ -4709,7 +5175,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         reply_account_picture_path: string | null;
         reply_text: string | null; reply_kind: string | null;
         sender_picture_path: string | null; account_picture_path: string | null;
-        attachments: Array<{ id: string; kind: 'image' | 'video' | 'audio' | 'file'; name: string; mimeType: string | null; sizeBytes: number | null; status: string; canRetryManually: boolean; blockReason?: string | null }>;
+        attachments: Array<{ id: string; kind: 'image' | 'video' | 'audio' | 'file'; name: string; mimeType: string | null; sizeBytes: number | null; status: string; canRetryManually: boolean; blockReason?: string | null; previewKind?: string | null }>;
       }>(`SELECT m.message_id,m.reply_to_message_id,m.sender_id,la.own_mid,
           ${ownMessageSql('m', 'la')} AS is_own,
           ${SENDER_NAME_SQL} resolved_sender_name,
@@ -4727,6 +5193,9 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
                 AND NOT EXISTS (SELECT 1 FROM message_source_provenance p WHERE p.account_id=a.account_id
                   AND p.message_id=a.message_id AND p.origin='EXTERNAL_MONITOR') THEN 'queued' ELSE a.status END,
             'blockReason',CASE WHEN a.status='queued' AND a.error = ANY($6::text[]) THEN a.error END,
+            'previewKind',CASE WHEN a.status <> 'ready' AND a.kind = 'image' THEN (SELECT s.source_kind FROM external_attachment_sources s
+                WHERE s.attachment_id = a.attachment_id AND s.source_status = 'thumb_ready' AND s.thumbnail_relative_path IS NOT NULL
+                  AND s.source_kind IN ('original_preview','thumbnail')) END,
             'canRetryManually',(la.status='connected' AND (m.occurred_at >= now() - interval '7 days' OR NOT EXISTS (SELECT 1 FROM message_source_provenance p
                 WHERE p.account_id=a.account_id AND p.message_id=a.message_id AND p.origin='EXTERNAL_MONITOR'))
               AND (a.status='expired' OR (a.status='failed' AND (a.retry_count >= $5 OR a.retry_after='infinity'::timestamptz
@@ -4819,6 +5288,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         attachments: (detail?.attachments ?? []).map((attachment) => ({ id: attachment.id, kind: attachment.kind, name: attachment.name,
           mimeType: attachment.mimeType ?? 'application/octet-stream', sizeBytes: Number(attachment.sizeBytes ?? 0), status: attachment.status,
           canRetryManually: attachment.canRetryManually,
+          ...(attachment.previewKind === 'original_preview' || attachment.previewKind === 'thumbnail' ? { previewKind: attachment.previewKind } : {}),
           ...(isAttachmentBlockReason(attachment.blockReason) ? { blockReason: attachment.blockReason } : {}) })) }); });
       return { messages: timeline, olderCursor: page.nextCursor };
     },
@@ -4900,6 +5370,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       manualMediaAdmission.shutdown();
       return shutdownPromise ??= (async () => {
         const errors: unknown[] = [];
+        // First: the embedder ends, so no save or search of a memory waits for it while AgentService stops.
+        await disposeMemoryEmbedder().catch((error: unknown) => { errors.push(error); });
         externalImportOwner?.abort.abort();
         identityReadAbort?.abort();
         const collect = (results: PromiseSettledResult<unknown>[]) => {
@@ -4910,6 +5382,10 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
           () => chatResources.shutdown(),
           () => ownAvatarRefreshScheduler?.shutdown(),
           () => { for (const timer of recoveryTimers) clearTimeout(timer); recoveryTimers.clear(); },
+          // The Buffer judges stop first: no RESPOND may create a job while the job service and the database pool close.
+          // It also awaits the runs in progress and disposes the memory embedder. The list is awaited before the pool closes.
+          stopPeriodicWork,
+          () => conversation.dispose(),
           () => failoverProbe?.stop(),
           // Before AgentService shuts down: no schedule may submit a job into a closing Agent service.
           stopAgentSchedules,
@@ -4927,6 +5403,9 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         while (inFlight.size) await Promise.allSettled([...inFlight]);
 
         collect(await owners);
+        // AgentService is stopped: the distill saves in progress end before the pool closes.
+        await sessionDistill.drain();
+        await turnReview.drain();
         errors.push(...await runCleanupInOrder([
           () => lineService.idleRoomEffects(),
           () => options.audit?.flush(),
@@ -4948,9 +5427,9 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   }
   await options.beforeMcpListen?.();
   await mcpHttpServer.start();
-  // CliTalkAgent PendingFailoverStore load path (TODO 5.8): a turn that was replaying at the restart needs a confirmation. This runs before the queued jobs are reclaimed.
-  await pendingTurnRepository.recoverAfterRestart().catch((error: unknown) => { options.audit?.failure(diagnosticFailure('agent', 'recover', error)); });
-  await agentService.recoverQueued();
+  // The restart gate: pending-turn recovery, the restart settle, the Session recovery. After the last step succeeded it opens the job claims
+  // and the judges and reclaims the queued jobs. A failed step is retried in the background (the start-up goes on; no job runs meanwhile).
+  await restartGate.run();
   // P5 D27: every 30 s the blocked sources are probed and the exhausted pending turns replay; every 300 s all sources are refreshed.
   // The loop starts after the recovery above, so its first tick comes 30 s later.
   failoverProbe = new ProviderFailoverProbe({

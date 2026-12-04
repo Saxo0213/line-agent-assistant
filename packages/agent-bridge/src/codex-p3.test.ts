@@ -5,6 +5,9 @@ import {codexArguments,codexResumeNotFound,isValidCodexModel} from './codex.js';
 import type {ProcessSpec,RunningProcess} from './process-runner.js';
 import {cleanup,request,temporaryDirectory} from './test-support.js';
 
+/** Codex local memory features are off for every run (`-c`, so that an unknown name in a later Codex version cannot fail the run). */
+const MEMORY_OFF=['-c','features.memories=false','-c','features.chronicle=false'];
+
 let root:string;
 beforeEach(async()=>{root=await temporaryDirectory();});
 afterEach(async()=>{await cleanup(root);});
@@ -34,15 +37,15 @@ const validResume={validateResumeSession:async()=>({status:'valid' as const})};
 describe('codexArguments order',()=>{
   const base=request('codex','C:\\ws');
   it('puts the fixed options first and ends with -',()=>{
-    expect(codexArguments(base,'C:\\ws')).toEqual(['exec','--json','--skip-git-repo-check','--ignore-user-config','--sandbox','workspace-write','-']);
+    expect(codexArguments(base,'C:\\ws')).toEqual(['exec','--json','--skip-git-repo-check','--ignore-user-config','--sandbox','workspace-write',...MEMORY_OFF,'-']);
   });
   it('puts fresh images before --sandbox and the model after the sandbox options',()=>{
     expect(codexArguments({...base,model:' gpt-5.1 ',imagePaths:['C:\\ws\\a.png']},'C:\\ws')).toEqual(
-      ['exec','--json','--skip-git-repo-check','--ignore-user-config','--image=C:\\ws\\a.png','--sandbox','workspace-write','-m','gpt-5.1','-']);
+      ['exec','--json','--skip-git-repo-check','--ignore-user-config','--image=C:\\ws\\a.png','--sandbox','workspace-write',...MEMORY_OFF,'-m','gpt-5.1','-']);
   });
   it('puts resume and its images last',()=>{
     expect(codexArguments({...base,model:'gpt-5.1',resumeSessionId:'t-1',imagePaths:['C:\\ws\\a.png']},'C:\\ws')).toEqual(
-      ['exec','--json','--skip-git-repo-check','--ignore-user-config','--sandbox','workspace-write','-m','gpt-5.1','resume','t-1','--image=C:\\ws\\a.png','-']);
+      ['exec','--json','--skip-git-repo-check','--ignore-user-config','--sandbox','workspace-write',...MEMORY_OFF,'-m','gpt-5.1','resume','t-1','--image=C:\\ws\\a.png','-']);
   });
 });
 describe('isValidCodexModel',()=>{
@@ -74,6 +77,22 @@ describe('Codex one-shot run',()=>{
   it('maps a non-zero exit with the rollout error on stderr to RESUME_NOT_FOUND',async()=>{
     const events=await collect(bridge(fakeChild([],{stderr:'Error: failed to load rollout',code:1}),[],validResume).run(request('codex',root,{resumeSessionId:'t-1'})));
     expect(events.at(-1)).toMatchObject({type:'failed',code:'RESUME_NOT_FOUND',retryable:true});
+  });
+  it('runs a fresh run, then a resume of the same thread with the same job id (segment mode)',async()=>{
+    const specs:ProcessSpec[]=[];
+    const children=[fakeChild([{type:'thread.started',thread_id:'t-9'},message('plan'),{type:'turn.completed'}]),fakeChild([message('item'),{type:'turn.completed'}])];
+    const sequenced=new AgentCliBridge({enabled:true,workspaceRoots:[root],
+      resolver:{resolve:async()=>({file:'codex.exe',prefixArgs:[],version:'9.9.9',kind:'native' as const})},
+      runner:{start(spec){specs.push(spec);return children.shift()!;}},
+      validateResumeSession:async(input)=>({status:input.resumeSessionId==='t-9'?'valid' as const:'invalid' as const})});
+    const first=await collect(sequenced.run(request('codex',root)));
+    expect(first[0]).toMatchObject({type:'started',externalSessionId:'t-9'});
+    expect(first.at(-1)).toMatchObject({type:'completed',finalText:'plan'});
+    const second=await collect(sequenced.run(request('codex',root,{prompt:'next',resumeSessionId:'t-9'})));
+    expect(second.at(-1)).toMatchObject({type:'completed',finalText:'item'});
+    expect(specs).toHaveLength(2);
+    expect(specs[0]?.args).not.toContain('resume');
+    expect(specs[1]?.args).toEqual(expect.arrayContaining(['resume','t-9']));
   });
   it('keeps other failures when there is no resume id',async()=>{
     const events=await collect(bridge(fakeChild([],{stderr:'thread not found',code:1})).run(request('codex',root)));

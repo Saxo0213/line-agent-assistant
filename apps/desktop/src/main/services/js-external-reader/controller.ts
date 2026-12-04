@@ -9,7 +9,7 @@ import os from 'node:os';
 import type { Readable, Writable } from 'node:stream';
 import { FRAME_LIMITS, FrameDecoder, encodeFrame, validateFrameEnvelope, type DirectMonitorPage, type DirectTailWindow, type DirectUnreadCounts, type ImportCatalogPage, type ImportCursor, type ImportDirectoryPage,
   type ImportProgress, type ImportRow, type ImportSnapshotCompletion, type ImportSnapshotMetadata, type ImportSnapshotPage,
-  type OfficialIdentity, type ProtocolFrame } from './protocol.js';
+  parseThumbKey, type OfficialIdentity, type ProtocolFrame } from './protocol.js';
 import { verifyJsExternalReaderResources } from './resources.js';
 import { BuildTrustSession, FAILURE_BUILD_KEYS, INVENTORY_BUILD_KEYS } from './build-trust-session.js';
 import type { OfficialBuildTrustPort } from '../official-build-trust.js';
@@ -49,6 +49,16 @@ export type OfficialSourceInventoryVerdict = Readonly<{
   errorCode: string;
 }>;
 
+/** `read_thumb_key` outcome. `key` is 16 bytes; the caller protects it at once and never logs it. */
+export type ThumbKeyHandshake = Readonly<{
+  status: 'supported';
+  key: Buffer;
+  build: Readonly<{ version: string; bytes?: number; sha256: string }>;
+}> | Readonly<{
+  status: 'unsupported';
+  errorCode: string;
+}>;
+
 export type { OfficialIdentity };
 const MAX_OFFICIAL_CANDIDATES = 8;
 
@@ -72,7 +82,7 @@ const FIXTURE_CONSUMER_CLEANUP_MS = 1_000;
 const SAFE_INVENTORY_ERROR_CODES = new Set([
   'unsupported_build', 'build_rotation', 'candidate_missing', 'candidate_ambiguous', 'candidate_limit', 'process_missing',
   'process_ambiguous', 'process_limit', 'source_reparse_or_type', 'source_changed', 'source_too_large', 'source_io_error',
-  'owner_invalid', 'key_unavailable', 'snapshot_hot_journal', 'snapshot_source_changed',
+  'owner_invalid', 'key_unavailable', 'thumb_key_unavailable', 'thumb_key_not_found','snapshot_hot_journal', 'snapshot_source_changed',
   'snapshot_backup_failed', 'snapshot_backup_init_failed', 'snapshot_backup_no_progress', 'snapshot_source_unavailable',
   'snapshot_key_mismatch', 'snapshot_wal_no_commit', 'snapshot_wal_invalid',
   'snapshot_database_header_invalid', 'snapshot_size_limit', 'mid_or_schema_mismatch',
@@ -270,7 +280,7 @@ export class JsExternalReaderController {
     signal?: AbortSignal;
     buildTrust?: OfficialBuildTrustPort;
   }): Promise<OfficialSourceInventoryVerdict> {
-    return this.#officialSourceHandshake(input, 'verify_official_source');
+    return this.#officialSourceHandshake(input, 'verify_official_source') as Promise<OfficialSourceInventoryVerdict>;
   }
 
   /**
@@ -290,7 +300,34 @@ export class JsExternalReaderController {
     buildTrust?: OfficialBuildTrustPort;
     onPhase?(phase: 'locating' | 'reading_identity'): void;
   }): Promise<OfficialSourceInventoryVerdict> {
-    return this.#officialSourceHandshake(input, 'read_official_identity');
+    return this.#officialSourceHandshake(input, 'read_official_identity') as Promise<OfficialSourceInventoryVerdict>;
+  }
+
+  /**
+   * Read-only: asks the bridge for the account thumbnail key found in the pinned LINE process memory.
+   * `thumbBlocks` (2 to 8 blocks of 16 bytes) validate each candidate key. The key and the blocks
+   * never reach a log, an audit record or an error message.
+   */
+  async readThumbKeyHandshake(input: {
+    bridgePath: string;
+    requestRoot: string;
+    requestId: string;
+    deadlineUnixMs: number;
+    mainIdentity: OwnerProcessIdentity;
+    markerStore: OwnerReadyMarkerStore;
+    inspectProcess(pid: number): Promise<OwnerProcessIdentity | null>;
+    thumbBlocks: readonly Buffer[];
+    signal?: AbortSignal;
+    buildTrust?: OfficialBuildTrustPort;
+  }): Promise<ThumbKeyHandshake> {
+    if (!Array.isArray(input.thumbBlocks) || input.thumbBlocks.length < 2 || input.thumbBlocks.length > 8 ||
+        !input.thumbBlocks.every((block) => Buffer.isBuffer(block) && block.length === 16)) {
+      throw new Error('reader_request_invalid');
+    }
+    const outcome = await this.#officialSourceHandshake(input, 'read_thumb_key');
+    if (outcome.status === 'unsupported') return { status: 'unsupported', errorCode: outcome.errorCode };
+    if (!('key' in outcome)) throw new Error('reader_inventory_result_invalid');
+    return outcome;
   }
 
   async #officialSourceHandshake(input: {
@@ -302,18 +339,21 @@ export class JsExternalReaderController {
     mainIdentity: OwnerProcessIdentity;
     markerStore: OwnerReadyMarkerStore;
     inspectProcess(pid: number): Promise<OwnerProcessIdentity | null>;
+    thumbBlocks?: readonly Buffer[];
     signal?: AbortSignal;
     buildTrust?: OfficialBuildTrustPort;
     onPhase?(phase: 'locating' | 'reading_identity'): void;
-  }, operation: 'verify_official_source' | 'read_official_identity'): Promise<OfficialSourceInventoryVerdict> {
+  }, operation: 'verify_official_source' | 'read_official_identity' | 'read_thumb_key'): Promise<OfficialSourceInventoryVerdict | ThumbKeyHandshake> {
+    const thumbRead = operation === 'read_thumb_key';
     const identityRead = operation === 'read_official_identity';
+    const noExpectedMid = identityRead || thumbRead;
     // Phase callbacks stop once the session has ended; a throwing callback never affects the read.
     let sessionEnded = false;
     const phase = (value: 'locating' | 'reading_identity'): void => {
       if (sessionEnded || !input.onPhase) return;
       try { input.onPhase(value); } catch { /* progress is advisory */ }
     };
-    if (!identityRead && typeof input.expectedMid !== 'string') throw new Error('reader_request_invalid');
+    if (!noExpectedMid && typeof input.expectedMid !== 'string') throw new Error('reader_request_invalid');
     const trustSession = new BuildTrustSession(input.buildTrust);
     const resources = await verifyJsExternalReaderResources(path.dirname(input.bridgePath));
     const bridgePath = await realpath(input.bridgePath);
@@ -325,9 +365,11 @@ export class JsExternalReaderController {
     let runningChild: FixtureChild | undefined;
 
     phase('locating');
-    try { return await runOwnerReadySession({
-      requestRoot: input.requestRoot,
+    // The controller owns the thumbnail key until the whole session succeeds. Every later failure clears it.
+    let ownedThumbKey: Buffer | undefined;
+    try { const outcome: OfficialSourceInventoryVerdict | ThumbKeyHandshake = await runOwnerReadySession<OfficialSourceInventoryVerdict | ThumbKeyHandshake>({
       requestId: input.requestId,
+      requestRoot: input.requestRoot,
       deadlineUnixMs: sessionDeadlineUnixMs,
       mainIdentity: input.mainIdentity,
       bridgeImagePath: bridgePath,
@@ -359,7 +401,8 @@ export class JsExternalReaderController {
               throw new Error('reader_handshake_invalid');
             }
             await writeFrame(running, { version: 1, requestId, sequence: 1, type: 'init',
-              operation, ...(identityRead ? {} : { expectedMid: input.expectedMid }), deadlineUnixMs: sessionDeadlineUnixMs,
+              operation, ...(noExpectedMid ? {} : { expectedMid: input.expectedMid }), deadlineUnixMs: sessionDeadlineUnixMs,
+              ...(thumbRead ? { thumbBlocks: input.thumbBlocks!.map((block) => block.toString('base64')) } : {}),
               trust: await trustSession.trustForInit() }, FRAME_LIMITS.initBytes);
           },
           async sendOwnerReady(requestId: string) {
@@ -428,6 +471,23 @@ export class JsExternalReaderController {
             throw new Error('reader_close_invalid');
           return { status: 'unsupported', sourceAccessed: true, errorCode: result.errorCode };
         }
+        if (thumbRead) {
+          // The thumbnail key proves nothing about the database schema, so it never promotes a candidate build.
+          const key = validateFrameEnvelope(result, { requestId: input.requestId, expectedSequence: sequence,
+            allowedKeys: ['verdict', 'buildCode', 'buildVersion', 'buildSha256', 'thumbKey'] }) &&
+            result.type === 'result' && result.verdict === 'supported' && result.buildCode === first.buildCode &&
+            result.buildVersion === first.buildVersion && result.buildSha256 === first.buildSha256 &&
+            typeof result.buildVersion === 'string' && typeof result.buildSha256 === 'string'
+            ? parseThumbKey(result.thumbKey) : null;
+          if (!key) throw new Error('reader_inventory_result_invalid');
+          ownedThumbKey = key;
+          sequence++;
+          const thumbClosed = await frames.next(workDeadlineUnixMs, signal);
+          if (!validateFrameEnvelope(thumbClosed, { requestId: input.requestId, expectedSequence: sequence, allowedKeys: ['sourceAccessed'] }) ||
+              thumbClosed.type !== 'closed' || thumbClosed.sourceAccessed !== true) throw new Error('reader_close_invalid');
+          return { status: 'supported', key, build: { version: result.buildVersion as string,
+            ...(typeof first.buildBytes === 'number' ? { bytes: first.buildBytes } : {}), sha256: result.buildSha256 as string } };
+        }
         if (!validateFrameEnvelope(result, { requestId: input.requestId, expectedSequence: sequence,
               allowedKeys: ['verdict', 'buildCode', 'buildVersion', 'mappingCode', 'sourceDigest', 'liveReadState',
                 ...(identityRead ? ['mid', 'displayName', 'picturePath', 'candidateCount'] : [])] }) ||
@@ -461,7 +521,14 @@ export class JsExternalReaderController {
           ...(identity ? { identity } : {}),
         };
       },
-    }); } finally { sessionEnded = true; }
+    });
+      // The session and its cleanup finished: the caller now owns the key.
+      ownedThumbKey = undefined;
+      return outcome;
+    } catch (error) {
+      ownedThumbKey?.fill(0);
+      throw error;
+    } finally { sessionEnded = true; }
   }
 
   async readOfficialSnapshot(input: {

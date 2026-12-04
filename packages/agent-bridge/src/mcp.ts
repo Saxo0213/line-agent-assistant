@@ -1,4 +1,4 @@
-import {AGENT_TASK_TOOL_NAMES,REPLY_PLAN_TOOL_NAMES,type AgentMcpLaunch} from '@line-agent/contracts';
+import {AGENT_MEMORY_TOOL_NAMES,AGENT_TASK_TOOL_NAMES,AGENT_WORKER_TOOL_NAMES,REPLY_PLAN_TOOL_NAMES,type AgentMcpLaunch} from '@line-agent/contracts';
 
 /** Child-environment variable that carries the per-run internal MCP capability. */
 export const INTERNAL_MCP_TOKEN_ENV='LINEJS_INTERNAL_MCP_TOKEN';
@@ -17,13 +17,17 @@ export const claudePermissionPromptToolName=`mcp__${LINEJS_MCP_SERVER}__request_
  * todo_list and todo_update are offered to a job of the Primary Admin and to the desktop operator. todo_add is also offered to a chat job in a
  * group or room and to a schedule job of a forwarding rule.
  * reply_plan, reply_item and reply_item_skip are offered only to a LINE job in a direct chat that is not a free-mode job.
+ * start_worker, list_workers and stop_worker are offered only to a Codex main Agent job of the Primary Admin in a LINE direct chat (never to a member or a worker job).
+ * save_memory, search_memory, rate_memory, manage_skill, search_skills and set_session_state are offered only to a job
+ * that has a principal: a LINE job in a direct chat that is not a free-mode job (the chat partner) and an Agent room job (the Primary Admin).
  * codex_assist is offered to the desktop operator, the Primary Admin and a task job.
+ * delete_files is offered only to a LINE job that has at least one writable folder (a writable project folder, or its chat folder with chat_folder.write).
  * task_create, task_answer, task_list, task_get, task_cancel, task_events and task_update are offered to the desktop operator (internal:ui) and to the Primary Admin
  * (internal:primary_admin:*). task_get, task_events, task_stage, task_trigger_set, task_trigger_remove, task_ask, task_close, task_note_set and task_note_remove are offered to a task job
  * (internal:task:<taskId>). Claude refuses a tool that is not in this list (--permission-mode dontAsk) and Codex hides it (enabled_tools).
  * list_chat_notes and get_chat_note are not in this list: the internal tools/list never offers them (they are disabled).
  */
-export const LINEJS_MCP_TOOLS=['list_targets','query_target_messages','query_target_messages_by_time','list_active_chats','list_chat_albums','get_chat_album','read_message_attachment','query_agent_room_history','list_send_targets','send_to_target','list_schedules','create_schedule','update_schedule','delete_schedule','list_chat_download_folders','add_chat_download_folder','set_chat_download_folder_description','set_chat_default_download_folder','remove_chat_download_folder','forward_to_session','get_summary_guide','set_summary_guide','get_chat_rules','set_chat_rules','get_chat_notes','update_chat_notes','todo_list','todo_add','todo_update','codex_assist',...REPLY_PLAN_TOOL_NAMES,...AGENT_TASK_TOOL_NAMES] as const;
+export const LINEJS_MCP_TOOLS=['list_targets','query_target_messages','query_target_messages_by_time','list_active_chats','list_chat_albums','get_chat_album','read_message_attachment','query_agent_room_history','list_send_targets','send_to_target','list_schedules','create_schedule','update_schedule','delete_schedule','list_chat_download_folders','add_chat_download_folder','set_chat_download_folder_description','set_chat_default_download_folder','remove_chat_download_folder','forward_to_session','get_summary_guide','set_summary_guide','get_chat_rules','set_chat_rules','get_chat_notes','update_chat_notes','todo_list','todo_add','todo_update','codex_assist','delete_files',...REPLY_PLAN_TOOL_NAMES,...AGENT_MEMORY_TOOL_NAMES,...AGENT_TASK_TOOL_NAMES,...AGENT_WORKER_TOOL_NAMES] as const;
 /** Claude's qualified MCP tool names. */
 export const claudeMcpToolNames=()=>LINEJS_MCP_TOOLS.map(tool=>`mcp__${LINEJS_MCP_SERVER}__${tool}`);
 

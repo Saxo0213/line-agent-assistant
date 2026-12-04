@@ -101,7 +101,7 @@ export type TasksCopyKey = keyof typeof ENGLISH_TASKS_COPY;
 type TasksCopy = Record<TasksCopyKey, string>;
 
 export const TRADITIONAL_CHINESE_TASKS_COPY: TasksCopy = {
-  title: '委派任務',
+  title: '任務',
   listLabel: '任務清單',
   filterLabel: '任務篩選',
   filterOpen: '進行中',

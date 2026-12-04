@@ -189,6 +189,8 @@ database('Agent permissions, chat folders and folder links', () => {
     const adminJob = await seedJob('group', 'g1', 'mid-admin');
     expect((await callTool(userJob, 'query_target_messages')).messages.every((m) => m.chatId === 'g1')).toBe(true);
     expect((await callTool(adminJob, 'query_target_messages')).messages.map((m) => m.chatId)).toContain('g2');
+    // An internal tool call names its job in the audit row (the restart rerun rule reads it).
+    expect((await pool.query("SELECT 1 FROM mcp_agent_audit WHERE job_id = $1 AND action = 'TOOL_CALLED' AND disposition = 'ALLOWED'", [adminJob])).rowCount).toBeGreaterThan(0);
 
     await seedLegacy('EVERYONE', null, 'records.query_current_chat', 'DENY');
     await seedLegacy('USER', 'user-a', 'records.query_current_chat', 'ALLOW');

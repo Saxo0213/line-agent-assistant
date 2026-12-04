@@ -13,6 +13,10 @@ export interface ReadableAttachment {
   sizeBytes: number | null;
   sha256: string | null;
   status: McpReadMessageAttachmentOutput['status'];
+  /** True for a row of an External Monitor source. Such a row is never downloaded here. */
+  externalSource?: boolean;
+  /** The stored row reason (for example EXTERNAL_SOURCE_DOWNLOAD_UNAVAILABLE). */
+  error?: string | null;
 }
 
 /** Narrow view of the attachment store. The caller already checked that the job may read the attachment. */
@@ -22,6 +26,10 @@ export interface MessageAttachmentAccess {
   recoverFromLocalDownloads(attachmentId: string): Promise<'recovered' | 'not_found' | 'not_eligible'>;
   /** The only source of a stored file path. This module never builds one. */
   resolveReadyPath(attachmentId: string): Promise<string | null>;
+  /** The automatic download path (never the manual one). Resolves true when the file is stored. Absent: no download is started. */
+  downloadById?(attachmentId: string, signal?: AbortSignal): Promise<boolean>;
+  /** Registers the attachment for the download-complete continuation of the job (once per attachment and job). */
+  registerDownloadWait?(jobId: string, attachmentId: string): Promise<void>;
 }
 
 const MAX_SCAN_ENTRIES = 200;
@@ -32,6 +40,7 @@ const REASONS = {
   failed: 'The file is not on this computer. The download failed and no same file was found in the Downloads folder.',
   queued: 'The file is not on this computer yet. It has not been downloaded.',
   downloading: 'The file is still downloading. Try again later.',
+  downloadStarted: 'The file is downloading. When it is ready, the system gives it to you in a new turn.',
   missing: 'The stored file is missing on this computer.',
   tooLarge: `The file is larger than the ${Math.floor(AGENT_ATTACHMENT_LIMITS.maxFileBytes / (1024 * 1024))} MB limit for Agent files.`,
   workspace: 'The job workspace is not available.',
@@ -41,7 +50,11 @@ const REASONS = {
 
 /**
  * Gives one job a verified local copy of one attachment under `<workspace>/.agent-attachments/<jobId>/`.
- * An expired or failed attachment is first recovered from the local Downloads folder. Nothing is downloaded from LINE.
+ * An expired or failed attachment is first recovered from the local Downloads folder.
+ * When the attachment is still not ready and it is a system-login attachment that can download (queued, downloading or failed,
+ * not an External Monitor row, not EXTERNAL_SOURCE_DOWNLOAD_UNAVAILABLE), the call registers the download-complete continuation
+ * (`access.registerDownloadWait`), starts the automatic download path (`access.downloadById`, not awaited) and returns at once.
+ * Without `access.downloadById` nothing is downloaded.
  * A copy that already exists in the job directory with the same bytes is reused. No other file is overwritten.
  */
 export async function readMessageAttachmentForJob(
@@ -64,7 +77,17 @@ export async function readMessageAttachmentForJob(
   // Without a run directory or a file-read grant, the Agent could not open a copy, so no copy is made.
   if (!input.fileAccess) return unavailable(REASONS.workspace);
   if (!input.fileAccess.fileRead) return unavailable(REASONS.noFileRead);
-  if (known.status !== 'ready') return unavailable(REASONS[known.status]);
+  if (known.status !== 'ready') {
+    // A system-login attachment that can download: register the download-complete continuation, start the automatic download and return at once.
+    // The registration comes first, so a download that ends at once is not missed. Nothing waits for the download.
+    if (access.downloadById && known.externalSource !== true && known.error !== 'EXTERNAL_SOURCE_DOWNLOAD_UNAVAILABLE'
+      && (known.status === 'queued' || known.status === 'downloading' || known.status === 'failed')) {
+      await access.registerDownloadWait?.(input.jobId, input.attachmentId).catch(() => undefined);
+      void access.downloadById(input.attachmentId).catch(() => false);
+      return unavailable(REASONS.downloadStarted);
+    }
+    return unavailable(REASONS[known.status]);
+  }
   if (known.sizeBytes !== null && known.sizeBytes > AGENT_ATTACHMENT_LIMITS.maxFileBytes) return unavailable(REASONS.tooLarge);
   const source = await access.resolveReadyPath(input.attachmentId).catch(() => null);
   if (!source) return unavailable(REASONS.missing);

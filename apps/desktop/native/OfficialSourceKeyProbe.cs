@@ -42,8 +42,8 @@ internal static class OfficialSourceKeyProbe {
   // The whole scan finished and no candidate decrypted page 1. Still the "key_unavailable" wire code.
   // InvalidDataException is sealed, so the distinction rides in Exception.Data.
   const string KeyNotFoundMarker = "officialKeyNotFound";
-  static InvalidDataException KeyNotFound() {
-    InvalidDataException error = new InvalidDataException("key_unavailable");
+  static InvalidDataException KeyNotFound(string code = "key_unavailable") {
+    InvalidDataException error = new InvalidDataException(code);
     error.Data[KeyNotFoundMarker] = true;
     return error;
   }
@@ -93,24 +93,40 @@ internal static class OfficialSourceKeyProbe {
           filled += count;
         }
       }
+      HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+      return ScanProcess(source, environment, deadlineUtc, cancellation, scanProgress,
+        delegate(byte[] window, bool startIsBoundary, bool complete, ref int candidates) {
+          return ScanWindow(window, firstPage, seen, ref candidates, startIsBoundary, complete);
+        }, MaxCandidates, "key_unavailable", true);
+    } finally { Array.Clear(firstPage, 0, firstPage.Length); }
+  }
+
+  // Scans one window of process memory. It returns the validated secret, or null. `candidates` counts the
+  // distinct candidates that were tried.
+  internal delegate byte[] WindowScanner(byte[] window, bool startIsBoundary, bool complete, ref int candidates);
+
+  // The region and chunk loop of the pinned-process scan. The caller has checked the source already.
+  static byte[] ScanProcess(OfficialSourceInventoryResult source, IOfficialSourceInventoryEnvironment environment,
+      DateTime deadlineUtc, CancellationToken cancellation, Action<long> scanProgress, WindowScanner scanner,
+      int maxCandidates, string failureCode, bool markNotFound) {
       bool injected = false;
 #if READER_OFFICIAL_SOURCE_TEST
       injected = TestQueryRegion != null && TestReadMemory != null;
 #endif
       IntPtr process = injected ? IntPtr.Zero : OpenProcess(ProcessQueryInformation | ProcessVmRead, false, source.ProcessId);
-      if (!injected && process == IntPtr.Zero) throw new InvalidDataException("key_unavailable");
+      if (!injected && process == IntPtr.Zero) throw new InvalidDataException(failureCode);
       try {
         VerifyCurrentHandle(process, source, injected);
         OfficialSourceInventory.RequireSameSource(source, environment);
         Stopwatch clock = Stopwatch.StartNew();
         long scanned = 0, address = 0;
         int candidates = 0;
+        bool incompleteRead = false;
 #if READER_OFFICIAL_SOURCE_TEST
         bool firstRead = false;
 #endif
-        HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
         while (address >= 0 && address < 0x00007FFFFFFF0000L && scanned < MaxScanBytes &&
-            clock.ElapsedMilliseconds < 90000 && DateTime.UtcNow < deadlineUtc && candidates < MaxCandidates) {
+            clock.ElapsedMilliseconds < 90000 && DateTime.UtcNow < deadlineUtc && candidates < maxCandidates) {
           cancellation.ThrowIfCancellationRequested();
           MemoryRegion region = new MemoryRegion();
           if (injected) {
@@ -122,7 +138,7 @@ internal static class OfficialSourceKeyProbe {
           } else if (VirtualQueryEx(process, new IntPtr(address), out region,
               new UIntPtr((uint)Marshal.SizeOf(typeof(MemoryRegion)))).ToUInt64() == 0) break;
           long next = checked(region.BaseAddress.ToInt64() + (long)region.RegionSize.ToUInt64());
-          if (next <= address) throw new InvalidDataException("key_unavailable");
+          if (next <= address) throw new InvalidDataException(failureCode);
           uint protection = region.Protect & 0xff;
           bool readable = region.State == MemCommit && region.Type == MemPrivate &&
             (protection == 2 || protection == 4 || protection == 8 || protection == 0x20 ||
@@ -131,7 +147,7 @@ internal static class OfficialSourceKeyProbe {
           if (readable && size > 0 && size <= 128UL * 1024 * 1024) {
             byte[] carry = new byte[0];
             try {
-              for (ulong offset = 0; offset < size && scanned < MaxScanBytes && candidates < MaxCandidates &&
+              for (ulong offset = 0; offset < size && scanned < MaxScanBytes && candidates < maxCandidates &&
                    clock.ElapsedMilliseconds < 90000 && DateTime.UtcNow < deadlineUtc;) {
                 cancellation.ThrowIfCancellationRequested();
                 int length = (int)Math.Min(ChunkBytes, Math.Min(size - offset, (ulong)(MaxScanBytes - scanned)));
@@ -146,7 +162,7 @@ internal static class OfficialSourceKeyProbe {
                     ok = observed >= 0;
                     count = Math.Min(length, Math.Abs(observed));
 #else
-                    throw new InvalidDataException("key_unavailable");
+                    throw new InvalidDataException(failureCode);
 #endif
                   } else {
                     UIntPtr read;
@@ -154,6 +170,8 @@ internal static class OfficialSourceKeyProbe {
                       buffer, new UIntPtr((uint)length), out read);
                     count = (int)Math.Min((ulong)length, read.ToUInt64());
                   }
+                  // A failed or short read skips bytes of this region, so the scan can no longer prove that no key exists.
+                  if (!ok || count < length) incompleteRead = true;
                   if (ok && count > 0) {
                     scanned += count;
                     if (scanProgress != null) scanProgress(scanned);
@@ -163,8 +181,8 @@ internal static class OfficialSourceKeyProbe {
                     window = new byte[carry.Length + count];
                     Buffer.BlockCopy(carry, 0, window, 0, carry.Length);
                     Buffer.BlockCopy(buffer, 0, window, carry.Length, count);
-                    byte[] found = ScanWindow(window, firstPage, seen, ref candidates,
-                      offset == 0, count == length && offset + (ulong)length == size);
+                    byte[] found = scanner(window, offset == 0, count == length && offset + (ulong)length == size,
+                      ref candidates);
                     if (found != null) {
                       try {
                         cancellation.ThrowIfCancellationRequested();
@@ -189,12 +207,130 @@ internal static class OfficialSourceKeyProbe {
         }
         // Only a scan that ran out of memory to read while the deadline still held is a "no key found" outcome
         // worth one rescan; a deadline expiry or a scan cap stays the plain error.
-        if (DateTime.UtcNow < deadlineUtc && address >= 0 && scanned < MaxScanBytes && candidates < MaxCandidates &&
-            clock.ElapsedMilliseconds < 90000) throw KeyNotFound();
-        throw new InvalidDataException("key_unavailable");
+        if (markNotFound && DateTime.UtcNow < deadlineUtc && address >= 0 && scanned < MaxScanBytes && candidates < maxCandidates &&
+            clock.ElapsedMilliseconds < 90000) {
+          // The thumbnail scan reports "not found" only after every chunk was read in full.
+          if (failureCode == ThumbUnavailableCode) {
+            if (incompleteRead) throw new InvalidDataException(ThumbUnavailableCode);
+            throw KeyNotFound(ThumbNotFoundCode);
+          }
+          throw KeyNotFound();
+        }
+        throw new InvalidDataException(failureCode);
       } finally { if (!injected) CloseHandle(process); }
-    } finally { Array.Clear(firstPage, 0, firstPage.Length); }
   }
+
+  const int MaxThumbCandidates = 200000;
+  const int ThumbRunLength = 35;
+  // "thumb_key_not_found": the scan read all memory within budget and found no key. "thumb_key_unavailable": any other cause.
+  const string ThumbUnavailableCode = "thumb_key_unavailable";
+  const string ThumbNotFoundCode = "thumb_key_not_found";
+
+  // Finds the account thumbnail key in the pinned LINE process. A candidate is a maximal run of exactly 35 printable
+  // ASCII characters (ASCII, or UTF-16LE) whose first 32 characters are hex. The key is the MD5 of the 35 ASCII bytes.
+  // A key is valid only when it decrypts every block (AES-128-ECB, no padding) to a JPEG, PNG or GIF header.
+  // It does not read the database file.
+  internal static byte[] FindThumbKey(OfficialSourceInventoryResult source, IOfficialSourceInventoryEnvironment environment,
+      byte[][] blocks, DateTime deadlineUtc, CancellationToken cancellation) {
+    if (source == null || environment == null || blocks == null || blocks.Length < 2 || blocks.Length > 8)
+      throw new InvalidDataException("thumb_key_unavailable");
+    foreach (byte[] block in blocks) if (block == null || block.Length != 16) throw new InvalidDataException("thumb_key_unavailable");
+    cancellation.ThrowIfCancellationRequested();
+    OfficialSourceInventory.RequireSameSource(source, environment);
+    HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+    using (Aes aes = Aes.Create()) {
+      aes.Mode = CipherMode.ECB;
+      aes.Padding = PaddingMode.None;
+      return ScanProcess(source, environment, deadlineUtc, cancellation, null,
+        delegate(byte[] window, bool startIsBoundary, bool complete, ref int candidates) {
+          return ScanThumbWindow(window, blocks, aes, seen, ref candidates, startIsBoundary, complete);
+        }, MaxThumbCandidates, ThumbUnavailableCode, true);
+    }
+  }
+
+  internal static byte[] ScanThumbWindow(byte[] window, byte[][] blocks, Aes aes, HashSet<string> seen, ref int candidates,
+      bool startIsBoundary, bool complete) {
+    // ASCII, stride 1: every window offset is a possible unit start.
+    int runStart = -1;
+    for (int i = 0; i <= window.Length && candidates < MaxThumbCandidates; i++) {
+      bool printable = i < window.Length && IsPrintable(window[i]);
+      if (printable) { if (runStart < 0) runStart = i; continue; }
+      if (runStart < 0) continue;
+      int length = i - runStart;
+      bool leftKnown = runStart > 0 || startIsBoundary;
+      bool rightKnown = i < window.Length || complete;
+      int start = runStart;
+      runStart = -1;
+      if (length != ThumbRunLength || !leftKnown || !rightKnown) continue;
+      byte[] found = TryThumbCandidate(window, start, 1, blocks, aes, seen, ref candidates);
+      if (found != null) return found;
+    }
+    // UTF-16LE, stride 2: a unit is a printable byte followed by 0. Both byte parities are scanned.
+    for (int parity = 0; parity < 2; parity++) {
+      runStart = -1;
+      for (int j = parity; j <= window.Length && candidates < MaxThumbCandidates; j += 2) {
+        bool printable = j + 1 < window.Length && IsPrintable(window[j]) && window[j + 1] == 0;
+        if (printable) { if (runStart < 0) runStart = j; continue; }
+        if (runStart < 0) continue;
+        int length = (j - runStart) / 2;
+        bool leftKnown = runStart >= 2 || startIsBoundary;
+        // The unit at j is a complete non-run unit only when both of its bytes are inside the window.
+        bool rightKnown = j + 1 < window.Length || complete;
+        int start = runStart;
+        runStart = -1;
+        if (length != ThumbRunLength || !leftKnown || !rightKnown) continue;
+        byte[] found = TryThumbCandidate(window, start, 2, blocks, aes, seen, ref candidates);
+        if (found != null) return found;
+      }
+    }
+    return null;
+  }
+
+  static byte[] TryThumbCandidate(byte[] window, int start, int stride, byte[][] blocks, Aes aes, HashSet<string> seen,
+      ref int candidates) {
+    byte[] candidate = new byte[ThumbRunLength];
+    byte[] key = null;
+    try {
+      for (int n = 0; n < ThumbRunLength; n++) {
+        byte value = window[start + n * stride];
+        if (n < 32 && !((value >= '0' && value <= '9') || (value >= 'a' && value <= 'f') ||
+                        (value >= 'A' && value <= 'F'))) return null;
+        candidate[n] = value;
+      }
+      byte[] digest;
+      using (SHA256 hash = SHA256.Create()) digest = hash.ComputeHash(candidate);
+      string signature = Convert.ToBase64String(digest);
+      Array.Clear(digest, 0, digest.Length);
+      if (!seen.Add(signature)) return null;
+      candidates++;
+      using (MD5 md5 = MD5.Create()) key = md5.ComputeHash(candidate);
+      aes.Key = key;
+      using (ICryptoTransform decryptor = aes.CreateDecryptor()) {
+        foreach (byte[] block in blocks) {
+          byte[] decrypted = decryptor.TransformFinalBlock(block, 0, 16);
+          bool valid = decrypted.Length == 16 && IsImageHeader(decrypted);
+          Array.Clear(decrypted, 0, decrypted.Length);
+          if (!valid) {
+            Array.Clear(key, 0, key.Length);
+            return null;
+          }
+        }
+      }
+      byte[] result = key;
+      key = null;
+      return result;
+    } finally {
+      Array.Clear(candidate, 0, candidate.Length);
+      if (key != null) Array.Clear(key, 0, key.Length);
+    }
+  }
+
+  static bool IsImageHeader(byte[] plain) {
+    return (plain[0] == 0xFF && plain[1] == 0xD8 && plain[2] == 0xFF) ||
+      (plain[0] == 0x89 && plain[1] == 0x50 && plain[2] == 0x4E && plain[3] == 0x47) ||
+      (plain[0] == (byte)'G' && plain[1] == (byte)'I' && plain[2] == (byte)'F' && plain[3] == (byte)'8');
+  }
+  static bool IsPrintable(byte value) { return value >= 0x21 && value <= 0x7E; }
 
   static void VerifyCurrentHandle(IntPtr process, OfficialSourceInventoryResult source, bool injected) {
     if (injected) {

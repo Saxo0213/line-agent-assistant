@@ -81,6 +81,8 @@ export const KOREAN_DESKTOP_COPY_PART3 = {
   unsupportedMessageTypeArg0: '지원하지 않는 메시지 유형({arg0})',
   lineSticker: 'LINE 스티커',
   imagePreviewUnavailable: '이미지 미리보기를 사용할 수 없습니다',
+  attachmentPreviewLabel: '미리보기',
+  attachmentThumbnailLabel: '썸네일',
   imageAttachment: '이미지 첨부 파일',
   reply: '답장',
   sendFailed: '전송 실패',

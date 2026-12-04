@@ -599,7 +599,8 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
         if (!state || state.routeKey !== routeKey || state.messageId !== merged.messageId) return attachment;
         changed = true;
         return { ...attachment, kind: state.kind, name: state.name, mimeType: state.mimeType,
-          sizeBytes: state.sizeBytes, status: state.status, canRetryManually: state.canRetryManually, blockReason: state.blockReason ?? undefined };
+          sizeBytes: state.sizeBytes, status: state.status, canRetryManually: state.canRetryManually, blockReason: state.blockReason ?? undefined,
+          previewKind: state.previewKind ?? undefined };
       });
       return changed ? { ...merged, attachments } : merged;
     });
@@ -709,7 +710,8 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
             }
             reconciledAttachments.current.set(attachmentId, { routeKey: keyString, messageId: target.messageId,
               kind: state.kind, name: state.name, mimeType: state.mimeType, sizeBytes: state.sizeBytes,
-              status: state.status, canRetryManually: state.canRetryManually, blockReason: state.blockReason ?? undefined });
+              status: state.status, canRetryManually: state.canRetryManually, blockReason: state.blockReason ?? undefined,
+              previewKind: state.previewKind ?? undefined });
             failedAttachmentRefreshes.current.delete(attachmentId);
           }
           setAttachmentRefreshErrorRoute((current) => current === keyString && failedAttachmentRefreshes.current.size === 0 ? null : current);
@@ -724,10 +726,11 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
                 const state = byId.get(attachment.id);
                 const next = state && !pendingAttachmentRefreshes.current.has(attachment.id)
                   ? { ...attachment, kind: state.kind, name: state.name, mimeType: state.mimeType,
-                    sizeBytes: state.sizeBytes, status: state.status, canRetryManually: state.canRetryManually, blockReason: state.blockReason ?? undefined }
+                    sizeBytes: state.sizeBytes, status: state.status, canRetryManually: state.canRetryManually, blockReason: state.blockReason ?? undefined,
+                    previewKind: state.previewKind ?? undefined }
                   : attachment;
                 if (next !== attachment && (next.kind !== attachment.kind || next.name !== attachment.name || next.mimeType !== attachment.mimeType
-                  || next.sizeBytes !== attachment.sizeBytes || next.status !== attachment.status || next.canRetryManually !== attachment.canRetryManually || next.blockReason !== attachment.blockReason)) messageChanged = true;
+                  || next.sizeBytes !== attachment.sizeBytes || next.status !== attachment.status || next.canRetryManually !== attachment.canRetryManually || next.blockReason !== attachment.blockReason || next.previewKind !== attachment.previewKind)) messageChanged = true;
                 return next;
               });
               return messageChanged ? { ...item, attachments } : item;
@@ -1329,6 +1332,10 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
                 </div>}
                 {(!message.deleted || recalledOriginal) && message.attachments.filter((attachment) => !message.deleted || attachment.status === 'ready').map((attachment) => <div className={`attachment-wrap${attachment.status === 'ready' ? ' ready' : ''}`} key={attachment.id}>
                   {attachment.kind === 'image' && attachment.status === 'ready' && <LineMediaImage api={api} enabled attachment={{ key: route, attachmentId: attachment.id }} revision={`${attachment.status}:${attachment.sizeBytes}`} fallback={desktopText('imagePreviewUnavailable')} className="inline-attachment-image" alt={attachment.name || desktopText('imageAttachment')} />}
+                  {attachment.kind === 'image' && attachment.status !== 'ready' && attachment.previewKind && <span className="attachment-preview-wrap">
+                    <LineMediaImage api={api} enabled attachment={{ key: route, attachmentId: attachment.id }} revision={`${attachment.status}:${attachment.sizeBytes}:${attachment.previewKind}`} fallback={desktopText('imagePreviewUnavailable')} className="inline-attachment-image" alt={attachment.name || desktopText('imageAttachment')} />
+                    <span className="attachment-preview-badge">{desktopText(attachment.previewKind === 'thumbnail' ? 'attachmentThumbnailLabel' : 'attachmentPreviewLabel')}</span>
+                  </span>}
                   {attachment.kind === 'image' && attachment.status === 'ready'
                     ? null
                     : <FileAttachmentCard attachment={(() => { const view = externalAttachmentView(attachment, route?.chatType ?? '', account.downloadBridge);

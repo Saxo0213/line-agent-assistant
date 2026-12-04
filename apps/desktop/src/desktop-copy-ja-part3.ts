@@ -80,6 +80,8 @@ export const JAPANESE_DESKTOP_COPY_PART3: Partial<Record<keyof typeof ENGLISH_DE
   unsupportedMessageTypeArg0: '未対応のメッセージ形式（{arg0}）',
   lineSticker: 'LINE スタンプ',
   imagePreviewUnavailable: '画像をプレビューできません',
+  attachmentPreviewLabel: 'プレビュー',
+  attachmentThumbnailLabel: 'サムネイル',
   imageAttachment: '画像の添付ファイル',
   reply: '返信',
   sendFailed: '送信に失敗しました',

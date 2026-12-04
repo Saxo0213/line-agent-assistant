@@ -30,6 +30,9 @@ export function isReservedEnvironmentName(name:string):boolean {
 /** Child-environment variable that tells Claude Code where Git Bash is. */
 export const CLAUDE_GIT_BASH_PATH_ENV='CLAUDE_CODE_GIT_BASH_PATH';
 
+/** Hard cap in ms for a foreground Bash command of the Claude child (default and maximum); `run_in_background` commands are not limited. */
+export const CLAUDE_BASH_FOREGROUND_MAX_MS=60_000;
+
 /**
  * Path of Git Bash for the Claude child. Port of CliTalkAgent `git_bash_env` (session_spawn.rs).
  * A parent value is used only when it is an absolute path to an existing file named bash.exe.

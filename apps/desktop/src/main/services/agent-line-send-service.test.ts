@@ -313,13 +313,13 @@ describe('items', () => {
 
   it('splits long text at 4900 characters and sends the parts in order', async () => {
     expect(statuses(await submit([{ type: 'text', text: 'a'.repeat(4900) + 'b'.repeat(100) }]))).toEqual(['sent']);
-    expect(worker.sent.map((entry) => entry.text!.length)).toEqual([4900, 100]);
+    expect(worker.sent.map((entry) => entry.text!.length)).toEqual([4900, 105]);
     // A forwarded message may be longer than one tool item.
     worker.sent.length = 0;
     repo.messages.set('m-long', { kind: 'text', text: 'a'.repeat(4900) + 'b'.repeat(4900) + 'c'.repeat(200), masked: false, attachments: [] });
     expect(statuses(await submit([{ type: 'message', accountId: ACCOUNT, chatType: 'group', chatId: 'g-team', messageId: 'm-long' }], { jobId: 'job-2' }))).toEqual(['sent']);
-    expect(worker.sent.map((entry) => entry.text!.length)).toEqual([4900, 4900, 200]);
-    expect(worker.sent.map((entry) => entry.text![0])).toEqual(['a', 'b', 'c']);
+    expect(worker.sent.map((entry) => entry.text!.length)).toEqual([4900, 4900, 210]);
+    expect(worker.sent.map((entry) => entry.text![0])).toEqual(['a', '【', '【']);
   });
 
   it('forwards archived text, image and file messages', async () => {
@@ -676,7 +676,7 @@ describe('system text (system message schedules)', () => {
 
   it('splits text over the per-message limit and sends the parts in order', async () => {
     expect(await send('a'.repeat(4900) + 'b'.repeat(100))).toEqual({ status: 'sent' });
-    expect(worker.sent.map((entry) => entry.text!.length)).toEqual([4900, 100]);
+    expect(worker.sent.map((entry) => entry.text!.length)).toEqual([4900, 105]);
     expect(repo.audit).toHaveLength(1);
   });
 

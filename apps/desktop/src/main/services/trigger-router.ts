@@ -2,6 +2,7 @@ import type { AgentLiveliness, AgentProvider, InboundEnvelope } from '@line-agen
 import { parseLivelinessWord } from './agent-persona.js';
 import { parseModelCommand, type ModelCommand } from './model-command.js';
 import { parseTodoCommand, type TodoCommand } from './todo-command.js';
+import { parseMemoryCommand, type MemoryCommand } from './memory-command.js';
 
 export function findOwnMentionRange(
   envelope: InboundEnvelope,
@@ -106,12 +107,14 @@ const HELP_COMMAND_PATTERN = /^(?:\/help|\/說明|\/指令)$/i;
  * The first word (lowercase) of every slash command that the code handles, with every alias. Sources:
  * this file (stop, new, status, help, quota, ver, agent, model, free, folder, persona, rules, 權限),
  * update-command-service.ts (update, 更新), own-qr-service.ts (qr) and friend-enrollment-service.ts (adduser, 新增使用者).
+ * `/learn` is a normal message to the Agent (the Agent follows SKILL.md); it is listed so that it is not an unknown command.
+ * `/記憶` is a local command of a served person in the one-to-one chat (memory-command.ts); it is not listed, so that anyone else gets the unknown-command reply.
  * Add a new command here when you add its parser, or the system answers "unknown command" for it.
  */
 export const KNOWN_SLASH_COMMANDS: ReadonlySet<string> = new Set([
   '/stop', '/new', '/status', '/help', '/說明', '/指令', '/quota', '/額度', '/ver', '/版本',
   '/agent', '/model', '/free', '/folder', '/persona', '/rules', '/權限', '/permissions',
-  '/update', '/更新', '/qr', '/adduser', '/新增使用者', '/待辦', '/todo',
+  '/update', '/更新', '/qr', '/adduser', '/新增使用者', '/待辦', '/todo', '/learn',
 ]);
 
 /**
@@ -296,6 +299,8 @@ export type TriggerDecision =
   | RulesCommand
   /** `/待辦` or `/todo` from the Primary Administrator in the one-to-one chat: list, complete or dismiss todos. No Agent job. */
   | TodoCommand
+  /** `/記憶` of a served person in the one-to-one chat: list or archive the memories of that person. No Agent job. */
+  | MemoryCommand
   | { type: 'free_message' };
 
 /** Bare `/agent claude|codex|default` (already trimmed, mention removed); anything with content is a prompt instead. */
@@ -318,6 +323,11 @@ export function routeTrigger(envelope: InboundEnvelope, context: TriggerContext)
     if (envelope.chatType === 'direct' && context.senderIsFolderAdmin === true) {
       const todo = parseTodoCommand(text);
       if (todo) return todo;
+    }
+    // `/記憶` belongs to every served person of the one-to-one chat (the Primary Administrator or a sender with a friend grant).
+    if (envelope.chatType === 'direct' && context.senderIsPrimaryAdmin) {
+      const memory = parseMemoryCommand(text);
+      if (memory) return memory;
     }
   }
   // Group free mode (docs/architecture/group-free-mode.md): `/free` is a Primary Administrator command, mention optional.
@@ -403,8 +413,17 @@ function routeNormalTrigger(envelope: InboundEnvelope, context: TriggerContext):
   // `/model` follows the `/agent default` rule: anyone but the Primary Administrator sends ordinary text.
   const modelCommand = parseModelCommand(text);
   if (modelCommand && (context.primaryAdmin ?? context.senderIsPrimaryAdmin)) return { type: 'agent_model', command: modelCommand };
-  const command = /^\/agent\s+(codex|claude)(?:\s+([\s\S]*))?$/i.exec(text);
-  const provider = command ? command[1]!.toLowerCase() as AgentProvider : context.defaultProvider;
-  const prompt = (command ? command[2] ?? '' : text).trim();
+  const command = parseAgentPromptPrefix(text);
+  const provider = command ? command.provider : context.defaultProvider;
+  const prompt = (command ? command.prompt : text).trim();
   return prompt ? { type: 'prompt', provider, prompt } : { type: 'ignore' };
+}
+
+/**
+ * `/agent codex <text>` or `/agent claude <text>` (the text may be empty): the provider and the text without the prefix.
+ * Null when the text has no such prefix. The routing and the conversation Session use this one parser.
+ */
+export function parseAgentPromptPrefix(text: string): { provider: 'codex' | 'claude'; prompt: string } | null {
+  const command = /^\/agent\s+(codex|claude)(?:\s+([\s\S]*))?$/i.exec(text.trim());
+  return command ? { provider: command[1]!.toLowerCase() as 'codex' | 'claude', prompt: (command[2] ?? '').trim() } : null;
 }

@@ -1,10 +1,12 @@
-import { CODEX_ASSIST_TOOL_NAME, isReplyPlanToolName, type ChatNotesChat, type TodoChat, type TodoToolName, TODO_ADD_TOOL_NAME, TODO_LIST_TOOL_NAME, TODO_UPDATE_TOOL_NAME, isTodoToolName, GET_CHAT_NOTES_TOOL_NAME, UPDATE_CHAT_NOTES_TOOL_NAME, AGENT_TASK_ADMIN_TOOL_NAMES,AGENT_TASK_JOB_TOOL_NAMES, isAgentTaskToolName, EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME, GET_CHAT_RULES_TOOL_NAME, SET_CHAT_RULES_TOOL_NAME, GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, isExternalSessionToolName, AGENT_ROOM_HISTORY_TOOL_NAME, isChatDownloadFolderToolName, SET_CHAT_DEFAULT_DOWNLOAD_FOLDER_TOOL_NAME,LIST_SEND_TARGETS_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, SCHEDULE_TOOL_NAMES, isScheduleToolName, MCP_TOOL_EFFECTS, MCP_TOOL_PERMISSIONS, MCP_TOOL_NAMES, McpToolNameSchema, type McpInternalToolName, type EffectivePermissions, type ConversationKey, type McpToolName } from '@line-agent/contracts';
+import { CODEX_ASSIST_TOOL_NAME, DELETE_FILES_TOOL_NAME, isAgentMemoryToolName, isAgentWorkerToolName, isReplyPlanToolName, type ChatNotesChat, type TodoChat, type TodoToolName, TODO_ADD_TOOL_NAME, TODO_LIST_TOOL_NAME, TODO_UPDATE_TOOL_NAME, isTodoToolName, GET_CHAT_NOTES_TOOL_NAME, UPDATE_CHAT_NOTES_TOOL_NAME, AGENT_TASK_ADMIN_TOOL_NAMES,AGENT_TASK_JOB_TOOL_NAMES, isAgentTaskToolName, EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME, GET_CHAT_RULES_TOOL_NAME, SET_CHAT_RULES_TOOL_NAME, GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, isExternalSessionToolName, AGENT_ROOM_HISTORY_TOOL_NAME, isChatDownloadFolderToolName, SET_CHAT_DEFAULT_DOWNLOAD_FOLDER_TOOL_NAME,LIST_SEND_TARGETS_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, SCHEDULE_TOOL_NAMES, isScheduleToolName, MCP_TOOL_EFFECTS, MCP_TOOL_PERMISSIONS, MCP_TOOL_NAMES, McpToolNameSchema, type McpInternalToolName, type EffectivePermissions, type ConversationKey, type McpToolName } from '@line-agent/contracts';
+import { createHash } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { lockAndCheckAgentAuthorization, lockAndCheckFreeMode } from './agent-authorization.js';
 import { findSharedAdminChat, type SharedAdminChat } from './agent-repository.js';
 import { FREE_MODE_MEMBER_ID, allPermissions, findPrimaryAdminUser, isGroupAdmin, resolveLinkedChats, resolveUserPermissions } from './agent-permissions.js';
 import { parseRoleScope, type ProductRole } from './managed-mcp-scopes.js';
 import { resolveAccountRefs } from './account-ref.js';
+import { resolveAgentMemoryActor, type AgentMemoryActor } from './agent-memory-actor.js';
 
 /** Fixed principal and account scopes of the token-less external local MCP client. */
 export const LOCAL_CLIENT_PRINCIPAL_ID = 'local-client';
@@ -144,6 +146,8 @@ export interface McpAuditRecord {
 
 export class McpTokenRepository {
   private pendingMcpAcquisitions = 0;
+  /** The Agent job of the internal tool call that runs in a transaction. insertAudit writes it to mcp_agent_audit.job_id. */
+  private readonly auditJobs = new WeakMap<object, string>();
   constructor(private readonly pool: Pool) {}
 
   private async withMcpTransaction<T>(signal: AbortSignal | undefined, operation: (client: PoolClient) => Promise<T>): Promise<T> {
@@ -207,6 +211,8 @@ export class McpTokenRepository {
     } finally {
       if (timer) clearTimeout(timer);
       signal?.removeEventListener('abort', cancel);
+      // The pool reuses the client: the job of this call must not reach the audit rows of the next call.
+      if (client) this.auditJobs.delete(client);
       release(cancelled || signal?.aborted === true);
       if (!acquisitionSettled) void acquisition.then(() => release(true), () => undefined);
     }
@@ -506,8 +512,12 @@ export class McpTokenRepository {
     todoTools: TodoToolName[];
     /** True only for a LINE job in a direct chat that is not a free-mode job (reply_plan, reply_item, reply_item_skip); tools/call re-checks. */
     replyTools: boolean;
+    /** True only for a job that has a memory principal (a direct-chat LINE job, an Agent room job); a hint for tools/list, tools/call re-checks. */
+    memoryTools: boolean;
     /** The task tools the principal may call (admin tools, job tools, or none); a hint for tools/list, tools/call re-checks. */
     taskCaller: AgentTaskCaller | null;
+    /** True only for a Codex main Agent job of a LINE direct chat (start_worker, list_workers, stop_worker); a hint for tools/list, tools/call re-checks. */
+    workerTools: boolean;
     /** True only for the desktop operator, the Primary Admin and a task run (codex_assist); a hint for tools/list, tools/call re-checks. */
     codexAssist: boolean }> {
     return this.withMcpTransaction(input.signal, async (client) => {
@@ -520,8 +530,19 @@ export class McpTokenRepository {
         chatRules: (await this.primaryAdminRulesChat(client, input.context, resolved.principalId)) !== null,
         chatNotes: !resolved.principalId.startsWith(TASK_PRINCIPAL_PREFIX) && resolved.principalId !== SCHEDULE_PRINCIPAL_ID,
         todoTools: await this.todoToolsFor(client, input.context, resolved.principalId),
-        replyTools: (await this.replyToolsJob(client, input.context)) !== null };
+        replyTools: (await this.replyToolsJob(client, input.context)) !== null,
+        workerTools: (await this.workerToolsJob(client, input.context, resolved.principalId)) !== null,
+        memoryTools: (await this.memoryActor(client, input.context)) !== null };
     });
+  }
+
+  /**
+   * The memory principal of the job, or null (resolveAgentMemoryActor). The job row was already checked by resolveInternalPrincipal.
+   * A direct-chat LINE job (not free mode): the account and the chat partner. An Agent room job: the Primary Admin. Every other job: none.
+   */
+  private async memoryActor(client: PoolClient, context: InternalAgentExecutionContext): Promise<AgentMemoryActor | null> {
+    if (context.sourceType !== 'job' && context.sourceType !== 'line') return null;
+    return resolveAgentMemoryActor(client, context.jobId);
   }
 
   /**
@@ -532,6 +553,20 @@ export class McpTokenRepository {
     if (context.sourceType !== 'job' && context.sourceType !== 'line') return null;
     const row = (await client.query<{ account_id: string; chat_id: string }>(
       "SELECT account_id, chat_id FROM agent_jobs WHERE job_id = $1 AND source_type = 'line' AND chat_type = 'direct' AND free_mode = false", [context.jobId])).rows[0];
+    return row ? { accountId: row.account_id, chatId: row.chat_id } : null;
+  }
+
+  /**
+   * The chat of a job that may call the worker tools, or null: a Codex main Agent job of a LINE direct chat (a LINE job, not a free-mode job).
+   * A worker job, a task, a schedule, an Agent room, a group, a room and a Claude job never pass (Claude has its own sub-agent tool).
+   * The job row was already checked by resolveInternalPrincipal; the provider is read now, so a failover switch of the job counts.
+   */
+  private async workerToolsJob(client: PoolClient, context: InternalAgentExecutionContext, principalId: string): Promise<{ accountId: string; chatId: string } | null> {
+    if (context.sourceType !== 'job' && context.sourceType !== 'line') return null;
+    // The admin principal (the Primary Admin) only: a member (policy principal) has no MCP in a worker run and could not run commands there.
+    if (!principalId.startsWith('internal:primary_admin:')) return null;
+    const row = (await client.query<{ account_id: string; chat_id: string }>(
+      "SELECT account_id, chat_id FROM agent_jobs WHERE job_id = $1 AND source_type = 'line' AND chat_type = 'direct' AND free_mode = false AND provider = 'codex'", [context.jobId])).rows[0];
     return row ? { accountId: row.account_id, chatId: row.chat_id } : null;
   }
 
@@ -625,6 +660,8 @@ export class McpTokenRepository {
       permissions?: EffectivePermissions;
       /** Chat rules tools only: the group or room of the job, read from the job row. */
       ownChat?: ConversationKey;
+      /** Memory, skill and Dialogue State tools only: the principal of the job, derived from the job row. */
+      memoryActor?: AgentMemoryActor;
       /** Chat notes tools only: the chat whose note the call reads or writes, derived from the job row (a chat job) or the call (Primary Admin, internal:ui). */
       notesChat?: ChatNotesChat;
       /** todo_add only: the group or room of the new todo, derived from the job row (a chat job, a schedule job) or from the call (Primary Admin, internal:ui). */
@@ -636,6 +673,8 @@ export class McpTokenRepository {
       refused?: 'SCOPE_DENIED' | 'PERMISSION_DENIED' | 'INVALID_INPUT' }>;
   }): Promise<T> {
     return this.withMcpTransaction(input.signal, async (client) => {
+      // Every audit row of this call names the job (the restart rule reads it).
+      if ('jobId' in input.context) this.auditJobs.set(client, input.context.jobId);
 
       const { principalId, scope, permissions, history, chatFolderScope } = await this.resolveInternalPrincipal(client, input.context, input.toolName);
 
@@ -709,6 +748,51 @@ export class McpTokenRepository {
           tokenId: null, principalId, initiator: 'internal_agent', action: 'TOOL_CALLED', toolName: input.toolName,
           accountScopes: [own.accountId], grantVersion: null, disposition: 'ALLOWED', resultCount: resultCount ?? null,
         });
+        return data;
+      }
+
+      // Worker tools: only a Codex main Agent job of a LINE direct chat, re-derived on every call. The tool body gets the chat of the job (`ownChat`)
+      // and runs after this transaction; the worker start and stop never run inside it.
+      if (isAgentWorkerToolName(input.toolName)) {
+        const own = await this.workerToolsJob(client, input.context, principalId);
+        if (own === null) {
+          await this.insertAudit(client, {
+            tokenId: null, principalId, initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
+            accountScopes: [], grantVersion: null, disposition: 'PERMISSION_DENIED', resultCount: null,
+          });
+          await client.query('COMMIT');
+          throw new McpDomainError('PERMISSION_DENIED', 'This Agent job does not have permission to use this tool.');
+        }
+        const { data, resultCount } = await input.execute({ client, principalId, authorizedAccountIds: [own.accountId], ownLineNamesOnly: false,
+          ownChat: { accountId: own.accountId, chatType: 'direct', chatId: own.chatId } });
+        await this.insertAudit(client, {
+          tokenId: null, principalId, initiator: 'internal_agent', action: 'TOOL_CALLED', toolName: input.toolName,
+          accountScopes: [own.accountId], grantVersion: null, disposition: 'ALLOWED', resultCount: resultCount ?? null,
+        });
+        return data;
+      }
+
+      // Memory, skill and Dialogue State tools: only a job that has a principal, re-derived from the job row on every call. A task,
+      // schedule, group, free-mode and unknown job is refused for every tool. The principal never comes from the tool input.
+      if (isAgentMemoryToolName(input.toolName)) {
+        const actor = await this.memoryActor(client, input.context);
+        // The audit rows of these tools hold no MID: the principal id of the job (internal:chat_scoped:..., internal:primary_admin:...)
+        // is replaced by a fixed prefix and a hash of the memory principal.
+        if (actor === null) {
+          await this.insertAudit(client, {
+            tokenId: null, principalId: 'internal:memory:none', initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
+            accountScopes: [], grantVersion: null, disposition: 'PERMISSION_DENIED', resultCount: null,
+          });
+          await client.query('COMMIT');
+          throw new McpDomainError('PERMISSION_DENIED', 'This Agent job does not have permission to use this tool.');
+        }
+        const auditPrincipal = `internal:memory:${createHash('sha256').update(`linejs-memory-audit\u0000${actor.principalId}`).digest('hex').slice(0, 16)}`;
+        const { data, resultCount, refused } = await input.execute({ client, principalId: auditPrincipal, authorizedAccountIds: [actor.accountId], ownLineNamesOnly: false, memoryActor: actor });
+        await this.insertAudit(client, refused
+          ? { tokenId: null, principalId: auditPrincipal, initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
+            accountScopes: [actor.accountId], grantVersion: null, disposition: refused, resultCount: null }
+          : { tokenId: null, principalId: auditPrincipal, initiator: 'internal_agent', action: 'TOOL_CALLED', toolName: input.toolName,
+            accountScopes: [actor.accountId], grantVersion: null, disposition: 'ALLOWED', resultCount: resultCount ?? null });
         return data;
       }
 
@@ -799,6 +883,34 @@ export class McpTokenRepository {
           accountScopes: [], grantVersion: null, disposition: 'ALLOWED', resultCount: resultCount ?? null,
         });
         return data;
+      }
+
+      // delete_files: a LINE job of the Primary Admin or of a member. The tool body only authorizes (it resolves the writable folders at this
+      // call); the files go to the Recycle Bin after this transaction commits. This row is the audit row before the effect: its
+      // result_count is the number of requested paths. The caller writes a second row with the number of deleted files. No path, no content.
+      if (input.toolName === DELETE_FILES_TOOL_NAME) {
+        const refuse = async (disposition: 'PERMISSION_DENIED' | 'INVALID_INPUT'): Promise<never> => {
+          await this.insertAudit(client, {
+            tokenId: null, principalId, initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
+            accountScopes: [], grantVersion: null, disposition, resultCount: null,
+          });
+          await client.query('COMMIT');
+          throw new McpDomainError(disposition, disposition === 'INVALID_INPUT' ? 'Invalid arguments.' : 'This Agent job does not have permission to use this tool.');
+        };
+        if (!principalId.startsWith('internal:primary_admin:') && !principalId.startsWith('internal:chat_scoped:') && !principalId.startsWith('internal:account_scoped:')) {
+          return refuse('PERMISSION_DENIED');
+        }
+        let executed: { data: T; resultCount?: number };
+        try { executed = await input.execute({ client, principalId, authorizedAccountIds: [], ownLineNamesOnly: false }); }
+        catch (error) {
+          if (error instanceof McpDomainError && (error.code === 'PERMISSION_DENIED' || error.code === 'INVALID_INPUT')) await refuse(error.code);
+          throw error;
+        }
+        await this.insertAudit(client, {
+          tokenId: null, principalId, initiator: 'internal_agent', action: 'TOOL_CALLED', toolName: input.toolName,
+          accountScopes: [], grantVersion: null, disposition: 'ALLOWED', resultCount: executed.resultCount ?? null,
+        });
+        return executed.data;
       }
 
       // codex_assist: the desktop operator, the Primary Admin and a task run, re-derived on every call from the job row.
@@ -1180,9 +1292,9 @@ export class McpTokenRepository {
     await queryable.query(
       `INSERT INTO mcp_agent_audit (
          token_id, principal_id, initiator, action, tool_name,
-         account_scopes, grant_version, disposition, result_count
+         account_scopes, grant_version, disposition, result_count, job_id
        )
-       VALUES ($1, $2, $3, $4, $5, $6::text[], $7, $8, $9)`,
+       VALUES ($1, $2, $3, $4, $5, $6::text[], $7, $8, $9, $10)`,
       [
         entry.tokenId,
         entry.principalId.trim().slice(0, 128) || 'unknown',
@@ -1193,6 +1305,7 @@ export class McpTokenRepository {
         entry.grantVersion,
         entry.disposition,
         entry.resultCount,
+        this.auditJobs.get(queryable) ?? null,
       ],
     );
   }

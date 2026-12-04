@@ -18,6 +18,14 @@ export type ProtocolFrame = Readonly<Record<string, unknown> & {
  */
 export type OfficialIdentity = Readonly<{ mid: string; displayName: string | null; picturePath?: string | null }>;
 
+/** `read_thumb_key` result value: canonical base64 of exactly 16 bytes, or null. Never logged. */
+export function parseThumbKey(value: unknown): Buffer | null {
+  if (typeof value !== 'string' || value.length !== 24) return null;
+  const decoded = Buffer.from(value, 'base64');
+  if (decoded.length !== 16 || decoded.toString('base64') !== value) { decoded.fill(0); return null; }
+  return decoded;
+}
+
 export type ImportCursor =Readonly<{ createdTime: string; id: string }>;
 export type ImportMentionRange = Readonly<{ start: number; end: number; userId: string }>;
 export type ImportRow = Readonly<{

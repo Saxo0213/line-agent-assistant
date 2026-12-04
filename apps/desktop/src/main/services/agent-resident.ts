@@ -66,8 +66,12 @@ export interface ResidentPromptInput {
   waitingSessionsSection?: string;
   /** The work note of the chat of a LINE job (one turn); empty adds nothing. */
   chatNotesSection?: string;
+  /** The memory, skill index and Dialogue State blocks of a job with a principal (one turn, last section); empty adds nothing. */
+  memorySection?: string;
   /** The 發問者 line of a LINE job (Primary Admin or member). Null or absent: none. */
   requesterLine?: string | null;
+  /** The 「本輪發話者」 block of a group or room job (speaker-block.ts), built for this run. Null or absent: none. */
+  speakerBlock?: string | null;
 }
 
 /**
@@ -89,7 +93,7 @@ export function buildResidentPrompt(input: ResidentPromptInput): { systemPrompt:
   const tail = `${input.projectFolderSection}${input.personaSection}`;
   const systemPrompt = withSkill ? `${withSkill}${tail}` : tail.replace(/^\n+/, '');
   const askerLine = input.identity ? formatAskerLine(input.identity) : null;
-  const turnLines = [input.requesterLine, askerLine].filter((line): line is string => !!line).join('\n');
+  const turnLines = [input.requesterLine, askerLine, input.speakerBlock].filter((line): line is string => !!line).join('\n');
   const visible = turnLines ? withIdentityBlock(input.visiblePrompt, turnLines) : input.visiblePrompt;
-  return { systemPrompt, message: `${visible}${input.replySection}${input.attachmentSection}${input.waitingSessionsSection ?? ''}${input.chatNotesSection ?? ''}` };
+  return { systemPrompt, message: `${visible}${input.replySection}${input.attachmentSection}${input.waitingSessionsSection ?? ''}${input.chatNotesSection ?? ''}${input.memorySection ?? ''}` };
 }

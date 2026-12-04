@@ -34,7 +34,9 @@ export function AgentStatusMarker({ status, preview = false, previewName }: { st
   const label = agentJobStatusLabel(locale, status);
   const { glyph, rotation } = AGENT_STATUS_MARKERS[status];
   // The Settings preview draws every rotation glyph; the chat marker keeps a single glyph.
-  const glyphs = preview && rotation ? rotation.map((reaction) => LINE_REACTION_GLYPHS[reaction]) : [glyph];
+  const glyphs = preview && rotation ? rotation.map((reaction) => LINE_REACTION_GLYPHS[reaction]) : glyph ? [glyph] : [];
+  // A status without a glyph (completed: the reaction is removed) draws no marker on the message.
+  if (glyphs.length === 0) return null;
   return <div className={`agent-status-marker ${status}${preview ? ' preview' : ''}`}
     {...(preview ? { 'aria-label': previewName ?? desktopText('arg0Preview', { arg0: label }) } : { role: 'status', 'aria-label': label, title: label })}>
     {glyphs.map((value, index) => <span key={index} className="agent-status-glyph" aria-hidden="true">{value}</span>)}
@@ -44,13 +46,13 @@ export function AgentStatusMarker({ status, preview = false, previewName }: { st
 /**
  * Fixed marker per Agent status. The authority is the reaction table in `src/main/services/agent-service.ts`
  * (`noteQueued`, `sendReaction`, `reactCancelledQueued`): keep this table in sync with it (the renderer must not import
- * main code; `running` rotates NICE/AMAZING/FUN via `HEARTBEAT_REACTIONS` there, every 10 s). Each status uses a neutral
- * project glyph keyed to the LINE reaction the Agent puts on the triggering message.
+ * main code; `running` rotates NICE/AMAZING/FUN via `HEARTBEAT_REACTIONS` there, every 10 s). Each status except `completed` uses a neutral
+ * project glyph keyed to the LINE reaction the Agent puts on the triggering message. `completed` removes the reaction (UNDO), so it has no glyph and the chat timeline draws no marker.
  */
-export const AGENT_STATUS_MARKERS: Record<AgentJobStatus, { glyph: string; lineReaction: 'AMAZING' | 'NICE' | 'LOVE' | 'SAD' | 'FUN' | 'OMG'; note: string; rotation?: ReadonlyArray<'NICE' | 'AMAZING' | 'FUN'> }> = {
+export const AGENT_STATUS_MARKERS: Record<AgentJobStatus, { glyph: string | null; lineReaction: 'AMAZING' | 'NICE' | 'LOVE' | 'SAD' | 'FUN' | 'OMG' | null; note: string; rotation?: ReadonlyArray<'NICE' | 'AMAZING' | 'FUN'> }> = {
   queued: { glyph: LINE_REACTION_GLYPHS.AMAZING, lineReaction: 'AMAZING', note: 'LINE reaction: AMAZING' },
   running: { glyph: LINE_REACTION_GLYPHS.NICE, lineReaction: 'NICE', note: '(alternating)', rotation: ['NICE', 'AMAZING', 'FUN'] },
-  completed: { glyph: LINE_REACTION_GLYPHS.LOVE, lineReaction: 'LOVE', note: 'LINE reaction: LOVE' },
+  completed: { glyph: null, lineReaction: null, note: 'LINE reaction: removed' },
   failed: { glyph: LINE_REACTION_GLYPHS.SAD, lineReaction: 'SAD', note: 'LINE reaction: SAD' },
   cancelled: { glyph: LINE_REACTION_GLYPHS.FUN, lineReaction: 'FUN', note: 'LINE reaction: FUN' },
   interrupted: { glyph: LINE_REACTION_GLYPHS.OMG, lineReaction: 'OMG', note: 'LINE reaction: OMG' },

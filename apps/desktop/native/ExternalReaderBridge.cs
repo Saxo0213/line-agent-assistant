@@ -233,11 +233,16 @@ internal static class ExternalReaderBridge {
       if (init.ContainsKey("operation") && (Convert.ToString(init["operation"]) == "verify_official_source" ||
           Convert.ToString(init["operation"]) == "first_import_snapshot" ||
           Convert.ToString(init["operation"]) == "direct_monitor" ||
-          Convert.ToString(init["operation"]) == "read_official_identity")) {
+          Convert.ToString(init["operation"]) == "read_official_identity" ||
+          Convert.ToString(init["operation"]) == "read_thumb_key")) {
         // read_official_identity takes no expectedMid: it reports the account
         // currently logged in to the official LINE (the active candidate).
+        // read_thumb_key takes no expectedMid either, and carries the thumbnail validation blocks.
         bool identityRead = Convert.ToString(init["operation"]) == "read_official_identity";
-        RequireFrame(init, "init", identityRead
+        bool thumbKeyRead = Convert.ToString(init["operation"]) == "read_thumb_key";
+        RequireFrame(init, "init", thumbKeyRead
+          ? (init.ContainsKey("trust") ? new string[] { "operation", "deadlineUnixMs", "thumbBlocks", "trust" } : new string[] { "operation", "deadlineUnixMs", "thumbBlocks" })
+          : identityRead
           ? (init.ContainsKey("trust") ? new string[] { "operation", "deadlineUnixMs", "trust" } : new string[] { "operation", "deadlineUnixMs" })
           : init.ContainsKey("trust")
             ? new string[] { "operation", "expectedMid", "deadlineUnixMs", "trust" }
@@ -329,6 +334,37 @@ internal static class ExternalReaderBridge {
       ArmWatchdog(firstImport || directMonitor ? FirstImportIdleWatchdogMs : (int)Math.Max(1, Math.Min(MaxSessionTimeoutMs, workDeadline - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())));
       byte[] key = null;
       try {
+        if (Convert.ToString(init["operation"]) == "read_thumb_key") {
+          // Only the pinned LINE process memory is read: no database file, no SQLite, no active-MID check.
+          byte[][] thumbBlocks = ParseThumbBlocks(init);
+          byte[] thumbKey = null;
+          try {
+            thumbKey = OfficialSourceKeyProbe.FindThumbKey(inventory,
+#if READER_OFFICIAL_SOURCE_TEST
+              TestOfficialSourceEnvironment,
+#else
+              new WindowsOfficialSourceInventoryEnvironment(),
+#endif
+              thumbBlocks, DateTimeOffset.FromUnixTimeMilliseconds(workDeadline).UtcDateTime, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            OfficialSourceInventory.RequireSameSource(inventory,
+#if READER_OFFICIAL_SOURCE_TEST
+              TestOfficialSourceEnvironment
+#else
+              new WindowsOfficialSourceInventoryEnvironment()
+#endif
+            );
+            cancellation.ThrowIfCancellationRequested();
+            Emit(output, "result", new Dictionary<string, object> {
+              { "verdict", "supported" }, { "buildCode", inventory.BuildVerdict ?? "accepted" }, { "buildVersion", inventory.BuildVersion },
+              { "buildSha256", inventory.BuildSha256 }, { "thumbKey", Convert.ToBase64String(thumbKey) }
+            });
+          } finally {
+            if (thumbKey != null) Array.Clear(thumbKey, 0, thumbKey.Length);
+            foreach (byte[] block in thumbBlocks) Array.Clear(block, 0, block.Length);
+          }
+          return monitor;
+        }
         if (firstImport) {
           Emit(output, "progress", new Dictionary<string, object> { { "phase", "close_line_window" }, { "bytesCopied", null }, { "totalBytes", null },
             { "rowsScanned", null }, { "eligibleCount", null }, { "scanSteps", null } });
@@ -1230,6 +1266,8 @@ internal static class ExternalReaderBridge {
       case "line_window_close_failed":
       case "owner_invalid":
       case "key_unavailable":
+      case "thumb_key_unavailable":
+      case "thumb_key_not_found":
       case "snapshot_hot_journal":
       case "snapshot_source_changed":
       case "snapshot_key_mismatch":
@@ -1359,8 +1397,35 @@ internal static class ExternalReaderBridge {
   }
 #endif
 
+  // `thumbBlocks`: 2 to 8 canonical base64 strings, each exactly 16 bytes after decoding. Any fault is a protocol fault.
+  static byte[][] ParseThumbBlocks(Dictionary<string, object> init) {
+    System.Collections.IList list = init["thumbBlocks"] as System.Collections.IList;
+    if (list == null || list.Count < 2 || list.Count > 8) throw new InvalidDataException("protocol_invalid");
+    byte[][] blocks = new byte[list.Count][];
+    byte[] decoded = null;
+    try {
+      for (int i = 0; i < blocks.Length; i++) {
+        string text = list[i] as string;
+        if (text == null || text.Length != 24) throw new InvalidDataException("protocol_invalid");
+        try { decoded = Convert.FromBase64String(text); }
+        catch (FormatException) { throw new InvalidDataException("protocol_invalid"); }
+        if (decoded.Length != 16 || Convert.ToBase64String(decoded) != text) throw new InvalidDataException("protocol_invalid");
+        blocks[i] = decoded;
+        decoded = null;
+      }
+      return blocks;
+    } catch {
+      if (decoded != null) Array.Clear(decoded, 0, decoded.Length);
+      foreach (byte[] block in blocks) if (block != null) Array.Clear(block, 0, block.Length);
+      throw;
+    }
+  }
+
   static void ValidateInit(Dictionary<string, object> init) {
-    if (init.ContainsKey("operation") && Convert.ToString(init["operation"]) == "read_official_identity") {
+    if (init.ContainsKey("operation") && Convert.ToString(init["operation"]) == "read_thumb_key") {
+      if (init.ContainsKey("expectedMid")) throw new InvalidDataException();
+      foreach (byte[] block in ParseThumbBlocks(init)) Array.Clear(block, 0, block.Length);
+    } else if (init.ContainsKey("operation") && Convert.ToString(init["operation"]) == "read_official_identity") {
       if (init.ContainsKey("expectedMid")) throw new InvalidDataException();
     } else if (!(init["expectedMid"] is string) || ((string)init["expectedMid"]).Length < 1 || ((string)init["expectedMid"]).Length > 200 || ((string)init["expectedMid"]).IndexOf('\0') >= 0) throw new InvalidDataException();
     if (!(init["deadlineUnixMs"] is int) && !(init["deadlineUnixMs"] is long) && !(init["deadlineUnixMs"] is double)) throw new InvalidDataException();

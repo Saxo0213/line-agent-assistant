@@ -46,7 +46,7 @@ export function createBridgeAttachmentStore(options: { root: string; broker?: At
     }
     const stored = await storeAttachment({
       root: options.root,
-      identity: { accountId: attachment.accountId, chatType: attachment.chatType as 'direct' | 'group' | 'room', chatId: attachment.chatId,
+      identity: { accountId: attachment.accountId, chatType: attachment.chatType as 'direct' | 'group' | 'room' | 'community', chatId: attachment.chatId,
         messageId: attachment.messageId, externalAttachmentId: attachment.externalAttachmentId },
       occurredAt: attachment.occurredAt,
       originalFileName,

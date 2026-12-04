@@ -390,6 +390,29 @@ describe('resident capacity',()=>{
     expect(reaped[1]?.key).toBe('b');
     expect('claudeConfigDir' in (reaped[1] ?? {})).toBe(false);
   });
+  it('reports the checkpoint request of the Agent in the reaped event (idle and capacity reap) and in no other close',()=>{
+    let time=1000;
+    const host=makeHost({maxResidents:2,now:()=>time});
+    const reaped:Array<{key:string;checkpointRequested?:number}>=[];
+    const closed:Array<{key:string;reason:string}>=[];
+    host.onReaped(event=>reaped.push(event));
+    host.onClosed(event=>closed.push(event));
+    host.ensure('a','h',()=>fakeProcess().proc);
+    time=2000;
+    host.ensure('b','h',()=>fakeProcess().proc);
+    // The flag is in memory: only a live entry takes it, and the entry list shows the live ones.
+    expect(host.armCheckpoint('a',1500)).toBe(true);
+    expect(host.armCheckpoint('missing',1500)).toBe(false);
+    expect(host.infosWhere(key=>key==='a').map(info=>info.key)).toEqual(['a']);
+    time=3000;
+    host.ensure('c','h',()=>fakeProcess().proc);
+    expect(reaped).toEqual([expect.objectContaining({key:'a',checkpointRequested:1500})]);
+    // An entry without a request has no field. A reset is not a reap: no reaped event, so no distill.
+    host.reset('b');
+    expect(reaped).toHaveLength(1);
+    expect(closed.map(event=>event.reason)).toEqual(['idle','reset']);
+    expect(host.armCheckpoint('a',1)).toBe(false);
+  });
   it('skips a locked entry and reaps a younger idle one',async()=>{
     let time=1000;
     const host=makeHost({maxResidents:2,now:()=>time});
@@ -448,5 +471,161 @@ describe('resident capacity',()=>{
     host.setMaxResidents(0);
     expect(host.has('b')).toBe(false);
     expect(host.has('c')).toBe(true);
+  });
+});
+
+const steerEcho=(uuid:string)=>({type:'user',uuid,isReplay:true,message:{role:'user',content:'x'}});
+describe('resident steer and interrupt',()=>{
+  it('accepts a steer and sees the echo before the result',async()=>{
+    const host=makeHost();
+    const fake=fakeProcess();
+    host.ensure('k','h',()=>fake.proc);
+    const turn=collect(host.runTurn(request()));
+    await until(()=>fake.writes.length===1);
+    fake.line(assistant);
+    expect(host.steer('k','job-1','more','u-1')).toBe('accepted');
+    expect(JSON.parse(fake.writes[1]!)).toEqual({type:'user',uuid:'u-1',message:{role:'user',content:'more'}});
+    fake.line(steerEcho('u-1'));
+    fake.line(assistant);
+    fake.line(ok('one'));
+    const events=await turn;
+    expect(events.filter(event=>event.type==='steer_echo')).toEqual([{type:'steer_echo',uuid:'u-1'}]);
+    expect(events.some(event=>event.type==='segment_result')).toBe(false);
+    expect(endOf(events)).toEqual([{type:'end',reason:'result'}]);
+  });
+
+  it('refuses a steer for another job and when no turn runs',async()=>{
+    const host=makeHost();
+    const fake=fakeProcess();
+    expect(host.steer('k','job-1','x','u')).toBe('unsupported');
+    host.ensure('k','h',()=>fake.proc);
+    expect(host.steer('k','job-1','x','u')).toBe('too_late');
+    const turn=collect(host.runTurn(request()));
+    await until(()=>fake.writes.length===1);
+    expect(host.steer('k','other','x','u')).toBe('too_late');
+    expect(fake.writes).toHaveLength(1);
+    fake.line(assistant);
+    fake.line(ok('one'));
+    await turn;
+  });
+
+  it('turns result #1 into a segment when the echo is missing, and result #2 ends the turn',async()=>{
+    const host=makeHost();
+    const fake=fakeProcess();
+    host.ensure('k','h',()=>fake.proc);
+    const replies:string[][]=[];
+    host.onAutonomous(event=>replies.push(event.texts));
+    host.setRelayTarget(()=>true);
+    const turn=collect(host.runTurn(request()));
+    await until(()=>fake.writes.length===1);
+    fake.line(assistant);
+    expect(host.steer('k','job-1','more','u-1')).toBe('accepted');
+    fake.line(ok('first'));
+    await until(()=>host.info('k')?.turnLocked===true&&fake.writes.length===2);
+    fake.line(steerEcho('u-1'));
+    fake.line(assistant);
+    fake.line(ok('second'));
+    const events=await turn;
+    const segment=events.find(event=>event.type==='segment_result') as {type:'segment_result';value:{result:string}};
+    expect(segment.value.result).toBe('first');
+    expect(events.filter(event=>event.type==='steer_echo')).toHaveLength(1);
+    expect(linesOf(events).filter(value=>value.type==='result').map(value=>value.result)).toEqual(['second']);
+    expect(endOf(events)).toEqual([{type:'end',reason:'result'}]);
+    host.relayScan();
+    expect(replies).toEqual([]);
+  });
+
+  it('returns too_late once the result of the turn is taken',async()=>{
+    const host=makeHost();
+    const fake=fakeProcess();
+    host.ensure('k','h',()=>fake.proc);
+    const iterator=host.runTurn(request())[Symbol.asyncIterator]();
+    const first=iterator.next();
+    await until(()=>fake.writes.length===1);
+    fake.line(assistant);
+    fake.line(ok('one'));
+    expect((await first).value).toMatchObject({type:'line'});
+    const second=await iterator.next();
+    expect(second.value).toMatchObject({type:'line',value:{type:'result'}});
+    expect(host.steer('k','job-1','late','u-1')).toBe('too_late');
+    expect(fake.writes).toHaveLength(1);
+    await iterator.next();
+    expect(host.steer('k','job-1','late','u-1')).toBe('too_late');
+  });
+
+  it('ends an interrupted turn with reason interrupted and keeps the process',async()=>{
+    const host=makeHost();
+    const fake=fakeProcess();
+    host.ensure('k','h',()=>fake.proc);
+    const turn=collect(host.runTurn(request()));
+    await until(()=>fake.writes.length===1);
+    fake.line(assistant);
+    expect(host.interrupt('k','other')).toBe(false);
+    expect(host.interrupt('k','job-1')).toBe(true);
+    const control=JSON.parse(fake.writes[1]!);
+    expect(control).toMatchObject({type:'control_request',request:{subtype:'interrupt'}});
+    expect(typeof control.request_id).toBe('string');
+    fake.line({type:'result',subtype:'error_during_execution',is_error:true,result:''});
+    const events=await turn;
+    expect(endOf(events)).toEqual([{type:'end',reason:'interrupted'}]);
+    expect(host.has('k')).toBe(true);
+    expect(fake.state.cancels).toBe(0);
+    expect(host.info('k')).toMatchObject({turnLocked:false});
+    const next=collect(host.runTurn(request({jobId:'job-2'})));
+    await until(()=>fake.writes.length===3);
+    fake.line(assistant);
+    fake.line(ok('after'));
+    expect(endOf(await next)).toEqual([{type:'end',reason:'result'}]);
+  });
+
+  it('returns too_late for a second steer after a segment result',async()=>{
+    const host=makeHost();
+    const fake=fakeProcess();
+    host.ensure('k','h',()=>fake.proc);
+    const turn=collect(host.runTurn(request()));
+    await until(()=>fake.writes.length===1);
+    fake.line(assistant);
+    expect(host.steer('k','job-1','more','u-1')).toBe('accepted');
+    fake.line(ok('first'));
+    await new Promise(resolve=>setTimeout(resolve,50));
+    expect(host.steer('k','job-1','again','u-2')).toBe('too_late');
+    expect(fake.writes).toHaveLength(2);
+    fake.line(steerEcho('u-1'));
+    fake.line(assistant);
+    fake.line(ok('second'));
+    const events=await turn;
+    expect(endOf(events)).toEqual([{type:'end',reason:'result'}]);
+  });
+
+  it('interrupts CLI turn #2 after a segment result',async()=>{
+    const host=makeHost();
+    const fake=fakeProcess();
+    host.ensure('k','h',()=>fake.proc);
+    const turn=collect(host.runTurn(request()));
+    await until(()=>fake.writes.length===1);
+    fake.line(assistant);
+    expect(host.steer('k','job-1','more','u-1')).toBe('accepted');
+    fake.line(ok('first'));
+    await new Promise(resolve=>setTimeout(resolve,50));
+    fake.line(steerEcho('u-1'));
+    fake.line(assistant);
+    expect(host.interrupt('k','job-1')).toBe(true);
+    fake.line({type:'result',subtype:'error_during_execution',is_error:true,result:''});
+    const events=await turn;
+    expect(events.some(event=>event.type==='segment_result')).toBe(true);
+    expect(endOf(events)).toEqual([{type:'end',reason:'interrupted'}]);
+    expect(host.has('k')).toBe(true);
+  });
+
+  it('reports the uuid of a steer without echo when the turn times out',async()=>{
+    const host=makeHost();
+    const fake=fakeProcess();
+    host.ensure('k','h',()=>fake.proc);
+    const turn=collect(host.runTurn(request({timeoutMs:700})));
+    await until(()=>fake.writes.length===1);
+    fake.line(assistant);
+    expect(host.steer('k','job-1','more','u-9')).toBe('accepted');
+    const events=await turn;
+    expect(endOf(events)).toEqual([{type:'end',reason:'timeout',unechoedSteers:['u-9']}]);
   });
 });

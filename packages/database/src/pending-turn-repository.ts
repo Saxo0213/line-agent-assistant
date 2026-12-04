@@ -134,13 +134,19 @@ export class PendingTurnRepository {
    * turn had tool activity or effective output, otherwise 'pending'. A lineage mismatch on an existing row throws
    * (CTA returns the error "pending turn lineage mismatch").
    */
-  async recordFailure(input: PendingFailureInput): Promise<PendingTurn | null> {
+  async recordFailure(input: PendingFailureInput): Promise<PendingTurn | null | 'cancelled'> {
     if (input.userText.trim().length === 0 || characterCount(input.userText) > MAX_PENDING_TEXT_CHARS) return null;
     return this.transaction(async (client) => {
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`pending-turn:${input.originJobId}`]);
+      // The origin job row is locked FIRST (the lock order of a cancel: jobs, then pending turns). A `cancelled` origin (a stop or `/new` came after
+      // the job failed) makes no row and no update: the result is 'cancelled'. A job that is still `running` is accepted: the routing failure
+      // records its row before it fails the job.
+      const origin = (await client.query<{ status: string }>('SELECT status FROM agent_jobs WHERE job_id = $1 FOR UPDATE', [input.originJobId])).rows[0];
+      if (origin?.status === 'cancelled') return 'cancelled';
       const existing = (await client.query<PendingRow>(
         `SELECT ${pendingColumns} FROM agent_pending_turns WHERE origin_job_id = $1 OR active_job_id = $1
          ORDER BY (origin_job_id = $1) DESC, created_at LIMIT 1 FOR UPDATE`, [input.originJobId])).rows[0];
+      if (existing?.status === 'superseded') return 'cancelled';
       if (existing && existing.lineage_key !== input.lineageKey) throw new Error('pending turn lineage mismatch');
       const attempted = existing ? [...existing.attempted_source_ids] : [];
       if (input.sourceId !== null && !attempted.includes(input.sourceId)) attempted.push(input.sourceId);
@@ -151,7 +157,7 @@ export class PendingTurnRepository {
       if (existing) {
         const updated = await client.query<PendingRow>(
           `UPDATE agent_pending_turns SET last_provider = $2, last_source_id = $3, had_tool_activity = $4, had_effective_output = $5,
-             attempted_source_ids = $6::text[], status = $7, last_error = $8, updated_at = now()
+             attempted_source_ids = $6::text[], status = CASE WHEN status = 'superseded' THEN status ELSE $7 END, last_error = $8, updated_at = now()
            WHERE pending_id = $1 RETURNING ${pendingColumns}`,
           [existing.pending_id, input.provider, input.sourceId, toolActivity, effectiveOutput, attempted, status, error]);
         return toPendingTurn(updated.rows[0]!);
@@ -168,8 +174,13 @@ export class PendingTurnRepository {
 
   /** CTA bind_session (pending_failover.rs:246). Sets the active job. Returns false when the row is missing. */
   async bindActiveJob(pendingId: string, jobId: string): Promise<boolean> {
-    const result = await this.pool.query('UPDATE agent_pending_turns SET active_job_id = $2, updated_at = now() WHERE pending_id = $1', [pendingId, jobId]);
-    return (result.rowCount ?? 0) > 0;
+    return this.transaction(async (client) => {
+      // Lock order: jobs, then pending turns. The foreign key of active_job_id takes KEY SHARE on the new job row, so this call takes it first,
+      // before it locks the pending row. A missing job still fails on the foreign key in the UPDATE.
+      await client.query('SELECT 1 FROM agent_jobs WHERE job_id = $1 FOR KEY SHARE', [jobId]);
+      const result = await client.query('UPDATE agent_pending_turns SET active_job_id = $2, updated_at = now() WHERE pending_id = $1', [pendingId, jobId]);
+      return (result.rowCount ?? 0) > 0;
+    });
   }
 
   /**
@@ -179,22 +190,28 @@ export class PendingTurnRepository {
    * result is null.
    */
   async claimSafe(pendingId: string, targetSourceId: string): Promise<PendingTurn | null> {
-    const claimed = await this.pool.query<PendingRow>(
-      `UPDATE agent_pending_turns SET status = 'replaying', attempt_count = attempt_count + 1, updated_at = now()
-       WHERE pending_id = $1 AND status IN ('pending', 'exhausted') AND NOT had_tool_activity AND NOT had_effective_output
-         AND attempt_count < ${MAX_PENDING_ATTEMPTS} AND NOT ($2::text = ANY(attempted_source_ids))
-       RETURNING ${pendingColumns}`, [pendingId, targetSourceId]);
-    if (claimed.rows[0]) return toPendingTurn(claimed.rows[0]);
-    await this.pool.query(
-      `UPDATE agent_pending_turns SET status = 'exhausted', updated_at = now()
-       WHERE pending_id = $1 AND status = 'pending' AND NOT had_tool_activity AND NOT had_effective_output
-         AND attempt_count >= ${MAX_PENDING_ATTEMPTS}`, [pendingId]);
-    return null;
+    return this.transaction(async (client) => {
+      // The origin job row is locked first (jobs, then pending turns). A cancelled origin gives no claim.
+      const origin = (await client.query<{ status: string }>(
+        'SELECT j.status FROM agent_jobs j JOIN agent_pending_turns p ON p.origin_job_id = j.job_id WHERE p.pending_id = $1 FOR UPDATE OF j', [pendingId])).rows[0];
+      if (origin?.status === 'cancelled') return null;
+      const claimed = await client.query<PendingRow>(
+        `UPDATE agent_pending_turns SET status = 'replaying', attempt_count = attempt_count + 1, updated_at = now()
+         WHERE pending_id = $1 AND status IN ('pending', 'exhausted') AND NOT had_tool_activity AND NOT had_effective_output
+           AND attempt_count < ${MAX_PENDING_ATTEMPTS} AND NOT ($2::text = ANY(attempted_source_ids))
+         RETURNING ${pendingColumns}`, [pendingId, targetSourceId]);
+      if (claimed.rows[0]) return toPendingTurn(claimed.rows[0]);
+      await client.query(
+        `UPDATE agent_pending_turns SET status = 'exhausted', updated_at = now()
+         WHERE pending_id = $1 AND status = 'pending' AND NOT had_tool_activity AND NOT had_effective_output
+           AND attempt_count >= ${MAX_PENDING_ATTEMPTS}`, [pendingId]);
+      return null;
+    });
   }
 
   /** CTA mark_completed (pending_failover.rs:299). */
   async markCompleted(pendingId: string): Promise<boolean> {
-    const result = await this.pool.query("UPDATE agent_pending_turns SET status = 'completed', updated_at = now() WHERE pending_id = $1", [pendingId]);
+    const result = await this.pool.query("UPDATE agent_pending_turns SET status = 'completed', updated_at = now() WHERE pending_id = $1 AND status <> 'superseded'", [pendingId]);
     return (result.rowCount ?? 0) > 0;
   }
 
@@ -202,14 +219,14 @@ export class PendingTurnRepository {
   async markExhausted(pendingId: string): Promise<boolean> {
     const result = await this.pool.query(
       `UPDATE agent_pending_turns SET status = 'exhausted', updated_at = now()
-       WHERE pending_id = $1 AND NOT had_tool_activity AND NOT had_effective_output`, [pendingId]);
+       WHERE pending_id = $1 AND status <> 'superseded' AND NOT had_tool_activity AND NOT had_effective_output`, [pendingId]);
     return (result.rowCount ?? 0) > 0;
   }
 
   /** CTA require_confirmation (pending_failover.rs:309-314). */
   async requireConfirmation(pendingId: string, reason: string): Promise<boolean> {
     const result = await this.pool.query(
-      "UPDATE agent_pending_turns SET status = 'needs_confirmation', last_error = $2, updated_at = now() WHERE pending_id = $1",
+      "UPDATE agent_pending_turns SET status = 'needs_confirmation', last_error = $2, updated_at = now() WHERE pending_id = $1 AND status <> 'superseded'",
       [pendingId, limitError(reason)]);
     return (result.rowCount ?? 0) > 0;
   }

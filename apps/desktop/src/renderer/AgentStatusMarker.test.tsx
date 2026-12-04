@@ -14,7 +14,7 @@ describe('AgentStatusMarker glyphs', () => {
   const draw = (status: AgentJobStatus) => renderLocale('zh-TW', <AgentStatusMarker status={status} />).container;
 
   it.each([
-    ['queued', 'AMAZING'], ['running', 'NICE'], ['completed', 'LOVE'], ['failed', 'SAD'], ['cancelled', 'FUN'], ['interrupted', 'OMG'],
+    ['queued', 'AMAZING'], ['running', 'NICE'], ['failed', 'SAD'], ['cancelled', 'FUN'], ['interrupted', 'OMG'],
   ] as const)('%s renders only the %s reaction glyph at 20px', (status, reaction) => {
     const root = draw(status);
     const glyph = root.querySelector('.agent-status-glyph')!;
@@ -24,7 +24,7 @@ describe('AgentStatusMarker glyphs', () => {
     expect(AGENT_STATUS_MARKERS[status].lineReaction).toBe(reaction);
   });
 
-  it.each(['queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted'] as AgentJobStatus[])('%s exposes its glyph only as hidden decoration beside aria-label and title', (status) => {
+  it.each(['queued', 'running', 'failed', 'cancelled', 'interrupted'] as AgentJobStatus[])('%s exposes its glyph only as hidden decoration beside aria-label and title', (status) => {
     const marker = draw(status).querySelector('.agent-status-marker')!;
     expect(marker.querySelector('.agent-status-glyph')?.getAttribute('aria-hidden')).toBe('true');
     expect(marker.getAttribute('role')).toBe('status');
@@ -50,8 +50,10 @@ describe('AgentStatusMarker glyphs', () => {
   it('maps the six statuses to six distinct neutral glyphs and the specified reaction notes', () => {
     const statuses = Object.keys(AGENT_STATUS_MARKERS) as AgentJobStatus[];
     expect(new Set(statuses.map((s) => AGENT_STATUS_MARKERS[s].glyph)).size).toBe(6);
+    expect(AGENT_STATUS_MARKERS.completed.glyph).toBeNull();
+    expect(draw('completed').querySelector('.agent-status-marker')).toBeNull();
     expect(statuses.map((s) => AGENT_STATUS_MARKERS[s].note)).toEqual([
-      'LINE reaction: AMAZING', '(alternating)', 'LINE reaction: LOVE', 'LINE reaction: SAD', 'LINE reaction: FUN', 'LINE reaction: OMG',
+      'LINE reaction: AMAZING', '(alternating)', 'LINE reaction: removed', 'LINE reaction: SAD', 'LINE reaction: FUN', 'LINE reaction: OMG',
     ]);
   });
 

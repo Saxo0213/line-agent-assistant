@@ -6,6 +6,8 @@ import { CHAT_DOWNLOAD_FOLDER_TOOL_NAMES } from './attachment-storage.js';
 import { CHAT_NOTES_TOOL_NAMES } from './chat-work-notes.js';
 import { TODO_TOOL_NAMES } from './todos.js';
 import { REPLY_PLAN_TOOL_NAMES } from './reply-plan.js';
+import { AGENT_MEMORY_TOOL_NAMES } from './agent-memory.js';
+import { AGENT_WORKER_TOOL_NAMES } from './agent-worker.js';
 import { SendDetailSchema } from './diagnostics.js';
 import { EXTERNAL_SESSION_TOOL_NAMES, ExternalSessionInputSchema, FORWARD_TO_SESSION_TOOL_NAME } from './external-session.js';
 
@@ -412,11 +414,44 @@ export const CodexAssistToolInputSchema = z.strictObject({
   timeoutMinutes: z.number().int().min(CODEX_ASSIST_LIMITS.minMinutes).max(CODEX_ASSIST_LIMITS.maxMinutes).optional(),
 });
 export type CodexAssistToolInput = z.infer<typeof CodexAssistToolInputSchema>;
+/**
+ * Internal-only tool: moves files in the writable folders of the job to the Recycle Bin. Files only, never a folder.
+ * A job gets it only when it has at least one writable folder.
+ */
+export const DELETE_FILES_TOOL_NAME = 'delete_files' as const;
+export const DELETE_FILES_LIMITS = { minPaths: 1, maxPaths: 20, pathLength: 1024 } as const;
+export const DeleteFilesToolInputSchema = z.strictObject({
+  paths: z.array(z.string().min(1).max(DELETE_FILES_LIMITS.pathLength)).min(DELETE_FILES_LIMITS.minPaths).max(DELETE_FILES_LIMITS.maxPaths),
+});
+export type DeleteFilesToolInput = z.infer<typeof DeleteFilesToolInputSchema>;
+export const DELETE_FILE_RESULTS = ['deleted', 'outside_writable', 'protected', 'not_found', 'not_file', 'failed'] as const;
+export type DeleteFileResult = (typeof DELETE_FILE_RESULTS)[number];
+export interface DeleteFilesOutput {
+  toolName: typeof DELETE_FILES_TOOL_NAME;
+  /** One entry per requested path, in request order. */
+  results: Array<{ path: string; result: DeleteFileResult }>;
+  /** The number of paths with each result. */
+  counts: Record<DeleteFileResult, number>;
+}
 export const McpInternalToolNameSchema = z.enum([
-  ...McpToolNameSchema.options, CODEX_ASSIST_TOOL_NAME, AGENT_ROOM_HISTORY_TOOL_NAME, LIST_SEND_TARGETS_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME,
-  GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, GET_CHAT_RULES_TOOL_NAME, SET_CHAT_RULES_TOOL_NAME, ...CHAT_NOTES_TOOL_NAMES, ...TODO_TOOL_NAMES, ...SCHEDULE_TOOL_NAMES, ...AGENT_TASK_TOOL_NAMES, ...CHAT_DOWNLOAD_FOLDER_TOOL_NAMES, ...EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME, ...REPLY_PLAN_TOOL_NAMES,
+  ...McpToolNameSchema.options, CODEX_ASSIST_TOOL_NAME, DELETE_FILES_TOOL_NAME,AGENT_ROOM_HISTORY_TOOL_NAME, LIST_SEND_TARGETS_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME,
+  GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, GET_CHAT_RULES_TOOL_NAME, SET_CHAT_RULES_TOOL_NAME, ...CHAT_NOTES_TOOL_NAMES, ...TODO_TOOL_NAMES, ...SCHEDULE_TOOL_NAMES, ...AGENT_TASK_TOOL_NAMES, ...CHAT_DOWNLOAD_FOLDER_TOOL_NAMES, ...EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME, ...REPLY_PLAN_TOOL_NAMES, ...AGENT_MEMORY_TOOL_NAMES, ...AGENT_WORKER_TOOL_NAMES,
 ]);
 export type McpInternalToolName = z.infer<typeof McpInternalToolNameSchema>;
+
+/**
+ * The internal tools that have no effect outside the Agent job: they only read, or they change state of the job itself that a rerun of the job
+ * replaces (reply_plan, reply_item_skip). Every other internal tool is an outside-effect tool (send, schedule, task, file delete, memory, skill,
+ * Dialogue State, chat notes, chat rules, todo, session, Codex work). A new tool is an outside-effect tool until it is added here.
+ * The restart rule of the Conversation runtime reads the difference (MCP_OUTSIDE_EFFECT_TOOL_NAMES): a job that called one of them is not rerun.
+ */
+export const MCP_READ_ONLY_INTERNAL_TOOL_NAMES: readonly McpInternalToolName[] = [
+  ...McpToolNameSchema.options, 'query_agent_room_history', 'list_send_targets', 'read_message_attachment', 'get_summary_guide', 'get_chat_rules',
+  'get_chat_notes', 'todo_list', 'list_schedules', 'task_list', 'task_get', 'task_events', 'list_chat_download_folders', 'search_memory', 'search_skills',
+  'wait_for_admin_reply', 'list_admin_replies', 'reply_plan', 'reply_item_skip', 'list_workers',
+];
+export const MCP_OUTSIDE_EFFECT_TOOL_NAMES: readonly McpInternalToolName[] =
+  McpInternalToolNameSchema.options.filter((name) => !MCP_READ_ONLY_INTERNAL_TOOL_NAMES.includes(name));
 /** The principal of an Agent room job or the local console UI; an admin-direct LINE job is also allowed while the room shares that chat. */
 export const AGENT_ROOM_HISTORY_PRINCIPAL_ID = 'internal:ui';
 

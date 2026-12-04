@@ -1,3 +1,4 @@
+import { ChatTypeSchema } from './account.js';
 import { LineMediaTargetSchema, type LineMediaTarget } from './ipc.js';
 
 function wellFormed(value: string): boolean {
@@ -68,7 +69,11 @@ export function parseLineMediaUrl(value: string): LineMediaTarget | null {
   const segments = match[2]!.split('/');
   let target: unknown;
   const id = (segment: string | undefined) => segment === undefined ? null : decode(segment);
-  const chatType = (segment: string | undefined) => segment === 'direct' || segment === 'group' || segment === 'community' ? segment : null;
+  // The builder writes target.chatType as is, so the parser accepts every value of ChatTypeSchema.
+  const chatType = (segment: string | undefined) => {
+    const result = ChatTypeSchema.safeParse(segment);
+    return result.success ? result.data : null;
+  };
   if (route === 'avatar' && segments[0] === 'account' && segments.length === 2) {
     const accountId = id(segments[1]); if (accountId === null) return null;
     target = { type: 'account', accountId };

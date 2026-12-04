@@ -1,15 +1,17 @@
 import { generatedMessageText, useDesktopLocale, useDesktopText, useSystemLabel } from '../desktop-i18n.js';
 import React, { useEffect, useState } from 'react';
-import type { ConversationKey } from '@line-agent/contracts';
+import type { AgentJobSummary, ConversationKey } from '@line-agent/contracts';
+import { Jobs } from './Jobs.js';
 import type { DesktopApi } from '../../preload/api.js';
 import type { SystemErrorCode } from '../../desktop-protocol.js';
 import { lineServerErrorText } from '../line-server-error-copy.js';
 import { databaseResourceTitle, diagnosticLabels, diagnosticRecovery } from '../diagnostic-copy.js';
 
-type Tab = 'activity' | 'errors';
+type Tab = 'agent' | 'activity' | 'errors';
+const TAB_ORDER: readonly Tab[] = ['agent', 'activity', 'errors'];
 const WORK_RECORDS_TAB_KEY = 'line-agent:work-records-tab';
 function readStoredTab(): Tab {
-  try { const value = window.localStorage.getItem(WORK_RECORDS_TAB_KEY); return value === 'errors' ? 'errors' : 'activity'; } catch { return 'activity'; }
+  try { const value = window.localStorage.getItem(WORK_RECORDS_TAB_KEY); return value === 'errors' || value === 'activity' ? value : 'agent'; } catch { return 'agent'; }
 }
 function storeTab(tab: Tab): void {
   try { window.localStorage.setItem(WORK_RECORDS_TAB_KEY, tab); } catch { /* Storage can be disabled; the tab still switches. */ }
@@ -42,7 +44,7 @@ const errorExplanationText: Partial<Record<SystemErrorCode, (text: ReturnType<ty
   AGENT_JOB_FAILED: (text) => text('agentJobFailed'),
 };
 
-export function WorkRecords({ api, onOpen, headingRef }: { api: DesktopApi; onOpen: (key: ConversationKey) => void; headingRef: React.RefObject<HTMLHeadingElement | null> }) {
+export function WorkRecords({ api, jobs = [], onOpen, onNotice, headingRef }: { api: DesktopApi; jobs?: AgentJobSummary[]; onOpen: (key: ConversationKey) => void; onNotice?: (message: string) => void; headingRef: React.RefObject<HTMLHeadingElement | null> }) {
   const desktopText = useDesktopText();
   const systemLabel = useSystemLabel();
   const locale = useDesktopLocale();
@@ -57,6 +59,7 @@ export function WorkRecords({ api, onOpen, headingRef }: { api: DesktopApi; onOp
 
   useEffect(() => {
     let live = true;
+    if (tab === 'agent') return () => { live = false; };
     if (tab === 'activity') {
       setActivityLoading(true); setActivityError('');
       void api.listSystemActivity().then((result) => { if (live) setActivity(result); })
@@ -76,13 +79,14 @@ export function WorkRecords({ api, onOpen, headingRef }: { api: DesktopApi; onOp
     else { setTab(value); storeTab(value); setRefresh((current) => current + 1); }
   };
   const onTabKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    const next = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 'errors'
-      : event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? 'activity'
-        : event.key === 'Home' ? 'activity' : event.key === 'End' ? 'errors' : null;
+    const index = TAB_ORDER.indexOf(tab);
+    const next = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? TAB_ORDER[Math.min(index + 1, TAB_ORDER.length - 1)]
+      : event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? TAB_ORDER[Math.max(index - 1, 0)]
+        : event.key === 'Home' ? TAB_ORDER[0] : event.key === 'End' ? TAB_ORDER[TAB_ORDER.length - 1] : null;
     if (!next) return;
     event.preventDefault();
     selectTab(next);
-    document.getElementById(next === 'activity' ? 'work-tab-activity' : 'work-tab-errors')?.focus();
+    document.getElementById(`work-tab-${next}`)?.focus();
   };
   const localTime = (value: string) => new Date(value).toLocaleString(locale);
   const localDate = (value: string) => new Date(value).toLocaleDateString(locale);
@@ -91,10 +95,12 @@ export function WorkRecords({ api, onOpen, headingRef }: { api: DesktopApi; onOp
   return <div className="page work-records-page">
     <section className="panel work-records-card">
     <div className="settings-tabs work-record-tabs" role="tablist" aria-label={desktopText('workRecordCategories')} aria-orientation="horizontal" onKeyDown={onTabKeyDown}>
+      <button type="button" role="tab" id="work-tab-agent" aria-controls="work-panel-agent" aria-selected={tab === 'agent'} className={tab === 'agent' ? 'active' : ''} onClick={() => selectTab('agent')}>{desktopText('agentRecords')}</button>
       <button type="button" role="tab" id="work-tab-activity" aria-controls="work-panel-activity" aria-selected={tab === 'activity'} className={tab === 'activity' ? 'active' : ''} onClick={() => selectTab('activity')}>{desktopText('systemRecords')}</button>
       <button type="button" role="tab" id="work-tab-errors" aria-controls="work-panel-errors" aria-selected={tab === 'errors'} className={tab === 'errors' ? 'active' : ''} onClick={() => selectTab('errors')}>{desktopText('systemErrors')}</button>
     </div>
-    {tab === 'activity' ? <section id="work-panel-activity" role="tabpanel" aria-labelledby="work-tab-activity">
+    {tab === 'agent' ? <section id="work-panel-agent" role="tabpanel" aria-labelledby="work-tab-agent"><Jobs api={api} jobs={jobs} headingRef={headingRef} {...(onNotice ? { onNotice } : {})} embedded /></section>
+    : tab === 'activity' ? <section id="work-panel-activity" role="tabpanel" aria-labelledby="work-tab-activity">
       {activityLoading && <p role="status">{desktopText('loadingSystemRecords')}</p>}
       {activityError && <p role="alert" className="error-banner">{generatedMessageText(activityError)}</p>}
       {activity?.partial && <p className="monitor-note">{desktopText('someRecordsAreTemporarilyUnavailable')}</p>}

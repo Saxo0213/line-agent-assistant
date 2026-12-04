@@ -2,7 +2,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { Pool } from 'pg';
 import { AGENT_ROOM_KEY, AGENT_SCHEDULE_QUEUE_KEY, type AgentEvent, type AgentRunRequest } from '@line-agent/contracts';
 import { createTestDatabase } from '../../../../../packages/database/src/test-database.js';
-import { AgentRepository } from '../../../../../packages/database/src/index.js';
+import { randomUUID } from 'node:crypto';
+import { AgentRepository, sessionDistillRequestId } from '../../../../../packages/database/src/index.js';
 import { newAgentService } from './agent-service-test-support.js';
 import type { InternalMcpLauncher } from './agent-service.js';
 
@@ -103,6 +104,26 @@ database('AgentService: isolated scheduled runs', () => {
     expect(requests.filter((item) => item.source.type === 'schedule')).toHaveLength(2);
   });
 
+  it('runs a distill run read-only without MCP tools or extensions: no mint, no schedule context, the prompt as it is', async () => {
+    const mint = vi.fn(() => ({ endpoint: 'http://127.0.0.1:1/mcp', token: `li_job_${'a'.repeat(43)}` }));
+    const context = vi.fn(async () => 'must not be added');
+    const launcher: InternalMcpLauncher = { mint, release: () => undefined, skill: async () => '# skill', scheduleContext: context };
+    const svc = service(undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, launcher);
+    const run = await svc.submitScheduled({ provider: 'claude', requestId: sessionDistillRequestId(randomUUID()), prompt: '[排程] 對話整理\nthe distill prompt' });
+    await until(async () => await status(run.jobId) === 'completed');
+    const request = requests.find((item) => item.jobId === run.jobId)!;
+    expect(request.mcp).toBeUndefined();
+    expect(request.extensions).toBeUndefined();
+    expect(request.prompt).toBe('[排程] 對話整理\nthe distill prompt');
+    expect(request.tools).toMatchObject({ localTools: false, fileRead: false, fileWrite: false, webTools: false, level: 'read_only', approvalMode: 'none' });
+    expect(mint).not.toHaveBeenCalled();
+    expect(context).not.toHaveBeenCalled();
+    // An ordinary schedule job on the same service still gets its MCP launch.
+    const ordinary = await svc.submitScheduled({ provider: 'claude', requestId: slot(4), prompt: '[排程] ordinary' });
+    await until(async () => await status(ordinary.jobId) === 'completed');
+    expect(requests.find((item) => item.jobId === ordinary.jobId)!.mcp).toBeDefined();
+  });
+
   it('injects the identity block and the hidden schedule context, with the schedule output channel and no room history hint', async () => {
     const context = vi.fn(async () => '【排程規則】hidden machine rules');
     const launcher: InternalMcpLauncher = {
@@ -198,7 +219,7 @@ database('AgentService: isolated scheduled runs', () => {
     expect(await svc.getRoomJobEvents(run.jobId)).toEqual([]);
   });
 
-  it('cancels a running scheduled run on shutdown and does not start queued ones afterwards', async () => {
+  it('interrupts a running scheduled run on shutdown and does not start queued ones afterwards', async () => {
     hold.add('schedule');
     const svc = service();
     const first = await svc.submitScheduled({ provider: 'claude', requestId: slot(1), prompt: '[排程] a' });
@@ -206,7 +227,7 @@ database('AgentService: isolated scheduled runs', () => {
     await until(() => running.has(first.jobId));
     await svc.shutdown();
     expect(cancelled).toContain(first.jobId);
-    expect(await status(first.jobId)).toBe('cancelled');
+    expect(await status(first.jobId)).toBe('interrupted');
     expect(running.has(second.jobId)).toBe(false);
     expect(await status(second.jobId)).toBe('queued');
   });

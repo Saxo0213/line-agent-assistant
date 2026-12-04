@@ -264,6 +264,27 @@ describe('provider quota system command', () => {
     expect(routeTrigger(envelope({text:'@Agent /待辦'}),admin).type).not.toBe('todo_list');
     expect(routeTrigger(envelope({text:'/待辦',mentionIds:[],mentionRanges:[]}),admin).type).not.toBe('todo_list');
   });
+  it('routes /記憶 to a local command for every served sender of the one-to-one chat, and /learn to the Agent as a prompt',()=>{
+    const direct=(text:string)=>envelope({chatType:'direct',text,mentionIds:[],mentionRanges:[]});
+    const admin={...context,senderIsPrimaryAdmin:true,primaryAdmin:true};
+    const friend={...context,senderIsPrimaryAdmin:true,primaryAdmin:false};
+    const id='3f2b8c1e-5a4d-4e6f-9b7a-1c2d3e4f5a6b';
+    for (const served of [admin,friend]) {
+      expect(routeTrigger(direct('/記憶'),served)).toEqual({type:'memory_list'});
+      expect(routeTrigger(direct(`/記憶 封存 ${id}`),served)).toEqual({type:'memory_archive',id});
+      expect(routeTrigger(direct('/記憶 封存 not-an-id'),served)).toEqual({type:'memory_usage'});
+      expect(routeTrigger(direct('/記憶 刪除 1'),served)).toEqual({type:'memory_usage'});
+      expect(routeTrigger(direct('/記憶 2'),served)).toEqual({type:'memory_list',page:2});
+      expect(routeTrigger(direct('/記憶 0'),served)).toEqual({type:'memory_usage'});
+    }
+    // Not served, or not the one-to-one chat: no local command.
+    expect(routeTrigger(direct('/記憶'),{...context,senderIsPrimaryAdmin:false})).toEqual({type:'ignore'});
+    expect(routeTrigger(envelope({text:'@Agent /記憶'}),admin).type).not.toBe('memory_list');
+    // /learn is no unknown command: it is a normal prompt, text unchanged.
+    expect(KNOWN_SLASH_COMMANDS.has('/learn')).toBe(true);
+    expect(routeTrigger(direct('/learn 報價流程'),admin)).toEqual({type:'prompt',provider:'codex',prompt:'/learn 報價流程'});
+    expect(routeTrigger(direct('/learn'),friend)).toEqual({type:'prompt',provider:'codex',prompt:'/learn'});
+  });
   it('answers an unknown slash command from the senders of /help, with no Agent job',()=>{
     const direct=(text:string)=>envelope({chatType:'direct',text,mentionIds:[],mentionRanges:[]});
     const admin={...context,senderIsPrimaryAdmin:true,primaryAdmin:true};

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { IMAGE_EXTENSION_BY_MIME, type AttachmentBlockReason, type SafeDiagnostic } from '@line-agent/contracts';
 import { isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { createReadStream } from 'node:fs';
-import { lstat, readdir, realpath, rm } from 'node:fs/promises';
+import { lstat, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { isWritableChatType, type AttachmentResult, type LineWorkerCommand, type WorkerBinding } from '@line-agent/contracts';
 import { OFFICIAL_BRIDGE_WORKER_ID, type Attachment, type AttachmentAttemptMutation, type AttachmentPriorState, type MessageRepository } from '@line-agent/database';
 import { pickWorkerBinding } from '../worker-binding-fields.js';
@@ -12,6 +12,7 @@ import {
 } from './official-download-bridge/index.js';
 import { bridgeDiagnosticFailure } from './official-download-bridge/errors.js';
 import type { BridgeAttachmentStore, BridgeStoredAttachment } from './official-download-bridge/bridge-attachment-store.js';
+import { LOCAL_CACHE_SOURCE_STATUS, LocalCacheStoreError, effectiveOriginalName, sameFileName, type LocalCacheResultCode, type OfficialCacheCollector, type SweepIndex } from './local-cache/official-cache-collector.js';
 
 /** Local recovery of an expired attachment from a Downloads folder. No network is used. */
 export interface LocalDownloadsRecovery {
@@ -19,6 +20,24 @@ export interface LocalDownloadsRecovery {
   readonly downloadsDir: string;
   /** The managed store that a normal download uses. */
   readonly store: BridgeAttachmentStore;
+}
+
+/** Collection of External Monitor files from the local official LINE data. No network is used. */
+export interface OfficialCacheCollection {
+  readonly collector: OfficialCacheCollector;
+  /** Writes the audit row of one run. It never throws. It holds the result code and the source kind only. */
+  readonly recordExtract: (record: { accountId: string; attachmentId: string; correlationId: string;
+    code: LocalCacheResultCode; sourceKind: 'saved' | 'original' | 'original_preview' | 'thumbnail' | null }) => void;
+}
+
+/** One local cache run. It waits in a lane, then runs, then resolves with the result code (or null). */
+interface CacheJob {
+  readonly attachmentId: string;
+  lane: 'priority' | 'sweep';
+  state: 'waiting' | 'running';
+  sweepIndex: SweepIndex | undefined;
+  readonly promise: Promise<LocalCacheResultCode | null>;
+  readonly resolve: (value: LocalCacheResultCode | null) => void;
 }
 
 /** The bytes of a file that this app sent, with the id of the sent message. */
@@ -148,8 +167,241 @@ export class AttachmentService {
     private readonly onBlockReasonChanged?: (accountId: string, reason: AttachmentBlockReason) => void,
     private readonly onPrimaryReady?: (key: import('@line-agent/contracts').WritableConversationKey, attachmentId: string) => void | Promise<void>,
     private readonly bridge?: ExternalBridgeDownloads,
-    private readonly localRecovery?: LocalDownloadsRecovery) {
+    private readonly localRecovery?: LocalDownloadsRecovery,
+    private readonly officialCache?: OfficialCacheCollection) {
     void maxConcurrent;
+  }
+
+  /** The running local official cache collections (priority runs and sweep runs). A run never rejects. */
+  private readonly cacheJobs = new Map<string, CacheJob>();
+  /** Two lanes, one worker: one cache run at a time. The worker takes the priority lane first. */
+  private readonly priorityLane: CacheJob[] = [];
+  private readonly sweepLane: CacheJob[] = [];
+  private cacheWorker: Promise<void> | null = null;
+  private cacheSweep: Promise<void> | null = null;
+  private cacheSweepAgain = false;
+
+  /**
+   * Collects the file of one External Monitor attachment from the local official LINE data. No network is used.
+   * This is the priority lane (new message, click). One worker runs one cache run at a time and takes the priority lane first,
+   * so a priority call waits only for the run that is active now.
+   * Only a row with status queued, failed or expired runs. Calls for one attachment share one run.
+   * A call for a row that waits in the sweep lane moves that row to the priority lane.
+   * It reads the chat folder again (no sweep index).
+   * Resolves with the result code, or null when the row does not run or the managed copy could not be made. It never throws.
+   */
+  collectFromOfficialCache(attachmentId: string): Promise<LocalCacheResultCode | null> {
+    return this.enqueueCacheJob(attachmentId, 'priority', undefined);
+  }
+
+  private enqueueCacheJob(attachmentId: string, lane: 'priority' | 'sweep', sweepIndex: SweepIndex | undefined): Promise<LocalCacheResultCode | null> {
+    if (!this.officialCache || this.closed) return Promise.resolve(null);
+    const existing = this.cacheJobs.get(attachmentId);
+    if (existing) {
+      if (lane === 'priority' && existing.state === 'waiting' && existing.lane === 'sweep') {
+        const at = this.sweepLane.indexOf(existing);
+        if (at >= 0) this.sweepLane.splice(at, 1);
+        existing.lane = 'priority';
+        existing.sweepIndex = undefined;
+        this.priorityLane.push(existing);
+      }
+      return existing.promise;
+    }
+    let resolveJob!: (value: LocalCacheResultCode | null) => void;
+    const promise = new Promise<LocalCacheResultCode | null>((resolve) => { resolveJob = resolve; });
+    const job: CacheJob = { attachmentId, lane, state: 'waiting', sweepIndex, promise, resolve: resolveJob };
+    this.cacheJobs.set(attachmentId, job);
+    (lane === 'priority' ? this.priorityLane : this.sweepLane).push(job);
+    if (!this.cacheWorker) this.cacheWorker = Promise.resolve().then(() => this.drainCacheLanes());
+    return promise;
+  }
+
+  /** The one worker of all cache runs. It always takes the next priority item first. */
+  private async drainCacheLanes(): Promise<void> {
+    for (;;) {
+      const job = this.closed ? undefined : (this.priorityLane.shift() ?? this.sweepLane.shift());
+      if (!job) {
+        // No await between the last shift and this line, so a new job always starts a new worker.
+        this.cacheWorker = null;
+        return;
+      }
+      job.state = 'running';
+      let result: LocalCacheResultCode | null = null;
+      try { result = await this.runOfficialCacheCollect(job.attachmentId, job.sweepIndex); } catch { result = null; }
+      this.cacheJobs.delete(job.attachmentId);
+      job.resolve(result);
+    }
+  }
+
+  /**
+   * Removes a managed copy that no row uses. The local run and the bridge can get the same managed path for one attachment.
+   * The copy stays when the row is `downloading`, when the row is `ready` with this path, or when the row cannot be read.
+   */
+  private async removeUnusedStoredCopy(attachmentId: string, relativePath: string): Promise<void> {
+    try {
+      const row = await this.messages.getAttachment(attachmentId);
+      if (row && (row.status === 'downloading' || (row.status === 'ready' && row.relativePath === relativePath))) return;
+    } catch { return; }
+    await this.removeStoredCopy(relativePath);
+  }
+
+  /**
+   * Removes a managed preview copy that the source row does not use. A repeat run can get the same managed path as a prior preview.
+   * The copy stays when the source row has this path, or when the row cannot be read.
+   */
+  private async removeUnusedPreviewCopy(attachmentId: string, relativePath: string): Promise<void> {
+    try {
+      const source = await this.messages.getExternalAttachmentSource(attachmentId);
+      if (source && source.thumbnailRelativePath === relativePath) return;
+    } catch { return; }
+    await this.removeStoredCopy(relativePath);
+  }
+
+  /** True when the managed preview file exists. Same path guard as `removeStoredCopy`. False when the root is not set. */
+  private async previewFileExists(relativePath: string): Promise<boolean> {
+    if (!this.root || relativePath.startsWith('/') || relativePath.split('/').some((part) => !part || part === '..' || part === '.')) return false;
+    try { return (await stat(resolve(this.root, ...relativePath.split('/')))).isFile(); } catch { return false; }
+  }
+
+  /**
+   * True when the preview file exists and its bytes have the stored sha256. A file with other bytes is removed, but only when
+   * its name has a preview infix (`.preview.` or `.thumb.`), so the file of a true original is never removed here.
+   */
+  private async previewFileValid(relativePath: string, sha256: string | null, attachmentName: string | null): Promise<boolean> {
+    if (!await this.previewFileExists(relativePath)) return false;
+    if (sha256 === null || !this.root) return false;
+    let actual: string | null = null;
+    try {
+      const hash = createHash('sha256');
+      for await (const chunk of createReadStream(resolve(this.root, ...relativePath.split('/')))) hash.update(chunk as Buffer);
+      actual = hash.digest('hex');
+    } catch { actual = null; }
+    if (actual !== null && actual === sha256.toLowerCase()) return true;
+    const fileName = relativePath.slice(relativePath.lastIndexOf('/') + 1);
+    // Remove the file only when it is certainly a preview: it has a preview infix and it is not the name of the true original.
+    const originalName = effectiveOriginalName(attachmentName);
+    const couldBeOriginal = originalName !== null && sameFileName(fileName, originalName);
+    if ((fileName.includes('.preview.') || fileName.includes('.thumb.')) && !couldBeOriginal) await this.removeStoredCopy(relativePath);
+    return false;
+  }
+
+  private async runOfficialCacheCollect(attachmentId: string, sweepIndex: SweepIndex | undefined): Promise<LocalCacheResultCode | null> {
+    const cache = this.officialCache;
+    if (!cache || this.closed) return null;
+    // A cache run never overlaps a bridge download of the same attachment. Every bridge download runs inside `inFlight`.
+    // No await comes before this check. After it, a new bridge download waits for this job (`runBridgeDownload`).
+    if (this.inFlight.has(attachmentId)) return null;
+    let identity: import('@line-agent/contracts').DiagnosticIdentity | undefined;
+    try {
+      const attachment = await this.messages.getAttachment(attachmentId);
+      if (!attachment || !attachment.externalSource || (attachment.status !== 'queued' && attachment.status !== 'failed' && attachment.status !== 'expired')
+        || !(attachment.kind === 'image' || attachment.kind === 'video' || attachment.kind === 'audio' || attachment.kind === 'file')) return null;
+      const correlationId = randomUUID();
+      identity = { requestId: attachmentId, accountId: attachment.accountId, workerInstanceId: OFFICIAL_BRIDGE_WORKER_ID, correlationId };
+      const source = await this.messages.getExternalAttachmentSource(attachmentId);
+      // A row that holds a preview keeps it. The collector reuses it when it finds no true original.
+      // The preview file must exist on disk. Without it the collection runs again and restores the preview.
+      const previewKind = source && source.sourceStatus === 'thumb_ready' && source.thumbnailRelativePath !== null
+        && (source.sourceKind === 'original_preview' || source.sourceKind === 'thumbnail') ? source.sourceKind : null;
+      const holdsPreview = previewKind !== null && await this.previewFileValid(source!.thumbnailRelativePath!, source!.thumbnailSha256, attachment.name);
+      const existingPreview = holdsPreview && previewKind !== null ? { kind: previewKind } : null;
+      let outcome;
+      try {
+        outcome = await cache.collector.collect(attachment, source?.originalCachePath ?? null, { ...(sweepIndex ? { sweepIndex } : {}), existingPreview });
+      } catch (error) {
+        if (error instanceof LocalCacheStoreError) await this.removeUnusedStoredCopy(attachmentId, error.stored.relativePath);
+        if (!this.closed) this.reportFailure('store', error, identity);
+        return null;
+      }
+      // A run that sees the shutdown after its store call removes its copy and writes nothing.
+      if (this.closed) {
+        if (outcome.stored) await this.removeUnusedStoredCopy(attachmentId, outcome.stored.relativePath);
+        if (outcome.preview) await this.removeUnusedPreviewCopy(attachmentId, outcome.preview.relativePath);
+        return null;
+      }
+      // Reuse outcome: the source row keeps its preview. Nothing is stored, written or audited.
+      if (outcome.code === 'LOCAL_CACHE_THUMB_READY' && outcome.preview === null && outcome.stored === null) return outcome.code;
+      if (outcome.preview && (outcome.sourceKind === 'original_preview' || outcome.sourceKind === 'thumbnail')) {
+        // A preview never changes the attachment row. Only the source row holds the preview file.
+        let previewMarked = false;
+        try {
+          await this.messages.markExternalAttachmentPreview({ attachmentId, accountId: attachment.accountId, sourceKind: outcome.sourceKind,
+            relativePath: outcome.preview.relativePath, sha256: outcome.preview.sha256 });
+          previewMarked = true;
+        } catch (error) { this.reportFailure('persist', error, identity); }
+        if (!previewMarked) { await this.removeUnusedPreviewCopy(attachmentId, outcome.preview.relativePath); return null; }
+      }
+      if (outcome.stored) {
+        let marked = false;
+        try {
+          marked = await this.messages.markAttachmentRecoveredFromLocal({ attachmentId, accountId: attachment.accountId,
+            relativePath: outcome.stored.relativePath, sha256: outcome.stored.sha256, sizeBytes: outcome.stored.sizeBytes });
+        } catch { marked = false; }
+        if (!marked) { await this.removeUnusedStoredCopy(attachmentId, outcome.stored.relativePath); return null; }
+      }
+      // The preview run wrote its source row already (`markExternalAttachmentPreview`).
+      // A failure result never downgrades a row that holds a preview.
+      if (!outcome.preview && !(holdsPreview && outcome.stored === null)) {
+        try {
+          await this.messages.upsertExternalAttachmentSource({ attachmentId, accountId: attachment.accountId, originalCachePath: outcome.cachePath,
+            sourceKind: outcome.sourceKind, sourceStatus: LOCAL_CACHE_SOURCE_STATUS[outcome.code],
+            // The row listed a preview, but its file is gone and this run found nothing. The row must not keep the dead preview columns.
+            ...(source?.sourceStatus === 'thumb_ready' && !holdsPreview && outcome.stored === null ? { clearPreview: true } : {}) });
+        } catch (error) { this.reportFailure('persist', error, identity); }
+      }
+      try {
+        cache.recordExtract({ accountId: attachment.accountId, attachmentId, correlationId, code: outcome.code, sourceKind: outcome.sourceKind });
+      } catch { /* An audit record must not change attachment handling. */ }
+      if (outcome.stored) {
+        const cacheIdentity = identity;
+        void Promise.resolve(this.onPrimaryReady?.({ accountId: attachment.accountId, chatType: attachment.chatType as import('@line-agent/contracts').WritableConversationKey['chatType'], chatId: attachment.chatId }, attachmentId))
+          .catch((error: unknown) => this.reportFailure('persist', error, cacheIdentity));
+        this.notifyChanged(attachmentId);
+      } else if (outcome.preview) {
+        this.notifyChanged(attachmentId);
+      }
+      return outcome.code;
+    } catch (error) {
+      this.reportFailure('execute', error, identity);
+      return null;
+    }
+  }
+
+  /**
+   * One sweep over every External Monitor attachment with status queued, failed or expired. It runs in the background, one row at a time.
+   * It returns at once. A call during a sweep asks for one more sweep after the running one ends. `shutdown` stops the sweep.
+   */
+  startOfficialCacheSweep(): void {
+    const cache = this.officialCache;
+    if (!cache || this.closed) return;
+    if (this.cacheSweep) {
+      this.cacheSweepAgain = true;
+      return;
+    }
+    this.cacheSweep = this.runOfficialCacheSweep(cache)
+      .catch((error: unknown) => this.reportFailure('execute', error))
+      .finally(() => {
+        this.cacheSweep = null;
+        if (this.cacheSweepAgain) {
+          this.cacheSweepAgain = false;
+          this.startOfficialCacheSweep();
+        }
+      });
+  }
+
+  private async runOfficialCacheSweep(cache: OfficialCacheCollection): Promise<void> {
+    // The sweep lane holds one row at a time. Only its runs use this folder index. The index is dropped at the end.
+    const sweepIndex = cache.collector.createSweepIndex();
+    let after: string | null = null;
+    while (!this.closed) {
+      const ids = await this.messages.listExternalCacheSweepCandidates(after, 100);
+      if (ids.length === 0) return;
+      for (const id of ids) {
+        if (this.closed) return;
+        await this.enqueueCacheJob(id, 'sweep', sweepIndex);
+      }
+      after = ids[ids.length - 1]!;
+    }
   }
 
   /** Last worker block reason that was reported for each account. It is cleared when a download passes the worker checks. */
@@ -361,6 +613,8 @@ export class AttachmentService {
     if (await this.recoveredLocally(attachmentId)) return true;
     // An External Monitor row has no worker. Only the download bridge can get its file.
     if (attachment.externalSource) {
+      // The local official LINE data comes before the bridge. A local success needs no bridge call.
+      if (await this.collectFromOfficialCache(attachmentId) === 'LOCAL_CACHE_READY') return true;
       if (!this.bridge) return false;
       // An expired row, or a row older than 7 days, never reaches the bridge.
       if (attachment.status !== 'queued' && attachment.status !== 'failed') return false;
@@ -595,6 +849,10 @@ export class AttachmentService {
   private async runBridgeDownload(attachment: Attachment, signal: AbortSignal, bridge: ExternalBridgeDownloads, plan: BridgeDownloadPlan, live: boolean): Promise<boolean> {
     const attachmentId = attachment.attachmentId;
     const attempt = { attachmentId, accountId: attachment.accountId, attemptToken: randomUUID() };
+    // A bridge download never overlaps a local cache run of the same attachment: wait for the cache job first.
+    // The wait loop ends with no await before the claim call, so no new cache job can start in between.
+    // The claim needs `queued` or `failed`, so a row that the cache run made `ready` ends here.
+    for (let job = this.cacheJobs.get(attachmentId); job; job = this.cacheJobs.get(attachmentId)) await job.promise;
     if (!await this.messages.claimExternalAttachmentForBridge(attempt)) return false;
     this.notifyChanged(attachmentId);
     const identity = { requestId: attachmentId, accountId: attachment.accountId, workerInstanceId: OFFICIAL_BRIDGE_WORKER_ID, correlationId: randomUUID() };
@@ -1005,6 +1263,19 @@ export class AttachmentService {
     this.sentMedia.clear();
     this.recoveryScans.length = 0;
     this.scanGenerations.clear();
+    // Both cache lanes are emptied: a waiting job resolves with null. The sweep loop stops at its next check.
+    // The active cache run ends before shutdown returns. The wait is limited to 30 s, so a hung disk cannot block the close.
+    for (const lane of [this.priorityLane, this.sweepLane]) {
+      for (const job of lane.splice(0)) {
+        this.cacheJobs.delete(job.attachmentId);
+        job.resolve(null);
+      }
+    }
+    const cacheDrain = Promise.allSettled([...(this.cacheWorker ? [this.cacheWorker] : []), ...(this.cacheSweep ? [this.cacheSweep] : [])]).then(() => undefined);
+    let cacheTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([cacheDrain, new Promise<void>((resolve) => { cacheTimer = setTimeout(resolve, 30_000); })]);
+    } finally { if (cacheTimer) clearTimeout(cacheTimer); }
     const drain = Promise.allSettled([...this.inFlight.values()]).then(() => undefined);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {

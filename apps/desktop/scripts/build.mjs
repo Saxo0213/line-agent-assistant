@@ -24,6 +24,16 @@ export function createMainBuildOptions({
     banner: { js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);" } };
 }
 
+// The local memory embedder worker (step P4). The bundle holds @huggingface/transformers. onnxruntime-node is a native module and stays
+// external: dev loads it from the repository node_modules, and the packaged app loads it from resources/memory-embedder/node_modules
+// (scripts/stage-resources.mjs). sharp (image models only) is replaced by a stub.
+export function createMemoryEmbedderWorkerBuildOptions({ outfile = path.join(root, 'dist/memory-embedder-worker.mjs'), sourcemap = true, minify = false } = {}) {
+  return { entryPoints: [path.join(root, 'src/main/memory-embedder-worker.ts')], outfile, bundle: true, platform: 'node', format: 'esm', target: 'node24',
+    external: ['onnxruntime-node', 'onnxruntime-common'], alias: { sharp: path.join(root, 'scripts/stubs/sharp-stub.mjs') },
+    sourcemap, ...minifyOptions(minify),
+    banner: { js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);" } };
+}
+
 export async function buildDesktop({ sourcemap = true, minify = false } = {}) {
   await viteBuild({ configFile: path.join(root, 'vite.config.ts') });
   if (process.platform === 'win32' && process.arch === 'x64') {
@@ -39,6 +49,7 @@ export async function buildDesktop({ sourcemap = true, minify = false } = {}) {
     bundle: true, platform: 'node', format: 'esm', target: 'node24', sourcemap, ...shrink });
   await build({ entryPoints: [path.join(root, 'src/main/runtime-inventory-worker.ts')], outfile: path.join(root, 'dist/runtime-inventory-worker.mjs'),
     bundle: true, platform: 'node', format: 'esm', target: 'node24', external: ['electron'], sourcemap, ...shrink });
+  await build(createMemoryEmbedderWorkerBuildOptions({ sourcemap, minify }));
   await build({ entryPoints: [path.join(root, 'src/preload/index.ts')], outfile: path.join(root, 'dist/preload.cjs'), bundle: true,
     platform: 'node', format: 'cjs', target: 'node24', external: ['electron'], sourcemap, ...shrink });
 }

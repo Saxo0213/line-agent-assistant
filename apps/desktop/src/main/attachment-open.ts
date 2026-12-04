@@ -28,12 +28,12 @@ function sameRecord(left: PreviewRecord, right: PreviewRecord | null): boolean {
 }
 
 function validRecord(record: PreviewRecord | null, id: string): record is PreviewRecord & {
-  accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string;
+  accountId: string; chatType: 'direct' | 'group' | 'room' | 'community'; chatId: string;
   relativePath: string; sizeBytes: number; sha256: string;
 } {
   return !!record && record.attachmentId === id && record.status === 'ready'
     && typeof record.accountId === 'string' && !!record.accountId
-    && ['direct', 'group', 'room'].includes(record.chatType ?? '') && typeof record.chatId === 'string' && !!record.chatId
+    && ['direct', 'group', 'room', 'community'].includes(record.chatType ?? '') && typeof record.chatId === 'string' && !!record.chatId
     && typeof record.relativePath === 'string' && safeRelative(record.relativePath)
     && Number.isSafeInteger(record.sizeBytes) && record.sizeBytes! >= 0 && record.sizeBytes! <= MAX_FILE_BYTES
     && typeof record.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(record.sha256);

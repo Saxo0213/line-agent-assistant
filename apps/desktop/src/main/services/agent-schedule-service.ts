@@ -16,7 +16,7 @@ import {
   type AgentScheduleTask,
   type AgentScheduleUpdatePatch,
 } from '@line-agent/contracts';
-import { AgentScheduleError, type AgentScheduleClaim, type AgentScheduleClaimResult, type AgentScheduleRepository, type ScheduleForwardRepository } from '@line-agent/database';
+import { AgentScheduleError, isSessionDistillRequestId, type AgentScheduleClaim, type AgentScheduleClaimResult, type AgentScheduleRepository, type ScheduleForwardRepository } from '@line-agent/database';
 import { composeForwardRunContext, composeScheduleRunContext, composeScheduledPrompt, computeScheduleWindow, type ScheduleTimeWindow } from './agent-schedule-prompt.js';
 import type { AgentScheduleMessageContext, AgentScheduleMessageReader } from './agent-schedule-reader.js';
 import { systemPrefixed } from './line-prompts.js';
@@ -287,6 +287,8 @@ export class AgentScheduleService {
    */
   async runContext(sourceRequestId: string, jobId?: string): Promise<string | null> {
     if (!isScheduledRunRequestId(sourceRequestId)) return null;
+    // A Session distill job is queued on the schedule queue but is not a schedule: its prompt holds everything it needs.
+    if (isSessionDistillRequestId(sourceRequestId)) return '';
     const forward = parseForwardRequestId(sourceRequestId);
     if (forward) return this.forwardRunContext(forward.scheduleId, forward.workId);
     const match = /^schedule:([0-9a-f-]{36}):(.+)$/i.exec(sourceRequestId);

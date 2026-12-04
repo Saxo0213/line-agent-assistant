@@ -1,6 +1,7 @@
 import {describe,expect,it} from 'vitest';
-import {claudeArguments,claudeIsTaskNotification,claudeIsTurnActivity,claudeResidentArguments,claudeResultOf,claudeToolArguments,claudeUserTurnLine} from './claude.js';
+import {CHECKPOINT_TOOL_INSTRUCTION,claudeArguments,claudeIsTaskNotification,claudeIsTurnActivity,claudeResidentArguments,claudeResultOf,claudeToolArguments,claudeUserTurnLine} from './claude.js';
 import {codexArguments} from './codex.js';
+import {NO_LOCAL_FILE_MEMORY_RULE} from './project-instructions.js';
 import {gitBashPath} from './child-environment.js';
 import {request} from './test-support.js';
 
@@ -20,13 +21,27 @@ describe('provider auto-compaction',()=>{
     const req={...request('claude','C:ws'),resumeSessionId:'sess-1'};
     const args=claudeResidentArguments(req,{systemPrompt:'  persona  ',model:undefined,mcpEndpoint:undefined});
     const tools=claudeToolArguments(req,undefined);
-    expect(args.slice(0,args.length-tools.length)).toEqual(['-p','--input-format','stream-json','--output-format','stream-json','--verbose','--include-partial-messages','--setting-sources','project,local','--append-system-prompt','persona','--resume','sess-1','--model','opus']);
+    expect(args.slice(0,args.length-tools.length)).toEqual(['-p','--input-format','stream-json','--output-format','stream-json','--verbose','--include-partial-messages','--replay-user-messages','--setting-sources','project,local','--append-system-prompt',`persona\n\n${NO_LOCAL_FILE_MEMORY_RULE}\n\n${CHECKPOINT_TOOL_INSTRUCTION}`,'--resume','sess-1','--model','opus']);
     expect(args.slice(-tools.length)).toEqual(tools);
     expect(tools).not.toContain('--resume');
     expect(args.filter(arg=>arg==='--resume')).toHaveLength(1);
     expect(claudeResidentArguments({...req,resumeSessionId:undefined as never},{model:'sonnet'})).not.toContain('--resume');
     expect(claudeResidentArguments(req,{model:'sonnet'})).toContain('sonnet');
     expect(claudeToolArguments(req,'http://127.0.0.1:1/mcp').join(' ')).toContain('--mcp-config');
+  });
+  it('puts the no-local-file-memory rule into the system prompt of every Claude run, resident or one-shot, and never into the user text',()=>{
+    const req=request('claude','C:ws');
+    const valueAfter=(args:string[])=>args[args.indexOf('--append-system-prompt')+1];
+    // Resident run without a system prompt of its own: the rule, then the checkpoint line. With one: its text comes first.
+    expect(valueAfter(claudeResidentArguments(req,{}))).toBe(`${NO_LOCAL_FILE_MEMORY_RULE}\n\n${CHECKPOINT_TOOL_INSTRUCTION}`);
+    expect(valueAfter(claudeResidentArguments(req,{systemPrompt:'SKILL'}))).toBe(`SKILL\n\n${NO_LOCAL_FILE_MEMORY_RULE}\n\n${CHECKPOINT_TOOL_INSTRUCTION}`);
+    // One-shot run (for example a schedule run or a distill run): the same rule, once, and no checkpoint line (it has no resident process).
+    const oneShot=claudeArguments(req);
+    expect(valueAfter(oneShot)).toBe(NO_LOCAL_FILE_MEMORY_RULE);
+    expect(oneShot.filter(arg=>arg==='--append-system-prompt')).toHaveLength(1);
+    expect(claudeUserTurnLine('hi')).not.toContain(NO_LOCAL_FILE_MEMORY_RULE);
+    expect(claudeUserTurnLine('hi')).not.toContain(CHECKPOINT_TOOL_INSTRUCTION);
+    expect(CHECKPOINT_TOOL_INSTRUCTION).toContain('checkpoint_session');
   });
   it('writes one user turn line and classifies resident lines',()=>{
     expect(claudeUserTurnLine('hi')).toBe(JSON.stringify({type:'user',message:{role:'user',content:'hi'}})+'\n');

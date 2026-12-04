@@ -49,10 +49,23 @@ function fixture(attempts: AgentEvent[][], residentOptions: AgentServiceResident
     async (_jobId, _key, _messageId, reaction, phase) => { reactions.push(`${reaction}:${phase}`); }, undefined,
     (projection) => { lifecycle.push(projection.status); },
     launcher, fullToolsEnvironment, (diagnostic) => diagnostics.push(diagnostic), undefined, undefined, residentOptions);
-  return { service, requests, resets, appended, cleared, bound, failed, reactions, diagnostics, lifecycle };
+  return { service, requests, resets, appended, cleared, bound, failed, reactions, diagnostics, lifecycle, repository };
 }
 
 describe('AgentService self-heal', () => {
+  it('reads the memory blocks again for the second attempt of a job without a Turn', async () => {
+    const f = fixture([[started, cliExit], [started, { type: 'completed', finalText: 'ok' }]], { committedLineSends: async () => 0 });
+    let reads = 0;
+    (f.repository as unknown as { memoryInjection: () => Promise<string> }).memoryInjection = async () => { reads += 1; return `\n\n<memory-context>read ${reads}</memory-context>`; };
+    f.service.kick(key);
+    await f.service.idle();
+    expect(f.requests).toHaveLength(2);
+    expect(f.requests[0]!.prompt.endsWith('<memory-context>read 1</memory-context>')).toBe(true);
+    expect(f.requests[1]!.prompt.endsWith('<memory-context>read 2</memory-context>')).toBe(true);
+    expect(f.requests[1]!.prompt).not.toContain('read 1');
+    expect(f.requests[1]!.prompt.startsWith('hi')).toBe(true);
+  });
+
   it('runs a second attempt without a resume id after CLI_EXIT and completes the job', async () => {
     const f = fixture([[started, cliExit], [started, { type: 'completed', finalText: 'ok' }]], { committedLineSends: async () => 0 });
     f.service.kick(key);

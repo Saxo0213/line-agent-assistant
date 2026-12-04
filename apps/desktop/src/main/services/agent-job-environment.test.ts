@@ -51,6 +51,49 @@ describe('job workspace and provider tools are selected from the job row', () =>
     expect(admin).toEqual({ ok: true, workspacePath: workspace, tools: { ...full, interactiveApproval:false, approvalMode: 'none' }, requester: 'admin' });
   });
 
+  it('puts the no-local-file-memory rule into CLAUDE.md of the Agent workspace root before the job, once, and keeps other text', async () => {
+    const { readFile, writeFile } = await import('node:fs/promises');
+    const rule = 'Do not use local file memory';
+    // An empty workspace gets the rule before the job starts.
+    const member = await environment(user('group', 'g-rule')).prepare('j');
+    if (!member.ok) throw new Error('expected a plan');
+    const root = await readFile(join(workspace, 'CLAUDE.md'), 'utf8');
+    expect(root).toContain(rule);
+    // A job in a chat folder without rules runs with the root rule present; the folder gets no file of its own.
+    const { readdir } = await import('node:fs/promises');
+    expect(member.workspacePath).not.toBe(workspace);
+    expect(await readdir(member.workspacePath)).not.toContain('CLAUDE.md');
+    // A second prepare does not change the file.
+    await environment(user('group', 'g-rule')).prepare('j');
+    expect(await readFile(join(workspace, 'CLAUDE.md'), 'utf8')).toBe(root);
+    // Text that the person wrote stays, and the rule is added once.
+    await writeFile(join(workspace, 'CLAUDE.md'), '我的規則\n');
+    await environment(user('group', 'g-rule')).prepare('j');
+    await environment(user('group', 'g-rule')).prepare('j');
+    const kept = await readFile(join(workspace, 'CLAUDE.md'), 'utf8');
+    expect(kept.startsWith('我的規則\n')).toBe(true);
+    expect(kept.split(rule).length).toBe(2);
+  });
+
+  it('writes nothing into a top-layer folder outside the Agent workspace', async () => {
+    const outside = join(base, 'project');
+    await mkdir(outside);
+    const { readdir } = await import('node:fs/promises');
+    const operator = await environment({ principal: { kind: 'operator' }, accountId: 'acc', chatType: 'direct', chatId: '__local_agent_room__',
+      permissions: allPermissions('ALLOW'), linkedChats: [], groupAdmin: false }).prepare('j', outside);
+    expect(operator).toMatchObject({ ok: true, workspacePath: outside });
+    expect(operator).not.toHaveProperty('memoryRuleInPrompt');
+    expect(await readdir(outside)).toEqual([]);
+    // The Agent workspace root still has the rule.
+    expect(await readdir(workspace)).toContain('CLAUDE.md');
+  });
+
+  it('starts the job when CLAUDE.md of the workspace root cannot take the rule (the result decides nothing)', async () => {
+    await mkdir(join(workspace, 'CLAUDE.md'));
+    const member = await environment(user('group', 'g-blocked')).prepare('j');
+    expect(member.ok).toBe(true);
+  });
+
   it('a group admin job has the requester member and no extensions', async () => {
     let extensionCalls = 0;
     const service = new AgentJobEnvironmentService({
@@ -253,6 +296,18 @@ describe('project folders (/folder) are mounted per principal', () => {
     expect(dirs(allowed)).toHaveLength(2);
   });
 
+  it('gives the provider the drive-letter form of a UNC folder with the UNC path as aliasPath; no mapping keeps the UNC path', async () => {
+    const unc = [{ path: '\\\\host\\share\\a', mode: 'READ' as const }, { path: 'D:/Company/Rw', mode: 'READ_WRITE' as const }];
+    const build = (mapNetworkDrives?: (paths: string[]) => Promise<Map<string, string>>) => new AgentJobEnvironmentService({
+      resolvePolicy: async () => adminIn('group', 'g1'), resolveProjectFolders: async () => unc, ...(mapNetworkDrives ? { mapNetworkDrives } : {}),
+      folders: new ChatFolderService(store, { current: async () => workspace }), workspace: { current: async () => workspace } });
+    const mapped = build(async () => new Map([['\\\\host\\share\\a', 'Z:\\a']]));
+    expect(dirs(await mapped.prepare('j'))).toEqual([{ path: 'Z:\\a', writable: false, aliasPath: '\\\\host\\share\\a' }, { path: 'D:/Company/Rw', writable: true }]);
+    expect(await mapped.readableProjectFolders('j')).toEqual(['\\\\host\\share\\a', 'D:/Company/Rw']);
+    expect(dirs(await build().prepare('j'))).toEqual([{ path: '\\\\host\\share\\a', writable: false }, { path: 'D:/Company/Rw', writable: true }]);
+    expect(dirs(await build(async () => new Map()).prepare('j'))[0]).toEqual({ path: '\\\\host\\share\\a', writable: false });
+  });
+
   it('keeps linked read folders and project folders side by side, and the job runs without folders when the lookup fails', async () => {
     const both = await withFolders(user('direct', 'U1', { permissions: userPermissions({ 'project_folder.read': 'ALLOW' }),
       linkedChats: [{ folderId: 'x', chatType: 'group', chatId: 'link-one' }] })).prepare('j');
@@ -261,5 +316,35 @@ describe('project folders (/folder) are mounted per principal', () => {
     expect(both.tools.projectDirs).toHaveLength(2);
     const failing = await withFolders(adminIn('group', 'g1'), 'workspace_write', async () => { throw new Error('db'); }).prepare('j');
     expect(failing).toMatchObject({ ok: true, tools: { projectDirs: [] } });
+  });
+});
+
+describe('writableFolders (delete_files) and the speaker capabilities', () => {
+  const mounts = [{ path: 'D:/Company/Ro', mode: 'READ' as const }, { path: 'D:/Company/Rw', mode: 'READ_WRITE' as const }];
+  const withFolders = (policy: JobPolicy | null, level: 'read_only' | 'workspace_write' | 'trust' | 'full' = 'workspace_write') =>
+    new AgentJobEnvironmentService({ resolvePolicy: async () => policy, getExecutionLevel: async () => level, resolveProjectFolders: async () => mounts,
+      folders: new ChatFolderService(store, { current: async () => workspace }), workspace: { current: async () => workspace } });
+  const permissions = (overrides: Partial<EffectivePermissions> = {}) => userPermissions({ 'project_folder.read': 'ALLOW', ...overrides });
+
+  it('lists only writable project folders, and the chat folder only with chat_folder.write', async () => {
+    expect(await withFolders(user('group', 'g1', { permissions: permissions() })).writableFolders('j')).toEqual([]);
+    expect(await withFolders(user('group', 'g1', { permissions: permissions({ 'project_folder.write': 'ALLOW' }) })).writableFolders('j')).toEqual([{ path: 'D:/Company/Rw', chatFolder: false }]);
+    const chatWriter = await withFolders(user('group', 'g1', { permissions: permissions({ 'chat_folder.write': 'ALLOW' }) })).writableFolders('j');
+    expect(chatWriter).toHaveLength(1);
+    expect(chatWriter[0]?.path).toContain(join(workspace, 'groups'));
+    expect(chatWriter[0]?.chatFolder).toBe(true);
+  });
+
+  it('lists nothing at the read_only level, for an operator, and when the policy cannot be resolved', async () => {
+    expect(await withFolders(user('group', 'g1', { permissions: permissions({ 'project_folder.write': 'ALLOW', 'chat_folder.write': 'ALLOW' }) }), 'read_only').writableFolders('j')).toEqual([]);
+    expect(await withFolders({ principal: { kind: 'operator' }, accountId: null, chatType: null, chatId: null, permissions: allPermissions('ALLOW'), linkedChats: [], groupAdmin: false }).writableFolders('j')).toEqual([]);
+    expect(await withFolders(null).writableFolders('j')).toEqual([]);
+  });
+
+  it('gives a group member plan the capabilities of the real tool policy (no Bash without agent.local_tools)', async () => {
+    const plan = await withFolders(user('group', 'g1', { permissions: permissions({ 'chat_folder.write': 'ALLOW' }) })).prepare('j');
+    expect(plan).toMatchObject({ ok: true, requester: 'member', speaker: { fileRead: true, fileWrite: true, deleteFiles: true, localCommands: false, chatHistory: true } });
+    const admin = await withFolders({ principal: { kind: 'admin', userId: 'A' }, accountId: 'acc', chatType: 'group', chatId: 'g1', permissions: allPermissions('ALLOW'), linkedChats: [], groupAdmin: false }).prepare('j');
+    expect(admin).toMatchObject({ requester: 'admin', speaker: { localCommands: true, deleteFiles: true } });
   });
 });

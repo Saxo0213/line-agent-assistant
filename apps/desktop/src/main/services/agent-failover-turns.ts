@@ -28,7 +28,8 @@ type FailedEvent = Extract<AgentEvent, { type: 'failed' }>;
 export interface FailoverTurnStore {
   get(pendingId: string): Promise<PendingTurn | null>;
   findByJob(jobId: string): Promise<PendingTurn | null>;
-  recordFailure(input: PendingFailureInput): Promise<PendingTurn | null>;
+  /** 'cancelled': the origin job was cancelled (a stop or `/new`), so no row exists or changes and the chat gets no text. */
+  recordFailure(input: PendingFailureInput): Promise<PendingTurn | null | 'cancelled'>;
   bindActiveJob(pendingId: string, jobId: string): Promise<boolean>;
   claimSafe(pendingId: string, targetSourceId: string): Promise<PendingTurn | null>;
   markCompleted(pendingId: string): Promise<boolean>;
@@ -98,9 +99,23 @@ export class AgentFailoverTurns {
     this.timers.clear();
   }
 
+  /**
+   * Clears the rate-limit timers of cancelled jobs. This is memory cleanup only: the database state (a cancelled origin job and a `superseded` row)
+   * is the guard, and the enqueue refuses both. A held row is final already, so it needs no update.
+   */
+  cancelTimersOf(jobIds: readonly string[]): void {
+    if (jobIds.length === 0) return;
+    const ids = new Set(jobIds);
+    for (const [lineage, timer] of this.timers) {
+      if (!ids.has(timer.context.job.jobId)) continue;
+      clearTimeout(timer.handle);
+      this.timers.delete(lineage);
+    }
+  }
+
   /** LINE and UI jobs with a session only. A scheduled run has none (plan D25). */
   private eligible(context: FailoverTurnContext): context is FailoverTurnContext & { sessionKey: SessionKey } {
-    return context.job.sourceType !== 'schedule' && context.job.sourceType !== 'task' && context.sessionKey !== undefined;
+    return context.job.sourceType !== 'schedule' && context.job.sourceType !== 'task' && context.job.sourceType !== 'worker' && context.sessionKey !== undefined;
   }
 
   private async active(context: FailoverTurnContext): Promise<boolean> {
@@ -221,7 +236,7 @@ export class AgentFailoverTurns {
   private async recoverRow(row: PendingTurn, getJob: (jobId: string) => Promise<AgentJob | null>): Promise<boolean> {
     const lastJobId = row.activeJobId ?? row.originJobId;
     const job = await getJob(lastJobId);
-    if (!job || job.sourceType === 'schedule' || job.sourceType === 'task') return false;
+    if (!job || job.sourceType === 'schedule' || job.sourceType === 'task' || job.sourceType === 'worker') return false;
     // The session key of the failed turn is its lineage key: the claim stored routeKeyFor(sessionKey) there. A room job that shares
     // the admin-direct session therefore routes on the chat key, like its first turn did.
     const sessionKey = sessionKeyOf(row.lineageKey, job);
@@ -248,6 +263,7 @@ export class AgentFailoverTurns {
     const hadEffectiveOutput = await this.effectiveOutput(context, event);
     const pending = await this.deps.store.recordFailure({ originJobId: job.jobId, lineageKey: routeKeyFor(sessionKey), userText: context.userText,
       provider: job.provider, sourceId: context.sourceId, hadToolActivity, hadEffectiveOutput, error: event.message });
+    if (pending === 'cancelled') return;
     if (!pending) { this.notifyLine(job, PENDING_SAVE_FAILED_TEXT); return; }
     // CTA provider_guard.rs handle_source_failure: only the quota failure tells the chat. The block itself is recorded by the failed-event
     // handler, which the caller has awaited before this point, so the router below sees the blocked source.
@@ -302,12 +318,13 @@ export class AgentFailoverTurns {
     const { context } = timer;
     try {
       if (this.disposed || this.deps.isShuttingDown() || !await this.deps.enabled()) return;
-      this.notifyLine(context.job, RATE_LIMIT_RESUME_TEXT);
+      // The job comes first: a cancelled chat (`/stop`, `/new`) makes the enqueue return null, and then the chat gets no notice.
       const projection = await this.enqueue(context, context.job.jobId, RATE_LIMIT_PROMPT);
       if (!projection) {
         if (timer.heldPendingId) await this.deps.store.requireConfirmation(timer.heldPendingId, CONTINUATION_UNFINISHED_REASON);
         return;
       }
+      this.notifyLine(context.job, RATE_LIMIT_RESUME_TEXT);
       if (timer.heldPendingId) {
         // The continuation that hit the limit holds a replaying row; the new continuation takes the row over.
         const row = await this.deps.store.get(timer.heldPendingId);

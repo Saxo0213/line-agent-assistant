@@ -15,7 +15,7 @@ function fixture(options: { status?: string; continues?: Record<string, string> 
     appendEvent: async () => undefined,
     log: (line) => logs.push(line),
   };
-  return { service: new ReplyPlanService(deps), rows, sends, logs };
+  return { service: new ReplyPlanService(deps), rows, sends, logs, deps };
 }
 
 describe('reply plan service', () => {
@@ -35,6 +35,22 @@ describe('reply plan service', () => {
       '[conv] check job=11111111 answered=2 skipped=0 open=0 followup=no']);
   });
 
+  it('a REPLAN drops the open points, keeps the answered ones and the sent texts, and the job has no plan until reply_plan is called again', async () => {
+    const f = fixture();
+    const items = await f.service.plan({ jobId: JOB, accountId: 'a', chatId: 'c', items: ['天氣', '行程', '提醒'] });
+    await f.service.answer({ jobId: JOB, itemId: items[0]!.itemId, text: '晴天' });
+    expect(await f.service.hasPlan(JOB)).toBe(true);
+    expect(await f.service.dropOpenPoints(JOB)).toBe(2);
+    expect(f.rows.map((row) => row.status)).toEqual(['answered', 'dropped', 'dropped']);
+    expect(await f.service.answeredPoints(JOB)).toEqual(['天氣']);
+    expect(f.service.sentTexts(JOB)).toEqual(['晴天']);
+    expect(await f.service.hasPlan(JOB)).toBe(false);
+    // The dropped points are no follow-up work.
+    const enqueued: string[] = [];
+    await f.service.finish(JOB, async (prompt) => { enqueued.push(prompt); return true; });
+    expect(enqueued).toEqual([]);
+  });
+
   it('sends nothing for a job that does not run, and keeps the real code', async () => {
     const f = fixture({ status: 'completed' });
     const items = await f.service.plan({ jobId: JOB, accountId: 'a', chatId: 'c', items: ['一'] });
@@ -42,6 +58,22 @@ describe('reply plan service', () => {
     expect(f.sends).toEqual([]);
     expect(f.rows[0]!.status).toBe('open');
     expect(f.rows[0]!.sendTriedAt).toBeNull();
+  });
+
+  it('a point whose text the Output Gate dropped returns `dropped`, is not open, has no send marker, and needs no follow-up', async () => {
+    const f = fixture();
+    const dropping = new ReplyPlanService({ items: f.deps.items, getJob: f.deps.getJob, sendInterim: async () => 'dropped', appendEvent: async () => undefined, log: (line) => f.logs.push(line) });
+    const items = await dropping.plan({ jobId: JOB, accountId: 'a', chatId: 'c', items: ['一', '二'] });
+    expect(await dropping.answer({ jobId: JOB, itemId: items[0]!.itemId, text: '答' })).toEqual({ error: { code: 'dropped', message: expect.any(String) } });
+    expect(f.rows.map((row) => [row.status, row.sendTriedAt])).toEqual([['dropped', null], ['open', null]]);
+    expect(await dropping.triedCount(JOB)).toBe(0);
+    expect(dropping.sentTexts(JOB)).toEqual([]);
+    // The dropped point is not answered again and is not part of the follow-up; the open point is.
+    const enqueued: string[] = [];
+    await dropping.finish(JOB, async (prompt) => { enqueued.push(prompt); return true; });
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]).toContain('二');
+    expect(enqueued[0]).not.toContain('一');
   });
 
   it('queues exactly one follow-up for the open points, and a follow-up turn carries its open points', async () => {

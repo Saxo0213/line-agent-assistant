@@ -477,6 +477,24 @@
   display: block;
 }
 
+.attachment-preview-wrap {
+  position: relative;
+  display: block;
+}
+
+.attachment-preview-badge {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  padding: 1px 8px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font-size: 11px;
+  line-height: 18px;
+  pointer-events: none;
+}
+
 .inline-attachment-image-placeholder {
   display: grid;
   place-items: center;

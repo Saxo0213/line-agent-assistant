@@ -1,5 +1,6 @@
 import {asIdentifier,asObject,parseJsonl} from './jsonl.js';
-import {claudeIsTaskNotification,claudeIsTurnActivity,claudeResultOf,claudeUserTurnLine} from './claude.js';
+import {randomUUID} from 'node:crypto';
+import {claudeIsTaskNotification,claudeIsTurnActivity,claudeResultOf,claudeSubagentEvent,claudeUserTurnLine,interruptRequestLine,isUserEcho} from './claude.js';
 import {MAX_RELAY_QUEUE,planRelay,RELAY_POLL_MS,RELAY_SPAWN_GRACE_MS,type RelayItem} from './relay.js';
 import type {RunningProcess} from './process-runner.js';
 
@@ -20,18 +21,28 @@ export const RESIDENT_MIN_IDLE_MS=60_000;
 /** After the process exits, wait this long for the last output of the pipes. */
 const PIPE_GRACE_MS=250;
 
-export type ResidentEndReason='result'|'stalled'|'ended'|'timeout'|'cancelled';
+export type ResidentEndReason='result'|'stalled'|'ended'|'timeout'|'cancelled'|'interrupted';
 export type ResidentTurnEvent=
   |{type:'line';value:unknown}
-  |{type:'end';reason:ResidentEndReason;stalledMs?:number;/** Only for 'ended': the last stderr text of the process. */stderrTail?:string};
+  /** The CLI read the steer line with this uuid into the conversation (the user echo). */
+  |{type:'steer_echo';uuid:string}
+  /** A `result` line that ended no turn: a steer had no echo yet, so the turn goes on and the next `result` is the final one. */
+  |{type:'segment_result';value:unknown}
+  |{type:'end';reason:ResidentEndReason;stalledMs?:number;/** Only for 'ended': the last stderr text of the process. */stderrTail?:string;
+    /** Only for 'timeout' and 'stalled': the uuids of steer lines that had no echo. The caller resets the process and returns these messages to pending. */unechoedSteers?:string[]};
+/** The answer of steer(): 'accepted' = the line is written; 'too_late' = no running turn of this job or its result is already read; 'unsupported' = no live process to write to. */
+export type ResidentSteerResult='accepted'|'too_late'|'unsupported';
 export type ResidentCloseReason='idle'|'ended'|'cancelled'|'reset'|'replaced'|'stale'|'closed';
 
 export interface ResidentInfo {
   key:string;argsHash:string;cwd:string|undefined;spawnedAt:number;lastActivity:number;
   turnsCompleted:number;capturedSessionId:string|undefined;turnLocked:boolean;stale:boolean;
   toolCallsInFlight:number;currentJobId:string|undefined;
+  /** The count of background sub-agents of this process that have not ended. */
+  openSubagents:number;
 }
-export interface ResidentReaped {key:string;turnsCompleted:number;capturedSessionId:string|undefined;cwd:string|undefined;/** CLAUDE_CONFIG_DIR of the resident, when it had one. */claudeConfigDir?:string}
+export interface ResidentReaped {key:string;turnsCompleted:number;capturedSessionId:string|undefined;cwd:string|undefined;/** CLAUDE_CONFIG_DIR of the resident, when it had one. */claudeConfigDir?:string;
+  /** The time (epoch ms) of the checkpoint request that the Agent made on this resident, when it made one. */checkpointRequested?:number}
 export interface ResidentTimers {
   setTimeout(callback:()=>void,ms:number):unknown;
   clearTimeout(handle:unknown):void;
@@ -54,6 +65,14 @@ export interface ResidentHostOptions {
 }
 /** Event of a spawn that could not make room: each live entry is busy. The spawn still happens. */
 export interface ResidentCapacityExceeded {key:string;live:number;max:number}
+/**
+ * A background sub-agent of a resident process. `jobId` is the job whose turn started it (the last job of the process when no turn runs).
+ * `interrupted`: the process closed (reset, job cancel, exit) while these jobs still had running sub-agents.
+ */
+export type ResidentSubagentEvent=
+  |{type:'started';key:string;jobId:string;taskId:string;title:string;task:string}
+  |{type:'ended';key:string;jobId:string;taskId:string;status:'completed'|'failed';failureCode?:string;chars:number}
+  |{type:'interrupted';key:string;jobIds:string[]};
 /** Texts of autonomous results for one key. The texts are stripped and ready to deliver. */
 export interface ResidentAutonomousReply {key:string;texts:string[]}
 export interface ResidentTurnRequest {
@@ -69,6 +88,10 @@ interface Entry {
   key:string;argsHash:string;cwd:string|undefined;claudeConfigDir?:string;child:RunningProcess;
   spawnedAt:number;lastActivity:number;lastTurnEvent:number;
   toolCallsInFlight:number;turnLocked:boolean;syncActive:boolean;currentJobId:string|undefined;
+  /** The job of the latest turn. It stays after the turn, so a sub-agent that a later autonomous turn starts has a job. */
+  lastJobId:string|undefined;
+  /** Running background sub-agents: task id -> job id. In memory only; the process owns them. */
+  subagents:Map<string,string>;
   turnsCompleted:number;capturedSessionId:string|undefined;stale:boolean;
   stderrTail:Buffer;needsDrain:boolean;
   turn:TurnQueue|null;lock:Promise<void>;pending:number;
@@ -76,6 +99,11 @@ interface Entry {
   /** Relay signals (CliTalkAgent sink): see stream_json_host.rs StreamEntry. */
   sawActivitySinceResult:boolean;originTaskNotification:boolean;resultSeq:number;
   relayQueue:RelayItem[];relayHighWater:number;
+  /** The checkpoint request of the Agent (checkpoint_session), in memory only: the time of the request. */
+  checkpointRequestedAt?:number;
+  /** Steer and interrupt state of the current turn. Cleared at the turn start and the turn end. */
+  /** resultTaken: any `result` of the turn was read, a segment too (steer is then too late). finalTaken: the final `result` was read (interrupt is then useless). */
+  turnWritten:boolean;resultTaken:boolean;finalTaken:boolean;interruptRequested:boolean;steerPending:string[];
 }
 
 const defaultTimers:ResidentTimers={
@@ -101,6 +129,7 @@ export class ResidentHost {
   private relayHandle:unknown;
   private relayTarget:((key:string)=>boolean)|undefined;
   private readonly autonomousListeners=new Set<(event:ResidentAutonomousReply)=>void>();
+  private readonly subagentListeners=new Set<(event:ResidentSubagentEvent)=>void>();
   /** Key-level lock: the tail of the waiter chain, and the number of holders and waiters of each key. */
   private readonly keyTails=new Map<string,Promise<void>>();
   private readonly keyHolders=new Map<string,number>();
@@ -139,6 +168,20 @@ export class ResidentHost {
   }
 
   has(key:string):boolean {return this.entries.has(key);}
+  /** The snapshot of every live entry that the predicate accepts. */
+  infosWhere(predicate:(key:string)=>boolean):ResidentInfo[] {
+    return [...this.entries.values()].filter(entry=>predicate(entry.key)).map(entry=>this.snapshot(entry));
+  }
+  /**
+   * Port of CliTalkAgent arm_checkpoint: sets the checkpoint flag of a live entry (the time of the request). The flag is in memory only.
+   * The next idle reap of the entry reports it (ResidentReaped.checkpointRequested). Returns false when the entry is not live.
+   */
+  armCheckpoint(key:string,nowMs:number):boolean {
+    const entry=this.entries.get(key);
+    if(!entry||entry.closed) return false;
+    entry.checkpointRequestedAt=nowMs;
+    return true;
+  }
   info(key:string):ResidentInfo|undefined {
     const entry=this.entries.get(key);
     return entry?this.snapshot(entry):undefined;
@@ -182,6 +225,30 @@ export class ResidentHost {
     this.autonomousListeners.add(listener);
     return ()=>{this.autonomousListeners.delete(listener);};
   }
+  /** Listener for background sub-agents: started, ended, and interrupted (the process closed). A listener error is ignored. */
+  onSubagent(listener:(event:ResidentSubagentEvent)=>void):()=>void {
+    this.subagentListeners.add(listener);
+    return ()=>{this.subagentListeners.delete(listener);};
+  }
+  private emitSubagent(event:ResidentSubagentEvent):void {
+    for(const listener of [...this.subagentListeners]) {try {listener(event);} catch {/* Ignore. */}}
+  }
+  /** Track the background sub-agents of a process from its lines, also between turns. */
+  private noteSubagent(entry:Entry,value:unknown):void {
+    const event=claudeSubagentEvent(value);
+    if(!event) return;
+    if(event.type==='started') {
+      const jobId=entry.currentJobId??entry.lastJobId;
+      if(jobId===undefined||entry.subagents.has(event.taskId)) return;
+      entry.subagents.set(event.taskId,jobId);
+      this.emitSubagent({type:'started',key:entry.key,jobId,taskId:event.taskId,title:event.title,task:event.task});
+      return;
+    }
+    const jobId=entry.subagents.get(event.taskId);
+    if(jobId===undefined) return; // A background command, or a task of an earlier process.
+    entry.subagents.delete(event.taskId);
+    this.emitSubagent({type:'ended',key:entry.key,jobId,taskId:event.taskId,status:event.status,chars:event.chars,...(event.failureCode===undefined?{}:{failureCode:event.failureCode})});
+  }
   /** Set the target check. The relay timer runs only while a target check is set. Without a target for a key, only the high-water mark moves. */
   setRelayTarget(hasTarget:((key:string)=>boolean)|undefined):void {
     this.relayTarget=hasTarget;
@@ -214,11 +281,12 @@ export class ResidentHost {
     const time=this.now();
     const entry:Entry={
       key,argsHash,cwd:options.cwd,...(options.claudeConfigDir===undefined?{}:{claudeConfigDir:options.claudeConfigDir}),child,spawnedAt:time,lastActivity:time,lastTurnEvent:time,
-      toolCallsInFlight:0,turnLocked:false,syncActive:false,currentJobId:undefined,
+      toolCallsInFlight:0,turnLocked:false,syncActive:false,currentJobId:undefined,lastJobId:undefined,subagents:new Map(),
       turnsCompleted:0,capturedSessionId:undefined,stale:false,
       stderrTail:Buffer.alloc(0),needsDrain:true,turn:null,lock:Promise.resolve(),pending:0,
       closed:false,exited:false,
       sawActivitySinceResult:false,originTaskNotification:false,resultSeq:0,relayQueue:[],relayHighWater:0,
+      turnWritten:false,resultTaken:false,finalTaken:false,interruptRequested:false,steerPending:[],
     };
     this.entries.set(key,entry);
     this.watch(entry);
@@ -251,6 +319,8 @@ export class ResidentHost {
     for(const entry of this.entries.values()) {
       if(entry.key===skipKey) continue;
       if(entry.turnLocked||entry.pending>0||this.isKeyLocked(entry.key)) continue;
+      // An entry with open sub-agents stays: closing it would end the sub-agents without a result.
+      if(entry.subagents.size>0) continue;
       if(victim===undefined||entry.lastActivity<victim.lastActivity) victim=entry;
     }
     return victim;
@@ -297,6 +367,33 @@ export class ResidentHost {
   }
 
   /**
+   * Write a user line (with the uuid) into the running turn of this job. The CLI reads it at the next tool boundary.
+   * 'accepted': written; the echo of the uuid comes as a `steer_echo` event of runTurn. 'too_late': no running turn of this job, the first
+   * user line of the turn is not written yet, or a `result` of the turn is already taken or queued unread. 'unsupported': no live process.
+   */
+  steer(key:string,jobId:string,text:string,uuid:string):ResidentSteerResult {
+    const entry=this.entries.get(key);
+    if(!entry||entry.closed||entry.exited||!entry.child.write) return 'unsupported';
+    const turn=entry.turn;
+    if(!turn||entry.currentJobId!==jobId||!entry.turnWritten||entry.resultTaken||turn.boxes.some(box=>claudeResultOf(box.value)!==undefined)) return 'too_late';
+    try {entry.child.write(claudeUserTurnLine(text,uuid));} catch {return 'unsupported';}
+    entry.steerPending.push(uuid);
+    return 'accepted';
+  }
+  /**
+   * Write the interrupt control request while this job runs a turn. The turn then ends with reason 'interrupted' at the `error_during_execution`
+   * result, and the process stays. Returns false when the job runs no turn on a live process.
+   */
+  interrupt(key:string,jobId:string):boolean {
+    const entry=this.entries.get(key);
+    if(!entry||entry.closed||entry.exited||!entry.child.write) return false;
+    if(!entry.turn||entry.currentJobId!==jobId||!entry.turnWritten||entry.finalTaken) return false;
+    try {entry.child.write(interruptRequestLine(randomUUID()));} catch {return false;}
+    entry.interruptRequested=true;
+    return true;
+  }
+
+  /**
    * Run one turn. Yields each stdout line of this turn, then exactly one `end` event.
    * 'result': an accepted result line (yielded before the end). 'stalled' and 'timeout': the turn ends and the
    * process stays, the same as CliTalkAgent run_turn (stream_json_host.rs:537-556); the caller resets the entry.
@@ -316,7 +413,9 @@ export class ResidentHost {
       entry.turnLocked=true;
       entry.syncActive=true;
       entry.currentJobId=request.jobId;
+      entry.lastJobId=request.jobId;
       entry.toolCallsInFlight=0;
+      entry.turnWritten=false;entry.resultTaken=false;entry.finalTaken=false;entry.interruptRequested=false;entry.steerPending=[];
       entry.lastActivity=this.now();
       const queue:TurnQueue={boxes:[],wake:null};
       entry.turn=queue;
@@ -335,6 +434,7 @@ export class ResidentHost {
         yield {type:'end',reason:'ended',stderrTail:this.tail(entry)};
         return;
       }
+      entry.turnWritten=true;
       entry.lastTurnEvent=this.now();
       const deadline=this.now()+request.timeoutMs;
       const poll=request.stallMs>0&&request.stallMs<RESIDENT_POLL_MS?Math.max(1,request.stallMs):RESIDENT_POLL_MS;
@@ -348,17 +448,38 @@ export class ResidentHost {
         const time=this.now();
         if(entry.toolCallsInFlight>0) entry.lastTurnEvent=time;
         if(request.stallMs>0&&time-entry.lastTurnEvent>=request.stallMs) {
-          yield {type:'end',reason:'stalled',stalledMs:time-entry.lastTurnEvent};
+          yield {type:'end',reason:'stalled',stalledMs:time-entry.lastTurnEvent,...(entry.steerPending.length?{unechoedSteers:[...entry.steerPending]}:{})};
           return;
         }
         const remaining=deadline-time;
-        if(remaining<=0) {yield {type:'end',reason:'timeout'};return;}
+        if(remaining<=0) {yield {type:'end',reason:'timeout',...(entry.steerPending.length?{unechoedSteers:[...entry.steerPending]}:{})};return;}
         const box=queue.boxes.shift();
         if(box) {
           entry.lastTurnEvent=this.now();
+          const echoed=entry.steerPending.find(uuid=>isUserEcho(box.value,uuid));
+          if(echoed!==undefined) {
+            entry.steerPending=entry.steerPending.filter(uuid=>uuid!==echoed);
+            yield {type:'steer_echo',uuid:echoed};
+            continue;
+          }
           if(claudeIsTurnActivity(box.value)) sawActivity=true;
           const result=claudeResultOf(box.value);
           if(result&&!sawActivity&&!result.isError) continue; // A result before any turn activity is an old result (stream_json_host.rs:622-626).
+          if(result&&entry.interruptRequested&&result.isError&&result.subtype==='error_during_execution') {
+            // The interrupt ended the turn. It is no failure and the process stays.
+            entry.resultTaken=true;entry.finalTaken=true;
+            yield {type:'end',reason:'interrupted'};
+            return;
+          }
+          if(result&&!result.isError&&entry.steerPending.length>0) {
+            // A steer had no echo before this result: the CLI opens a second turn for it. This result is a segment; the turn goes on.
+            entry.resultTaken=true; // A second steer is too late. interrupt() still works in CLI turn #2.
+            entry.turnsCompleted++; // A segment is a finished CLI turn: the checkpoint and slim turn counts measure CLI turns.
+            yield {type:'segment_result',value:box.value};
+            sawActivity=false;
+            continue;
+          }
+          if(result) {entry.resultTaken=true;entry.finalTaken=true;}
           yield {type:'line',value:box.value};
           if(result) {
             if(!result.isError) entry.turnsCompleted++;
@@ -376,6 +497,7 @@ export class ResidentHost {
       entry.syncActive=false;
       entry.currentJobId=undefined;
       entry.toolCallsInFlight=0;
+      entry.turnWritten=false;entry.resultTaken=false;entry.finalTaken=false;entry.interruptRequested=false;entry.steerPending=[];
       release();
     }
   }
@@ -385,7 +507,7 @@ export class ResidentHost {
     return {
       key:entry.key,argsHash:entry.argsHash,cwd:entry.cwd,spawnedAt:entry.spawnedAt,lastActivity:entry.lastActivity,
       turnsCompleted:entry.turnsCompleted,capturedSessionId:entry.capturedSessionId,turnLocked:entry.turnLocked,
-      stale:entry.stale,toolCallsInFlight:entry.toolCallsInFlight,currentJobId:entry.currentJobId,
+      stale:entry.stale,toolCallsInFlight:entry.toolCallsInFlight,currentJobId:entry.currentJobId,openSubagents:entry.subagents.size,
     };
   }
 
@@ -422,6 +544,7 @@ export class ResidentHost {
       try {this.sink({key:entry.key,value,syncActive:entry.syncActive});} catch {/* A sink error never stops the reader. */}
     }
     this.noteRelaySignals(entry,value);
+    this.noteSubagent(entry,value);
     const turn=entry.turn;
     if(turn) {
       turn.boxes.push({value});
@@ -510,8 +633,14 @@ export class ResidentHost {
       void entry.child.cancel().catch(()=>{});
     }
     entry.turn?.wake?.();
+    if(entry.subagents.size>0) {
+      const jobIds=[...new Set(entry.subagents.values())];
+      entry.subagents.clear();
+      this.emitSubagent({type:'interrupted',key:entry.key,jobIds});
+    }
     if(reaped) {
-      const event:ResidentReaped={key:entry.key,turnsCompleted:entry.turnsCompleted,capturedSessionId:entry.capturedSessionId,cwd:entry.cwd,...(entry.claudeConfigDir===undefined?{}:{claudeConfigDir:entry.claudeConfigDir})};
+      const event:ResidentReaped={key:entry.key,turnsCompleted:entry.turnsCompleted,capturedSessionId:entry.capturedSessionId,cwd:entry.cwd,...(entry.claudeConfigDir===undefined?{}:{claudeConfigDir:entry.claudeConfigDir}),
+        ...(entry.checkpointRequestedAt===undefined?{}:{checkpointRequested:entry.checkpointRequestedAt})};
       for(const listener of [...this.reapedListeners]) {try {listener(event);} catch {/* Ignore. */}}
     }
     for(const listener of [...this.closedListeners]) {try {listener({key:entry.key,reason});} catch {/* Ignore. */}}
@@ -532,6 +661,8 @@ export class ResidentHost {
     for(const entry of [...this.entries.values()]) {
       if(this.now()-entry.lastActivity<this.idleMs) continue;
       if(entry.turnLocked||entry.pending>0||this.isKeyLocked(entry.key)) continue;
+      // An entry with open sub-agents stays (the idle reap never ends a sub-agent without a result).
+      if(entry.subagents.size>0) continue;
       if(this.now()-entry.lastActivity<this.idleMs) continue;
       this.close(entry,'idle',true);
     }
