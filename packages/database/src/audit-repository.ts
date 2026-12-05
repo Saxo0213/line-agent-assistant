@@ -171,7 +171,23 @@ export class AuditRepository {
     );
     return result.rows.map(toRecord);
   }
+
+  /**
+   * Every `audit_logs` row at or after `since` (ISO time), oldest first, with `details` as stored (the `/log` export).
+   * Only `account_id` is removed from `details`. The read is read-only and has no row limit.
+   */
+  async listRawSince(since: string): Promise<LogAuditRow[]> {
+    const result = await this.boundedRead<{ created_at: Date; action: string; actor: string | null; details: Record<string, unknown> }>(
+      `SELECT created_at, action, actor, details - 'account_id' AS details
+       FROM audit_logs WHERE created_at >= $1::timestamptz ORDER BY created_at, audit_id`,
+      [since], 60_000,
+    );
+    return result.rows.map((row) => ({ createdAt: row.created_at.toISOString(), action: row.action, actor: row.actor, details: row.details }));
+  }
 }
+
+/** One `audit_logs` row of the `/log` export. */
+export type LogAuditRow = { createdAt: string; action: string; actor: string | null; details: Record<string, unknown> };
 
 type AuditRow = { action: string; actor: SafeAuditRecord['initiator']; details: Record<string, unknown>; created_at: Date };
 

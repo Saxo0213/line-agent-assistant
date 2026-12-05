@@ -1,8 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { safeErrorCode } from '@line-agent/contracts';
 import type { InboundEnvelope, LineWorkerCommand, LineWorkerEvent, WorkerBinding } from '@line-agent/contracts';
-import type { AccountRepository, AdminRepository } from '@line-agent/database';
-import type { SystemErrorRow } from '../../desktop-protocol.js';
+import type { AccountRepository, AdminRepository, LogAttachmentRow, LogAuditRow } from '@line-agent/database';
 import type { Locale } from '../../locale.js';
 import { buildLogExport, parseLogCommand, type LogCommand } from './log-export.js';
 import { linePrompt, systemPrefixed } from './line-prompts.js';
@@ -10,7 +9,6 @@ import { stageManualMedia } from './manual-media-staging.js';
 import { ManualSendNotStartedError } from './manual-send-errors.js';
 import { gatewayFaultCode } from './send-failure.js';
 import { AUDIT_ERROR_CODES, type AuditErrorCode, type OperationalAudit } from './operational-audit.js';
-import type { SystemActivityRow } from './system-records.js';
 
 type ActiveBinding = WorkerBinding & { mode: 'ACTIVE_CONTROL' };
 type AnyBinding = WorkerBinding & { mode: 'ACTIVE_CONTROL' | 'MONITOR_ONLY' | 'PAUSED' };
@@ -24,8 +22,8 @@ type LogWorker = {
   sendMedia?(command: MediaRequest): Promise<SendResult>;
 };
 
-/** The rows of the two Settings > Records tabs (the same data as `listSystemActivity` and `listSystemErrors`). */
-export type LogSource = { activity: readonly SystemActivityRow[]; errors: readonly SystemErrorRow[]; partial: boolean };
+/** The raw `audit_logs` and `attachments` rows of the time range. */
+export type LogSource = { auditRows: readonly LogAuditRow[]; attachmentRows: readonly LogAttachmentRow[] };
 
 /** The place where an export failed. It goes into the reply and, mapped to a diagnostic stage, into the audit row. */
 type LogStage = 'admission' | 'collect' | 'build' | 'stage' | 'send';
@@ -89,8 +87,8 @@ function sendErrorCode(error: unknown): string {
 }
 
 /**
- * `/log N` in the Primary Admin's 1:1 chat with an AGENT account: send a text file with the rows of the last N minutes of the
- * two Settings > Records tabs (system errors and system activity), then one summary line.
+ * `/log N` in the Primary Admin's 1:1 chat with an AGENT account: send a JSON file with the `audit_logs` and `attachments` rows
+ * of the last N minutes, then one summary line.
  * The command goes to no Agent. The file goes only to the chat of the Primary Admin.
  */
 export class LogCommandService {
@@ -102,7 +100,7 @@ export class LogCommandService {
     admins: Pick<AdminRepository, 'isPrimaryAdministrator'>;
     accounts: Pick<AccountRepository, 'getAccount' | 'getControlState' | 'resolveCapabilities'>;
     workers: LogWorker;
-    /** Reads every row of the two tabs at or after `since`. It does not use the tab snapshot and has no 100-row limit. */
+    /** Reads every `audit_logs` and `attachments` row at or after `since`, with no row limit. */
     collect: (since: Date) => Promise<LogSource>;
     appVersion: string;
     packaged: boolean;
@@ -216,7 +214,7 @@ export class LogCommandService {
       await this.sendFile(envelope, binding, built.fileName, built.text);
       finish('succeeded');
       await this.sendText(envelope, binding, linePrompt(locale, 'logDone', { minutes: String(command.minutes),
-        errors: String(built.errorRows), activity: String(built.activityRows), truncated: built.truncated ? '1' : '' }));
+        audit: String(built.auditRows), attachments: String(built.attachmentRows), truncated: built.truncated ? '1' : '' }));
     } catch (error) {
       const failure = failureOf('send', error);
       finish('failed', failure);
@@ -230,7 +228,7 @@ export class LogCommandService {
     try { source = await this.deps.collect(new Date(now.getTime() - minutes * 60_000)); }
     catch (error) { throw failureOf('collect', error); }
     try {
-      return buildLogExport({ errors: source.errors, activity: source.activity, partial: source.partial,
+      return buildLogExport({ auditRows: source.auditRows, attachmentRows: source.attachmentRows,
         now, minutes, appVersion: this.deps.appVersion, packaged: this.deps.packaged });
     } catch (error) { throw failureOf('build', error); }
   }

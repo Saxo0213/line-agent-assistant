@@ -1,15 +1,14 @@
 import { homedir } from 'node:os';
-import type { SystemErrorRow } from '../../desktop-protocol.js';
-import type { SystemActivityRow } from './system-records.js';
+import type { LogAttachmentRow, LogAuditRow } from '@line-agent/database';
 
-/** The `/log` command: the export holds only the rows of the two Settings > Records tabs (system activity and system errors). */
+/** The `/log` command: the export is a plain JSON copy of the `audit_logs` and `attachments` rows of the time range. */
 
 export const LOG_DEFAULT_MINUTES = 60;
 export const LOG_MIN_MINUTES = 1;
 export const LOG_MAX_MINUTES = 1440;
 /** The size limit of the file. */
 export const LOG_MAX_BYTES = 20 * 1024 * 1024;
-/** Bytes kept free for the header block. */
+/** Bytes kept free for the `meta` block. */
 const HEADER_RESERVE_BYTES = 4096;
 
 export type LogCommand = { kind: 'export'; minutes: number } | { kind: 'usage' };
@@ -94,54 +93,17 @@ function taipeiParts(date: Date): Record<string, string> {
   return out;
 }
 
-/** `MM/DD HH:mm:ss` in Asia/Taipei. */
-export function formatRowTime(iso: string): string {
-  const p = taipeiParts(new Date(iso));
-  return `${p.month}/${p.day} ${p.hour}:${p.minute}:${p.second}`;
-}
-
-function formatFullTaipei(date: Date): string {
-  const p = taipeiParts(date);
-  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`;
-}
-
+/** `linejs-log-<yyyyMMdd-HHmm>-<N>m.json`; the time is Asia/Taipei. */
 export function logFileName(now: Date, minutes: number): string {
   const p = taipeiParts(now);
-  return `linejs-log-${p.year}${p.month}${p.day}-${p.hour}${p.minute}-${minutes}m.txt`;
-}
-
-/** The text of one activity row without its time: `[category] text`. */
-export function activityBody(row: SystemActivityRow): string {
-  return row.kind === 'audit'
-    ? `[audit] ${row.action} ${row.phase}`
-    : `[attachment] ${row.action} ${row.status} 重試=${row.retryCount}`;
-}
-
-/** The text of one error row without its time: `[error] text`. */
-export function errorBody(row: SystemErrorRow): string {
-  const fields: string[] = [row.code];
-  const d = row.diagnostic;
-  if (d) {
-    fields.push(`operation=${d.operation}`, `stage=${d.stage}`, `category=${d.category}`, `recovery=${d.recovery}`);
-    if (d.ipcAction !== undefined) fields.push(`ipcAction=${d.ipcAction}`);
-    if (d.reason !== undefined) fields.push(`reason=${d.reason}`);
-    if (d.failureKind !== undefined) fields.push(`failureKind=${d.failureKind}`);
-    if (d.provider !== undefined) fields.push(`provider=${d.provider}`);
-    if (d.detail !== undefined) fields.push(`detail=${d.detail}`);
-    if (d.outcome !== undefined) fields.push(`outcome=${d.outcome}`);
-    if (d.statusCode !== undefined) fields.push(`statusCode=${d.statusCode}`);
-    if (d.upstreamStatus !== undefined) fields.push(`upstreamStatus=${d.upstreamStatus}`);
-    if (d.upstreamCode !== undefined) fields.push(`upstreamCode=${d.upstreamCode}`);
-  }
-  if (row.correlationId !== undefined) fields.push(`correlation=${row.correlationId}`);
-  return `[error] ${row.action} ${fields.join(' ')}`;
+  return `linejs-log-${p.year}${p.month}${p.day}-${p.hour}${p.minute}-${minutes}m.json`;
 }
 
 export interface LogExportInput {
-  errors: readonly SystemErrorRow[];
-  activity: readonly SystemActivityRow[];
-  /** True when a source read was partial. */
-  partial: boolean;
+  /** The `audit_logs` rows of the range, oldest first, `details` as stored. */
+  auditRows: readonly LogAuditRow[];
+  /** The `attachments` rows of the range, oldest first. */
+  attachmentRows: readonly LogAttachmentRow[];
   now: Date;
   minutes: number;
   appVersion: string;
@@ -156,76 +118,64 @@ export interface LogExportResult {
   fileName: string;
   text: string;
   bytes: number;
-  /** The real row counts in range (before the merge and the size cap). */
-  errorRows: number;
-  activityRows: number;
-  /** The lines after the merge (and the size cap). */
-  errorLines: number;
-  activityLines: number;
+  /** The rows read for the range (before the size cap). */
+  auditRows: number;
+  attachmentRows: number;
   truncated: boolean;
   redactions: RedactionCounts;
 }
 
-type Row = { time: number; iso: string; order: number; body: string };
-/** One output line: consecutive rows with the same body. */
-type Group = { first: Row; last: Row; count: number; body: string; rows: number };
-
-/**
- * Merges consecutive rows with an equal body (all fields except the time). The rows are oldest first.
- * The line is `MM/DD HH:mm:ss [category] text`, or `MM/DD HH:mm:ss–HH:mm:ss [category] text ×count` for a group.
- */
-function mergeRows(rows: readonly Row[]): Group[] {
-  const groups: Group[] = [];
-  for (const row of rows) {
-    const last = groups[groups.length - 1];
-    if (last && last.body === row.body) { last.last = row; last.count += 1; last.rows += 1; }
-    else groups.push({ first: row, last: row, count: 1, body: row.body, rows: 1 });
+/** A copy of the value with every string masked by `redactLine`. */
+function redactValue(value: unknown, mask: (text: string) => string): unknown {
+  if (typeof value === 'string') return mask(value);
+  if (Array.isArray(value)) return value.map((item) => redactValue(item, mask));
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value)) out[key] = redactValue(item, mask);
+    return out;
   }
-  return groups;
+  return value;
 }
 
-function groupLine(group: Group): string {
-  const start = formatRowTime(group.first.iso);
-  if (group.count === 1) return `${start} ${group.body}`;
-  const end = formatRowTime(group.last.iso);
-  // The end shows the date only when it differs from the start date.
-  const endText = end.slice(0, 5) === start.slice(0, 5) ? end.slice(6) : end;
-  return `${start}–${endText} ${group.body} ×${group.count}`;
+type Entry = { section: 'audit' | 'attachment'; time: number; order: number; row: unknown; size: number };
+
+/** The bytes one row takes inside the array of the file (2-space indent, nested two levels, plus the comma and the line end). */
+function rowBytes(row: unknown): number {
+  const text = JSON.stringify(row, null, 2);
+  return Buffer.byteLength(text) + (text.split('\n').length * 4) + 2;
 }
 
 /**
- * Builds the export file text. Every row in range is kept, oldest first in each section; consecutive rows with an equal text merge
- * into one line. When the file is too large, the oldest lines are dropped.
+ * Builds the export file: `meta`, `audit_logs` and `attachments`, oldest first. Every string value is masked.
+ * When the file is too large, the oldest rows (of both lists) are dropped.
  */
 export function buildLogExport(input: LogExportInput): LogExportResult {
   const end = input.now.getTime();
   const start = end - input.minutes * 60_000;
   const redactions = emptyRedactionCounts();
   const home = input.home ?? homedir();
-  const inRange = <T extends { createdAt: string }>(rows: readonly T[]): T[] => rows.filter((row) => {
-    const time = Date.parse(row.createdAt);
-    return Number.isFinite(time) && time >= start && time <= end;
-  });
-  // The projections give newest first, so a larger `order` is older. Rows of the same millisecond go oldest first: larger `order` first.
-  const toRows = <T extends { createdAt: string }>(rows: readonly T[], body: (row: T) => string): Row[] => inRange(rows)
-    .map((row, order): Row => ({ time: Date.parse(row.createdAt), iso: row.createdAt, order, body: redactLine(body(row), redactions, home) }))
-    .sort((a, b) => a.time - b.time || b.order - a.order);
-  const errorRows = toRows(input.errors, errorBody);
-  const activityRows = toRows(input.activity, activityBody);
-  const errorGroups = mergeRows(errorRows);
-  const activityGroups = mergeRows(activityRows);
-
-  type Entry = { section: 'error' | 'activity'; group: Group; line: string; size: number };
-  const entries: Entry[] = [
-    ...errorGroups.map((group): Entry => ({ section: 'error', group, line: groupLine(group), size: 0 })),
-    ...activityGroups.map((group): Entry => ({ section: 'activity', group, line: groupLine(group), size: 0 })),
-  ];
-  for (const entry of entries) entry.size = Buffer.byteLength(entry.line) + 1;
+  const mask = (text: string): string => redactLine(text, redactions, home);
+  const entries: Entry[] = [];
+  const auditEntries: Entry[] = [];
+  const attachmentEntries: Entry[] = [];
+  for (const row of input.auditRows) {
+    const entry: Entry = { section: 'audit', time: Date.parse(row.createdAt), order: entries.length,
+      row: redactValue({ created_at: row.createdAt, action: row.action, actor: row.actor, details: row.details }, mask), size: 0 };
+    entry.size = rowBytes(entry.row);
+    entries.push(entry); auditEntries.push(entry);
+  }
+  for (const row of input.attachmentRows) {
+    const entry: Entry = { section: 'attachment', time: Date.parse(row.updatedAt), order: entries.length,
+      row: redactValue({ attachment_id: row.attachmentId, kind: row.kind, status: row.status, retry_count: row.retryCount, error: row.error,
+        retry_after: row.retryAfter, created_at: row.createdAt, updated_at: row.updatedAt }, mask), size: 0 };
+    entry.size = rowBytes(entry.row);
+    entries.push(entry); attachmentEntries.push(entry);
+  }
 
   const maxBytes = input.maxBytes ?? LOG_MAX_BYTES;
   const budget = Math.max(0, maxBytes - HEADER_RESERVE_BYTES);
-  // Keep the newest lines first until the budget ends. For the same millisecond the older line has the larger `order`.
-  const newestFirst = [...entries].sort((a, b) => b.group.last.time - a.group.last.time || a.group.last.order - b.group.last.order);
+  // Keep the newest rows first until the budget ends.
+  const newestFirst = [...entries].sort((a, b) => (Number.isFinite(b.time) ? b.time : 0) - (Number.isFinite(a.time) ? a.time : 0) || b.order - a.order);
   const kept = new Set<Entry>();
   let used = 0;
   let full = false;
@@ -235,26 +185,19 @@ export function buildLogExport(input: LogExportInput): LogExportResult {
     kept.add(entry);
   }
   const truncated = kept.size < entries.length;
-  const keptErrors = errorGroups.map((_, i) => entries[i]!).filter((entry) => kept.has(entry));
-  const keptActivity = activityGroups.map((_, i) => entries[errorGroups.length + i]!).filter((entry) => kept.has(entry));
-  const oldestKept = [...kept].reduce((min, entry) => Math.min(min, entry.group.first.time), end);
+  const oldestKept = [...kept].reduce((min, entry) => (Number.isFinite(entry.time) ? Math.min(min, entry.time) : min), end);
 
-  const header = [
-    'LINEJS LOG 匯出（設定 → 紀錄：系統錯誤、系統紀錄）',
-    `App 版本：${input.appVersion}`,
-    `安裝版：${input.packaged ? '是' : '否（開發版）'}`,
-    `範圍：最近 ${input.minutes} 分鐘`,
-    `Asia/Taipei：${formatFullTaipei(new Date(start))} ～ ${formatFullTaipei(input.now)}`,
-    `UTC：${new Date(start).toISOString()} ～ ${input.now.toISOString()}`,
-    `系統錯誤：${errorRows.length} 列（合併後 ${errorGroups.length} 行${keptErrors.length < errorGroups.length ? `，輸出 ${keptErrors.length} 行` : ''}）`,
-    `系統紀錄：${activityRows.length} 列（合併後 ${activityGroups.length} 行${keptActivity.length < activityGroups.length ? `，輸出 ${keptActivity.length} 行` : ''}）`,
-    truncated
-      ? `截斷：是（超過 ${Math.round(maxBytes / 1024 / 1024)} MB，捨棄 ${entries.length - kept.size} 行最舊的行；保留 ${formatFullTaipei(new Date(oldestKept))} 之後）`
-      : '截斷：否',
-    ...(input.partial ? ['資料不完整：是（至少一個資料來源讀取逾時或失敗）'] : []),
-  ];
-  const body = (title: string, rows: Entry[]): string[] => ['', title, ...(rows.length > 0 ? rows.map((entry) => entry.line) : ['（範圍內沒有資料）'])];
-  const text = [...header, ...body('## 系統錯誤', keptErrors), ...body('## 系統紀錄', keptActivity)].join('\n') + '\n';
-  return { fileName: logFileName(input.now, input.minutes), text, bytes: Buffer.byteLength(text), errorRows: errorRows.length,
-    activityRows: activityRows.length, errorLines: keptErrors.length, activityLines: keptActivity.length, truncated, redactions };
+  const file = {
+    meta: {
+      appVersion: input.appVersion, packaged: input.packaged, minutes: input.minutes,
+      from: new Date(start).toISOString(), to: input.now.toISOString(),
+      auditRows: auditEntries.length, attachmentRows: attachmentEntries.length,
+      truncated, ...(truncated ? { keptFrom: new Date(oldestKept).toISOString() } : {}),
+    },
+    audit_logs: auditEntries.filter((entry) => kept.has(entry)).map((entry) => entry.row),
+    attachments: attachmentEntries.filter((entry) => kept.has(entry)).map((entry) => entry.row),
+  };
+  const text = JSON.stringify(file, null, 2) + '\n';
+  return { fileName: logFileName(input.now, input.minutes), text, bytes: Buffer.byteLength(text), auditRows: auditEntries.length,
+    attachmentRows: attachmentEntries.length, truncated, redactions };
 }

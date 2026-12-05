@@ -242,6 +242,11 @@ export type AttachmentActivityRecord = {
   accountId: string; chatType: ConversationKey['chatType']; chatId: string;
   kind: Attachment['kind']; status: Attachment['status']; retryCount: number; updatedAt: string;
 };
+/** One `attachments` row of the `/log` export. `retryAfter` is the database text of the time, or `infinity`. */
+export type LogAttachmentRow = {
+  attachmentId: string; kind: Attachment['kind']; status: Attachment['status']; retryCount: number;
+  error: string | null; retryAfter: string | null; createdAt: string; updatedAt: string;
+};
 export type AttachmentStateRecord = {
   attachmentId: string; messageId: string; kind: Attachment['kind']; name: string; mimeType: string;
   sizeBytes: number; status: Attachment['status']; canRetryManually: boolean;
@@ -1823,6 +1828,24 @@ export class MessageRepository {
     );
     return result.rows.map((row) => ({ accountId: row.account_id, chatType: row.chat_type, chatId: row.chat_id,
       kind: row.kind, status: row.status, retryCount: row.retry_count, updatedAt: row.updated_at.toISOString() }));
+  }
+
+  /**
+   * Every `attachments` row updated at or after `since` (ISO time), oldest first, with no row limit (the `/log` export).
+   * It selects no account id, chat id, message id, file name or file path.
+   */
+  async listAttachmentsForLog(since: string): Promise<LogAttachmentRow[]> {
+    const result = await this.boundedRead<{
+      attachment_id: string; kind: Attachment['kind']; status: Attachment['status']; retry_count: number;
+      error: string | null; retry_after: string | null; created_at: Date; updated_at: Date;
+    }>(
+      // retry_after is read as text: the value can be `infinity`, which a Date cannot hold.
+      `SELECT attachment_id, kind, status, retry_count, error, retry_after::text AS retry_after, created_at, updated_at
+       FROM attachments WHERE updated_at >= $1::timestamptz ORDER BY updated_at, attachment_id`,
+      [since], 60_000,
+    );
+    return result.rows.map((row) => ({ attachmentId: row.attachment_id, kind: row.kind, status: row.status, retryCount: row.retry_count,
+      error: row.error, retryAfter: row.retry_after, createdAt: row.created_at.toISOString(), updatedAt: row.updated_at.toISOString() }));
   }
 
   /** Newest rows first. With `since` (ISO time) every row updated at or after it, with no row limit; without it at most `limit` (at most 100). */

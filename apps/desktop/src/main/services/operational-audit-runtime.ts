@@ -17,6 +17,8 @@ export function createOperationalAuditRuntime(pool: Pool, directory: string) {
   return {
     ...audit,
     waitForReadDrain: () => database.waitForReadDrain(),
+    /** Every `audit_logs` row at or after `since` (ISO time), oldest first, `details` as stored (the `/log` export). */
+    listRawSince: (since: string) => database.listRawSince(since),
     /** With `since` (ISO time) the read returns every event at or after it, with no row limit (the `/log` export). Without it the limit is at most 500. */
     async listEvents(limit = 500, onUpdate?: (result: AuditEventsReadResult) => void, since?: string): Promise<AuditEventsReadResult> {
       const boundedLimit = since === undefined ? Math.max(1, Math.min(500, Math.trunc(limit))) : Number.POSITIVE_INFINITY;

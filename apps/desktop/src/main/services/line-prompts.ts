@@ -5,8 +5,8 @@ type PromptParams = { level?: string; code?: string; name?: string; token?: stri
   version?: string; current?: string; percent?: string; stage?: string;
   /** `unknownCommand`: the first word of the unknown slash command. */
   command?: string;
-  /** `/log` replies: the minutes, the row count of each tab and `truncated` ('1' when the file was cut). */
-  minutes?: string; errors?: string; activity?: string; truncated?: string };
+  /** `/log` replies: the minutes, the row count of `audit_logs` and `attachments`, and `truncated` ('1' when the file was cut). */
+  minutes?: string; audit?: string; attachments?: string; truncated?: string };
 const keys = [
   'permissionReadOnly', 'permissionWorkspaceWrite', 'permissionTrust', 'permissionFull', 'permissionList', 'permissionReplyInstruction', 'permissionCurrentMarker',
   'permissionConflict', 'permissionFailure', 'permissionStale', 'permissionCancelled', 'permissionAlready',
@@ -167,7 +167,7 @@ appVersion: ({ version }) => `LINEJS version: ${version}`,
     updateFailed: ({ stage, code }) => `Update failed at stage ${stage} (${code}). The app stays on the current version.`,
     updateDone: ({ version }) => `Updated to v${version}.`,
     logUsage: () => 'Usage: /log or /log N (N is a whole number of minutes from 1 to 1440; the default is 60).',
-    logDone: ({ minutes, errors, activity, truncated }) => `Log file sent: the last ${minutes} minutes, ${errors} error rows, ${activity} activity rows${truncated ? ' (cut to the size limit)' : ''}.`,
+    logDone: ({ minutes, audit, attachments, truncated }) => `Log file sent: the last ${minutes} minutes, ${audit} audit rows, ${attachments} attachment rows${truncated ? ' (cut to the size limit)' : ''}. Forward this file to the developer.`,
     logFailed: ({ stage, code }) => `Log export failed at stage ${stage} (${code}).`,
     systemPrefix: () => '[System] ',
   },
@@ -292,7 +292,7 @@ appVersion: ({ version }) => `LINEJS 版本：${version}`,
     updateFailed: ({ stage, code }) => `更新失敗（階段 ${stage}，${code}），保留目前版本`,
     updateDone: ({ version }) => `已更新到 v${version}`,
     logUsage: () => '用法：/log 或 /log N（N 為 1～1440 的整數分鐘，預設 60）',
-    logDone: ({ minutes, errors, activity, truncated }) => `LOG 檔已傳送：最近 ${minutes} 分鐘，系統錯誤 ${errors} 列、系統紀錄 ${activity} 列${truncated ? '（已依大小上限截斷）' : ''}`,
+    logDone: ({ minutes, audit, attachments, truncated }) => `LOG 檔已傳送：最近 ${minutes} 分鐘，稽核紀錄 ${audit} 列、附件紀錄 ${attachments} 列${truncated ? '（已依大小上限截斷）' : ''}。請把這個檔案轉傳給開發者。`,
     logFailed: ({ stage, code }) => `LOG 匯出失敗（階段 ${stage}，${code}）`,
     systemPrefix: () => '[系統] ',
   },
@@ -420,7 +420,7 @@ appVersion: ({ version }) => `LINEJS バージョン：${version}`,
     updateFailed: ({ stage, code }) => `更新に失敗しました（段階 ${stage}、${code}）。現在のバージョンを維持します`,
     updateDone: ({ version }) => `v${version} に更新しました`,
     logUsage: () => '使い方：/log または /log N（N は 1～1440 の整数の分数、既定は 60）',
-    logDone: ({ minutes, errors, activity, truncated }) => `ログファイルを送信しました：直近 ${minutes} 分、システムエラー ${errors} 行、システム記録 ${activity} 行${truncated ? '（サイズ上限で切り詰め）' : ''}`,
+    logDone: ({ minutes, audit, attachments, truncated }) => `ログファイルを送信しました：直近 ${minutes} 分、監査記録 ${audit} 行、添付記録 ${attachments} 行${truncated ? '（サイズ上限で切り詰め）' : ''}。このファイルを開発者に転送してください。`,
     logFailed: ({ stage, code }) => `ログのエクスポートに失敗しました（段階 ${stage}、${code}）`,
     systemPrefix: () => '[システム] ',
   },
@@ -548,7 +548,7 @@ appVersion: ({ version }) => `LINEJS 버전: ${version}`,
     updateFailed: ({ stage, code }) => `업데이트에 실패했습니다(단계 ${stage}, ${code}). 현재 버전을 유지합니다`,
     updateDone: ({ version }) => `v${version}(으)로 업데이트했습니다`,
     logUsage: () => '사용법: /log 또는 /log N (N은 1~1440 사이의 정수 분, 기본값 60)',
-    logDone: ({ minutes, errors, activity, truncated }) => `로그 파일을 보냈습니다: 최근 ${minutes}분, 시스템 오류 ${errors}행, 시스템 기록 ${activity}행${truncated ? ' (크기 제한으로 잘림)' : ''}`,
+    logDone: ({ minutes, audit, attachments, truncated }) => `로그 파일을 보냈습니다: 최근 ${minutes}분, 감사 기록 ${audit}행, 첨부 기록 ${attachments}행${truncated ? ' (크기 제한으로 잘림)' : ''}. 이 파일을 개발자에게 전달해 주세요.`,
     logFailed: ({ stage, code }) => `로그 내보내기 실패 (단계 ${stage}, ${code})`,
     systemPrefix: () => '[시스템] ',
   },

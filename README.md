@@ -26,7 +26,7 @@
 </tr>
 </table>
 
-v1.0.505 adds the LINE command `/log N`: the Primary Admin gets a text file with the system records and system errors of the last N minutes, with secrets and local paths masked. Since v1.0.395 the app updates itself: a new version downloads in the background and installs when the app is idle, then the app reopens. Older versions update once with the app's **Check for updates**. See the [v1.0.504 → v1.0.505 release notes](docs/releases/v1.0.505.md) for the changes, and the [v1.0.504 release notes](docs/releases/v1.0.504.md) for the previous version.
+v1.0.506 changes the LINE command `/log N`: the Primary Admin gets a JSON file with the raw audit and attachment records of the last N minutes, with secrets and local paths masked, to forward to the developer. Since v1.0.395 the app updates itself: a new version downloads in the background and installs when the app is idle, then the app reopens. Older versions update once with the app's **Check for updates**. See the [v1.0.505 → v1.0.506 release notes](docs/releases/v1.0.506.md) for the changes, and the [v1.0.505 release notes](docs/releases/v1.0.505.md) for the previous version.
 
 ## Installation
 
