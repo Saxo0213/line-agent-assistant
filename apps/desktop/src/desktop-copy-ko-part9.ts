@@ -150,6 +150,8 @@ export const KOREAN_DESKTOP_COPY_PART9 = {
   cmdHelpAdduserCode: '코드 LW-XXXXXXXX: 1:1은 상대가 입력하고, 그룹은 주 관리자가 @Agent LW-… 를 입력합니다. 10분간 유효. 5번 틀리면 코드가 무효가 되므로 /adduser를 다시 실행하세요.',
   cmdHelpUpdatePurpose: '앱 업데이트',
   cmdHelpUpdateDescription: '주 관리자 전용이며 Agent 계정과의 1:1 채팅에서 사용합니다. GitHub의 최신 버전을 확인하고 새 버전이 있으면 다운로드하여 설치합니다. 완료 후 앱이 다시 시작되고 Agent 계정이 결과를 알려 줍니다. 앱이 바쁜 동안에는 유휴 상태가 될 때까지 설치를 기다립니다.',
+  cmdHelpRestartPurpose: '앱 다시 시작',
+  cmdHelpRestartDescription: '주 관리자 전용이며 Agent 계정과의 1:1 채팅에서 사용합니다. Agent 계정이 확인을 요청합니다. 120초 안에 「確認」, yes, y 중 하나로 답하면 다시 시작합니다. 다른 문자는 취소입니다. 앱이 바쁜 동안에는 유휴 상태가 될 때까지 기다리며, 완료 후 Agent 계정이 알려 줍니다.',
   cmdHelpPermissionsPurpose: '실행 수준',
   cmdHelpPermissionsDescription: '1:1 전용. 120초 이내에 1~4로 답장해 전환합니다. 수준을 완화하려면 「確認」을 한 번 더 답장합니다.',
   cmdHelpPairingLabel: '6자리 페어링 코드',

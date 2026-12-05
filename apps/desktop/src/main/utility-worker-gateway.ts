@@ -161,7 +161,7 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
       if (pending.started && (reason === 'Worker exited' || reason === 'Worker stopped')) {
         pending.resolve(unknownSend(state, pending.command as ManualSendCommand));
       }
-      else pending.reject(new Error(reason));
+      else pending.reject(pending.started ? new Error(reason) : new ManualSendNotStartedError(reason));
     }
     for (const [requestId, pending] of state.unsends) {
       if (pending.timer) clearTimeout(pending.timer);
@@ -366,9 +366,7 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
       catch (error) {
         if (pending.timer) clearTimeout(pending.timer);
         pending.cleanup?.(); state.sends.delete(requestId); state.activeSendId = undefined;
-        pending.reject(command.type === 'sendMedia'
-          ? new ManualSendNotStartedError(error instanceof Error ? error.message : 'Worker media send was not admitted.')
-          : error instanceof Error ? error : new Error('Worker send failed'));
+        pending.reject(new ManualSendNotStartedError(error instanceof Error ? error.message : 'Worker send was not admitted.', { cause: error }));
         continue;
       }
       return;
@@ -753,7 +751,7 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
     for (const pending of state.sends.values()) {
       pending.cleanup?.(); if (pending.timer) clearTimeout(pending.timer);
       if (pending.started) pending.resolve(unknownSend(state, pending.command as ManualSendCommand));
-      else pending.reject(new Error('Worker stopped'));
+      else pending.reject(new ManualSendNotStartedError('Worker stopped'));
     }
     state.sends.clear(); state.sendQueue.length = 0;
     cancelPacing(state.binding.accountId);
@@ -957,21 +955,29 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
   };
   const enqueueSend = (command: Extract<LineWorkerCommand, { type: 'sendText' }>, manual: boolean,
     signal?: AbortSignal): Promise<Extract<LineWorkerEvent, { type: 'sendResult' }>> => {
-    if (isLocalAgentRoom(command)) throw new Error('Local-only route cannot be sent to LINE');
-    const state = currentFor(command);
-    if (manual ? !manualSendCurrent(state) : !relationControlCurrent(state)) {
-      throw new Error(manual ? 'Worker manual-send capability is not current' : 'Worker mode not acknowledged for LINE send (protocol handshake required)');
+    // Every refusal before queueWire is a ManualSendNotStartedError: the command never reached the worker.
+    let state: State;
+    let wireCommand: ManualSendCommand;
+    try {
+      if (isLocalAgentRoom(command)) throw new Error('Local-only route cannot be sent to LINE');
+      state = currentFor(command);
+      if (manual ? !manualSendCurrent(state) : !relationControlCurrent(state)) {
+        throw new Error(manual ? 'Worker manual-send capability is not current' : 'Worker mode not acknowledged for LINE send (protocol handshake required)');
+      }
+      if (state.sends.has(command.requestId) || state.uncertainSends.has(command.requestId)) throw new Error('Duplicate worker request ID');
+      if (sendCount(state) >= maxSendsPerAccount || globalSendCount() >= maxSendsGlobal) throw new Error('Worker send queue is full (QUEUE_FULL)');
+      wireCommand = LineWorkerCommandSchema.parse({
+        type: manual ? 'manualSendText' : 'sendText', accountId: command.accountId,
+        workerInstanceId: command.workerInstanceId, controlEpoch: command.controlEpoch,
+        chatType: command.chatType, chatId: command.chatId, requestId: command.requestId,
+        text: command.text, replyToMessageId: command.replyToMessageId,
+        ...(command.mentions?.length ? { mentions: command.mentions } : {}),
+        ...ownerFields(state.binding), operationId: command.requestId, attemptId: randomUUID(), effectPermit: randomUUID(),
+      }) as ManualSendCommand;
+    } catch (error) {
+      throw error instanceof ManualSendNotStartedError ? error
+        : new ManualSendNotStartedError(error instanceof Error ? error.message : 'Send was not admitted to the worker.', { cause: error });
     }
-    if (state.sends.has(command.requestId) || state.uncertainSends.has(command.requestId)) throw new Error('Duplicate worker request ID');
-    if (sendCount(state) >= maxSendsPerAccount || globalSendCount() >= maxSendsGlobal) throw new Error('Worker send queue is full (QUEUE_FULL)');
-    const wireCommand = LineWorkerCommandSchema.parse({
-      type: manual ? 'manualSendText' : 'sendText', accountId: command.accountId,
-      workerInstanceId: command.workerInstanceId, controlEpoch: command.controlEpoch,
-      chatType: command.chatType, chatId: command.chatId, requestId: command.requestId,
-      text: command.text, replyToMessageId: command.replyToMessageId,
-      ...(command.mentions?.length ? { mentions: command.mentions } : {}),
-      ...ownerFields(state.binding), operationId: command.requestId, attemptId: randomUUID(), effectPermit: randomUUID(),
-    }) as ManualSendCommand;
     return queueWire(state, command.requestId, wireCommand, signal);
   };
   const acquireMedia = (signal?: AbortSignal): Promise<void> => {
@@ -1020,7 +1026,7 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
       return await pending;
     } catch (error) {
       if (!queued) throw error instanceof ManualSendNotStartedError ? error
-        : new ManualSendNotStartedError(error instanceof Error ? error.message : 'Media send was not admitted to the worker.');
+        : new ManualSendNotStartedError(error instanceof Error ? error.message : 'Media send was not admitted to the worker.', { cause: error });
       throw error;
     } finally { if (acquired) releaseMedia(); }
   };
@@ -1038,13 +1044,11 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
           if (index >= 0) state.sendQueue.splice(index, 1);
         }
         pending.reject(pending.started ? new Error('Worker send cancelled after worker admission')
-          : wireCommand.type === 'sendMedia' ? new ManualSendNotStartedError('Worker send cancelled before worker admission.')
-            : new Error('Worker send cancelled before worker admission'));
+          : new ManualSendNotStartedError('Worker send cancelled before worker admission.'));
       };
       if (signal) pending.cleanup = () => signal.removeEventListener('abort', abort);
       if (signal?.aborted) {
-        reject(wireCommand.type === 'sendMedia' ? new ManualSendNotStartedError('Worker send cancelled before worker admission.')
-          : new Error('Worker send cancelled before worker admission'));
+        reject(new ManualSendNotStartedError('Worker send cancelled before worker admission.'));
         return;
       }
       state.sends.set(command.requestId, pending);

@@ -4,6 +4,7 @@ import {
   gatewayFaultCode, recordSendFault, sendFaultDbCode, sendFaultDetail, workerFault, gatewayFault,
   type GatewayFaultCode, type SendFault,
 } from './send-failure.js';
+import { ManualSendNotStartedError } from './manual-send-errors.js';
 
 const DB_CHECK = /^[a-z_]{1,64}$/;
 
@@ -80,10 +81,11 @@ describe('gateway fault mapping', () => {
     ['something else entirely /secret/path token=abc', 'gateway_error'],
   ];
   it.each(cases)('maps "%s" to %s', (message, code) => {
-    const fault = gatewayFault(Object.assign(new Error(message), { name: 'ManualSendNotStartedError' }));
-    expect(fault).toEqual({ source: 'gateway', outcome: 'unknown', code });
+    const fault = gatewayFault(new ManualSendNotStartedError(message));
+    expect(fault).toEqual({ source: 'gateway', outcome: 'failed', code });
+    expect(gatewayFault(new Error(message))).toEqual({ source: 'gateway', outcome: 'unknown', code });
     expect(gatewayFaultCode(new Error(message))).toBe(code);
-    expect(sendFaultDbCode(fault)).toBe(`send_unknown_gateway_${code}`);
+    expect(sendFaultDbCode(fault)).toBe(`send_failed_gateway_${code}`);
     expect(sendFaultDbCode(fault)).toMatch(DB_CHECK);
     expect(sendFaultDetail(fault)).toBe(`gateway:${code}`);
     expect(sendFaultDetail(fault)).toMatch(SEND_DETAIL_PATTERN);
@@ -117,7 +119,7 @@ describe('audit row', () => {
   });
   it('uses the worker code as the audit error code when the audit allows it', () => {
     expect(run(workerFault({ error: 'SIDE_EFFECT_DENIED' }, 'failed')).mock.calls[0]![1]).toMatchObject({
-      errorCode: 'SIDE_EFFECT_DENIED', diagnostic: { category: 'denied', stage: 'response' } });
+      errorCode: 'SIDE_EFFECT_DENIED', diagnostic: { category: 'denied', stage: 'admission', outcome: 'not_started' } });
     expect(run(workerFault({ error: 'TRANSPORT_OUTCOME_UNKNOWN' }, 'unknown'), 'sendText').mock.calls[0]![1]).toMatchObject({
       errorCode: 'TRANSPORT_OUTCOME_UNKNOWN', diagnostic: { operation: 'sendText', category: 'outcome_unknown', recovery: 'inspect_outcome', outcome: 'unknown' } });
     // Migration 081 lets the audit table take the LINE server codes, so the real code is written with its numeric upstream code.
@@ -126,15 +128,15 @@ describe('audit row', () => {
     expect(parseSafeDiagnostic(talk.diagnostic)).toBeDefined();
   });
   it('maps gateway faults to not-started diagnostics', () => {
-    expect(run(gatewayFault(new Error('Worker media queue is full (QUEUE_FULL)'))).mock.calls[0]![1]).toMatchObject({
+    expect(run(gatewayFault(new ManualSendNotStartedError('Worker media queue is full (QUEUE_FULL)'))).mock.calls[0]![1]).toMatchObject({
       errorCode: 'QUEUE_FULL', diagnostic: { category: 'queue_full', stage: 'admission', outcome: 'not_started' } });
-    expect(run(gatewayFault(new Error('Stale worker binding'))).mock.calls[0]![1]).toMatchObject({
+    expect(run(gatewayFault(new ManualSendNotStartedError('Stale worker binding'))).mock.calls[0]![1]).toMatchObject({
       errorCode: 'NOT_STARTED', diagnostic: { category: 'stale_binding' } });
-    expect(run(gatewayFault(new Error('Worker send cancelled before media admission.'))).mock.calls[0]![1]).toMatchObject({
+    expect(run(gatewayFault(new ManualSendNotStartedError('Worker send cancelled before media admission.'))).mock.calls[0]![1]).toMatchObject({
       diagnostic: { category: 'cancelled' } });
   });
   it('puts the gateway cause and the worker code in the diagnostic detail', () => {
-    expect(run(gatewayFault(new Error('Stale worker binding'))).mock.calls[0]![1].diagnostic).toMatchObject({ detail: 'gateway:stale_binding' });
+    expect(run(gatewayFault(new ManualSendNotStartedError('Stale worker binding'))).mock.calls[0]![1].diagnostic).toMatchObject({ detail: 'gateway:stale_binding' });
     expect(run(workerFault({ error: 'FILE_CHANGED' }, 'failed')).mock.calls[0]![1].diagnostic).toMatchObject({ detail: 'FILE_CHANGED' });
   });
   it('never throws when the audit throws and does nothing without an audit', () => {

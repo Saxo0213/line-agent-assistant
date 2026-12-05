@@ -109,6 +109,7 @@ import { OfficialCacheCollector, defaultOfficialCacheRoot, type LocalCacheResult
 import { FriendEnrollmentService } from './services/friend-enrollment-service.js';
 import { OwnQrService } from './services/own-qr-service.js';
 import { LogCommandService } from './services/log-command-service.js';
+import { RestartCommandService, type RestartControl } from './services/restart-command-service.js';
 import { UpdateCommandService, adminNoticeCoveredByCommand, type UpdateControl } from './services/update-command-service.js';
 import { RoomAutomationService, type RoomAutomationTransport } from './services/room-automation.js';
 import { McpService } from './services/mcp-service.js';
@@ -278,6 +279,8 @@ export interface ConnectedFacadeOptions {
   projectFolderProtectedPaths?: readonly string[];
   /** The app update service for the LINE `/更新` command. Absent (tests, development): the command answers "development build". */
   updateControl?: UpdateControl;
+  /** The restart hooks for the LINE `/restart` command. Main always supplies them; without them (tests) the command is not handled. */
+  restartControl?: RestartControl;
   openAttachmentPath?: (file: string) => Promise<string>;
   /** Opens a chat folder in Explorer (shell.openPath); falls back to openAttachmentPath. Resolves to '' on success. */
   openFolderPath?: (folder: string) => Promise<string>;
@@ -811,7 +814,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   const canWriteLine = async (accountId: string): Promise<boolean> =>
     (await accounts.resolveCapabilities(accountId))?.canWriteLine === true;
   const assertLineWriteAllowed = async (accountId: string): Promise<void> => {
-    if (!await canWriteLine(accountId)) throw new Error('EXTERNAL_MONITOR_READ_ONLY');
+    if (!await canWriteLine(accountId)) throw new ManualSendNotStartedError('EXTERNAL_MONITOR_READ_ONLY');
   };
   const catalogRefreshAt = new Map<string, number>();
   const sendLineCommand = async (command: LineWorkerCommand, signal?: AbortSignal): Promise<SendResult> => {
@@ -1208,7 +1211,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       binding: (accountId) => options.workers.binding(accountId),
       waitModeAck: (accountId, mode, timeoutMs) => options.workers.waitModeAck(accountId, mode, timeoutMs),
       send: sendLineCommand,
-      ...(options.workers.sendMedia ? { sendMedia: (command, signal) => options.workers.sendMedia!(command, signal) } : {}),
+      ...(options.workers.sendMedia ? { sendMedia: async (command, signal) => {
+        await assertLineWriteAllowed(command.accountId); return options.workers.sendMedia!(command, signal); } } : {}),
     },
     ...(options.audit ? { audit: options.audit } : {}) });
   stopLineSend = onceCleanup(() => agentLineSend.shutdown());
@@ -2093,6 +2097,12 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     return { auditRows, attachmentRows };
   }, appVersion: options.appVersion ?? 'unknown', packaged: options.appPackaged ?? false,
   audit: options.audit, locale: options.locale ?? 'en' });
+  // `/restart`: asks for a confirmation, then restarts through the desktop lifecycle.
+  const restartCommand = new RestartCommandService({ admins, accounts, workers: {
+    binding: (accountId) => options.workers.binding(accountId),
+    isCurrentActiveControlBinding: (binding) => options.workers.isCurrentActiveControlBinding(binding),
+    async send(command) { await assertLineWriteAllowed(command.accountId); return options.workers.send(command); },
+  }, restart: options.restartControl, audit: options.audit, locale: options.locale ?? 'en' });
   const roomIsCurrentControl = async (binding: WorkerBinding): Promise<boolean> => {
     const [control, current] = await Promise.all([accounts.getControlState(), options.workers.binding(binding.accountId)]);
     return control.activeAccountId === binding.accountId && control.controlEpoch === binding.controlEpoch
@@ -2421,9 +2431,13 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       const ownQrHandled = await ownQr.handle(envelope, ownMid, capturedBinding);
       const updateHandled = await updateCommand.handle(envelope, ownMid, capturedBinding);
       const logHandled = await logCommand.handle(envelope, ownMid, capturedBinding);
-      return paired || change.kind !== 'ignored' || enrolled || ownQrHandled || updateHandled || logHandled;
+      const restartHandled = await restartCommand.handle(envelope, ownMid, capturedBinding);
+      return paired || change.kind !== 'ignored' || enrolled || ownQrHandled || updateHandled || logHandled || restartHandled;
     }, admins, workspace, roomAutomation, friendWhitelist,
-    async (envelope, candidate, ownMid) => adminPairings.classify(envelope)
+    // The restart classifier runs first on purpose: it must see every text of the sender to end an open question
+    // (a `/` reply ends it and returns false, so the other classifiers still run). A `||` chain stops at the first true.
+    async (envelope, candidate, ownMid) => await restartCommand.classify(envelope, ownMid)
+      || adminPairings.classify(envelope)
       || await friendEnrollment.classify(envelope, candidate, ownMid)
       || await ownQr.classify(envelope, ownMid)
       || await updateCommand.classify(envelope, ownMid)
@@ -2872,6 +2886,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       || !options.workers.isCurrentActiveControlBinding(current)) return;
     const commandReplyChatId = await sendUpdatedNotice(current);
     await sendAdminUpdatedNotice(current, commandReplyChatId);
+    await sendRestartedNotice(current);
     const archiveBinding = asChatResourceBinding(current);
     if (archiveBinding) albumDispatcher.recover(binding.accountId, archiveBinding);
   }
@@ -2894,6 +2909,29 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         text: systemPrefixed(options.locale ?? 'en', linePrompt(options.locale ?? 'en', 'updateDone', { version: notice.version })), replyToMessageId: null });
       return notice.chatId;
     } catch { console.warn('[update-command] updated notice send failed'); return null; }
+  }
+
+  /**
+   * After a restart that the LINE `/restart` command started: one "restarted" reply to the same direct chat.
+   * The notice is cleared before the send, so a failed send is never retried and two ready events never send twice.
+   */
+  async function sendRestartedNotice(binding: Bound): Promise<void> {
+    const control = options.restartControl;
+    const notice = control?.pendingNotice();
+    if (!control || !notice || notice.accountId !== binding.accountId || closing) return;
+    try { await control.clearNotice(); } catch { return; }
+    try {
+      if (!await admins.isPrimaryAdministrator(notice.accountId, notice.chatId, notice.chatId)) return;
+      await assertLineWriteAllowed(notice.accountId);
+      if (closing || !options.workers.isCurrentActiveControlBinding(binding)) return;
+      const result = await sendLineCommand({ type: 'sendText', ...binding, accountId: notice.accountId, requestId: randomUUID(),
+        chatType: 'direct', chatId: notice.chatId,
+        text: systemPrefixed(options.locale ?? 'en', linePrompt(options.locale ?? 'en', 'restartDone')), replyToMessageId: null });
+      // A failed send does not throw; only a sent notice counts as done.
+      if (result.status !== 'sent') return;
+      try { options.audit?.outcome('restart_command', 'succeeded', { initiator: 'user', accountId: notice.accountId, reasonCode: 'operator_action' }); }
+      catch { /* Audit is diagnostic only. */ }
+    } catch { console.warn('[restart-command] restarted notice send failed'); }
   }
 
   /**
@@ -4354,7 +4392,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
           if (error instanceof ManualMediaError) return failure(request.requestId, 'LINE_SEND_NOT_STARTED', error.message);
           // The thrown gateway reason is kept in the audit row; the user text stays the same.
           recordSendFault(options.audit, { accountId: request.accountId, requestId: request.requestId, operation: 'sendMedia' },
-            gatewayFault(error, error instanceof ManualSendNotStartedError ? 'failed' : 'unknown'));
+            gatewayFault(error));
           if (error instanceof ManualSendNotStartedError) return failure(request.requestId, 'LINE_SEND_NOT_STARTED', error.message);
           return failure(request.requestId, 'LINE_SEND_OUTCOME_UNKNOWN', 'LINE send outcome is unknown.');
         } finally { await staged?.cleanup().catch(() => undefined); }

@@ -64,7 +64,7 @@ export type PermissionCommandOptions = {
 const LIST_TEXT_LIMIT = 4500;
 const NAME_LIMIT = 80;
 const NOTE_RESERVE = 120;
-const PENDING_TTL_MS = 120_000;
+export const PENDING_TTL_MS = 120_000;
 /** A numbers-only reply this soon after expiry gets the expiry notice. The memory is the pending map itself, bounded by PENDING_LIMIT. */
 const EXPIRED_NOTICE_MS = 600_000;
 const INVALID_LIMIT = 3;
@@ -95,7 +95,7 @@ const riskyCapabilities: ReadonlySet<AgentPermissionId> = new Set<AgentPermissio
 const doneWords: ReadonlySet<string> = new Set(['0', '完成', 'done', '結束', '完了', '완료', '取消', 'cancel']);
 const keyOf = (envelope: Envelope) => `${envelope.accountId}\0${envelope.chatId}`;
 const isCommand = (text: string) => PERMISSION_COMMAND_PATTERN.test(text);
-const isConfirmation = (text: string) => text === '確認' || text === '是' || /^(?:yes|[yｙＹ])$/i.test(text);
+export const isConfirmation = (text: string) => text === '確認' || text === '是' || /^(?:yes|[yｙＹ])$/i.test(text);
 /** Full-width ASCII (U+FF01-FF5E) and the ideographic space become plain ASCII. */
 const asciiText = (text: string) => text.replace(/[！-～]/g, (char) => String.fromCharCode(char.charCodeAt(0) - 0xFEE0)).replace(/　/g, ' ');
 const isDone = (text: string) => doneWords.has(asciiText(text.trim()).toLowerCase());

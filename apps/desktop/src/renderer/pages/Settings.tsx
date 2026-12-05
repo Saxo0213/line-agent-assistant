@@ -666,6 +666,7 @@ export function Settings({ api, headingRef, defaultProvider = 'claude', provider
           <tr><th scope="row"><code>/adduser</code>、<code>/新增使用者</code></th><td>{desktopText('userAuthorization')}</td><td><p>{desktopText('addUsersToTheAgentAccessAllowlistInDirect')}</p><p>{desktopText('cmdHelpAdduserGroup')}</p><p>{desktopText('cmdHelpAdduserCode')}</p></td></tr>
           <tr><th scope="row"><code>/權限</code>、<code>/permissions</code></th><td>{desktopText('cmdHelpPermissionsPurpose')}</td><td>{desktopText('cmdHelpPermissionsDescription')}</td></tr>
           <tr><th scope="row"><code>/更新</code>、<code>/update</code></th><td>{desktopText('cmdHelpUpdatePurpose')}</td><td>{desktopText('cmdHelpUpdateDescription')}</td></tr>
+          <tr><th scope="row"><code>/重啟</code>、<code>/restart</code></th><td>{desktopText('cmdHelpRestartPurpose')}</td><td>{desktopText('cmdHelpRestartDescription')}</td></tr>
         </tbody>
         <tbody>
           <tr className="conversation-help-group"><th scope="rowgroup" colSpan={3}>{desktopText('cmdHelpGroupSetup')}</th></tr>

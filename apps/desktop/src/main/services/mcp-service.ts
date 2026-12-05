@@ -1721,16 +1721,26 @@ export class McpService {
           },
         }), signal) };
       }
+      // The repository throws after the commit when the request was cancelled meanwhile; the call then never reaches run().
+      let keptOutcome: AuthorizeOutcome | undefined;
       const outcome = await this.track(() => this.options.tokens.executeForInternalAgent({
         context, toolName, signal,
         execute: async ({ client, principalId, accountScope }) => {
           const authorized = await handler.authorize(client, { jobId: capability.jobId, principalId, rawInput: rawArguments,
             ...(accountScope !== undefined ? { accountScope } : {}) });
+          keptOutcome = authorized;
           const count = authorized.kind === 'plan' ? authorized.plan.items.length : authorized.output.results.length;
           return { data: authorized, resultCount: count };
         },
-      }), signal);
-      if (outcome.kind === 'rejected') return { data: outcome.output };
+      }), signal).catch(async (error: unknown) => {
+        if (keptOutcome?.kind === 'rejected') await handler.finishRejected?.(keptOutcome);
+        else if (keptOutcome?.kind === 'plan') await handler.abandonPlan?.(keptOutcome.plan, signal.aborted || this.closing ? 'cancelled' : 'refused');
+        throw error;
+      });
+      if (outcome.kind === 'rejected') {
+        await handler.finishRejected?.(outcome);
+        return { data: outcome.output };
+      }
       return { data: await handler.run(outcome.plan, { signal, isLive: () => this.internalCapabilities.isLive(capability) }) };
     } catch (error) {
       if (error instanceof McpDomainError && (error.code === 'PERMISSION_DENIED' || error.code === 'SCOPE_DENIED')) return notPermitted;
@@ -2736,6 +2746,7 @@ export class McpService {
             if (!handler) throw new McpDomainError('SCOPE_DENIED', 'LINE send tools are unavailable.');
             const requestId = randomUUID();
             const principalId = `local-client:${requestId}`;
+            let keptOutcome: AuthorizeOutcome | undefined;
             const staged = toolName === LIST_SEND_TARGETS_TOOL_NAME
               ? await this.options.tokens.executeLocalClientRead<McpListSendTargetsOutput>({
                 toolName, principalId, signal, ...(requestedAccountId ? { requestedAccountId } : {}),
@@ -2748,7 +2759,16 @@ export class McpService {
               : await this.options.tokens.executeLocalClientRead<AuthorizeOutcome>({
                 toolName, principalId, signal, ...(requestedAccountId ? { requestedAccountId } : {}),
                 rateLimiter: () => this.checkExternalRateLimit(),
-                execute: async ({ client, authorizedAccountIds }) => ({ data: await handler.authorize(client, { jobId: requestId, principalId, rawInput: rawArgs, accountScope: authorizedAccountIds }) }),
+                execute: async ({ client, authorizedAccountIds }) => {
+                  keptOutcome = await handler.authorize(client, { jobId: requestId, principalId, rawInput: rawArgs, accountScope: authorizedAccountIds });
+                  return { data: keptOutcome };
+                },
+              }).catch(async (error: unknown) => {
+                // The repository can commit the transaction and then throw (CONTROL_CHANGED, or a cancel after the commit). The call never
+                // reaches run(), so the rows that run() or the caller would have written are written here.
+                if (keptOutcome?.kind === 'rejected') await handler.finishRejected?.(keptOutcome);
+                else if (keptOutcome?.kind === 'plan') await handler.abandonPlan?.(keptOutcome.plan, signal.aborted || this.closing ? 'cancelled' : 'refused');
+                throw error;
               });
             let data: unknown;
             if ('targets' in staged) data = staged;
@@ -2756,7 +2776,10 @@ export class McpService {
               releaseRequestSlot();
               data = await handler.run(staged.plan, { signal, isLive: () => !signal.aborted && !this.closing });
             }
-            else data = staged.output;
+            else {
+              await handler.finishRejected?.(staged);
+              data = staged.output;
+            }
             return { httpStatus: 200, body: { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data, isError: false } } };
           }
 

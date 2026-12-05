@@ -160,12 +160,19 @@ export const ChatResourceReadResultSchema = Conversation.extend({ type: z.litera
   }
 });
 
+/**
+ * One absolute path for worker commands: a drive path (`X:\` or `X:/`), a UNC path (`\\server\share\...`)
+ * or a path that starts with one `/`. `\\?\`, `\\.\`, relative paths and `\foo` are refused.
+ */
+export const AbsoluteFilePathSchema = z.string().min(1).max(1024)
+  .regex(/^(?:[A-Za-z]:[\\/]|\\\\[^\\/?.][^\\/]*\\[^\\/]+|\/(?![\\/]))/, 'Path must be a drive path, a UNC path or start with /');
+
 export const LineWorkerCommandSchema = z.discriminatedUnion('type', [
   Bound.extend({ type: z.literal('init'), protocolVersion: z.literal(WORKER_PROTOCOL_VERSION), mode: AccountModeSchema, durableCursor: TalkCursorV1Schema,
     /** Absolute path of the ltsm store root under app userData. Only meaningful (and only allowed) for CHROMEOS. */
-    chromeLtsmDir: z.string().min(1).max(1024).regex(/^(?:[A-Za-z]:[\\/]|\/)/).optional(),
+    chromeLtsmDir: AbsoluteFilePathSchema.optional(),
     /** Absolute path of the LINE traffic log directory under app userData. A worker without it does not log. */
-    trafficLogDir: z.string().min(1).max(1024).regex(/^(?:[A-Za-z]:[\\/]|\/)/).optional(),
+    trafficLogDir: AbsoluteFilePathSchema.optional(),
     /** True turns on the LEGY encrypted transport. Absent or false means the plain transport. Only allowed for the linejs devices. */
     legyEncrypted: z.boolean().optional(),
     /** Stored community (Square) sync token. Absent or null means no stored token (first run). */
@@ -213,7 +220,7 @@ export const LineWorkerCommandSchema = z.discriminatedUnion('type', [
   }),
   Conversation.extend({ type: z.literal('sendMedia'), chatType: z.enum(['direct', 'group']), requestId: Id,
     manualSend: z.literal(true).optional(),
-    kind: z.enum(['image', 'file']), filePath: z.string().min(1).max(1024).regex(/^(?:[A-Za-z]:[\\/]|\/)/),
+    kind: z.enum(['image', 'file']), filePath: AbsoluteFilePathSchema,
     fileName: z.string().min(1).refine((value) => new TextEncoder().encode(value).length <= 180, 'fileName exceeds 180 bytes'),
     sizeBytes: z.number().int().positive().max(MEDIA_FILE_MAX_BYTES), sha256: z.string().regex(/^[0-9a-f]{64}$/),
     timeoutMs: z.number().int().min(1_000).max(300_000),

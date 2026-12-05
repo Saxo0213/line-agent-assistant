@@ -59,6 +59,7 @@ import { createLocaleSettings, getEffectiveLocale, setEffectiveLocaleReader } fr
 import { installEditContextMenu } from './edit-context-menu.js';
 import { nativeDesktopText } from '../desktop-system-copy.js';
 import { createLocaleIpcAdapter } from './locale-ipc.js';
+import { createRestartNoticeStore } from './services/restart-notice-store.js';
 import { createFileUpdateCheckStore, createUpdateCheckService, type AutoInstallEvent, type UpdateCheckService } from './services/update-check-service.js';
 import { loadAppUpdater } from './services/app-updater.js';
 import { createUpdateCheckIpcAdapter } from './update-check-ipc.js';
@@ -196,6 +197,13 @@ async function initializeLocaleSettings(): Promise<void> {
 let windowGeometryPersistence: ReturnType<typeof createWindowGeometryPersistence> | undefined;
 let tray: Tray | null = null;
 let relaunchScheduled = false;
+/** Set at the start of the lifecycle exit adapter. The process is then leaving, even if app.exit(0) returns to its caller. */
+let exitStarted = false;
+/** False until startup ends. A lifecycle request in the `starting` state returns at once and runs later (`markRunning`). */
+let lifecycleRunning = false;
+let markLifecycleRunning!: () => void;
+/** Resolves when startup ends. A restart request before that waits for it. */
+const lifecycleRunningReady = new Promise<void>((resolve) => { markLifecycleRunning = resolve; });
 // No connected service means no Agent job and no LINE send exist, so the app counts as idle. The update service and `--when-idle` commands share it.
 const isAppIdle = async () => connectedService?.isIdle ? connectedService.isIdle() : { idle: true, reason: null };
 const lifecycle = createDesktopLifecycle({ starting: true,
@@ -206,14 +214,14 @@ const lifecycle = createDesktopLifecycle({ starting: true,
     () => (connectedService ?? service).shutdown(),
     stopEmbeddedServer,
   ]),
-  relaunch: () => { relaunchScheduled = true; app.relaunch({ execPath: process.execPath, args: process.argv.slice(1).filter((argument) => argument !== '--quit' && argument !== '--restart' && argument !== '--when-idle') }); },
+  relaunch: () => { app.relaunch({ execPath: process.execPath, args: process.argv.slice(1).filter((argument) => argument !== '--quit' && argument !== '--restart' && argument !== '--when-idle') }); relaunchScheduled = true; },
   reportEvent: (event, command) => console.info(`[desktop-lifecycle] ${event.replaceAll('-', '_')} command=${command}`),
   reportFailure: persistLifecycleFailure,
   // Services have already drained. Do not route this through app.quit(): Electron's
   // window close/unload path can be vetoed or kept alive by a renderer. The
   // relauncher waits for this process to exit before starting the replacement.
   // A restart relaunches the old app, so the automatic install must not start then.
-  exit: () => { if (!relaunchScheduled) updateCheck?.installOnExit(); updateCheck?.stop(); windowGeometryPersistence?.flush(); tray?.destroy(); fileTypeIcons.disable(); app.exit(0); },
+  exit: () => { exitStarted = true; if (!relaunchScheduled) updateCheck?.installOnExit(); updateCheck?.stop(); windowGeometryPersistence?.flush(); tray?.destroy(); fileTypeIcons.disable(); app.exit(0); },
 });
 const fileTypeIcons = createFileTypeIconResolver({ platform: process.platform, tempDirectory: app.getPath('temp'),
   getFileIcon: (filePath, options) => app.getFileIcon(filePath, options) });
@@ -366,6 +374,9 @@ async function initializeServices(): Promise<void> {
   const agentUpgradeNotice = await prepareAgentUpgradeNotice({ file: path.join(app.getPath('userData'), 'agent', 'upgrade-notice.json'),
     version: app.getVersion(), listSessionIds: () => agents.listExternalSessionIds(),
     onError: (error) => audit.failure(diagnosticFailure('agent', 'persist', error)) });
+  // The "restarted" reply that the LINE `/restart` command owes. It is read before the facade exists, so the first ready event sees it.
+  const restartNotices = createRestartNoticeStore(path.join(app.getPath('userData'), 'restart-notice.json'));
+  await restartNotices.load();
   const connected = await createConnectedFacade({ pool, workers, agent: bridge, segmentResume, workspaceAuthority, attachmentRoot: bootstrap.attachmentRoot, agentUpgradeNotice,
     // delete_files moves files to the Windows Recycle Bin; it never unlinks.
     trashItem: (target) => shell.trashItem(target),
@@ -397,6 +408,20 @@ async function initializeServices(): Promise<void> {
       clearNotice: async () => { await updateCheck?.clearLineNotice(); },
       pendingAdminNotice: () => updateCheck?.pendingAdminNotice() ?? null,
       clearAdminNotice: async () => { await updateCheck?.clearAdminNotice(); },
+    },
+    // The LINE `/restart` command restarts through the same lifecycle as `npm run desktop:restart --when-idle`.
+    restartControl: {
+      isIdle: async () => (await isAppIdle()).idle,
+      // Resolving means "no restart happened". When the process is leaving, the promise never settles, so the command keeps its notice.
+      request: async () => {
+        if (!lifecycleRunning) await lifecycleRunningReady;
+        await lifecycle.request('restart', { whenIdle: true });
+        if (relaunchScheduled || exitStarted) await new Promise<never>(() => undefined);
+      },
+      pendingNotice: () => restartNotices.pending(),
+      saveNotice: (notice) => restartNotices.save(notice),
+      clearNotice: () => restartNotices.clear(),
+      discardNotice: () => restartNotices.discard(),
     },
     mcpLocalClientAppPath: app.getAppPath(), mcpLocalClientPackaged: app.isPackaged,
     previewCacheRoot: path.join(app.getPath('userData'), 'cache', 'line-image-previews'),
@@ -788,11 +813,13 @@ if (!hasSingleInstanceLock) {
       return;
     }
     if (!headlessPackagedSmoke) createTray();
+    lifecycleRunning = true;
+    markLifecycleRunning();
     lifecycle.markRunning();
   }).catch(async (error: unknown) => {
     reportRuntimeFailure(diagnosticFailure('startup', 'bootstrap', error));
     try { await earlyAudit?.flush(); }
-    finally { lifecycle.request('quit'); lifecycle.markRunning(); }
+    finally { lifecycle.request('quit'); lifecycleRunning = true; markLifecycleRunning(); lifecycle.markRunning(); }
   });
   app.on('window-all-closed', () => { /* keep tray resident */ });
   app.on('activate', () => { if (headlessPackagedSmoke) return; if (window) window.show(); else void createWindow(); });

@@ -384,7 +384,9 @@ export type SendAttachment = Readonly<{
 export type SendSourceMessage = Readonly<{ kind: string; text: string | null; masked: boolean; attachments: SendAttachment[] }>;
 export type LineSendAuditRow = Readonly<{
   jobId: string; accountId: string; principalId: string; chatType: SendChatType; chatId: string; itemIndex: number;
-  itemKind: 'text' | 'message' | 'attachment' | 'file'; byteSize: number; status: 'sent' | 'failed' | 'unknown' | 'denied'; errorCode?: string | null;
+  itemKind: 'text' | 'message' | 'attachment' | 'file'; byteSize: number; status: 'sent' | 'failed' | 'unknown' | 'denied' | 'skipped'; errorCode?: string | null;
+  /** Stable row id; a second insert with the same id makes no second row. */
+  sendId?: string;
 }>;
 type SendAttachmentRow = {
   attachment_id: string; account_id: string; kind: Attachment['kind']; name: string | null; status: Attachment['status'];
@@ -2859,9 +2861,11 @@ export class MessageRepository {
   /** Appends one audit row. It never stores message text or a file name. */
   async recordLineSend(row: LineSendAuditRow, queryable: Pick<Pool, 'query'> | Pick<PoolClient, 'query'> = this.pool): Promise<void> {
     await queryable.query(
-      `INSERT INTO agent_line_sends (job_id, account_id, principal_id, chat_type, chat_id, item_index, item_kind, byte_size, status, error_code)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-      [row.jobId, row.accountId, row.principalId, row.chatType, row.chatId, row.itemIndex, row.itemKind, row.byteSize, row.status, row.errorCode ?? null]);
+      `INSERT INTO agent_line_sends (send_id, job_id, account_id, principal_id, chat_type, chat_id, item_index, item_kind, byte_size, status, error_code)
+       VALUES (COALESCE($11::uuid, gen_random_uuid()),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+       ON CONFLICT (send_id) DO NOTHING`,
+      [row.jobId, row.accountId, row.principalId, row.chatType, row.chatId, row.itemIndex, row.itemKind, row.byteSize, row.status, row.errorCode ?? null,
+        row.sendId ?? null]);
   }
 
   /** Items of one job that reached LINE or may have (sent, unknown, failed); the 30-per-job cap counts these. */

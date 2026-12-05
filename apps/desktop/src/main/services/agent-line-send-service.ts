@@ -11,6 +11,7 @@ import {
   SEND_IMAGE_MAX_BYTES,
   SEND_ITEMS_MAX,
   SEND_ITEMS_PER_JOB_MAX,
+  diagnosticFailure,
   type LineWorkerCommand,
   type LineWorkerEvent,
   type McpListSendTargetsOutput,
@@ -78,7 +79,7 @@ export interface AgentLineSendOptions {
   /** Applied to the text of every `text` item and of a system text before it goes to LINE (the app paths are replaced by labels). */
   redactText?: (text: string, workspacePath: string | null) => Promise<string> | string;
   /** Operational audit: one row for each failed or unknown item, with the real cause as bounded enums and numbers. */
-  audit?: Pick<OperationalAudit, 'observed'>;
+  audit?: Pick<OperationalAudit, 'observed'> & Partial<Pick<OperationalAudit, 'failure'>>;
   /** Sessions of external MCP clients (docs/design/external-session-reply.md). Without it, `session` is refused. */
   sessions?: Pick<ExternalSessionRepository, 'upsertSession' | 'recordMessage' | 'openOrExtendWatch'>;
   /** Test hook: per-call budget. */
@@ -147,9 +148,14 @@ export interface SendPlan {
    */
   session?: { key: string; seq: number; label: string; tagOnlyText?: true; contact?: true };
 }
-export type AuthorizeOutcome = { kind: 'rejected'; output: McpSendToTargetOutput } | { kind: 'plan'; plan: SendPlan };
+/** A rejected outcome carries the rows that the caller writes after the transaction commits (finishRejected): the skipped rows, and the denied row when its write in the transaction failed. */
+export type AuthorizeOutcome = { kind: 'rejected'; output: McpSendToTargetOutput; afterCommitRows?: readonly LineSendAuditRow[] } | { kind: 'plan'; plan: SendPlan };
 
 export interface AgentLineSendHandler {
+  /** The authorize transaction committed but run() was never reached (for example CONTROL_CHANGED or a cancel after the commit): writes the refusal rows. It never throws. */
+  abandonPlan?(plan: SendPlan, cause: 'cancelled' | 'refused'): Promise<void>;
+  /** Writes the skipped rows of a rejected outcome after the authorize transaction committed. It never throws. */
+  finishRejected?(outcome: Extract<AuthorizeOutcome, { kind: 'rejected' }>): Promise<void>;
   listTargets(client: Queryable, rawInput: unknown, accountScope?: readonly string[] | null): Promise<McpListSendTargetsOutput>;
   authorize(client: Queryable, input: { jobId: string; principalId: string; rawInput: unknown; accountScope?: readonly string[] | null }): Promise<AuthorizeOutcome>;
   run(plan: SendPlan, context: { signal: AbortSignal; isLive(): boolean }): Promise<McpSendToTargetOutput>;
@@ -160,8 +166,12 @@ interface CallState {
   readonly isLive: () => boolean;
   readonly baseline: { controlEpoch: number; workerInstanceId: string };
   halted: boolean;
+  /** Why the call halted; the code of the skipped rows of its remaining items. */
+  haltReason?: SkipCode;
   validateBeforeSend?: (binding: WorkerBinding) => Promise<boolean>;
 }
+/** error_code of a skipped agent_line_sends row. */
+type SkipCode = 'skipped_after_failure' | 'skipped_cancelled' | 'skipped_stopping';
 interface QueueEntry { call: CallState; item: ReadyItem; resolve(result: McpSendResult): void }
 
 const skipped = (index: number): McpSendResult => ({ index, status: 'skipped' });
@@ -214,6 +224,10 @@ export class AgentLineSendService implements AgentLineSendHandler {
   private active: QueueEntry | undefined;
   private pumping: Promise<void> | undefined;
   private stopping = false;
+  /** Audit writes that have not settled; shutdown waits for them inside its timeout. */
+  private readonly inflightAudits = new Set<Promise<void>>();
+  /** run() calls that have not settled; shutdown waits for them inside its timeout. */
+  private readonly inflightRuns = new Set<Promise<void>>();
   private readonly callBudgetMs: number;
 
   constructor(private readonly options: AgentLineSendOptions) {
@@ -251,25 +265,44 @@ export class AgentLineSendService implements AgentLineSendHandler {
 
   /** Runs inside the short MCP transaction: principal is already verified; checks the Agent account, target, caps and sources. */
   async authorize(client: Queryable, input: { jobId: string; principalId: string; rawInput: unknown; accountScope?: readonly string[] | null }): Promise<AuthorizeOutcome> {
+    // community and thread are well-formed chat types the Agent may read but never write. They are refused before the account
+    // and the chat type are resolved, and they write no agent_line_sends row.
+    const raw = input.rawInput as { chatType?: unknown; items?: unknown } | null;
+    if (raw && typeof raw === 'object' && (raw.chatType === 'community' || raw.chatType === 'thread')) {
+      const count = Array.isArray(raw.items) ? Math.min(SEND_ITEMS_MAX, Math.max(1, raw.items.length)) : 1;
+      return { kind: 'rejected', output: failedAt(count, 0, 'send_target_invalid') };
+    }
     const parsed = McpSendToTargetInputSchema.safeParse(input.rawInput);
     if (!parsed.success) {
-      const raw = input.rawInput as { chatType?: unknown; items?: unknown } | null;
-      // community and thread are well-formed chat types the Agent may read but never write.
-      if (raw && typeof raw === 'object' && (raw.chatType === 'community' || raw.chatType === 'thread')) {
-        const count = Array.isArray(raw.items) ? Math.min(SEND_ITEMS_MAX, Math.max(1, raw.items.length)) : 1;
-        return { kind: 'rejected', output: failedAt(count, 0, 'send_target_invalid') };
-      }
       throw new McpDomainError('INVALID_INPUT', parsed.error.issues[0]?.message ?? 'Invalid send_to_target arguments.');
     }
     const { chatType, chatId, items } = parsed.data;
     const messages = this.options.messages;
     const reject = async (index: number, code: SendErrorCode, byteSize = 0): Promise<AuthorizeOutcome> => {
       const accountId = await messages.findAgentSendAccount(client);
+      const afterCommitRows: LineSendAuditRow[] = [];
       if (accountId) {
-        await messages.recordLineSend({ jobId: input.jobId, accountId, principalId: input.principalId, chatType, chatId,
-          itemIndex: index, itemKind: items[index]!.type, byteSize, status: 'denied', errorCode: code }, client);
+        // The denied row is written inside the transaction, in a savepoint, with a stable send_id. If the write fails, the
+        // transaction goes back to the savepoint (it stays usable). The row is always first in afterCommitRows and finishRejected
+        // writes it again: after a commit, ON CONFLICT (send_id) DO NOTHING makes no second row; after a rollback, the row is written then.
+        const denied: LineSendAuditRow = { jobId: input.jobId, accountId, principalId: input.principalId, chatType, chatId,
+          itemIndex: index, itemKind: items[index]!.type, byteSize, status: 'denied', errorCode: code, sendId: randomUUID() };
+        try {
+          await client.query('SAVEPOINT agent_line_send_denied');
+          await messages.recordLineSend(denied, client);
+          await client.query('RELEASE SAVEPOINT agent_line_send_denied');
+        } catch {
+          try { await client.query('ROLLBACK TO SAVEPOINT agent_line_send_denied'); } catch { /* the transaction is lost; the row is written after it */ }
+        }
+        afterCommitRows.push(denied);
+        // The skipped rows of the other items are written after the commit (finishRejected).
+        for (const [other, item] of items.entries()) {
+          if (other === index) continue;
+          afterCommitRows.push({ jobId: input.jobId, accountId, principalId: input.principalId, chatType, chatId,
+            itemIndex: other, itemKind: item.type, byteSize: 0, status: 'skipped', errorCode: 'skipped_after_failure' });
+        }
       }
-      return { kind: 'rejected', output: failedAt(items.length, index, code) };
+      return { kind: 'rejected', output: failedAt(items.length, index, code), ...(afterCommitRows.length > 0 ? { afterCommitRows } : {}) };
     };
 
     const accountId = await messages.findAgentSendAccount(client);
@@ -331,6 +364,10 @@ export class AgentLineSendService implements AgentLineSendHandler {
     return { kind: 'plan', plan: { jobId: input.jobId, principalId: input.principalId, accountId, chatType: target.chatType,
       chatId: target.chatId, workspacePath, ...(projectFolders.length > 0 ? { projectFolders } : {}), items: planned, ...(target.newDirect ? { createDirectConversation: true } : {}),
       ...(session ? { session } : {}) } };
+  }
+
+  async finishRejected(outcome: Extract<AuthorizeOutcome, { kind: 'rejected' }>): Promise<void> {
+    for (const row of outcome.afterCommitRows ?? []) await this.audit(row);
   }
 
   /** After a sent item of a direct chat without a row: creates the row (idempotent). A failure never changes the send result. */
@@ -426,8 +463,33 @@ export class AgentLineSendService implements AgentLineSendHandler {
     return { ok: true, items: ready };
   }
 
-  private async audit(row: LineSendAuditRow): Promise<void> {
-    try { await this.options.messages.recordLineSend(row); } catch { /* the audit never blocks or reveals a send */ }
+  /** Writes one audit row; one retry on error, then an operational audit failure. It never throws and never changes a send result. */
+  private audit(row: LineSendAuditRow): Promise<void> {
+    const write = this.writeAudit(row);
+    this.inflightAudits.add(write);
+    void write.finally(() => { this.inflightAudits.delete(write); });
+    return write;
+  }
+
+  private async writeAudit(row: LineSendAuditRow): Promise<void> {
+    let lastError: unknown;
+    // One send_id for both writes: a retry after a write that did commit makes no second row (ON CONFLICT DO NOTHING).
+    const stable: LineSendAuditRow = { ...row, sendId: row.sendId ?? randomUUID() };
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try { await this.options.messages.recordLineSend(stable); return; } catch (error) { lastError = error; }
+    }
+    try {
+      this.options.audit?.failure?.(diagnosticFailure('database', 'persist', lastError),
+        { accountId: row.accountId, jobId: row.jobId, requestId: randomUUID() });
+    } catch { /* the audit never blocks or reveals a send */ }
+  }
+
+  /** Writes the skipped row of an item that did not start. The tag of a session call is not an item and has no row. */
+  private async auditSkipped(plan: SendPlan, item: PlannedItem | ReadyItem, code: SkipCode): Promise<void> {
+    if (item.index < 0) return;
+    await this.audit({ jobId: plan.jobId, accountId: plan.accountId, principalId: plan.principalId, chatType: plan.chatType,
+      chatId: plan.chatId, itemIndex: item.index, itemKind: item.auditKind, byteSize: item.kind === 'text' ? item.byteSize : 'sizeBytes' in item ? item.sizeBytes : 0,
+      status: 'skipped', errorCode: code });
   }
 
   /**
@@ -499,19 +561,62 @@ export class AgentLineSendService implements AgentLineSendHandler {
     return binding && binding.mode === 'ACTIVE_CONTROL' && acknowledged ? binding : null;
   }
 
-  async run(plan: SendPlan, context: { signal: AbortSignal; isLive(): boolean; validateBeforeSend?: (binding: WorkerBinding) => Promise<boolean> }): Promise<McpSendToTargetOutput> {
+  /** A refused call: the item at `index` is denied with `code`; every other item is skipped_after_failure. */
+  private async writeRefusal(plan: SendPlan, index: number, code: SendErrorCode): Promise<void> {
+    const item = plan.items[index]!;
+    await this.audit({ jobId: plan.jobId, accountId: plan.accountId, principalId: plan.principalId, chatType: plan.chatType,
+      chatId: plan.chatId, itemIndex: index, itemKind: item.auditKind, byteSize: item.kind === 'text' ? item.byteSize : 0,
+      status: 'denied', errorCode: code });
+    for (const [other, otherItem] of plan.items.entries()) {
+      if (other === index) continue;
+      await this.audit({ jobId: plan.jobId, accountId: plan.accountId, principalId: plan.principalId, chatType: plan.chatType,
+        chatId: plan.chatId, itemIndex: other, itemKind: otherItem.auditKind, byteSize: otherItem.kind === 'text' ? otherItem.byteSize : 0,
+        status: 'skipped', errorCode: 'skipped_after_failure' });
+    }
+  }
+
+  /** The authorize transaction committed but the call never reached run(): it counts as a refusal of item 0. It never throws. */
+  async abandonPlan(plan: SendPlan, cause: 'cancelled' | 'refused'): Promise<void> {
+    try {
+      if (plan.items.length === 0) return;
+      if (this.stopping || cause === 'cancelled') await this.skipEveryItem(plan);
+      else await this.writeRefusal(plan, 0, 'send_line_unavailable');
+    } catch { /* the audit never blocks the error response */ }
+  }
+
+  /** A cancel or a stop before the queue: every item is skipped_stopping (service stopping) or skipped_cancelled; no denied row. */
+  private async skipEveryItem(plan: SendPlan): Promise<void> {
+    const code: SkipCode = this.stopping ? 'skipped_stopping' : 'skipped_cancelled';
+    for (const item of plan.items) await this.auditSkipped(plan, item, code);
+  }
+
+  /** Tracks the call until it settles, so shutdown also waits for a call that is still in prepare or the binding read. */
+  run(plan: SendPlan, context: { signal: AbortSignal; isLive(): boolean; validateBeforeSend?: (binding: WorkerBinding) => Promise<boolean> }): Promise<McpSendToTargetOutput> {
+    const running = this.runCall(plan, context);
+    const tracked = running.then(() => undefined, () => undefined);
+    this.inflightRuns.add(tracked);
+    void tracked.finally(() => { this.inflightRuns.delete(tracked); });
+    return running;
+  }
+
+  private async runCall(plan: SendPlan, context: { signal: AbortSignal; isLive(): boolean; validateBeforeSend?: (binding: WorkerBinding) => Promise<boolean> }): Promise<McpSendToTargetOutput> {
     const count = plan.items.length;
     const refuse = async (index: number, code: SendErrorCode): Promise<McpSendToTargetOutput> => {
-      const item = plan.items[index]!;
-      await this.audit({ jobId: plan.jobId, accountId: plan.accountId, principalId: plan.principalId, chatType: plan.chatType,
-        chatId: plan.chatId, itemIndex: index, itemKind: item.auditKind, byteSize: item.kind === 'text' ? item.byteSize : 0,
-        status: 'denied', errorCode: code });
+      // A cancel or a stop during prepare or the binding read wins over a later refusal: all items are skipped, no denied row.
+      if (this.stopping || context.signal.aborted || !context.isLive()) return skipAll();
+      await this.writeRefusal(plan, index, code);
       return failedAt(count, index, code);
     };
-    if (this.stopping || context.signal.aborted || !context.isLive()) return failedAt(count, 0, 'send_line_unavailable');
+    /** A cancel or a stop before the queue: every item is skipped (skipped_cancelled or skipped_stopping); no denied row. */
+    const skipAll = async (): Promise<McpSendToTargetOutput> => {
+      await this.skipEveryItem(plan);
+      return failedAt(count, 0, 'send_line_unavailable');
+    };
+    if (this.stopping || context.signal.aborted || !context.isLive()) return skipAll();
     const prepared = await this.prepare(plan);
     if (!prepared.ok) return refuse(prepared.index, prepared.code);
-    const binding = await this.currentBinding(plan.accountId);
+    // A binding read that throws is a refusal like a missing binding: first item denied, the others skipped_after_failure.
+    const binding = await this.currentBinding(plan.accountId).catch(() => null);
     if (!binding) return refuse(0, 'send_line_unavailable');
     // A call with a session and no text item sends the tag first as one extra text message. It has index -1 and is not an item.
     const tagItems: ReadyItem[] = plan.session?.tagOnlyText
@@ -519,12 +624,12 @@ export class AgentLineSendService implements AgentLineSendHandler {
         return [{ index: -1, auditKind: 'text', kind: 'text', parts: [tag], byteSize: utf8Length(tag) } satisfies ReadyItem]; })()
       : [];
     if (this.queue.length + count + tagItems.length > SEND_PENDING_MAX) return refuse(0, 'send_limit_exceeded');
-    if (this.stopping || context.signal.aborted || !context.isLive()) return failedAt(count, 0, 'send_line_unavailable');
+    if (this.stopping || context.signal.aborted || !context.isLive()) return skipAll();
 
     const call: CallState = { plan, isLive: context.isLive, halted: false,
       baseline: { controlEpoch: binding.controlEpoch, workerInstanceId: binding.workerInstanceId },
       ...(context.validateBeforeSend ? { validateBeforeSend: context.validateBeforeSend } : {}) };
-    const release = () => this.haltQueued(call);
+    const release = () => { void this.haltQueued(call, 'skipped_cancelled'); };
     const results = [...tagItems, ...prepared.items].map((item) => new Promise<McpSendResult>((resolve) => {
       this.queue.push({ call, item, resolve });
     }));
@@ -545,17 +650,24 @@ export class AgentLineSendService implements AgentLineSendHandler {
   }
 
   /** Marks the call finished and resolves its waiting items as skipped; an item already in flight still ends normally. */
-  private haltQueued(call: CallState): void {
+  private haltQueued(call: CallState, reason: SkipCode): Promise<void> {
     call.halted = true;
-    this.purge((entry) => entry.call === call);
+    call.haltReason ??= reason;
+    return this.purge((entry) => entry.call === call, reason);
   }
 
-  private purge(match: (entry: QueueEntry) => boolean): void {
+  /** Removes the matching waiting items at once, writes one skipped row for each, then resolves them as skipped. */
+  private async purge(match: (entry: QueueEntry) => boolean, reason: SkipCode): Promise<void> {
     const kept: QueueEntry[] = [];
+    const removed: QueueEntry[] = [];
     for (const entry of this.queue) {
-      if (match(entry)) entry.resolve(skipped(entry.item.index)); else kept.push(entry);
+      if (match(entry)) removed.push(entry); else kept.push(entry);
     }
     this.queue = kept;
+    await Promise.all(removed.map(async (entry) => {
+      try { await this.auditSkipped(entry.call.plan, entry.item, reason); }
+      finally { entry.resolve(skipped(entry.item.index)); }
+    }));
   }
 
   private pump(): void {
@@ -576,11 +688,25 @@ export class AgentLineSendService implements AgentLineSendHandler {
       catch {
         const fault: SendFault = { source: 'local', outcome: 'unknown', code: 'process_error' };
         result = { index: entry.item.index, status: 'unknown', code: 'send_unknown', detail: sendFaultDetail(fault) };
+        // An exception that gives unknown writes one unknown row (the tag of a session call is not an item and has no row).
+        if (entry.item.index >= 0) {
+          const { plan } = entry.call;
+          await this.audit({ jobId: plan.jobId, accountId: plan.accountId, principalId: plan.principalId, chatType: plan.chatType,
+            chatId: plan.chatId, itemIndex: entry.item.index, itemKind: entry.item.auditKind,
+            byteSize: entry.item.kind === 'text' ? entry.item.byteSize : entry.item.sizeBytes,
+            status: 'unknown', errorCode: sendFaultDbCode(fault) });
+        }
         recordSendFault(this.options.audit, { accountId: entry.call.plan.accountId, jobId: entry.call.plan.jobId, requestId: randomUUID(),
           operation: entry.item.kind === 'text' ? 'sendText' : 'sendMedia' }, fault);
       }
       finally { this.active = undefined; }
-      if (result.status === 'failed' || result.status === 'unknown') this.haltQueued(entry.call);
+      // A failed or unknown result (the tag included) stops the call: the other items are skipped_after_failure.
+      if (result.status === 'failed' || result.status === 'unknown') {
+        void this.haltQueued(entry.call, 'skipped_after_failure');
+      } else if (entry.item.index < 0 && result.status === 'skipped') {
+        // A tag that ends skipped was stopped, cancelled or released, not failed: the items get the same cause.
+        void this.haltQueued(entry.call, this.stopping ? 'skipped_stopping' : entry.call.haltReason ?? 'skipped_cancelled');
+      }
       entry.resolve(result);
     }
   }
@@ -589,14 +715,29 @@ export class AgentLineSendService implements AgentLineSendHandler {
     const { call, item } = entry;
     const { plan } = call;
     const index = item.index;
-    if (call.halted || this.stopping || !call.isLive()) return skipped(index);
+    /** The item did not start: one skipped row with the cause (a stop, a cancel or an earlier failure), then the skipped result. */
+    const skipNow = async (): Promise<McpSendResult> => {
+      await this.auditSkipped(plan, item, this.stopping ? 'skipped_stopping' : call.haltReason ?? 'skipped_cancelled');
+      return skipped(index);
+    };
+    if (call.halted || this.stopping || !call.isLive()) return skipNow();
     const byteSize = item.kind === 'text' ? item.byteSize : item.sizeBytes;
-    const record = (status: LineSendAuditRow['status'], code: string | null) => this.audit({
-      jobId: plan.jobId, accountId: plan.accountId, principalId: plan.principalId, chatType: plan.chatType, chatId: plan.chatId,
-      itemIndex: Math.max(0, index), itemKind: item.auditKind, byteSize, status, errorCode: code });
+    // The session tag (index -1) is not an item and writes no agent_line_sends row. Its failure goes to the operational audit
+    // (outcomeResult does that for a send fault; a refusal before the send is reported here) and the call stops.
+    const record = async (status: LineSendAuditRow['status'], code: string | null): Promise<void> => {
+      if (index < 0) {
+        if (status === 'denied' || status === 'unknown' || status === 'failed') {
+          recordSendFault(this.options.audit, { accountId: plan.accountId, jobId: plan.jobId, requestId: randomUUID(), operation: 'sendText' },
+            { source: 'local', outcome: status === 'unknown' ? 'unknown' : 'failed', code: 'line_unavailable' });
+        }
+        return;
+      }
+      await this.audit({ jobId: plan.jobId, accountId: plan.accountId, principalId: plan.principalId, chatType: plan.chatType,
+        chatId: plan.chatId, itemIndex: index, itemKind: item.auditKind, byteSize, status, errorCode: code });
+    };
     const unavailable = async (sent: boolean): Promise<McpSendResult> => {
       // A capability released (or a shutdown) between two steps is a stop, not a failure, when nothing went out.
-      if (!sent && (this.stopping || !call.isLive())) return skipped(index);
+      if (!sent && (this.stopping || !call.isLive())) return skipNow();
       await record(sent ? 'failed' : 'denied', 'send_line_unavailable');
       return { index, status: 'failed', code: 'send_line_unavailable' };
     };
@@ -638,20 +779,30 @@ export class AgentLineSendService implements AgentLineSendHandler {
     const operation = item.kind === 'text' ? 'sendText' as const : 'sendMedia' as const;
     const outcomeResult = async (fault: SendFault, requestId: string): Promise<McpSendResult> => {
       const code: SendErrorCode = fault.outcome === 'failed' ? 'send_failed' : 'send_unknown';
-      await record(fault.outcome, sendFaultDbCode(fault));
+      if (index >= 0) await record(fault.outcome, sendFaultDbCode(fault));
       recordSendFault(this.options.audit, { accountId: plan.accountId, jobId: plan.jobId, requestId, operation }, fault);
       return { index, status: fault.outcome, code, detail: sendFaultDetail(fault) };
+    };
+
+    /** One `unknown` row and result for a split text item that stopped after at least one part was sent. */
+    const partlySent = async (): Promise<McpSendResult> => {
+      await record('unknown', 'send_unknown_line_unavailable');
+      return { index, status: 'unknown', code: 'send_unknown' };
     };
 
     if (item.kind === 'text') {
       let sentParts = 0;
       for (const part of item.parts) {
         const binding = await fresh();
-        if (!binding) return unavailable(sentParts > 0);
+        // An earlier part is already in LINE, so every later exit of this item (binding loss, stop, validate refusal, fault) is unknown.
+        if (!binding) return sentParts > 0 ? partlySent() : unavailable(false);
         if(call.validateBeforeSend) {
           let valid=false;
           try { valid=await call.validateBeforeSend(binding); } catch { valid=false; }
-          if(!valid) { await record('denied','send_line_unavailable'); return skipped(index); }
+          if(!valid) {
+            if (sentParts > 0) return partlySent();
+            await record('denied','send_line_unavailable'); return skipped(index);
+          }
         }
         const requestId = randomUUID();
         let outcome: 'sent' | SendFault;
@@ -661,6 +812,8 @@ export class AgentLineSendService implements AgentLineSendHandler {
             text: part, replyToMessageId: null }, this.controller.signal);
           outcome = finish(result, requestId, binding);
         } catch (error) { outcome = gatewayFault(error); }
+        // An earlier part is already in LINE, so any fault of a later part leaves the item unknown (a retry would send that part again).
+        if (outcome !== 'sent' && sentParts > 0 && outcome.outcome === 'failed') outcome = { ...outcome, outcome: 'unknown' };
         if (outcome !== 'sent') return outcomeResult(outcome, requestId);
         await rememberSessionMessage();
         sentParts += 1;
@@ -718,13 +871,20 @@ export class AgentLineSendService implements AgentLineSendHandler {
   async shutdown(): Promise<void> {
     if (this.stopping) return;
     this.stopping = true;
-    this.purge(() => true);
+    const purged = this.purge(() => true, 'skipped_stopping');
     this.controller.abort();
     const loop = this.pumping;
-    if (!loop) return;
+    // The wait for the skipped-row writes and for the loop is inside the one shutdown timeout, so a hung database write cannot hang shutdown.
+    // Audit writes that start later (for example the halt of the item in flight) join the set; wait until the set is empty.
+    const drained = (async (): Promise<void> => {
+      await Promise.all([purged.catch(() => undefined), loop?.catch(() => undefined)]);
+      // A run() in prepare or the binding read settles after it sees stopping and writes its skipped rows.
+      while (this.inflightRuns.size > 0) await Promise.all([...this.inflightRuns]);
+      while (this.inflightAudits.size > 0) await Promise.all([...this.inflightAudits]);
+    })();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.race([loop.catch(() => undefined), new Promise<void>((resolve) => { timer = setTimeout(resolve, SHUTDOWN_DRAIN_MS); })]);
+      await Promise.race([drained, new Promise<void>((resolve) => { timer = setTimeout(resolve, SHUTDOWN_DRAIN_MS); })]);
     } finally { if (timer) clearTimeout(timer); }
   }
 }

@@ -795,7 +795,7 @@ describe('failure causes', () => {
     failWith('TRANSPORT_OUTCOME_UNKNOWN', undefined, 'unknown');
     const results = await submit([{ type: 'text', text: 'hello' }, { type: 'text', text: 'next' }]);
     expect(results).toEqual([{ index: 0, status: 'unknown', code: 'send_unknown', detail: 'TRANSPORT_OUTCOME_UNKNOWN' }, { index: 1, status: 'skipped' }]);
-    expect(repo.audit.at(-1)).toMatchObject({ status: 'unknown', errorCode: 'send_unknown_transport_outcome_unknown' });
+    expect(repo.audit.find((row) => row.status === 'unknown')).toMatchObject({ errorCode: 'send_unknown_transport_outcome_unknown' });
     expect(observed.mock.calls[0]![1]).toMatchObject({ diagnostic: { category: 'outcome_unknown', outcome: 'unknown' } });
   });
 

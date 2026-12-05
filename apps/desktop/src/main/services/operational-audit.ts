@@ -13,7 +13,7 @@ export const AUDIT_ACTIONS = [
   'worker_operation_error', 'line_catalog_refresh', 'runtime_error',
   'album_photo_download', 'line_ingest_slow_upstream', 'line_ingest_slow_main',
   'free_mode_judge', 'free_mode_interrupt', 'bridge_message_verify', 'app_auto_update', 'chat_rules_restored',
-  'agent_reply_audit', 'local_media_cache_extract', 'log_export',
+  'agent_reply_audit', 'local_media_cache_extract', 'log_export', 'restart_command',
 ] as const;
 export type AuditAction = typeof AUDIT_ACTIONS[number];
 export const AUDIT_INITIATORS = ['user', 'system', 'worker'] as const;
