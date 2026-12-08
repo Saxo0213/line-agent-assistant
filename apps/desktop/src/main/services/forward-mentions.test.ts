@@ -114,7 +114,7 @@ describe('AgentScheduleService.runContext for a forward job', () => {
   });
   it('gives a short context when the work row is gone', async () => {
     const forwards = { forwardWorkById: vi.fn(async () => null), forwardMessage: vi.fn(async () => null) };
-    const service = new AgentScheduleService({ store: scheduleStore(forwardSchedule()), submit: vi.fn(), forwards });
+    const service = new AgentScheduleService({ store: scheduleStore(forwardSchedule()), submit: vi.fn(), forwards, resolveSendTarget: resolveSendTarget as never });
     const context = (await service.runContext(forwardRequestId(SCHEDULE_ID, WORK_ID)))!;
     expect(context).toContain('來源訊息已不存在');
     expect(forwards.forwardMessage).not.toHaveBeenCalled();
@@ -273,7 +273,7 @@ describe('ScheduleForwardService mention Agent dispatch', () => {
 describe('ScheduleForwardService text part target', () => {
   const part = { workId: WORK_ID, runId: 'run-1', partIndex: 0, kind: 'text', text: 'hello', attachmentId: null, filename: null, state: 'pending',
     accountId: 'agent', chatType: 'group', chatId: 'g1', messageId: 'm1', target: { ...agentTarget, accountId: 'acc-old' } };
-  function harness(resolveAgentTarget?: (target: typeof agentTarget) => Promise<typeof agentTarget>) {
+  function harness(resolveAgentTarget: (target: typeof agentTarget) => Promise<typeof agentTarget>) {
     let served = false;
     const store = {
       recover: vi.fn(async () => undefined), settle: vi.fn(async () => undefined), valid: vi.fn(async () => true), mark: vi.fn(async () => true),
@@ -283,8 +283,7 @@ describe('ScheduleForwardService text part target', () => {
     };
     const sender = { sendSystemText: vi.fn(async (_input: unknown) => ({ status: 'sent' as const })) };
     const onError = vi.fn();
-    const service = new ScheduleForwardService({ store, messages: {} as never, sender, publish: vi.fn(), onError,
-      ...(resolveAgentTarget ? { resolveAgentTarget } : {}) } as never);
+    const service = new ScheduleForwardService({ store, messages: {} as never, sender, publish: vi.fn(), onError, resolveAgentTarget } as never);
     return { store, sender, onError, service };
   }
 
@@ -314,7 +313,7 @@ describe('ScheduleForwardService notifications', () => {
       pendingAgentDispatches: vi.fn(async () => []), markAgentDispatch: vi.fn(async () => true), queuedAgentJobs: vi.fn(async () => 0),
     };
     const onError = vi.fn();
-    const service = new ScheduleForwardService({ store, messages: {} as never, sender: {} as never, publish: vi.fn(), onError, ...(notify ? { notify } : {}) } as never);
+    const service = new ScheduleForwardService({ store, messages: {} as never, sender: {} as never, publish: vi.fn(), onError, resolveAgentTarget: async (target: typeof agentTarget) => target, ...(notify ? { notify } : {}) } as never);
     return { store, onError, service };
   }
 

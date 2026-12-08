@@ -1,7 +1,7 @@
 import { mkdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ensureNoLocalFileMemoryRule } from '@line-agent/agent-bridge';
-import type { AgentRunExtensions, AgentToolPolicy } from '@line-agent/contracts';
+import type { AgentExtensionScope, AgentRunExtensions, AgentToolPolicy } from '@line-agent/contracts';
 import { deriveToolPolicy, type JobPolicy } from '@line-agent/database';
 import type { AgentExecutionLevel } from '@line-agent/contracts';
 import type { MemberToolState } from './agent-member-permission.js';
@@ -47,7 +47,9 @@ export interface AgentJobEnvironmentDependencies {
   resolvePolicy(jobId: string): Promise<JobPolicy | null>;
   getExecutionLevel?(): Promise<AgentExecutionLevel>;
   /** Stored extra MCP servers (secrets opened) and built-in tool additions; consulted only for eligible principals. */
-  resolveExtensions?(): Promise<AgentRunExtensions | null>;
+  resolveExtensions?(scope: AgentExtensionScope): Promise<AgentRunExtensions | null>;
+  /** Names of the enabled extra MCP servers bound to a chat; used for the permission answers of a member job. */
+  resolveChatExtensionServers?(key: { accountId: string; chatType: string; chatId: string }): Promise<string[]>;
   folders: Pick<ChatFolderService, 'resolve'>;
   /** The chat's /folder bindings, re-validated now (missing or relocated folders already left out and audited). */
   resolveProjectFolders?(key: { accountId: string; chatType: string; chatId: string }): Promise<Array<{ path: string; mode: 'READ' | 'READ_WRITE' }>>;
@@ -64,6 +66,19 @@ export interface AgentJobEnvironmentDependencies {
  */
 export const extensionsEligible = (policy: Pick<JobPolicy, 'principal'> | null): boolean =>
   policy?.principal.kind === 'operator' || policy?.principal.kind === 'task' || policy?.principal.kind === 'admin';
+
+/**
+ * Which extra MCP servers a job loads. Operator, task and admin jobs load every enabled server and the built-in tool additions.
+ * A user job loads only the servers bound to its chat; the chat key comes only from the durable job policy. Any other job
+ * (a user without a chat, an unresolved job, no policy) loads nothing: the result is null.
+ */
+export function extensionScope(policy: Pick<JobPolicy, 'principal' | 'accountId' | 'chatType' | 'chatId'> | null): AgentExtensionScope | null {
+  if (!policy) return null;
+  if (extensionsEligible(policy)) return { kind: 'all' };
+  const { accountId, chatType, chatId } = policy;
+  if (policy.principal.kind === 'user' && accountId !== null && chatType !== null && chatId !== null) return { kind: 'chat', accountId, chatType, chatId };
+  return null;
+}
 
 /** Adds the project folders: reading them needs the file read tools, writing a writable one needs the file write tools. */
 function withProjectDirs(tools: AgentToolPolicy, projectDirs: AgentToolPolicy['projectDirs']): AgentToolPolicy {
@@ -118,10 +133,12 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
         ...(resolved.policy && (resolved.policy.chatType === 'group' || resolved.policy.chatType === 'room')
           ? { speaker: speakerCapabilities(resolved.policy, prepared.tools) } : {}) }
       : prepared;
-    if (!plan.ok || !this.dependencies.resolveExtensions || !extensionsEligible(resolved.policy)) return plan;
+    if (!plan.ok || !this.dependencies.resolveExtensions) return plan;
+    const scope = extensionScope(resolved.policy);
+    if (!scope) return plan;
     // Extras are an addition: if they cannot be read the job still runs with exactly the tools it had before.
     let extensions: AgentRunExtensions | null = null;
-    try { extensions = await this.dependencies.resolveExtensions(); } catch { extensions = null; }
+    try { extensions = await this.dependencies.resolveExtensions(scope); } catch { extensions = null; }
     return extensions ? { ...plan, extensions } : plan;
   }
 
@@ -203,7 +220,13 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
           folders.push({ path: (await this.dependencies.folders.resolve(policy.accountId, linked.chatType, linked.chatId, 'system:agent-job')).path, writable: false });
         }
       }
-      return { permissions: policy.permissions, level, webTools: tools.webTools, folders };
+      // The enabled extra servers bound to this chat, read again for every request. A failed read gives an empty list (no extension tool).
+      let extensionServers: string[] = [];
+      const { accountId, chatType, chatId } = policy;
+      if (this.dependencies.resolveChatExtensionServers && chatType !== null && chatId !== null) {
+        try { extensionServers = await this.dependencies.resolveChatExtensionServers({ accountId, chatType, chatId }); } catch { extensionServers = []; }
+      }
+      return { permissions: policy.permissions, level, webTools: tools.webTools, folders, extensionServers };
     } catch { return null; }
   }
 

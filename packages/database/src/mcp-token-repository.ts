@@ -28,8 +28,9 @@ export class McpDomainError extends Error {
   constructor(
     public readonly code: McpErrorCode,
     message: string,
+    options?: { cause?: unknown },
   ) {
-    super(message);
+    super(message, options);
     this.name = 'McpDomainError';
   }
 }

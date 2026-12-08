@@ -7,7 +7,7 @@ import { createTestDatabase } from '../../../../../packages/database/src/test-da
 import { LineService, type RoomControlHandler } from './line-service.js';
 import { plainEnvelope } from '../../../../../packages/database/src/content-bridge/test-support.js';
 import { toExternalObservation } from '../connected-facade.js';
-import {AgentScheduleRepository,ScheduleForwardRepository} from '@line-agent/database';
+import {AgentScheduleRepository,ScheduleForwardRepository,resolveSendTarget} from '@line-agent/database';
 import {AgentScheduleCreateInputSchema} from '@line-agent/contracts';
 import {AgentLineSendService} from './agent-line-send-service.js';
 import {ScheduleForwardService} from './schedule-forward-service.js';
@@ -43,6 +43,12 @@ database('monitor Agent real ingress',()=>{
     await settings.setConversationAgent({accountId:'agent',chatType:'direct',chatId:adminMid,enabled:true,provider:'codex'});
   });
   afterAll(async()=>{await close?.();});
+  /** The forward resolver as connected-facade builds it: AgentScheduleService.resolveAgentSendTarget over the database resolveSendTarget. */
+  function productionResolver(store:AgentScheduleRepository){
+    const service=new AgentScheduleService({store,targets:createAgentScheduleTargetResolver({messages,pool}),submit:async()=>({jobId:'unused'}),
+      resolveSendTarget:async(target)=>{const live=await resolveSendTarget(pool,target);return live?{...target,...live}:null;}});
+    return (target:Parameters<AgentScheduleService['resolveAgentSendTarget']>[0])=>service.resolveAgentSendTarget(target);
+  }
   async function receipt(text='hello',extra:Record<string,unknown>={}):Promise<ExternalMonitorAgentReceipt>{
     const id=String(++sequence); const next={id};
     const result=await monitor.commitDirectPoll({accountId:'admin',...source,expectedModeRevision:source.modeRevision,
@@ -114,7 +120,7 @@ database('monitor Agent real ingress',()=>{
     const sent:string[]=[];
     const sender=new AgentLineSendService({messages,attachmentRoot:'C:\\unused',canWriteLine:async()=>true,worker:{binding:async()=>binding,
       async send(command){sent.push(command.text);return {type:'sendResult',...binding,requestId:command.requestId,status:'sent',messageId:'forwarded',error:null};}}});
-    const forward=new ScheduleForwardService({store,messages,sender,publish(){},onError(error){throw error;}});
+    const forward=new ScheduleForwardService({store,messages,sender,publish(){},onError(error){throw error;},resolveAgentTarget:productionResolver(schedules)});
     await forward.drain();
     expect(sent).toEqual([`Admin: ${original}`]);
     expect((await schedules.listRuns(schedule.scheduleId))[0]!.outcome).toBe('sent');
@@ -173,7 +179,7 @@ database('monitor Agent real ingress',()=>{
       async send(command){texts.push(command.text);return {type:'sendResult',...binding,requestId:command.requestId,status:'sent',messageId:'text-sent',error:null};},
       async sendMedia(command){sent.push({kind:command.kind,name:command.fileName,bytes:(await readFile(command.filePath)).toString()});
         return {type:'sendResult',...binding,requestId:command.requestId,status:command.kind==='file'?'unknown':'sent',messageId:command.kind==='file'?null:'image-sent',error:null};}}});
-    const forward=new ScheduleForwardService({store,messages,sender,publish(){},onError(error){throw error;}});
+    const forward=new ScheduleForwardService({store,messages,sender,publish(){},onError(error){throw error;},resolveAgentTarget:productionResolver(schedules)});
     try {
       const r=await receipt('',{kind:'image',occurredAt:new Date(Date.now()+1000).toISOString(),attachments:[
         {id:'original-image',kind:'image',name:'原圖.png',mimeType:'image/png',sizeBytes:8,expiresAt:null},

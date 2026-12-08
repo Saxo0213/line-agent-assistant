@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 
 import {
   AGENT_MCP_RESERVED_NAME, AGENT_MCP_RESERVED_PREFIX, agentExtensionToolsGrantedByLevel,
   type AgentExtensionTools, type AgentExtensionsState, type AgentMcpImportCandidate, type AgentMcpImportListing, type AgentMcpImportResult,
-  type AgentMcpServerInput, type AgentMcpServerSummary, type AgentExecutionLevel,
+  type AgentMcpServerChat, type AgentMcpServerInput, type AgentMcpServerSummary, type AgentExecutionLevel,
 } from '@line-agent/contracts';
 import type { DesktopApi } from '../../preload/api.js';
 import { extensionsTextFor, type ExtensionsCopyKey } from '../../desktop-extensions-copy.js';
@@ -86,6 +86,8 @@ export function validateServerForm(form: FormState): FormErrors {
   const name = form.name.trim();
   if (name === AGENT_MCP_RESERVED_NAME || name.startsWith(AGENT_MCP_RESERVED_PREFIX)) errors.name = 'errNameReserved';
   else if (!NAME_PATTERN.test(name)) errors.name = 'errNameInvalid';
+  // Same rule as AgentMcpNewServerNameSchema: "__" or a trailing "_" would make mcp__<name>__<tool> ambiguous.
+  else if (name.includes('__') || name.endsWith('_')) errors.name = 'errNameUnderscore';
   if (!form.providers.claude && !form.providers.codex) errors.providers = 'errProviderRequired';
   if (form.transport === 'stdio') {
     if (form.command.trim() === '') errors.command = 'errCommandRequired';
@@ -156,7 +158,9 @@ function ServerDialog({ server, text, existingNames, onSave, onClose }: {
   const ids = { heading: useId(), name: useId(), nameHint: useId(), nameError: useId(), command: useId(), commandError: useId(), args: useId(), url: useId(), urlError: useId(), providersError: useId() };
   const errors = useMemo(() => validateServerForm(form), [form]);
   const nameTaken = existingNames.includes(form.name.trim()) && form.name.trim() !== server?.name;
-  const visible: FormErrors = attempted ? { ...errors, ...(errors.name || !nameTaken ? {} : { name: 'errNameTaken' as const }) } : { env: {}, headers: {} };
+  const visible: FormErrors = attempted ? { ...errors, ...(errors.name || !nameTaken ? {} : { name: 'errNameTaken' as const }) }
+    // An old server whose name breaks the new rule shows the message at once, so the user knows to rename it.
+    : { env: {}, headers: {}, ...(server && errors.name === 'errNameUnderscore' ? { name: errors.name } : {}) };
   const update = (patch: Partial<FormState>) => { setForm((current) => ({ ...current, ...patch })); setFailure(null); };
 
   async function submit(event: React.FormEvent) {
@@ -346,6 +350,133 @@ function ImportDialog({ api, text, onImported, onClose }: { api: DesktopApi; tex
   </div>;
 }
 
+// ---------------------------------------------------------------- chat binding dialog
+
+const CHAT_TYPE_LABEL = { direct: 'chatTypeDirect', group: 'chatTypeGroup', room: 'chatTypeRoom' } as const satisfies Record<AgentMcpServerChat['chatType'], ExtensionsCopyKey>;
+const SEARCH_DELAY_MS = 250;
+const SEARCH_LIMIT = 50;
+type ChatFilter = 'all' | 'group' | 'direct';
+const matchesFilter = (filter: ChatFilter, chatType: AgentMcpServerChat['chatType']) => filter === 'all' || (filter === 'direct' ? chatType === 'direct' : chatType !== 'direct');
+const chatKey = (chat: Pick<AgentMcpServerChat, 'accountId' | 'chatType' | 'chatId'>) => JSON.stringify([chat.accountId, chat.chatType, chat.chatId]);
+const isBindableType = (value: string): value is AgentMcpServerChat['chatType'] => value === 'direct' || value === 'group' || value === 'room';
+
+function ChatsDialog({ api, server, text, onClose }: { api: DesktopApi; server: AgentMcpServerSummary; text: Text; onClose: () => void }) {
+  /** The chats that were bound when the dialog opened. They stay at the top of the list. */
+  const [bound, setBound] = useState<AgentMcpServerChat[] | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [selected, setSelected] = useState<Map<string, AgentMcpServerChat>>(new Map());
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState<ChatFilter>('all');
+  const [found, setFound] = useState<AgentMcpServerChat[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [searchFailed, setSearchFailed] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [failure, setFailure] = useState<ExtensionsCopyKey | null>(null);
+  const savingRef = useRef(false);
+  const searchSeq = useRef(0);
+  const mounted = useRef(true);
+  const dialog = useDialog(onClose, saving);
+  const heading = useId(); const searchId = useId(); const filterId = useId(); const intro = useId();
+
+  const load = useCallback(() => {
+    setBound(null); setLoadFailed(false);
+    api.listAgentMcpServerChats(server.id).then((result) => {
+      if (!mounted.current) return;
+      if (result.type !== 'listAgentMcpServerChats') { setLoadFailed(true); return; }
+      setBound(result.chats); setSelected(new Map(result.chats.map((chat) => [chatKey(chat), chat])));
+    }, () => { if (mounted.current) setLoadFailed(true); });
+  }, [api, server.id]);
+  useEffect(() => { mounted.current = true; load(); return () => { mounted.current = false; }; }, [load]);
+
+  // Search the Agent account chats. A late answer of an older query is dropped.
+  // A failed search shows an error with a retry button, not the empty-list message.
+  const search = useCallback((value: string) => {
+    const sequence = ++searchSeq.current;
+    setSearching(true); setSearchFailed(false);
+    api.listAgentScheduleTargets(value.trim(), SEARCH_LIMIT, 'delivery').then((items) => {
+      if (!mounted.current || sequence !== searchSeq.current) return;
+      setFound(items.filter((item) => isBindableType(item.chatType)).map((item) => ({
+        accountId: item.accountId, chatType: item.chatType as AgentMcpServerChat['chatType'], chatId: item.chatId, ...(item.title ? { name: item.title } : {}),
+      })));
+      setSearching(false);
+    }, () => { if (mounted.current && sequence === searchSeq.current) { setFound([]); setSearching(false); setSearchFailed(true); } });
+  }, [api]);
+  useEffect(() => {
+    // The sequence also moves on while the timer waits, so an answer of an older query is dropped.
+    searchSeq.current += 1;
+    setSearching(true);
+    const timer = window.setTimeout(() => search(query), query.trim() === '' ? 0 : SEARCH_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [query, search]);
+
+  const rows = useMemo(() => {
+    const boundKeys = new Set((bound ?? []).map(chatKey));
+    return [...(bound ?? []), ...found.filter((chat) => !boundKeys.has(chatKey(chat)))].filter((chat) => matchesFilter(filter, chat.chatType));
+  }, [bound, found, filter]);
+
+  const toggle = (chat: AgentMcpServerChat, checked: boolean) => setSelected((current) => {
+    const next = new Map(current); const key = chatKey(chat);
+    if (checked) next.set(key, chat); else next.delete(key);
+    return next;
+  });
+
+  async function submit() {
+    if (savingRef.current || bound === null) return;
+    savingRef.current = true; setSaving(true); setFailure(null);
+    try {
+      const chats = [...selected.values()].map((chat) => ({ accountId: chat.accountId, chatType: chat.chatType, chatId: chat.chatId }));
+      const result = await api.setAgentMcpServerChats(server.id, chats);
+      if (result.type === 'setAgentMcpServerChats') { if (mounted.current) onClose(); return; }
+      if (result.type === 'error') {
+        if (result.code === 'AGENT_EXTENSION_LIMIT') { setFailure('errChatsLimit'); return; }
+        if (result.code === 'AGENT_EXTENSION_NOT_FOUND') { setFailure('errNotFound'); return; }
+      }
+      setFailure('actionFailed');
+    } catch { if (mounted.current) setFailure('actionFailed'); }
+    finally { savingRef.current = false; if (mounted.current) setSaving(false); }
+  }
+
+  return <div className="modal-scrim" onMouseDown={(event) => { if (!saving && event.target === event.currentTarget) onClose(); }}>
+    <section ref={dialog.ref} className="modal schedule-dialog extension-dialog" role="dialog" aria-modal="true" aria-labelledby={heading} aria-describedby={intro} onKeyDown={dialog.onKeyDown}>
+      <h2 id={heading} className="schedule-header">{text('chatsTitle')}</h2>
+      <div className="schedule-body">
+        <p id={intro} className="schedule-hint">{text('chatsIntro', { arg0: server.name })}</p>
+        {!server.enabled && <p role="note" className="schedule-hint">{text('chatsDisabledNote')}</p>}
+        <div className="extension-toolbar">
+          <label htmlFor={filterId} className="sr-only">{text('chatsFilterLabel')}</label>
+          <select id={filterId} name="chat-filter" value={filter} disabled={saving} onChange={(event) => setFilter(event.target.value as ChatFilter)}>
+            <option value="all">{text('chatsFilterAll')}</option>
+            <option value="group">{text('chatsFilterGroup')}</option>
+            <option value="direct">{text('chatsFilterDirect')}</option>
+          </select>
+          <label htmlFor={searchId} className="sr-only">{text('chatsSearch')}</label>
+          <input id={searchId} name="chat-search" type="search" placeholder={text('chatsSearch')} data-autofocus autoComplete="off" spellCheck={false} value={query} disabled={saving} onChange={(event) => setQuery(event.target.value)} />
+        </div>
+        {searchFailed && <div role="alert" className="schedule-error">{text('chatsSearchFailed')} <button type="button" disabled={saving} onClick={() => search(query)}>{text('retry')}</button></div>}
+        {bound === null && !loadFailed && <p role="status" className="muted">{text('loading')}</p>}
+        {loadFailed && <div role="alert" className="schedule-error">{text('loadFailed')} <button type="button" onClick={load}>{text('retry')}</button></div>}
+        {bound !== null && <>
+          {rows.length === 0 && !searching && !searchFailed && <p role="status" className="muted">{text('chatsNone')}</p>}
+          <ul className="extension-list extension-chat-list" aria-label={text('chatsTitle')}>
+            {rows.map((chat) => <li key={chatKey(chat)}>
+              <label className={`extension-chat-row${selected.has(chatKey(chat)) ? ' selected' : ''}`}>
+                <input type="checkbox" checked={selected.has(chatKey(chat))} disabled={saving} onChange={(event) => toggle(chat, event.target.checked)} />
+                <strong className="extension-chat-name" title={chat.name || text('chatsUntitled')}>{chat.name || text('chatsUntitled')}</strong>
+                <span className="badge">{text(CHAT_TYPE_LABEL[chat.chatType])}</span>
+              </label>
+            </li>)}
+          </ul>
+        </>}
+        {failure && <p role="alert" className="schedule-error">{text(failure)}</p>}
+      </div>
+      <div className="modal-actions schedule-footer">
+        <button type="button" disabled={saving} onClick={onClose}>{text('cancel')}</button>
+        <button type="button" className="primary" disabled={saving || bound === null} onClick={() => void submit()}>{saving ? text('saving') : text('save')}</button>
+      </div>
+    </section>
+  </div>;
+}
+
 // ---------------------------------------------------------------- section
 
 type ToolKey = keyof AgentExtensionTools;
@@ -364,7 +495,7 @@ export function AgentExtensionsSettings({ api }: { api: DesktopApi }) {
   const [level, setLevel] = useState<AgentExecutionLevel | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [notice, setNotice] = useState<ExtensionsCopyKey | null>(null);
-  const [dialog, setDialog] = useState<{ kind: 'edit'; server: AgentMcpServerSummary | null } | { kind: 'import' } | { kind: 'delete'; server: AgentMcpServerSummary } | null>(null);
+  const [dialog, setDialog] = useState<{ kind: 'edit'; server: AgentMcpServerSummary | null } | { kind: 'import' } | { kind: 'delete'; server: AgentMcpServerSummary } | { kind: 'chats'; server: AgentMcpServerSummary } | null>(null);
   const [deleteState, setDeleteState] = useState<{ busy: boolean; failed: boolean }>({ busy: false, failed: false });
   const [pendingId, setPendingId] = useState<string | null>(null);
   const mounted = useRef(true);
@@ -382,7 +513,10 @@ export function AgentExtensionsSettings({ api }: { api: DesktopApi }) {
   }, [api]);
   useEffect(() => {
     mounted.current = true; void load(); loadLevel();
-    const unsubscribe = api.onEvent?.((event) => { if (event.type === 'agentExecutionPolicyChanged') loadLevel(); });
+    const unsubscribe = api.onEvent?.((event) => {
+      if (event.type === 'agentExecutionPolicyChanged') loadLevel();
+      else if (event.type === 'agentExtensionsChanged') void load();
+    });
     return () => { mounted.current = false; unsubscribe?.(); };
   }, [api, load, loadLevel]);
 
@@ -457,6 +591,7 @@ export function AgentExtensionsSettings({ api }: { api: DesktopApi }) {
             </div>
             <div className="extension-row-actions">
               <Switch checked={server.enabled} label={text('enableServer', { arg0: server.name })} disabled={pendingId === server.id} onChange={(next) => void setEnabled(server, next)} />
+              <button type="button" aria-label={text('settingsServer', { arg0: server.name })} onClick={() => setDialog({ kind: 'chats', server })}>{text('settings')}</button>
               <button type="button" aria-label={text('editServer', { arg0: server.name })} onClick={() => setDialog({ kind: 'edit', server })}>{text('edit')}</button>
               <button type="button" aria-label={text('deleteServer', { arg0: server.name })} onClick={() => { setDeleteState({ busy: false, failed: false }); setDialog({ kind: 'delete', server }); }}>{text('delete')}</button>
             </div>
@@ -487,6 +622,7 @@ export function AgentExtensionsSettings({ api }: { api: DesktopApi }) {
     </>}
     {dialog?.kind === 'edit' && <ServerDialog server={dialog.server} text={text} existingNames={servers.map((server) => server.name)} onSave={save} onClose={() => setDialog(null)} />}
     {dialog?.kind === 'import' && <ImportDialog api={api} text={text} onImported={() => void load()} onClose={() => setDialog(null)} />}
-    {dialog?.kind === 'delete' && <DeleteDialog server={dialog.server} text={text} busy={deleteState.busy} failed={deleteState.failed} onConfirm={() => void confirmDelete(dialog.server)} onClose={() => setDialog(null)} />}
+    {dialog?.kind === 'chats' && <ChatsDialog api={api} server={dialog.server} text={text} onClose={() => setDialog(null)} />}
+    {dialog?.kind === 'delete' &&<DeleteDialog server={dialog.server} text={text} busy={deleteState.busy} failed={deleteState.failed} onConfirm={() => void confirmDelete(dialog.server)} onClose={() => setDialog(null)} />}
   </section>;
 }

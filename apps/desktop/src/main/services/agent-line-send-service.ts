@@ -96,6 +96,8 @@ export const SYSTEM_FORWARD_PRINCIPAL = 'system:message_forward';
 export const FREE_MODE_PRINCIPAL = 'system:free_mode';
 /** Audit principal of a /folder reply (docs/architecture/project-folders.md). */
 export const PROJECT_FOLDER_PRINCIPAL = 'system:project_folder';
+/** Audit principal of a /擴充 reply (docs/design/mcp-extension-chat-scope.md). */
+export const EXTENSION_COMMAND_PRINCIPAL = 'system:extension_command';
 export const PROVIDER_QUOTA_PRINCIPAL = 'system:provider_quota';
 /** Audit principal of the notice that follows a quoted reply of the Primary Admin to an external session. */
 export const EXTERNAL_SESSION_PRINCIPAL = 'system:external_session';
@@ -109,7 +111,7 @@ export interface SystemTextInput {
   /** System forwarding persists one physical part; no markdown splitting is permitted. */
   physicalPart?: boolean;
   /** Audit principal; defaults to the schedule principal. */
-  principalId?: typeof SYSTEM_SCHEDULE_PRINCIPAL | typeof SYSTEM_FORWARD_PRINCIPAL | typeof FREE_MODE_PRINCIPAL | typeof PROJECT_FOLDER_PRINCIPAL | typeof PROVIDER_QUOTA_PRINCIPAL | typeof EXTERNAL_SESSION_PRINCIPAL | typeof STARTUP_NOTICE_PRINCIPAL;
+  principalId?: typeof SYSTEM_SCHEDULE_PRINCIPAL | typeof SYSTEM_FORWARD_PRINCIPAL | typeof FREE_MODE_PRINCIPAL | typeof PROJECT_FOLDER_PRINCIPAL | typeof EXTENSION_COMMAND_PRINCIPAL | typeof PROVIDER_QUOTA_PRINCIPAL | typeof EXTERNAL_SESSION_PRINCIPAL | typeof STARTUP_NOTICE_PRINCIPAL;
   signal?: AbortSignal;
   /** Rechecked after FIFO wait and immediately before LINE send; false means a safely skipped write. */
   validateBeforeSend?: (binding: WorkerBinding) => Promise<boolean>;

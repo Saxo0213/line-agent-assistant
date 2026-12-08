@@ -3,6 +3,7 @@ import { parseLivelinessWord } from './agent-persona.js';
 import { parseModelCommand, type ModelCommand } from './model-command.js';
 import { parseTodoCommand, type TodoCommand } from './todo-command.js';
 import { parseMemoryCommand, type MemoryCommand } from './memory-command.js';
+import { parseExtensionCommand, type ExtensionCommand } from './extension-command.js';
 
 export function findOwnMentionRange(
   envelope: InboundEnvelope,
@@ -115,6 +116,7 @@ export const KNOWN_SLASH_COMMANDS: ReadonlySet<string> = new Set([
   '/stop', '/new', '/status', '/help', '/說明', '/指令', '/quota', '/額度', '/ver', '/版本',
   '/agent', '/model', '/free', '/folder', '/persona', '/rules', '/權限', '/permissions',
   '/update', '/更新', '/qr', '/adduser', '/新增使用者', '/待辦', '/todo', '/learn',
+  '/擴充', '/ex', '/ext', '/extension',
 ]);
 
 /**
@@ -252,6 +254,11 @@ export function isFolderCommandText(envelope: InboundEnvelope, ownMid: string | 
   return envelope.text !== null && parseFolderCommand(textWithoutOwnMention(envelope, ownMid)) !== null;
 }
 
+/** True for a text (group, room or direct) that is a `/擴充` command, with or without an Agent mention. */
+export function isExtensionCommandText(envelope: InboundEnvelope, ownMid: string | null): boolean {
+  return envelope.text !== null && parseExtensionCommand(textWithoutOwnMention(envelope, ownMid)) !== null;
+}
+
 /** True for a group/room text that is a bare `/agent claude|codex|default` (with or without an Agent mention). */
 export function isAgentSwitchText(envelope: InboundEnvelope, ownMid: string | null): boolean {
   return envelope.chatType !== 'direct' && envelope.text !== null && parseAgentSwitch(textWithoutOwnMention(envelope, ownMid)) !== null;
@@ -295,6 +302,8 @@ export type TriggerDecision =
   | { type: 'agent_model'; command: ModelCommand }
   | FreeCommand
   | FolderCommand
+  /** `/擴充` of the Primary Administrator (docs/design/mcp-extension-chat-scope.md): list, toggle or clear the MCP extensions of this chat. No Agent job. */
+  | ExtensionCommand
   | PersonaCommand
   | RulesCommand
   /** `/待辦` or `/todo` from the Primary Administrator in the one-to-one chat: list, complete or dismiss todos. No Agent job. */
@@ -337,6 +346,9 @@ export function routeTrigger(envelope: InboundEnvelope, context: TriggerContext)
   if (!isNormallyIgnored(envelope, context)) {
     const folder = parseFolderCommand(textWithoutOwnMention(envelope, context.ownMid));
     if (folder && context.senderIsFolderAdmin) return folder;
+    // `/擴充` has the same gate as `/folder`: the strict Primary Administrator check, any chat type, mention optional.
+    const extension = parseExtensionCommand(textWithoutOwnMention(envelope, context.ownMid));
+    if (extension && context.senderIsFolderAdmin) return extension;
   }
   const group = envelope.chatType !== 'direct' && !isNormallyIgnored(envelope, context);
   // `/persona` is a Primary Administrator command in groups and rooms, mention optional; anyone else's is an ordinary message.

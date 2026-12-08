@@ -245,6 +245,18 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
       if (lifecycle.external?.owner === owner) lifecycle.external = undefined;
     }
   };
+  const untilCancelled = <T>(controller: AbortController, work: Promise<T>): Promise<T> => {
+    const signal = controller.signal;
+    if (signal.aborted) {
+      void work.catch(() => undefined);
+      return Promise.reject(new Error('Worker launch cancelled'));
+    }
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(new Error('Worker launch cancelled'));
+      signal.addEventListener('abort', onAbort, { once: true });
+      work.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+    });
+  };
   const runModeCallback = (lifecycle: AccountRuntime, state: State, mode: Bound['mode'], revision: number) => {
     if (!modeListener) {
       if (state.modeTask?.mode !== mode || state.modeTask.revision !== revision) state.modeTask?.controller.abort();
@@ -881,10 +893,11 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
         // LEGY encrypted transport is not available for IOSIPAD (its legacy token goes direct).
         const legyAllowed = isLinejsTransport(effective.lineTransport) && effective.lineTransport !== 'IOSIPAD';
         const legyEncrypted = legyAllowed && options.legyEncrypted
-          ? await options.legyEncrypted().catch(() => false) : false;
+          ? await untilCancelled(controller, options.legyEncrypted().catch(() => false)) : false;
         const squareReceive = isLinejsTransport(effective.lineTransport) && options.squareReceive
-          ? await options.squareReceive(effective.accountId).catch(() => false) : false;
-        const squareCursor = squareReceive && options.squareCursor ? await options.squareCursor(effective.accountId).catch(() => null) : null;
+          ? await untilCancelled(controller, options.squareReceive(effective.accountId).catch(() => false)) : false;
+        const squareCursor = squareReceive && options.squareCursor
+          ? await untilCancelled(controller, options.squareCursor(effective.accountId).catch(() => null)) : null;
         child.postMessage({ type: 'init', ...effective, protocolVersion: WORKER_PROTOCOL_VERSION, durableCursor: cursor,
           ...(legyAllowed && options.legyEncrypted ? { legyEncrypted } : {}),
           ...(squareReceive ? { squareReceive: true, squareCursor } : {}),

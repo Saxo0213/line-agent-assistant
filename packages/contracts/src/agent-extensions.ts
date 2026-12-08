@@ -15,6 +15,13 @@ export const AgentMcpServerNameSchema = z.string()
   .regex(/^[a-z0-9][a-z0-9_-]{0,39}$/, 'Name must be 1-40 lowercase letters, digits, "_" or "-"')
   .refine((name) => name !== AGENT_MCP_RESERVED_NAME && !name.startsWith(AGENT_MCP_RESERVED_PREFIX), 'Name is reserved');
 
+/**
+ * A name for a NEW or edited server. Stored rows keep the looser `AgentMcpServerNameSchema`, so old rows still parse. A name with `__`
+ * or a name that ends with `_` would make the tool name `mcp__<server>__<tool>` ambiguous, so it is not accepted for new servers.
+ */
+export const AgentMcpNewServerNameSchema = AgentMcpServerNameSchema
+  .refine((name) => !name.includes('__') && !name.endsWith('_'), 'Name must not contain two underscores in a row or end with an underscore');
+
 export const AgentMcpSourceSchema = z.enum(['manual', 'claude-code', 'claude-desktop', 'codex']);
 export type AgentMcpSource = z.infer<typeof AgentMcpSourceSchema>;
 export const AgentMcpImportSourceSchema = z.enum(['claude-code', 'claude-desktop', 'codex']);
@@ -74,7 +81,7 @@ export type AgentMcpServerDefinition = z.infer<typeof AgentMcpServerDefinitionSc
  */
 export const AgentMcpServerInputSchema = z.strictObject({
   id: z.uuid().optional(),
-  name: AgentMcpServerNameSchema,
+  name: AgentMcpNewServerNameSchema,
   transport: AgentMcpTransportSchema,
   command: CommandSchema.optional(),
   args: ArgsSchema.default([]),
@@ -184,6 +191,24 @@ export const AgentMcpImportResultSchema = z.strictObject({
   })).max(256),
 });
 export type AgentMcpImportResult = z.infer<typeof AgentMcpImportResultSchema>;
+
+export const AgentMcpChatTypeSchema = z.enum(['direct', 'group', 'room']);
+export type AgentMcpChatType = z.infer<typeof AgentMcpChatTypeSchema>;
+
+/** One chat that an MCP server is bound to. `name` is only for display and is never stored. */
+export const AgentMcpServerChatSchema = z.strictObject({
+  accountId: z.string().min(1).max(256),
+  chatType: AgentMcpChatTypeSchema,
+  chatId: z.string().min(1).max(256),
+  name: z.string().max(256).optional(),
+});
+export type AgentMcpServerChat = z.infer<typeof AgentMcpServerChatSchema>;
+export const AGENT_MCP_MAX_CHATS_PER_SERVER = 512;
+
+/** Which servers one run loads: every enabled server, or only the enabled servers bound to one chat. */
+export type AgentExtensionScope =
+  | { kind: 'all' }
+  | { kind: 'chat'; accountId: string; chatType: string; chatId: string };
 
 /** Tools that the execution level already provides to an eligible (operator/admin) job, as `claudeBuiltInTools` computes them. */
 export function agentExtensionToolsGrantedByLevel(level: 'read_only' | 'workspace_write' | 'trust' | 'full'): Record<keyof AgentExtensionTools, boolean> {

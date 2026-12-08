@@ -49,7 +49,7 @@ async function until(condition: () => boolean, label: string): Promise<void> {
 function harness(options: { provider?: 'claude' | 'codex'; hasPlan?: boolean; latestGeneration?: 'active' | 'cancelled' | 'replanned' | 'none'; replanRefused?: boolean } = {}) {
   const provider = options.provider ?? 'claude';
   const job = { jobId: randomUUID(), accountId: 'a', chatType: 'direct' as const, chatId: 'd', provider, prompt: 'hello', turnId: TURN_ID,
-    workspacePath: workspace, generation: 1, status: 'running' as const, sourceType: 'line' as const, sourceMessageId: 'm-1', sourceRequestId: null,
+    workspacePath: workspace, generation: 1, status: 'running' as const, sourceType: 'line' as const, sourceMessageId: '1', sourceRequestId: null,
     creationEpoch: 0, revision: '1' };
   const state = { status: 'running' as 'running' | 'completed' | 'failed' | 'cancelled' };
   const calls = { cancelJob: 0, failJob: 0, completeJob: 0, interim: [] as string[], endedTurns: [] as Array<string | undefined>, events: [] as string[], bound: 0,

@@ -19,6 +19,7 @@ import {
   type AgentExtensionTools,
   type AgentExtensionsState,
   type AgentMcpImportListing,
+  type AgentMcpServerChat,
   type AgentMcpServerInput,
   type AgentSchedule,
   type AgentScheduleCreateInput,
@@ -304,6 +305,8 @@ export type DesktopApi = {
   setAgentExtensionTools(tools: AgentExtensionTools): Promise<IpcResult>;
   listAgentMcpImportCandidates(): Promise<AgentMcpImportListing>;
   importAgentMcpServers(items: Array<{ source: 'claude-code' | 'claude-desktop' | 'codex'; sourceName: string }>): Promise<IpcResult>;
+  listAgentMcpServerChats(serverId: string): Promise<IpcResult>;
+  setAgentMcpServerChats(serverId: string, chats: AgentMcpServerChat[]): Promise<IpcResult>;
   /** Scheduled Agent triggers. Live updates arrive as an `agentSchedulesChanged` event on onEvent; re-read with listAgentSchedules. */
   listAgentSchedules(): Promise<AgentSchedule[]>;
   /** Resolves to `{ type: 'createAgentSchedule', schedule }` or an error result (`SCHEDULE_LIMIT`, `SCHEDULE_NO_FUTURE_TIME`). */
@@ -615,6 +618,8 @@ export function createDesktopApi(transport: Transport): DesktopApi {
       return result.listing;
     },
     importAgentMcpServers: (items) => request({ type: 'importAgentMcpServers', items }),
+    listAgentMcpServerChats: (serverId) => request({ type: 'listAgentMcpServerChats', serverId }),
+    setAgentMcpServerChats: (serverId, chats) => request({ type: 'setAgentMcpServerChats', serverId, chats }),
     async listAgentSchedules() {
       const result = await request({ type: 'listAgentSchedules' });
       if (result.type !== 'listAgentSchedules') throw new Error(result.type === 'error' ? result.message : 'Unexpected schedules response');

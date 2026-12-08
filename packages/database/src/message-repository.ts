@@ -115,7 +115,7 @@ export interface IngestResult {
   durableCursor: string | null;
   messageChanged?: boolean;
   jobId?: string;
-  jobStatus?: { accountId: string; chatType: ConversationKey['chatType']; chatId: string; sourceMessageId: string; jobId: string; status: 'queued' | 'failed'; revision: string };
+  jobStatus?: { accountId: string; chatType: ConversationKey['chatType']; chatId: string; sourceMessageId: string; jobId: string; status: 'queued' | 'failed'; revision: string; freeMode?: boolean };
 }
 
 export interface MessageSearchQuery {
@@ -397,7 +397,7 @@ const toSendAttachment = (row: SendAttachmentRow): SendAttachment => ({
   sha256: row.sha256, sizeBytes: row.size_bytes === null ? null : Number(row.size_bytes),
 });
 
-type LineJobRow = { job_id: string; status: 'queued' | 'failed'; revision: string };
+type LineJobRow = { job_id: string; status: 'queued' | 'failed'; revision: string; free_mode?: boolean };
 
 /**
  * Admission authority of the worker of an account. Locks account_control and the account row (shared) in the caller's transaction.
@@ -433,7 +433,7 @@ async function isPrimaryAdminStillBound(client: PoolClient, accountId: string, p
 }
 
 const selectLineJob = (client: PoolClient, accountId: string, messageId: string): Promise<QueryResult<LineJobRow>> => client.query<LineJobRow>(
-  `SELECT job_id,status,((extract(epoch FROM updated_at)*1000000)::numeric(20,0))::text revision
+  `SELECT job_id,status,free_mode,((extract(epoch FROM updated_at)*1000000)::numeric(20,0))::text revision
    FROM agent_jobs WHERE account_id=$1 AND source_type='line' AND source_message_id=$2 AND retry_of_job_id IS NULL`, [accountId, messageId]);
 
 /**
@@ -459,7 +459,7 @@ async function findOrInsertLineJob(client: PoolClient, input: {
        generation,creation_epoch,status,completed_at,direct_friend_grant_id,direct_friend_grant_version,turn_id)
      VALUES($1,$2,$3,$4,$5,'line',$6,$7,$8,$9,$10,$11,$12,CASE WHEN $12='failed' THEN now() ELSE NULL END,$13,$14,$15)
      ON CONFLICT(account_id,source_message_id) WHERE source_type='line' AND retry_of_job_id IS NULL DO NOTHING
-     RETURNING job_id,status,((extract(epoch FROM updated_at)*1000000)::numeric(20,0))::text revision`,
+     RETURNING job_id,status,free_mode,((extract(epoch FROM updated_at)*1000000)::numeric(20,0))::text revision`,
     [jobId,input.accountId,input.chatType,input.chatId,input.provider,input.messageId,input.senderId,prompt,input.workspacePath,sessionGeneration,
       input.controlEpoch,input.failure?'failed':'queued',input.authorization?.directGrantId??null,input.authorization?.directGrantVersion??null,input.turnId]);
   job = inserted.rows[0] ?? (await selectLineJob(client, input.accountId, input.messageId)).rows[0];
@@ -988,15 +988,16 @@ export class MessageRepository {
           'SELECT action FROM message_routes WHERE account_id=$1 AND message_id=$2 FOR SHARE',
           [batch.accountId, envelope.messageId]);
         if (priorRoute.rows[0]?.action === 'prompt') {
-          const existing = await client.query<{ job_id: string; status: 'queued' | 'failed'; revision: string }>(
-            `SELECT job_id,status,((extract(epoch FROM updated_at)*1000000)::numeric(20,0))::text revision
+          const existing = await client.query<{ job_id: string; status: 'queued' | 'failed'; revision: string; free_mode: boolean }>(
+            `SELECT job_id,status,free_mode,((extract(epoch FROM updated_at)*1000000)::numeric(20,0))::text revision
              FROM agent_jobs WHERE account_id=$1 AND source_type='line' AND source_message_id=$2 AND retry_of_job_id IS NULL`,
             [batch.accountId, envelope.messageId]);
           const job = existing.rows[0];
           if (job) {
             jobIds.push(job.job_id);
             jobStatuses.push({ accountId: batch.accountId, chatType: envelope.chatType, chatId: envelope.chatId,
-              sourceMessageId: envelope.messageId, jobId: job.job_id, status: job.status, revision: job.revision });
+              sourceMessageId: envelope.messageId, jobId: job.job_id, status: job.status, revision: job.revision,
+              ...(job.free_mode === true ? { freeMode: true } : {}) });
             if (job.status === 'queued') jobMessageIds.push(envelope.messageId);
           }
           continue;
@@ -1025,7 +1026,8 @@ export class MessageRepository {
         if (!job) continue;
         jobIds.push(job.job_id);
         jobStatuses.push({ accountId:batch.accountId,chatType:envelope.chatType,chatId:envelope.chatId,
-          sourceMessageId:envelope.messageId,jobId:job.job_id,status:job.status,revision:job.revision });
+          sourceMessageId:envelope.messageId,jobId:job.job_id,status:job.status,revision:job.revision,
+          ...(job.free_mode === true ? { freeMode: true } : {}) });
         if (job.status === 'queued') jobMessageIds.push(envelope.messageId);
       }
       if (monitorReceipt) {
@@ -1550,15 +1552,16 @@ export class MessageRepository {
             : null;
           if (sessionGeneration !== null) {
             jobId = randomUUID();
-            const insertedJob = await client.query<{ status: 'queued'; revision: string }>(
+            const insertedJob = await client.query<{ status: 'queued'; revision: string; free_mode: boolean }>(
             `INSERT INTO agent_jobs (job_id, account_id, chat_type, chat_id, provider, source_type, source_message_id, prompt, workspace_path, generation, creation_epoch)
              VALUES ($1, $2, $3, $4, $5, 'line', $6, $7, $8, $9, $10)
-             RETURNING status,((extract(epoch FROM updated_at) * 1000000)::numeric(20,0))::text AS revision`,
+             RETURNING status,free_mode,((extract(epoch FROM updated_at) * 1000000)::numeric(20,0))::text AS revision`,
             [jobId, envelope.accountId, envelope.chatType, envelope.chatId, routingDecision.provider, envelope.messageId, await promptWithContactCards(client, envelope, routingDecision.prompt), routingDecision.workspacePath, sessionGeneration, control.rows[0]!.control_epoch],
             );
             const committedJob = insertedJob.rows[0];
             if (committedJob) jobStatus = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId,
-              sourceMessageId: envelope.messageId, jobId, status: committedJob.status, revision: committedJob.revision };
+              sourceMessageId: envelope.messageId, jobId, status: committedJob.status, revision: committedJob.revision,
+              ...(committedJob.free_mode === true ? { freeMode: true } : {}) };
           }
         }
       } else {

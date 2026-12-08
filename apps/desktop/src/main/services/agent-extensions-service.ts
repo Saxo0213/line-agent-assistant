@@ -2,7 +2,7 @@ import {
   AgentExtensionsError, AgentExtensionsRepository, type SecretCodec,
 } from '@line-agent/database';
 import type {
-  AgentExtensionTools, AgentExtensionsState, AgentMcpImportCandidate, AgentMcpImportListing, AgentMcpImportResult, AgentMcpServerInput,
+  AgentExtensionScope, AgentExtensionTools, AgentExtensionsState, AgentMcpImportCandidate, AgentMcpImportListing, AgentMcpImportResult, AgentMcpServerChat, AgentMcpServerInput,
   AgentMcpServerSummary, AgentRunExtensions,
 } from '@line-agent/contracts';
 import { readImportSources, type AgentExtensionImportLocations, type ImportEntry } from './agent-extension-import.js';
@@ -39,6 +39,12 @@ export class AgentExtensionsService {
   delete(id: string): Promise<void> { return this.guard(() => this.repository.delete(id)); }
   setEnabled(id: string, enabled: boolean): Promise<AgentMcpServerSummary> { return this.guard(() => this.repository.setEnabled(id, enabled)); }
   setTools(tools: AgentExtensionTools): Promise<AgentExtensionTools> { return this.repository.setTools(tools); }
+  /** The chats that one server is bound to, with display names. */
+  listChats(serverId: string): Promise<AgentMcpServerChat[]> { return this.guard(() => this.repository.listChats(serverId)); }
+  /** Replaces the chats of one server. `actor` goes to the audit rows. */
+  replaceChats(serverId: string, chats: AgentMcpServerChat[], actor: string): Promise<AgentMcpServerChat[]> {
+    return this.guard(() => this.repository.replaceChats(serverId, chats, actor));
+  }
 
   /** Everything found in the local configs, with secrets reduced to key names. The source files are only read. */
   async listImportCandidates(): Promise<AgentMcpImportListing> {
@@ -68,7 +74,8 @@ export class AgentExtensionsService {
       if (entry.issue === 'RESERVED_NAME') { skip('RESERVED_NAME'); continue; }
       if (entry.issue || !entry.input) { skip('UNSUPPORTED'); continue; }
       try {
-        await this.repository.save(entry.input, entry.source);
+        // The server and its seen row are stored together: the startup detection must not create this entry again after the user deletes it.
+        await this.repository.saveImported(entry.input, entry.source, entry.sourceName);
         result.imported.push(entry.name);
       } catch (error) {
         if (error instanceof AgentExtensionsError && (error.code === 'NAME_TAKEN' || error.code === 'LIMIT')) skip(error.code);
@@ -79,6 +86,51 @@ export class AgentExtensionsService {
     return result;
   }
 
+  /**
+   * Startup detection. Reads the same sources as the local import and stores each supported entry that is new: not seen before
+   * and with a free name. The entry is inserted with enabled = false in one statement, so no job can load it before the user
+   * enables it and binds it to chats. The server and its seen row are stored in one transaction. A taken name or the server limit
+   * skips that entry only. When a stored server of the same source already has the name (an older import without a seen row), the
+   * entry is marked seen so that a later delete does not create it again. `shouldStop` is checked before each write; when it is
+   * true the run ends at once. Returns the names of the created servers.
+   */
+  async autoImportOnStartup(options: { shouldStop?: () => boolean } = {}): Promise<{ created: string[] }> {
+    const stopped = () => options.shouldStop?.() === true;
+    const sources = await readImportSources(this.locations());
+    const seen = new Set((await this.repository.seen()).map((entry) => `${entry.source}|${entry.sourceName}`));
+    const taken = new Map((await this.repository.list()).map((server) => [server.name, server.source]));
+    const created: string[] = [];
+    for (const source of sources) {
+      for (const entry of source.entries) {
+        if (stopped()) return { created };
+        if (entry.issue || !entry.input) continue;
+        if (seen.has(`${entry.source}|${entry.sourceName}`)) continue;
+        if (taken.has(entry.name)) {
+          if (taken.get(entry.name) === entry.source) await this.repository.markSeen([{ source: entry.source, sourceName: entry.sourceName }]);
+          continue;
+        }
+        try {
+          // Null means the stop check became true before the insert: nothing was written, so the run ends here.
+          if (!await this.repository.saveImported({ ...entry.input, enabled: false }, entry.source, entry.sourceName, stopped)) return { created };
+        } catch (error) {
+          if (error instanceof AgentExtensionsError) continue;
+          throw error;
+        }
+        taken.set(entry.name, entry.source);
+        created.push(entry.name);
+      }
+    }
+    return { created };
+  }
+
+  /** Names of the enabled servers bound to one chat (no secrets are opened). */
+  chatServerNames(key: { accountId: string; chatType: string; chatId: string }): Promise<string[]> { return this.repository.chatServerNames(key); }
+
+  /** `/擴充`: the enabled servers with the binding flag of one chat, the toggle of one binding and the removal of all bindings of the chat (each write is audited). */
+  chatServers(key: { accountId: string; chatType: string; chatId: string }) { return this.repository.chatServers(key); }
+  toggleChat(key: { accountId: string; chatType: string; chatId: string }, serverId: string, actor: string) { return this.repository.toggleChat(key, serverId, actor); }
+  clearChat(key: { accountId: string; chatType: string; chatId: string }, actor: string) { return this.repository.clearChat(key, actor); }
+
   /** Decrypted extras for one eligible run; null when there is nothing to add. */
-  resolveForRun(): Promise<AgentRunExtensions | null> { return this.repository.resolveForRun(); }
+  resolveForRun(scope: AgentExtensionScope = { kind: 'all' }): Promise<AgentRunExtensions | null> { return this.repository.resolveForRun(scope); }
 }

@@ -335,6 +335,8 @@ function fakeApi(): DesktopApi {
     setAgentExtensionTools: vi.fn(async () => ({ type: 'error', requestId: 'r', ok: false, code: 'UNUSED', message: 'unused', retryable: false }) as never),
     listAgentMcpImportCandidates: vi.fn(async () => ({ sources: [] })),
     importAgentMcpServers: vi.fn(async () => ({ type: 'error', requestId: 'r', ok: false, code: 'UNUSED', message: 'unused', retryable: false }) as never),
+    listAgentMcpServerChats: vi.fn(async () => ({ type: 'error', requestId: 'r', ok: false, code: 'UNUSED', message: 'unused', retryable: false }) as never),
+    setAgentMcpServerChats: vi.fn(async () => ({ type: 'error', requestId: 'r', ok: false, code: 'UNUSED', message: 'unused', retryable: false }) as never),
     listAgentSchedules: vi.fn(async () => []),
     createAgentSchedule: vi.fn(async () => ({ type: 'accepted' as const, requestId: 'r', ok: true as const })),
     updateAgentSchedule: vi.fn(async () => ({ type: 'accepted' as const, requestId: 'r', ok: true as const })),

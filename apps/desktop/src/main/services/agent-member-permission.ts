@@ -8,6 +8,8 @@ export interface MemberToolState {
   webTools: boolean;
   /** Project folders the member may read, with the write flag. Linked group folders are listed as read-only. */
   folders: Array<{ path: string; writable: boolean }>;
+  /** Names of the enabled extra MCP servers bound to the job's chat. A tool `mcp__<name>__...` of one of them is allowed. */
+  extensionServers: string[];
 }
 
 export type MemberDecision = { allow: true } | { allow: false };
@@ -58,6 +60,14 @@ export async function decideMemberToolUse(state: MemberToolState, chatFolder: st
   const deny: MemberDecision = { allow: false };
   const allow: MemberDecision = { allow: true };
   if (tool.startsWith(INTERNAL_MCP_PREFIX)) return allow;
+  // An extra MCP server bound to this chat: the tool name is `mcp__<server>__<tool>` (or exactly `mcp__<server>`).
+  if (tool.startsWith('mcp__')) {
+    // The server name is the text up to the first `__`. A bound name that contains `__` never matches (fail closed).
+    const rest = tool.slice('mcp__'.length);
+    const separator = rest.indexOf('__');
+    const server = separator < 0 ? rest : rest.slice(0, separator);
+    return state.extensionServers.includes(server) ? allow : deny;
+  }
   if (tool === 'WebFetch' || tool === 'WebSearch') return state.webTools ? allow : deny;
   if (tool === 'Bash') {
     if (state.permissions['agent.local_tools'] === 'ALLOW' && state.level !== 'read_only') return allow;

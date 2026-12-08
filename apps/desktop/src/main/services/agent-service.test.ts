@@ -210,7 +210,7 @@ describe('LINE execution reactions', () => {
     let claimed = false;
     const job = { jobId: 'reaction-timeout', accountId: 'a', chatType: 'direct' as const, chatId: 'chat-timeout', provider: 'claude' as const,
       prompt: 'work', workspacePath: 'C:\\trusted', generation: 0, status: 'running' as 'running' | 'failed',
-      sourceType: 'line' as const, sourceMessageId: 'source-timeout', sourceRequestId: null, creationEpoch: 1 };
+      sourceType: 'line' as const, sourceMessageId: '5001', sourceRequestId: null, creationEpoch: 1 };
     let cancelCalls = 0;
     const events: AgentEvent[] = [];
     const reactions: string[] = [];
@@ -254,7 +254,7 @@ describe('LINE execution reactions', () => {
     const job = { jobId: `reaction-${reaction}`, accountId: 'a', chatType: 'direct' as const, chatId: `chat-${reaction}`,
       provider: 'codex' as const, prompt: 'work', workspacePath: 'C:\\trusted', generation: 0,
       status: 'running' as 'running' | 'failed' | 'cancelled', sourceType: 'line' as const,
-      sourceMessageId: `source-${reaction}`, sourceRequestId: null, creationEpoch: 1 };
+      sourceMessageId: '5002', sourceRequestId: null, creationEpoch: 1 };
     const reactions: string[] = [];
     const repository = {
       async claimNext() { if (claimed) return null; claimed = true; return job; },
@@ -280,7 +280,7 @@ describe('LINE execution reactions', () => {
     let claimed = false;
     const job = { jobId: 'reaction-terminal', accountId: 'a', chatType: 'direct' as const, chatId: 'chat-terminal', provider: 'claude' as const,
       prompt: 'work', workspacePath: 'C:\\trusted', generation: 0, status: 'running' as const,
-      sourceType: 'line' as const, sourceMessageId: 'source-terminal', sourceRequestId: null, creationEpoch: 1 };
+      sourceType: 'line' as const, sourceMessageId: '5003', sourceRequestId: null, creationEpoch: 1 };
     const reactions: string[] = [];
     const repository = {
       async claimNext() { if (claimed) return null; claimed = true; return job; },
@@ -312,10 +312,10 @@ describe('LINE execution reactions', () => {
     const jobs = [
       { jobId: 'reaction-a', accountId: 'a', chatType: 'direct' as const, chatId: 'chat-a', provider: 'codex' as const,
         prompt: 'work', workspacePath: 'C:\\trusted', generation: 0, status: 'running' as const,
-        sourceType: 'line' as const, sourceMessageId: 'source-a', sourceRequestId: null, creationEpoch: 1 },
+        sourceType: 'line' as const, sourceMessageId: '5004', sourceRequestId: null, creationEpoch: 1 },
       { jobId: 'reaction-b', accountId: 'b', chatType: 'direct' as const, chatId: 'chat-b', provider: 'codex' as const,
         prompt: 'work', workspacePath: 'C:\\trusted', generation: 0, status: 'running' as const,
-        sourceType: 'line' as const, sourceMessageId: 'source-b', sourceRequestId: null, creationEpoch: 1 },
+        sourceType: 'line' as const, sourceMessageId: '5005', sourceRequestId: null, creationEpoch: 1 },
     ];
     const started = new Set<string>();
     const reactions: string[] = [];
@@ -371,7 +371,7 @@ describe('LINE execution reactions', () => {
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const job = { jobId: 'reaction-retime', accountId: 'a', chatType: 'direct' as const, chatId: 'retime', provider: 'codex' as const,
       prompt: 'work', workspacePath: 'C:\\trusted', generation: 0, status: 'running' as const,
-      sourceType: 'line' as const, sourceMessageId: 'source-retime', sourceRequestId: null, creationEpoch: 1 };
+      sourceType: 'line' as const, sourceMessageId: '5006', sourceRequestId: null, creationEpoch: 1 };
     let claimed = false;
     const repository = {
       async claimNext() { if (claimed) return null; claimed = true; return job; },
@@ -386,7 +386,8 @@ describe('LINE execution reactions', () => {
 
     try {
       service.kick(key('retime'));
-      for (let attempt = 0; attempt < 12 && reactions.length === 0; attempt++) await Promise.resolve();
+      // NICE goes out at the claim, before the preparation; the scheduler timer starts after the preparation.
+      for (let attempt = 0; attempt < 40 && (reactions.length === 0 || vi.getTimerCount() === 0); attempt++) await Promise.resolve();
       expect(reactions).toEqual(['NICE']);
       expect(() => service.setStatusRotationIntervalSeconds(86_401)).toThrow();
       expect(vi.getTimerCount()).toBe(1);
@@ -442,7 +443,7 @@ describe('six-state LINE reactions', () => {
         if (messageId === '1') throw new Error('boom');
       });
     for (const messageId of ['1', '2', '3']) {
-      expect(() => service.noteQueued({ jobId: `j${messageId}`, accountId: 'a', chatType: 'direct', chatId: 'c',
+      expect(() => service.noteQueued({ jobId: `j${messageId}`, accountId: 'a', chatType: 'direct', chatId: `c${messageId}`,
         sourceMessageId: messageId, status: 'queued' })).not.toThrow();
     }
     await until(() => seen.length === 3 && inFlight === 0);
@@ -458,10 +459,12 @@ describe('six-state LINE reactions', () => {
     const service = newService(reactions, {
       async cancelJobForKey(_key: unknown, jobId: string) { return jobId === 'ui' ? uiProjection : projection(queuedJob, 'cancelled'); },
     });
+    service.noteQueued({ jobId: 'queued-stop', accountId: 'a', chatType: 'direct', chatId: 'chat-stop', sourceMessageId: '4242', status: 'queued' });
+    await tick();
     expect(await service.stopJob(key('chat-stop'), 'queued-stop')).toBe(true);
     expect(await service.stopJob(AGENT_ROOM_KEY, 'ui')).toBe(true);
     await tick();
-    expect(reactions).toEqual([['4242', 'FUN', 'cancelled']]);
+    expect(reactions).toEqual([['4242', 'AMAZING', 'queued'], ['4242', 'FUN', 'cancelled']]);
   });
 
   it('sends FUN for every queued job cancelled by stopChat and resetChat', async () => {
@@ -474,10 +477,13 @@ describe('six-state LINE reactions', () => {
       async listQueuedConversations() { return []; },
       async claimNext() { return null; },
     });
+    for (const queued of [first, second]) service.noteQueued({ jobId: queued.jobId, accountId: 'a', chatType: 'direct', chatId: 'chat-reset', sourceMessageId: queued.sourceMessageId, status: 'queued' });
+    await tick();
     await service.stopChat(key('chat-reset'));
     await service.resetChat(key('chat-reset'), 'command-1');
     await tick();
-    expect(reactions).toEqual([['11', 'FUN', 'cancelled'], ['12', 'FUN', 'cancelled']]);
+    // One status message for the chat: it moves from 11 to 12, then shows FUN once.
+    expect(reactions).toEqual([['11', 'AMAZING', 'queued'], ['11', 'UNDO', 'queued'], ['12', 'AMAZING', 'queued'], ['12', 'FUN', 'cancelled']]);
   });
 
   it('sends OMG when an active execution ends interrupted, and nothing for a startup-recovered interrupt', async () => {

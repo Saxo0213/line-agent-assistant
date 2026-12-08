@@ -36,7 +36,7 @@ export class ScheduleForwardService {
     /** Creates the isolated Agent job of a mention rule (AgentService.submitScheduled). Called outside any database transaction. */
     submitAgent?:(input:AgentScheduleSubmission)=>Promise<{disposition?:'inserted'|'duplicate';jobId:string}>;
     /** Resolves a stored send target (its accountId is an account reference) to the live account and checks that the account has the chat; throws AgentScheduleError SCHEDULE_INVALID_TARGET if it does not. */
-    resolveAgentTarget?:(target:AgentScheduleSendTarget)=>Promise<AgentScheduleSendTarget>}) {}
+    resolveAgentTarget:(target:AgentScheduleSendTarget)=>Promise<AgentScheduleSendTarget>}) {}
   async start():Promise<void> {
     await this.options.store.recover();
     this.timer=setInterval(()=>this.wake(),1000); this.timer.unref(); this.wake();
@@ -64,14 +64,12 @@ export class ScheduleForwardService {
         }
         // The stored target is an account reference. Resolve it to the live account before the send; the stored rule is not changed.
         let target=part.target;
-        if(this.options.resolveAgentTarget) {
-          try { target=await this.options.resolveAgentTarget(part.target); }
-          catch(error) {
-            const invalid=error instanceof AgentScheduleError && error.code==='SCHEDULE_INVALID_TARGET';
-            if(!invalid) this.options.onError(error);
-            await store.mark(part,'failed',invalid ? 'send_target_invalid' : 'send_target_check_failed');
-            continue;
-          }
+        try { target=await this.options.resolveAgentTarget(part.target); }
+        catch(error) {
+          const invalid=error instanceof AgentScheduleError && error.code==='SCHEDULE_INVALID_TARGET';
+          if(!invalid) this.options.onError(error);
+          await store.mark(part,'failed',invalid ? 'send_target_invalid' : 'send_target_check_failed');
+          continue;
         }
         if(!await store.mark(part,'sending')) continue;
         const common={runId:part.runId,target,principalId:SYSTEM_FORWARD_PRINCIPAL as typeof SYSTEM_FORWARD_PRINCIPAL,
@@ -118,7 +116,7 @@ export class ScheduleForwardService {
     let target:AgentScheduleSendTarget;
     let job:{jobId:string};
     try {
-      if(!submitAgent || !resolveAgentTarget) { await store.markAgentDispatch(row.workId,'failed',null,'agent_unavailable'); return; }
+      if(!submitAgent) { await store.markAgentDispatch(row.workId,'failed',null,'agent_unavailable'); return; }
       try { target=await resolveAgentTarget(row.agent.target); }
       catch(error) {
         const invalid=error instanceof AgentScheduleError && error.code==='SCHEDULE_INVALID_TARGET';

@@ -58,6 +58,7 @@ function harness(messages: ScheduleMessage[], c: AgentScheduleClaim, options: {
   const service = new AgentScheduleService({
     store, submit: submit as never, sendSystemText: sendSystemText as never, ...(options.reader === null ? {} : { readMessages: options.reader ?? reader }),
     primaryAdminChat: async () => options.admin === undefined ? ADMIN : options.admin, onError, publish, now: () => SLOT,
+    resolveAccountRef: async (ref) => (ref === 'role:AGENT' ? 'agent' : ref),
   });
   return { store, reader, sendSystemText, submit, onError, publish, order, service };
 }

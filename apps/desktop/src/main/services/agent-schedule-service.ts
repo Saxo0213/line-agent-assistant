@@ -328,8 +328,13 @@ export class AgentScheduleService {
     const work = await this.options.forwards?.forwardWorkById(scheduleId, workId) ?? null;
     const message = work ? await this.options.forwards?.forwardMessage(work) ?? null : null;
     const match = schedule.task.match;
+    // A role reference never reaches a send instruction: with no live account or chat the context cannot be built.
+    const live = await this.liveSendTarget(agent.target);
+    if (!live && agent.target.accountId.startsWith('role:')) {
+      throw new AgentScheduleError('SCHEDULE_INVALID_TARGET', `Unknown or unavailable chat: ${agent.target.chatType}/${agent.target.chatId}`);
+    }
     return composeForwardRunContext({
-      prompt: agent.prompt, agentTarget: await this.liveSendTarget(agent.target) ?? agent.target, work, message,
+      prompt: agent.prompt, agentTarget: live ?? agent.target, work, message,
       mention: match.mode === 'mention' ? { admin: match.admin, members: match.members, all: match.all } : null,
       imageText: match.mode === 'image_text' ? { keywords: match.keywords, near: (work?.ocrDetail ?? '').split(',').filter((keyword) => keyword.length > 0) } : null,
     });
@@ -338,13 +343,18 @@ export class AgentScheduleService {
   /** The live send target of a stored send target (accountId is a reference); null when it has no live account or chat. */
   private async liveSendTarget(target: AgentScheduleSendTarget): Promise<AgentScheduleSendTarget | null> {
     const resolve = this.options.resolveSendTarget;
+    // A stored role reference must never leave this service unresolved: a send to it would fail without a clear error.
+    if (!resolve && target.accountId.startsWith('role:')) throw new Error('AGENT_SCHEDULE_ROLE_TARGET_UNRESOLVED: resolveSendTarget is not configured');
     return resolve ? resolve(target) : target;
   }
 
   /** The stored read targets with live account ids, for a prompt. A target with no live account is left out. */
   private async liveTargets(targets: readonly AgentScheduleTarget[]): Promise<AgentScheduleTarget[]> {
     const resolve = this.options.resolveAccountRef;
-    if (!resolve) return [...targets];
+    if (!resolve) {
+      if (targets.some((target) => target.accountId.startsWith('role:'))) throw new Error('AGENT_SCHEDULE_ROLE_TARGET_UNRESOLVED: resolveAccountRef is not configured');
+      return [...targets];
+    }
     const live: AgentScheduleTarget[] = [];
     for (const target of targets) {
       const accountId = await resolve(target.accountId);
@@ -353,11 +363,15 @@ export class AgentScheduleService {
     return live;
   }
 
-  /** The delivery of a stored schedule with a live line_target account, for a prompt. A target with no live account stays as stored. */
+  /**
+   * The delivery of a stored schedule with a live line_target account, for a prompt. A target with no live account stays as stored,
+   * except a role reference: it never reaches a send instruction, so the prompt gets record_only (no chat delivery).
+   */
   private async liveDelivery(delivery: AgentSchedule['delivery']): Promise<AgentSchedule['delivery']> {
     if (delivery.mode !== 'line_target') return delivery;
     const target = await this.liveSendTarget(delivery.target);
-    return target ? { ...delivery, target } : delivery;
+    if (target) return { ...delivery, target };
+    return delivery.target.accountId.startsWith('role:') ? { mode: 'record_only' } : delivery;
   }
 
   /**

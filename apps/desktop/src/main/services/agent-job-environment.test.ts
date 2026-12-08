@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allPermissions, type ChatFolderRow, type JobPolicy } from '@line-agent/database';
-import type { EffectivePermissions } from '@line-agent/contracts';
+import type { AgentExtensionScope, EffectivePermissions } from '@line-agent/contracts';
 import { AgentJobEnvironmentService } from './agent-job-environment.js';
 import { ChatFolderService, type ChatFolderStore } from './chat-folders.js';
 
@@ -94,17 +94,17 @@ describe('job workspace and provider tools are selected from the job row', () =>
     expect(member.ok).toBe(true);
   });
 
-  it('a group admin job has the requester member and no extensions', async () => {
-    let extensionCalls = 0;
+  it('a group admin job has the requester member and asks for its chat scope and gets no extensions when nothing is bound', async () => {
+    const scopes: unknown[] = [];
     const service = new AgentJobEnvironmentService({
       resolvePolicy: async () => user('group', 'g-admin', { groupAdmin: true,
         permissions: userPermissions({ 'project_folder.read': 'ALLOW', 'chat_folder.write': 'ALLOW' }) }),
-      resolveExtensions: async () => { extensionCalls += 1; return { mcpServers: [], toolAdditions: [] } as never; },
+      resolveExtensions: async (scope) => { scopes.push(scope); return null; },
       folders: new ChatFolderService(store, { current: async () => workspace }), workspace: { current: async () => workspace } });
     const plan = await service.prepare('j');
     expect(plan).toMatchObject({ ok: true, requester: 'member' });
     expect(plan).not.toHaveProperty('extensions');
-    expect(extensionCalls).toBe(0);
+    expect(scopes).toEqual([{ kind: 'chat', accountId: 'acc', chatType: 'group', chatId: 'g-admin' }]);
   });
 
   it('keeps the workspace stored on the job row for top-layer jobs', async () => {
@@ -202,7 +202,7 @@ describe('job workspace and provider tools are selected from the job row', () =>
 describe('extra Agent tools are loaded only for eligible principals', () => {
   const extras = { servers: [{ name: 'files', transport: 'stdio' as const, command: 'node', args: [], env: { K: 'v' }, headers: {}, providers: ['claude' as const] }],
     tools: { webSearch: true, webFetch: false, bash: false, fileRead: false, fileWrite: false } };
-  const withExtras = (policy: JobPolicy | null, resolveExtensions: () => Promise<typeof extras | null> = async () => extras) =>
+  const withExtras = (policy: JobPolicy | null, resolveExtensions: (scope: AgentExtensionScope) => Promise<typeof extras | null> = async () => extras) =>
     new AgentJobEnvironmentService({ resolvePolicy: async () => policy, resolveExtensions,
       folders: new ChatFolderService(store, { current: async () => workspace }), workspace: { current: async () => workspace } });
   const all = allPermissions('ALLOW');
@@ -216,17 +216,25 @@ describe('extra Agent tools are loaded only for eligible principals', () => {
     expect(adminGroup).toMatchObject({ ok: true, extensions: extras });
   });
 
-  it('never gives extensions to whitelisted members, free-mode jobs or unresolved jobs, and does not even look them up', async () => {
-    let lookups = 0;
-    const counting = async () => { lookups += 1; return extras; };
+  it('gives members and free-mode jobs only what their chat scope returns, and does not look up a user without a chat or an unresolved job', async () => {
+    const scopes: AgentExtensionScope[] = [];
+    const chatResult = { servers: extras.servers, tools: { webSearch: false, webFetch: false, bash: false, fileRead: false, fileWrite: false } };
+    const counting = async (scope: AgentExtensionScope) => { scopes.push(scope); return chatResult; };
     const member = await withExtras(user('group', 'g1'), counting).prepare('j');
-    expect(member).toMatchObject({ ok: true }); expect('extensions' in member).toBe(false);
+    expect(member).toMatchObject({ ok: true, extensions: chatResult });
     const freeMode = await withExtras({ ...user('group', 'g1'), principal: { kind: 'user', senderMid: 'free-mode:member' } }, counting).prepare('j');
-    expect('extensions' in freeMode).toBe(false);
+    expect(freeMode).toMatchObject({ ok: true, extensions: chatResult });
     const direct = await withExtras(user('direct', 'U1'), counting).prepare('j');
-    expect('extensions' in direct).toBe(false);
+    expect(direct).toMatchObject({ ok: true, extensions: chatResult });
+    expect(scopes).toEqual([
+      { kind: 'chat', accountId: 'acc', chatType: 'group', chatId: 'g1' },
+      { kind: 'chat', accountId: 'acc', chatType: 'group', chatId: 'g1' },
+      { kind: 'chat', accountId: 'acc', chatType: 'direct', chatId: 'U1' }]);
+    const lookupsBefore = scopes.length;
+    const noChat = await withExtras({ ...user('group', 'g1'), accountId: null, chatType: null, chatId: null }, counting).prepare('j');
+    expect('extensions' in noChat).toBe(false);
     expect(await withExtras({ ...user('group', 'g1'), principal: { kind: 'unresolved' } }, counting).prepare('j')).toMatchObject({ ok: false });
-    expect(lookups).toBe(0);
+    expect(scopes.length).toBe(lookupsBefore);
   });
 
   it('leaves the plan unchanged when nothing is configured or the lookup fails', async () => {

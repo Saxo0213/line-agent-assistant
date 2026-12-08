@@ -4,7 +4,8 @@ import { isWritableChatType, diagnosticFailure, InboundEnvelopeSchema, normalize
 import type { AccountRepository, AdminRepository, AgentJobStatusProjection, FriendWhitelistRepository, MessageRepository, RoutingDecision, SettingsRepository } from '@line-agent/database';
 import type { ExternalMonitorAgentReceipt, TaskTriggerProbe } from '@line-agent/database';
 import { bridgeNativeEnvelope, normalizedFallbackOrder, routeKeyFor, type AccountSource } from '@line-agent/database';
-import { hasOwnMention, isAgentSwitchText, isFolderCommandText, isFreeCommandText, isPermissionCommandText, isPersonaCommandText, isRulesCommandText, parseAgentPromptPrefix, routeTrigger, composeMentionOnlyPrompt, MENTION_CONTEXT_MAX_MESSAGES, type MentionContextMessage, type FolderCommand, type FreeCommand, type PersonaCommand, type RulesCommand, type TriggerDecision } from './trigger-router.js';
+import { hasOwnMention, isAgentSwitchText, isExtensionCommandText, isFolderCommandText, isFreeCommandText, isPermissionCommandText, isPersonaCommandText, isRulesCommandText, parseAgentPromptPrefix, routeTrigger, composeMentionOnlyPrompt, MENTION_CONTEXT_MAX_MESSAGES, type MentionContextMessage, type FolderCommand, type FreeCommand, type PersonaCommand, type RulesCommand, type TriggerDecision } from './trigger-router.js';
+import type { ExtensionCommand } from './extension-command.js';
 import { TODO_COMMAND_FAILED, type TodoCommand } from './todo-command.js';
 import { MEMORY_COMMAND_FAILED, type MemoryCommand } from './memory-command.js';
 import { executePersonaCommand } from './agent-persona.js';
@@ -81,6 +82,11 @@ export interface ChatRulesControl {
 /** `/folder` (docs/architecture/project-folders.md); implemented by ProjectFolderService. */
 export interface ProjectFolderControl {
   handleCommand(key: WritableConversationKey, actor: string, command: FolderCommand): Promise<void>;
+}
+
+/** `/擴充` (docs/design/mcp-extension-chat-scope.md); implemented by ExtensionCommandService. */
+export interface ExtensionCommandControl {
+  handleCommand(key: WritableConversationKey, actor: string, command: ExtensionCommand): Promise<void>;
 }
 
 /**
@@ -168,6 +174,8 @@ export class LineService {
     private readonly taskChat?: TaskChatControl,
     /** Conversation Sessions of the direct chats (design 12-b). A live message that the Agent serves goes to `receive`; it gets no job at ingest. */
     private readonly conversation?: ConversationControl,
+    /** `/擴充` of the Primary Administrator. Without it the command is an ordinary message. */
+    private readonly extensionCommands?: ExtensionCommandControl,
   ) { this.quotaService = quotaService ?? new ProviderQuotaService((provider, account) => this.agents.queryQuota!(provider, account)); }
 
   private reportFailure(stage: SafeDiagnostic['stage'], error?: unknown): void {
@@ -1192,6 +1200,7 @@ export class LineService {
     const sessionMessages = new Map<string, { providerOverride?: 'codex' | 'claude' }>();
     const respondNowIds = new Set<string>();
     const folderDispatches = new Map<string, FolderCommand>();
+    const extensionDispatches = new Map<string, ExtensionCommand>();
     const folderAdminCommandIds = new Set<string>();
     const personaAdminCommandIds = new Set<string>();
     const personaDispatches = new Map<string, PersonaCommand>();
@@ -1298,7 +1307,7 @@ export class LineService {
       if (routed.type === 'unknown_command' && !permissionClaimed && control.type === 'none' && !sensitive) unknownCommandDispatches.set(envelope.messageId, routed.command);
       const memoryRouted = routed.type === 'memory_list' || routed.type === 'memory_archive' || routed.type === 'memory_usage' ? routed : null;
       if (memoryRouted && this.agents.memoryCommand && !permissionClaimed && control.type === 'none' && !sensitive) memoryDispatches.set(envelope.messageId, memoryRouted);
-      const routedDecision: Exclude<TriggerDecision, FreeCommand | FolderCommand | PersonaCommand | RulesCommand | TodoCommand | MemoryCommand | { type: 'free_message' } | AgentDispatch> = routed.type === 'memory_list' || routed.type === 'memory_archive' || routed.type === 'memory_usage' || routed.type === 'todo_list' || routed.type === 'todo_set' || routed.type === 'todo_usage' || routed.type === 'free' || routed.type === 'free_range' || routed.type === 'folder'
+      const routedDecision: Exclude<TriggerDecision, FreeCommand | FolderCommand | ExtensionCommand | PersonaCommand | RulesCommand | TodoCommand | MemoryCommand | { type: 'free_message' } | AgentDispatch> = routed.type === 'memory_list' || routed.type === 'memory_archive' || routed.type === 'memory_usage' || routed.type === 'todo_list' || routed.type === 'todo_set' || routed.type === 'todo_usage' || routed.type === 'free' || routed.type === 'free_range' || routed.type === 'folder' || routed.type === 'extension'
         || routed.type === 'persona' || routed.type === 'rules' || routed.type === 'free_message' || routed.type === 'agent_provider' || routed.type === 'agent_usage' || routed.type === 'agent_model'
         || routed.type === 'agent_quota' || routed.type === 'app_version' || routed.type === 'permission_hint' || routed.type === 'help' || routed.type === 'unknown_command' ? { type: 'ignore' } : routed;
       const authorization = grantAuthorization(primaryAdmin, friendAuthorization);
@@ -1352,6 +1361,10 @@ export class LineService {
       if (routed.type === 'folder') folderAdminCommandIds.add(envelope.messageId);
       if (routed.type === 'folder' && this.projectFolders && !routeIsClosed && !permissionClaimed && control.type === 'none'
         && !administrative.has(envelope.messageId) && !sensitive) folderDispatches.set(envelope.messageId, routed);
+      // `/擴充` is handled like `/folder`: it shares the admin-command id set, so it never reaches auto-reply or the Agent.
+      if (routed.type === 'extension') folderAdminCommandIds.add(envelope.messageId);
+      if (routed.type === 'extension' && this.extensionCommands && !routeIsClosed && !permissionClaimed && control.type === 'none'
+        && !administrative.has(envelope.messageId) && !sensitive) extensionDispatches.set(envelope.messageId, routed);
       // `/persona` is applied after ingestion like `/agent`; for storage and admission it is a plain ignored message.
       if (routed.type === 'persona') personaAdminCommandIds.add(envelope.messageId);
       if (routed.type === 'persona' && !routeIsClosed && !permissionClaimed && control.type === 'none'
@@ -1383,7 +1396,7 @@ export class LineService {
     }
     // Configuration/dialogue effects retain their existing live receiver. Do not close their canonical route.
     if (recovered?.monitorReceipt && ((!existingRoutes.size && decisions.every((decision)=>!decision.eligible && !('workspaceFailure' in decision) && decision.action==='ignore'))
-      || monitorLiveFallback || primaryAdminLookupFailedIds.size || permissionTickets.size || freeDispatches.size || folderDispatches.size
+      || monitorLiveFallback || primaryAdminLookupFailedIds.size || permissionTickets.size || freeDispatches.size || folderDispatches.size || extensionDispatches.size
       || personaDispatches.size || rulesDispatches.size || agentDispatches.size || quotaDispatches.size || versionDispatches.size || todoDispatches.size || memoryDispatches.size || administrative.size
       || prepared.some(({ control, sensitive }) => control.type !== 'none' || sensitive))) return [];
     const admissionPromise = useIndependentIngest
@@ -1561,6 +1574,13 @@ export class LineService {
       this.scheduleRoomEffect(() => this.projectFolders?.handleCommand(folderKey, envelope.senderId, folder));
     }
     for (const { envelope } of admitted) {
+      const extension = extensionDispatches.get(envelope.messageId);
+      if (!extension || !this.extensionCommands || primaryAdminLookupFailedIds.has(envelope.messageId)
+        || this.bindings.get(binding.workerInstanceId) !== binding) continue;
+      const extensionKey: WritableConversationKey = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
+      this.scheduleRoomEffect(() => this.extensionCommands?.handleCommand(extensionKey, envelope.senderId, extension));
+    }
+    for (const { envelope } of admitted) {
       const persona = personaDispatches.get(envelope.messageId);
       if (!persona || primaryAdminLookupFailedIds.has(envelope.messageId) || this.bindings.get(binding.workerInstanceId) !== binding) continue;
       const personaKey: WritableConversationKey = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
@@ -1697,7 +1717,7 @@ export class LineService {
     groupAdmin: boolean; triggerContext: () => Promise<Parameters<typeof routeTrigger>[1]>;
   }> {
     const shouldCheckGroupAuthorization = envelope.chatType !== 'direct' && groupCheckBase && envelope.kind === 'text'
-      && (hasOwnMention(envelope, ownMid) || isFreeCommandText(envelope, ownMid) || isFolderCommandText(envelope, ownMid) || isPersonaCommandText(envelope, ownMid) || isRulesCommandText(envelope, ownMid)
+      && (hasOwnMention(envelope, ownMid) || isFreeCommandText(envelope, ownMid) || isFolderCommandText(envelope, ownMid) || isExtensionCommandText(envelope, ownMid) || isPersonaCommandText(envelope, ownMid) || isRulesCommandText(envelope, ownMid)
         || isPermissionCommandText(envelope, ownMid) || (this.freeMode?.isActive(key) === true && isAgentSwitchText(envelope, ownMid)));
     let lookupFailed = false;
     const primaryAdmin = envelope.chatType === 'direct'

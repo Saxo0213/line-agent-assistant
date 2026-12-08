@@ -26,7 +26,7 @@
 </tr>
 </table>
 
-v1.0.509 lets the Agent send project-folder files on network paths, adds the LINE command `/restart` for the Primary Admin, and writes one audit row for every send item. Since v1.0.395 the app updates itself: a new version downloads in the background and installs when the app is idle, then the app reopens. Older versions update once with the app's **Check for updates**. See the [v1.0.506 → v1.0.509 release notes](docs/releases/v1.0.509.md) for the changes, and the [v1.0.506 release notes](docs/releases/v1.0.506.md) for the previous version.
+v1.0.516 lets members use Agent extension tools that are bound to their chat, adds the LINE command `/擴充` for the Primary Admin, finds local MCP configs at startup, and keeps one status message per chat. Since v1.0.395 the app updates itself: a new version downloads in the background and installs when the app is idle, then the app reopens. Older versions update once with the app's **Check for updates**. See the [v1.0.509 → v1.0.516 release notes](docs/releases/v1.0.516.md) for the changes, and the [v1.0.509 release notes](docs/releases/v1.0.509.md) for the previous version.
 
 ## Installation
 

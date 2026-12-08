@@ -8,6 +8,7 @@ import { projectFolderPromptSection } from './project-folder-prompt.js';
 import type { AgentReplyPlanPort } from './reply-plan-service.js';
 import { unansweredPrompt, type TurnReviewInput } from './conversation/turn-review.js';
 import { ReplySectionStream } from './reply-section-stream.js';
+import { ChatStatusMarker, type StatusOutcome } from './chat-status-marker.js';
 import { AGENT_TASK_SESSION_LOST_LINE } from './agent-task-prompt.js';
 import { FREE_MODE_NO_REPLY, isSessionDistillRequestId, memoryPrincipalId, routeKeyFor, type AgentRepository, type AgentTaskSession, type TaskJobRequest, type AgentJob, type AgentJobStatusProjection, type ClaimedAgentJob, type AgentQueueKey, type PendingFailureInput, type PendingTurn, type RouteDecision, type SessionKey } from '@line-agent/database';
 import type { WorkspaceAuthority } from './workspace-authority.js';
@@ -447,8 +448,10 @@ interface ActiveExecution {
   deadlineExceeded: boolean;
   deadlineCancellation?: Promise<void>;
   heartbeatPhase: number;
-  reactionInFlight: boolean;
-  pendingReaction?: { reaction: AgentReaction; phase: Exclude<AgentReactionPhase, 'queued' | 'running'> };
+  /** True for a LINE job that is not a free-mode job: it shows the status of its chat on the status message of the chat. */
+  statusChat: boolean;
+  /** How the job ended; the pump finally block decides the status of the chat from it. */
+  outcome?: StatusOutcome;
   terminalPending: boolean;
   terminal: boolean;
   mcpPhase?: 'configured' | 'available' | 'not_loaded';
@@ -459,8 +462,6 @@ interface ActiveExecution {
 
 /** Interval between running-reaction rotations. The single scheduler timer also serves deadlines and MCP observation. */
 export const HEARTBEAT_INTERVAL_MS = 10_000;
-/** Pending reactions kept per account for jobs without an execution (queued / queued-cancel); oldest is dropped. */
-const DETACHED_REACTION_LIMIT = 16;
 const LINE_MESSAGE_ID = /^(?:0|[1-9][0-9]*)$/;
 const HEARTBEAT_REACTIONS: readonly AgentReaction[] = ['NICE', 'AMAZING', 'FUN'];
 
@@ -533,13 +534,12 @@ export class AgentService {
   private readonly retrying = new Set<string>();
   /** The tail of the sub-agent registration writes. applySubagentEvent never rejects. */
   private workerEvents: Promise<void> = Promise.resolve();
-  /** Per-account lane for reactions of jobs that have no active execution; entries exist only while non-empty. */
   /** The turn lifecycle after a quota, logout or rate-limit failure; set only when the failover has a turn store. */
   private readonly failoverTurns: AgentFailoverTurns | undefined;
   /** The LINE send count of a job for the replay rules: committedLineSends plus the answers of reply_item. */
   private readonly committedSends: ((jobId: string) => Promise<number>) | undefined;
-  private readonly detachedReactions = new Map<string, { active: boolean;
-    queue: Array<{ jobId: string; key: WritableConversationKey; messageId: string; reaction: AgentReaction; phase: AgentReactionPhase }> }>();
+  /** The status message of each chat and the lane of the status reactions (docs/architecture/agent-status-reactions.md). */
+  private readonly statusMarker: ChatStatusMarker;
   constructor(
     private readonly agents: AgentRepository,
     private readonly workspace: Pick<WorkspaceAuthority, 'current'>,
@@ -567,6 +567,7 @@ export class AgentService {
     private readonly resolveReplyContext?: ReplyContextResolver,
     private readonly residentOptions: AgentServiceResidentOptions = {},
   ) {
+    this.statusMarker = new ChatStatusMarker(onReaction);
     // The count of LINE sends of a job: the sends of the tools plus the answers of reply_item (sent or maybe sent).
     const baseSends = residentOptions.committedLineSends;
     const replyPlan = residentOptions.replyPlan;
@@ -577,7 +578,7 @@ export class AgentService {
         enabled: () => failover.routing.enabled(),
         routeFor: (input) => failover.routing.routeFor(input),
         store: failover.turns.store,
-        enqueueContinuation: (input) => this.agents.enqueueContinuation(input),
+        enqueueContinuation: (input) => this.enqueueContinuation(input),
         getJob: (jobId) => this.agents.getJob(jobId),
         ...(failover.turns.currentBinding ? { currentBinding: failover.turns.currentBinding } : {}),
         notify: (job, text) => this.sendFailoverNotice(job, text),
@@ -702,7 +703,7 @@ export class AgentService {
     if (!plan || job.sourceType !== 'line') return;
     try {
       await plan.finish(job.jobId, async (prompt) => {
-        const queued = await this.agents.enqueueContinuation({ originJobId: job.jobId, prompt, followUp: true });
+        const queued = await this.enqueueContinuation({ originJobId: job.jobId, prompt, followUp: true });
         if (!queued) return false;
         this.publishLifecycle(queued);
         this.kick(queueKey);
@@ -768,7 +769,7 @@ export class AgentService {
       if (tail.status === 'failed' && await this.agents.failoverWaiting(tail.jobId)) return;
       const target = await this.agents.getJob(tail.jobId);
       if (!target || target.sourceType !== 'line' || !target.accountId || !target.chatType || !target.chatId) { await this.agents.markAttachmentWaitsHandled(waitJobId, ids); return; }
-      const queued = await this.agents.enqueueContinuation({ originJobId: tail.jobId, prompt: fileDownloadedPrompt(waits), kind: 'attachment',
+      const queued = await this.enqueueContinuation({ originJobId: tail.jobId, prompt: fileDownloadedPrompt(waits), kind: 'attachment',
         attachmentWaits: { jobId: waitJobId, attachmentIds: ids } });
       if (queued) {
         this.publishLifecycle(queued);
@@ -804,7 +805,7 @@ export class AgentService {
       if (points.length === 0 || this.shuttingDown) return;
       // A job with a reply plan keeps the check of `finish` for its points.
       if (await this.residentOptions.replyPlan?.hasPlan(job.jobId)) return;
-      const queued = await this.agents.enqueueContinuation({ originJobId: job.jobId, prompt: unansweredPrompt(points), followUp: true });
+      const queued = await this.enqueueContinuation({ originJobId: job.jobId, prompt: unansweredPrompt(points), followUp: true });
       if (!queued) return;
       this.publishLifecycle(queued);
       this.kick(queueKey);
@@ -975,7 +976,11 @@ export class AgentService {
     catch { /* Projection failures must not block durable Agent work. */ }
   }
 
-  publishCommittedStatus(projection: AgentJobStatusProjection): void { this.publishLifecycle(projection); }
+  publishCommittedStatus(projection: AgentJobStatusProjection): void {
+    this.publishLifecycle(projection);
+    // A cancel that an outside owner committed (for example the account supervisor): a cancelled queued LINE job ends in the marker now.
+    if (projection.sourceType === 'line' && projection.status === 'cancelled') this.endQueuedInMarker([projection.jobId], 'cancelled');
+  }
 
   /** Retimes the existing scheduler's running-reaction deadline after settings are saved. */
   setStatusRotationIntervalSeconds(seconds: number): void {
@@ -986,7 +991,7 @@ export class AgentService {
     this.statusRotationIntervalMs = seconds * 1000;
     const nextAt = Date.now() + this.statusRotationIntervalMs;
     for (const execution of this.executions.values()) {
-      if (!execution.terminal && !execution.terminalPending && !execution.deadlineExceeded && execution.messageId && this.onReaction) {
+      if (!execution.terminal && !execution.terminalPending && !execution.deadlineExceeded && execution.statusChat && this.onReaction) {
         execution.nextHeartbeatAt = nextAt;
       }
     }
@@ -998,11 +1003,44 @@ export class AgentService {
    * Duplicates never reach here (no new row), UI jobs have no LINE message, and a failure never affects the enqueue.
    */
   noteQueued(projection: { jobId: string; accountId: string; chatType: WritableConversationKey['chatType']; chatId: string;
-    sourceMessageId: string | null; status: AgentJobStatusProjection['status'] }): void {
+    sourceMessageId: string | null; status: AgentJobStatusProjection['status']; freeMode?: boolean }): void {
     if (projection.status !== 'queued' || !projection.sourceMessageId || !LINE_MESSAGE_ID.test(projection.sourceMessageId)) return;
-    this.enqueueDetachedReaction(projection.jobId,
-      { accountId: projection.accountId, chatType: projection.chatType, chatId: projection.chatId },
-      projection.sourceMessageId, 'AMAZING', 'queued');
+    // The free-mode value is the one of the committed job row (the claim reads the same column). A free-mode job never enters the marker.
+    if (projection.freeMode === true) return;
+    this.statusMarker.enqueue({ accountId: projection.accountId, chatType: projection.chatType, chatId: projection.chatId }, projection.jobId, [projection.sourceMessageId]);
+  }
+
+  /** True for a LINE job that shows the status of its chat: not a free-mode job (the value of the job row) and a valid source message id. */
+  private isStatusJob(job: { sourceType: string; freeMode?: boolean; sourceMessageId: string | null }): boolean {
+    return !!this.onReaction && job.sourceType === 'line' && job.freeMode !== true && !!job.sourceMessageId && LINE_MESSAGE_ID.test(job.sourceMessageId);
+  }
+
+  /** `agents.enqueueContinuation` and the queued job it returns enters the status marker (a follow-up or failover job). */
+  private async enqueueContinuation(input: Parameters<AgentRepository['enqueueContinuation']>[0]): Promise<AgentJobStatusProjection | null> {
+    const projection = await this.agents.enqueueContinuation(input);
+    if (projection && projection.sourceType === 'line') this.noteQueued(projection);
+    return projection;
+  }
+
+  /**
+   * A job ended: the end of its status is decided here, once, for the chat. The marker keeps the queued and running jobs of the chat in memory;
+   * the database tells if a queued job exists that the marker does not know. A read that fails counts as "has queued". When the chat changed
+   * while the read ran, the read starts again (3 times at most; then the memory alone decides).
+   * A read that succeeded while the chat stayed unchanged is authoritative for the queue: the marker drops every memory-queued job that the
+   * database does not hold as queued (a job that a cancel path never told the marker about, or a folded job). This is safe because one pump
+   * serves a chat, so no other job of the chat is claimed while this job ends.
+   */
+  private async finishStatus(key: WritableConversationKey, jobId: string, outcome: StatusOutcome): Promise<void> {
+    let dbQueued = false;
+    let authoritative = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const version = this.statusMarker.version(key);
+      try { dbQueued = typeof this.agents.hasQueuedLineJobs === 'function' ? await this.agents.hasQueuedLineJobs(key) : false; }
+      catch { dbQueued = true; authoritative = false; break; }
+      if (this.statusMarker.version(key) === version) { authoritative = typeof this.agents.hasQueuedLineJobs === 'function'; break; }
+      if (attempt === 2) dbQueued = false;
+    }
+    this.statusMarker.end(key, jobId, outcome, dbQueued, authoritative);
   }
 
   /**
@@ -1089,34 +1127,21 @@ export class AgentService {
     for (const jobId of this.activeJobs.values()) if (jobId === projection.jobId) return;
     // A queued job of a Turn that is cancelled before its claim ends the Turn here.
     void this.endCancelledQueuedTurn(projection.jobId);
-    if (!projection.sourceMessageId || !LINE_MESSAGE_ID.test(projection.sourceMessageId)) return;
-    this.enqueueDetachedReaction(projection.jobId,
-      { accountId: projection.accountId, chatType: projection.chatType, chatId: projection.chatId },
-      projection.sourceMessageId, 'FUN', 'cancelled');
+    this.endQueuedInMarker([projection.jobId], 'cancelled');
   }
 
-  private enqueueDetachedReaction(jobId: string, key: WritableConversationKey, messageId: string,
-    reaction: AgentReaction, phase: AgentReactionPhase): void {
-    if (this.shuttingDown || !this.onReaction) return;
-    const slot = key.accountId;
-    let lane = this.detachedReactions.get(slot);
-    if (!lane) { lane = { active: false, queue: [] }; this.detachedReactions.set(slot, lane); }
-    if (lane.queue.length >= DETACHED_REACTION_LIMIT) lane.queue.shift();
-    lane.queue.push({ jobId, key, messageId, reaction, phase });
-    if (lane.active) return;
-    lane.active = true;
-    const current = lane;
-    void (async () => {
-      while (!this.shuttingDown) {
-        const next = current.queue.shift();
-        if (!next) break;
-        try { await this.onReaction!(next.jobId, next.key, next.messageId, next.reaction, next.phase); }
-        catch { /* Display only: a failed reaction never changes the job. */ }
-      }
-    })().finally(() => {
-      current.active = false;
-      if (current.queue.length === 0 || this.shuttingDown) this.detachedReactions.delete(slot);
-    });
+  /**
+   * The end of a queued job is decided at its cancel. Every path that cancels LINE jobs in the database without a pump of its own calls this:
+   * reactCancelledQueued (stopJob, stopChat, resetChat) and stopWorkerJobs (the Interrupt Controller CANCEL). A job that is not queued in
+   * the marker (free mode, queued before a restart, running, or ended) changes nothing, so a second call for the same job does nothing.
+   */
+  private endQueuedInMarker(jobIds: Iterable<string>, outcome: StatusOutcome): void {
+    for (const jobId of jobIds) {
+      const key = this.statusMarker.queuedKeyOf(jobId);
+      if (key) void this.finishStatus(key, jobId, outcome).catch(() => undefined);
+      // The marker does not know the job yet (the cancel came before the late noteQueued): a later enqueue of this job is ignored.
+      else this.statusMarker.markEnded(jobId);
+    }
   }
 
   /** False from `closeStartGate` until `openStartGate`: no pump starts, so no job is claimed. The kicks that come meanwhile are kept. */
@@ -1238,8 +1263,10 @@ export class AgentService {
       collect(await Promise.allSettled(active.map(async (jobId) => {
         const projection = await this.agents.interruptJob(jobId); if (projection) this.publishLifecycle(projection);
       })));
-      collect(await Promise.allSettled(active.map((jobId) => this.bridge.cancel(jobId))));
+      collect(await Promise.allSettled(active.map((jobId) => this.cancelSafely(jobId))));
       try { await this.idle(); } catch (error) { errors.push(error); }
+      // The status reactions of the ended jobs (OMG of an interrupted job) and the waiting ones still go out, inside the shutdown timeout.
+      try { await this.statusMarker.drain(); } catch (error) { errors.push(error); }
     })();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const expired = await Promise.race([
@@ -1362,6 +1389,7 @@ export class AgentService {
   async stopWorkerJobs(jobIds: readonly string[]): Promise<void> {
     const ids = new Set(jobIds);
     this.markJobsCancelled(ids);
+    this.endQueuedInMarker(ids, 'cancelled');
     const stop = this.stopRunningWorkerJobs(ids);
     await stop.cancellations;
     await stop.ended;
@@ -1414,6 +1442,8 @@ export class AgentService {
       await replyPlan.addItemsFromMessages!(jobId, messages.map((message) => ({ messageId: message.messageId, text: message.text })),
         { accountId: job.accountId, chatId: job.chatId });
       for (const message of messages) segment.sourceTexts.set(message.messageId, message.fullText);
+      // The job accepted the messages: they become candidates for the status message now, before any await.
+      if (this.executions.get(jobId)?.statusChat) this.statusMarker.takeIn({ accountId: job.accountId, chatType: job.chatType as WritableConversationKey['chatType'], chatId: job.chatId }, jobId, messages.map((message) => message.messageId));
       // The messages join the Turn now (state in_turn, supplied messages, job prompt, absorbed_version). A failure is a diagnostic: the points exist.
       try {
         const ref = this.turnRef({ jobId, sourceType: job.sourceType, turnId: job.turnId ?? null, accountId: job.accountId, chatId: job.chatId });
@@ -1579,7 +1609,7 @@ export class AgentService {
           if (!execution.deadlineExceeded) {
             execution.deadlineExceeded = true;
             this.releaseMcp(job.jobId);
-            execution.deadlineCancellation = this.bridge.cancel(job.jobId);
+            execution.deadlineCancellation = this.cancelSafely(job.jobId);
             void execution.deadlineCancellation.catch(() => undefined);
           }
           return false;
@@ -1626,6 +1656,9 @@ export class AgentService {
   private async handleSteerEcho(job: ClaimedAgentJob, live: LiveTurn | undefined, uuid: string, interim: InterimState): Promise<void> {
     const messageIds = live?.steers.get(uuid);
     if (!live || !messageIds) return;
+    // The Agent read the messages: they become candidates for the status message now, before any await.
+    const echoed = this.executions.get(job.jobId);
+    if (echoed?.statusChat) this.statusMarker.takeIn(echoed.key as WritableConversationKey, job.jobId, messageIds);
     // The next segment of the job answers the steer: it goes before the queued progress segments of the chat.
     interim.answerNext = true;
     // The absorbed message is the subject of this segment and of the later sends of the job (the first message of the steer).
@@ -1660,6 +1693,7 @@ export class AgentService {
       const projection = await this.agents.retryJobForKey(key, jobId, workspacePath);
       if (!projection) return false;
       this.publishLifecycle(projection);
+      // The retry queues the same job again. It does not call the status marker: the retried job enters the marker at its claim (`start`).
       if (!this.shuttingDown) this.kick(key);
       return true;
     } finally { this.retrying.delete(fence); }
@@ -1840,10 +1874,16 @@ export class AgentService {
           this.markJobsCancelled([job.jobId]);
           this.releaseMcp(job.jobId);
           // A job that was claimed while the app shuts down never launched: it becomes interrupted (the restart rule decides), not cancelled.
-          const [physical, projection] = await Promise.allSettled([this.bridge.cancel(job.jobId), this.agents.interruptJob(job.jobId)]);
+          const [physical, projection] = await Promise.allSettled([this.cancelSafely(job.jobId), this.agents.interruptJob(job.jobId)]);
           if (projection.status === 'fulfilled' && projection.value) this.publishLifecycle(projection.value);
           void physical;
         } finally {
+          // The job ends here without a pump: its followers leave the queue and the job ends as interrupted in the marker (the same
+          // free-mode and message rule as the claim below).
+          if (this.isStatusJob(job)) {
+            for (const folded of job.foldedJobs ?? []) this.statusMarker.fold(key as WritableConversationKey, folded.jobId, job.jobId);
+            await this.finishStatus(key as WritableConversationKey, job.jobId, 'interrupted').catch(() => undefined);
+          }
           this.activeJobs.delete(id);
           this.completeJob(job.jobId);
           const accountCount = (this.activeAccountSlots.get(slotOf(key)) ?? 1) - 1;
@@ -1856,12 +1896,26 @@ export class AgentService {
       const execution: ActiveExecution = { jobId: job.jobId, key: { ...key },
         messageId: job.sourceType === 'line' ? job.sourceMessageId : null,
         deadlineAt: 0, nextHeartbeatAt: 0, deadlineExceeded: false,
-        heartbeatPhase: 0, reactionInFlight: false, terminalPending: false, terminal: false };
+        heartbeatPhase: 0, statusChat: false, terminalPending: false, terminal: false };
+      // A LINE job shows the chat status unless it is a free-mode job: the value of the claimed job row, the one that noteQueued got.
+      execution.statusChat = this.isStatusJob(job);
       let timeoutPersisted = false;
       // Set after the routing; the turn lifecycle of a failed, completed or cancelled turn reads it (P5 B3b).
       let turnContext: FailoverTurnContext | undefined;
       // Jobs folded into this job at the claim (CliTalkAgent R2 drain). They share this run and settle with it.
       const foldedJobs = job.foldedJobs ?? [];
+      // The claim takes in the messages of the job BEFORE any preparation (an early failure then has the newest message): the folded followers
+      // leave the queue, the job starts, and its messages become candidates for the status message. The chat shows NICE.
+      if (execution.statusChat) {
+        const chatKey = key as WritableConversationKey;
+        for (const folded of foldedJobs) this.statusMarker.fold(chatKey, folded.jobId, job.jobId);
+        this.statusMarker.start(chatKey, job.jobId, [job.sourceMessageId, ...foldedJobs.map((folded) => folded.sourceMessageId),
+          ...(this.turnMessagesByJob.get(job.jobId) ?? [])]);
+        if (job.turnId && typeof this.agents.listJobMessageIds === 'function') {
+          const turnIds = await this.agents.listJobMessageIds(job.jobId).catch(() => [] as string[]);
+          this.statusMarker.takeIn(chatKey, job.jobId, turnIds);
+        }
+      }
       let foldWorkspace: string | null = null;
       // Set when quoted files were copied into the job directory; the directory is removed when the job ends.
       let replyFilesWorkspace: string | null = null;
@@ -2362,12 +2416,6 @@ ${scheduleContext}` : request.prompt;
         execution.nextHeartbeatAt = Date.now() + this.statusRotationIntervalMs;
         this.executions.set(job.jobId, execution);
         this.startScheduler();
-        this.sendReaction(execution, 'NICE', 'running');
-        for (const folded of foldedJobs) {
-          if (job.sourceType === 'line' && folded.sourceMessageId && LINE_MESSAGE_ID.test(folded.sourceMessageId)) {
-            this.enqueueDetachedReaction(folded.jobId, key as WritableConversationKey, folded.sourceMessageId, 'NICE', 'running');
-          }
-        }
         // The external session id is stored only when the job completes with success (CliTalkAgent chat.rs). A failed job keeps the old session.
         let pendingSession: { externalSessionId: string; workspacePath: string } | undefined;
         // Self-heal (CliTalkAgent self_heal_once): a resident turn that fails gets ONE more attempt on a new process, unless a rule in
@@ -2473,6 +2521,11 @@ ${scheduleContext}` : request.prompt;
           if (typeof this.agents.recordSuppliedTurnMessages === 'function') {
             await this.agents.recordSuppliedTurnMessages(job.jobId).catch((error: unknown) => this.reportFailure('persist', error, job.jobId));
           }
+          // The Turn messages of the new generation become candidates for the status message.
+          if (execution.statusChat && typeof this.agents.listJobMessageIds === 'function') {
+            const turnIds = await this.agents.listJobMessageIds(job.jobId).catch(() => [] as string[]);
+            this.statusMarker.takeIn(key as WritableConversationKey, job.jobId, turnIds);
+          }
           return true;
         };
         // The newest generation of the job is not active (14a): the job does not complete and the text of the result is not sent. True when the run
@@ -2566,7 +2619,7 @@ ${scheduleContext}` : request.prompt;
             // A worker job whose row was cancelled without a physical stop (a cancel path that only knows job ids) must not run on.
             if (job.sourceType === 'worker' && !strayStopSent && event.type !== 'completed' && event.type !== 'failed' && event.type !== 'cancelled') {
               strayStopSent = true;
-              void this.bridge.cancel(job.jobId).catch(() => undefined);
+              void this.cancelSafely(job.jobId).catch(() => undefined);
             }
             continue;
           }
@@ -2811,6 +2864,8 @@ ${scheduleContext}` : request.prompt;
         this.executions.delete(job.jobId);
         if (this.executions.size === 0) this.stopScheduler();
         else this.scheduleScheduler();
+        // The end of the status of the chat is decided here, at the end of the pump: the reply was sent and a follow-up or failover job is queued.
+        if (execution.statusChat) await this.finishStatus(key as WritableConversationKey, job.jobId, execution.outcome ?? 'completed').catch(() => undefined);
         // The owned provider process has exited before run() finishes; keep the
         // global slot until any deadline-triggered cancellation confirms exit.
         this.activeJobs.delete(id);
@@ -2838,16 +2893,22 @@ ${scheduleContext}` : request.prompt;
     for (const execution of this.executions.values()) {
       if (execution.terminal || execution.terminalPending || execution.deadlineExceeded) continue;
       nextAt = Math.min(nextAt, execution.deadlineAt,
-        execution.messageId && this.onReaction ? execution.nextHeartbeatAt : Number.POSITIVE_INFINITY,
+        execution.statusChat && this.onReaction ? execution.nextHeartbeatAt : Number.POSITIVE_INFINITY,
         execution.mcpPhase === 'configured' && execution.mcpObserveAt !== undefined ? execution.mcpObserveAt : Number.POSITIVE_INFINITY);
     }
     if (!Number.isFinite(nextAt)) { this.stopScheduler(); return; }
     if (this.schedulerTimer !== undefined) clearTimeout(this.schedulerTimer);
     this.schedulerTimer = setTimeout(() => {
       this.schedulerTimer = undefined;
-      this.tickScheduler();
+      // A synchronous throw of one tick must not end the timer: the rotation and the deadline checks of all jobs go on.
+      try { this.tickScheduler(); } catch (error) { this.reportFailure('execute', error); }
       this.scheduleScheduler();
     }, Math.max(1, nextAt - Date.now()));
+  }
+
+  /** A synchronous throw of the bridge gives the same result as a rejection: the caller gets a promise in each case. */
+  private cancelSafely(jobId: string): Promise<void> {
+    try { return this.bridge.cancel(jobId); } catch (error) { return Promise.reject(error); }
   }
 
   private stopScheduler(): void {
@@ -2863,26 +2924,28 @@ ${scheduleContext}` : request.prompt;
       if (!execution.deadlineExceeded && now >= execution.deadlineAt) {
         execution.deadlineExceeded = true;
         this.releaseMcp(execution.jobId);
-        execution.deadlineCancellation = this.bridge.cancel(execution.jobId);
+        execution.deadlineCancellation = this.cancelSafely(execution.jobId);
         void execution.deadlineCancellation.catch(() => undefined);
       }
       if (execution.deadlineExceeded) continue;
       if (execution.mcpPhase === 'configured' && execution.mcpObserveAt !== undefined && now >= execution.mcpObserveAt) {
         this.emitMcpStatus(execution, 'not_loaded');
       }
-      if (execution.messageId && this.onReaction && now >= execution.nextHeartbeatAt) {
+      if (execution.statusChat && this.onReaction && now >= execution.nextHeartbeatAt) {
         execution.nextHeartbeatAt = now + this.statusRotationIntervalMs;
-        if (!execution.reactionInFlight) {
+        const chatKey = execution.key as WritableConversationKey;
+        // One reaction of the chat at a time: a rotation step is skipped while an earlier reaction of the chat is not sent yet.
+        if (!this.statusMarker.isBusy(chatKey)) {
           execution.heartbeatPhase = (execution.heartbeatPhase + 1) % HEARTBEAT_REACTIONS.length;
-          this.sendReaction(execution, HEARTBEAT_REACTIONS[execution.heartbeatPhase]!, 'running');
+          this.statusMarker.rotate(chatKey, execution.jobId, HEARTBEAT_REACTIONS[execution.heartbeatPhase]!);
         }
       }
     }
   }
 
   /**
-   * The lead of folded jobs ended: each still-queued follower takes the lead's status (one reply, delivered by the lead only),
-   * gets the same terminal reaction through the detached lane, and its stored files are deleted. A lead that is not terminal
+   * The lead of folded jobs ended: each still-queued follower takes the lead's status (one reply, delivered by the lead only)
+   * and its stored files are deleted. A lead that is not terminal
    * settles nothing; startup recovery frees its followers. Best effort: a failure never changes the lead.
    */
   private async settleFoldedJobs(leadJobId: string, folded: readonly { jobId: string }[], workspacePath: string | null): Promise<void> {
@@ -2891,37 +2954,16 @@ ${scheduleContext}` : request.prompt;
     catch (error) { this.reportFailure('persist', error, leadJobId); }
     for (const projection of settled) {
       this.publishLifecycle(projection);
-      if (projection.sourceType !== 'line' || !projection.sourceMessageId || !LINE_MESSAGE_ID.test(projection.sourceMessageId)) continue;
-      const reaction: { reaction: AgentReaction; phase: Exclude<AgentReactionPhase, 'queued' | 'running'> } | null =
-        projection.status === 'completed' ? { reaction: 'UNDO', phase: 'completed' }
-        : projection.status === 'failed' ? { reaction: 'SAD', phase: 'failed' }
-        : projection.status === 'cancelled' ? { reaction: 'FUN', phase: 'cancelled' }
-        : projection.status === 'interrupted' ? { reaction: 'OMG', phase: 'interrupted' } : null;
-      if (!reaction) continue;
-      this.enqueueDetachedReaction(projection.jobId, { accountId: projection.accountId, chatType: projection.chatType, chatId: projection.chatId },
-        projection.sourceMessageId, reaction.reaction, reaction.phase);
+      // A folded follower has no reaction of its own: the status of the lead covers its message.
     }
     if (workspacePath) for (const item of folded) await removeJobAttachments(workspacePath, item.jobId).catch(() => undefined);
   }
 
-  private sendReaction(execution: ActiveExecution, reaction: AgentReaction,
+  /** Records how the job ended. The status of the chat is decided once, in the finally block of the pump (finishStatus). */
+  private sendReaction(execution: ActiveExecution, _reaction: AgentReaction,
     phase: Exclude<AgentReactionPhase, 'queued'>): void {
-    if (!execution.messageId || !this.onReaction) return;
-    if (execution.reactionInFlight) {
-      if (phase !== 'running') execution.pendingReaction = { reaction, phase };
-      return;
-    }
-    execution.reactionInFlight = true;
-    void Promise.resolve().then(() => this.onReaction!(execution.jobId, execution.key as WritableConversationKey, execution.messageId!, reaction, phase))
-      .catch(() => undefined)
-      .finally(() => {
-        execution.reactionInFlight = false;
-        const pending = execution.pendingReaction;
-        if (pending) {
-          delete execution.pendingReaction;
-          this.sendReaction(execution, pending.reaction, pending.phase);
-        }
-      });
+    if (phase === 'running') return;
+    execution.outcome = phase;
   }
 
   private releaseAccountReservation(accountId: string): void {

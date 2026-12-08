@@ -320,7 +320,7 @@ describe('AgentApprovalBroker member (policy) jobs', () => {
     const broker = new AgentApprovalBroker({ repository: repo as never, publish: () => undefined,
       resolveWritePathEvidence: async (target, root) => ({ resolvedTarget: target, resolvedWorkspaceRoot: root }),
       resolveMemberState: async () => ({ permissions: permissions as never, level: 'workspace_write', webTools: false,
-        folders: [{ path: 'C:\\proj', writable: false }] }) });
+        folders: [{ path: 'C:\\proj', writable: false }], extensionServers: [] }) });
     const ask = (tool: string, input: Record<string, unknown>) =>
       broker.request({ jobId: 'job', sessionKey: 's', workspaceRoot: 'C:\\chat', tool, input, signal: new AbortController().signal, mode: 'policy' });
     return { ask, audits, repo };

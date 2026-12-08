@@ -68,6 +68,8 @@ interface AgentJobBase {
   turnId?: string | null;
   /** The job that this job continues (continuation, follow-up turn). Null for an original job. */
   retryOfJobId?: string | null;
+  /** True for a group free-mode job (agent_jobs.free_mode). Absent otherwise. */
+  freeMode?: boolean;
 }
 export type AgentJob = AgentJobBase & ({ sourceType: 'line' } & WritableConversationKey | { sourceType: 'ui' } & AgentRoomKey | { sourceType: 'schedule' } & AgentScheduleQueueKey | { sourceType: 'task' } & AgentTaskQueueKey | { sourceType: 'worker' } & AgentWorkerQueueKey);
 
@@ -76,6 +78,8 @@ export type AgentJobStatusProjection = {
   sourceMessageId: string | null;
   status: AgentJob['status'];
   revision: string;
+  /** True for a group free-mode job (agent_jobs.free_mode). Absent otherwise. */
+  freeMode?: boolean;
 } & ({ sourceType: 'line' } & WritableConversationKey | { sourceType: 'ui' } & AgentRoomKey | { sourceType: 'schedule' } & AgentScheduleQueueKey | { sourceType: 'task' } & AgentTaskQueueKey | { sourceType: 'worker' } & AgentWorkerQueueKey);
 
 interface JobRow {
@@ -83,12 +87,12 @@ interface JobRow {
   provider: AgentProvider; prompt: string; workspace_path: string; generation: number;
   status: AgentJob['status']; source_type: AgentJobSourceType; source_message_id: string | null;
   source_request_id: string | null; creation_epoch: string | null; attachments?: AgentStoredAttachment[] | null; task_id?: string | null;
-  turn_id?: string | null; retry_of_job_id?: string | null;
+  turn_id?: string | null; retry_of_job_id?: string | null; free_mode?: boolean;
 }
 
 interface StatusProjectionRow {
   job_id: string; account_id: string | null; chat_type: WritableConversationKey['chatType'] | null; chat_id: string | null;
-  source_type: AgentJobSourceType; source_message_id: string | null; status: AgentJob['status']; revision: string;
+  source_type: AgentJobSourceType; source_message_id: string | null; status: AgentJob['status']; revision: string; free_mode?: boolean;
 }
 
 /** The job's owner key: the chat for LINE jobs, the shared room for UI jobs (migration 040 CHECK keeps these in step). */
@@ -130,10 +134,11 @@ function restartContinuationPrompt(events: readonly AgentEvent[]): string {
 }
 
 function toStatusProjection(row: StatusProjectionRow): AgentJobStatusProjection {
-  return { jobId: row.job_id, ...jobOwner(row), sourceMessageId: row.source_message_id, status: row.status, revision: row.revision };
+  return { jobId: row.job_id, ...jobOwner(row), sourceMessageId: row.source_message_id, status: row.status, revision: row.revision,
+    ...(row.free_mode === true ? { freeMode: true } : {}) };
 }
 
-const statusProjectionColumns = `job_id, account_id, chat_type, chat_id, source_type, source_message_id, status,
+const statusProjectionColumns = `job_id, account_id, chat_type, chat_id, source_type, source_message_id, status, free_mode,
   ((extract(epoch FROM updated_at) * 1000000)::numeric(20,0))::text AS revision`;
 
 export async function transitionAgentJobStatus(
@@ -163,6 +168,7 @@ function toAgentJob(row: JobRow): AgentJob {
     sourceRequestId: row.source_request_id, creationEpoch: row.creation_epoch === null ? null : Number(row.creation_epoch),
     taskId: row.task_id ?? null,
     ...(row.turn_id ? { turnId: row.turn_id } : {}), ...(row.retry_of_job_id ? { retryOfJobId: row.retry_of_job_id } : {}),
+    ...(row.free_mode === true ? { freeMode: true } : {}),
     ...(row.attachments && row.attachments.length > 0 ? { attachments: row.attachments } : {}) };
 }
 
@@ -202,7 +208,7 @@ export interface UiJobRequest {
 export const FREE_MODE_NO_REPLY = '[[NO_REPLY]]';
 
 const jobColumns = `job_id, account_id, chat_type, chat_id, provider, prompt, workspace_path, generation, status,
-  source_type, source_message_id, source_request_id, creation_epoch, attachments, task_id, turn_id, retry_of_job_id`;
+  source_type, source_message_id, source_request_id, creation_epoch, attachments, task_id, turn_id, retry_of_job_id, free_mode`;
 
 /**
  * How long a failed PROVIDER_RATE_LIMITED job counts as waiting for its retry timer (the rate-limit retry of 3 minutes plus a margin). The Turn end
@@ -1511,6 +1517,16 @@ export class AgentRepository {
       }
       return { accountId: row.account_id, chatType: row.chat_type === 'schedule' || row.chat_type === 'task' || row.chat_type === 'worker' ? 'direct' : row.chat_type, chatId: row.chat_id };
     });
+  }
+
+  /** True when the chat has a queued LINE job that is not folded into another job (a free-mode job does not count). Read only. */
+  async hasQueuedLineJobs(key: WritableConversationKey): Promise<boolean> {
+    const result = await this.pool.query<{ found: boolean }>(
+      `SELECT EXISTS (SELECT 1 FROM agent_jobs
+        WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3 AND source_type = 'line'
+          AND free_mode = false AND status = 'queued' AND folded_into IS NULL) AS found`,
+      [key.accountId, key.chatType, key.chatId]);
+    return result.rows[0]?.found === true;
   }
 
   async appendEvent(jobId: string, event: AgentEvent): Promise<void> {

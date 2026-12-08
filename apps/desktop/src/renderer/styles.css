@@ -481,6 +481,16 @@ span.avatar-placeholder{background:#e6ecea;color:#6c817d}
 .modal .extension-candidate{flex-direction:row;align-items:flex-start;justify-content:flex-start;text-align:left;margin:0}
 .modal .extension-candidate>input[type="checkbox"]{margin-top:3px}
 .modal .schedule-enabled{flex-direction:row;align-items:center;justify-content:flex-start;text-align:left;margin:0}
+.extension-toolbar{display:flex;align-items:center;gap:8px;margin-top:10px}
+.extension-toolbar select{flex:none}
+.extension-toolbar input{flex:1 1 auto;min-width:0}
+.extension-chat-list{max-height:320px;overflow-y:auto}
+.extension-chat-list>li+li{border-top:1px solid var(--border)}
+.modal .extension-chat-row{display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:10px;padding:8px 12px;margin:0;text-align:left;cursor:pointer}
+.modal .extension-chat-row:hover{background:var(--subtle)}
+.modal .extension-chat-row.selected{background:var(--subtle)}
+.extension-chat-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.extension-chat-row .badge{flex:none;margin-left:auto}
 .extension-detail{flex-basis:100%;overflow-wrap:anywhere}
 .extension-dialog{max-height:calc(100vh - 48px);overflow:auto}
 @media(max-width:640px){.extension-row{flex-direction:column;align-items:stretch}.extension-row-actions{justify-content:flex-end}.extension-pair{grid-template-columns:minmax(0,1fr)}}

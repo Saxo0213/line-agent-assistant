@@ -24,7 +24,7 @@ export const IPC_ACTION_CODES = [
   'listProjectFolders', 'chooseProjectFolder', 'bindProjectFolder', 'unbindProjectFolder',
   'listAgentSchedules', 'createAgentSchedule', 'updateAgentSchedule', 'deleteAgentSchedule', 'listAgentScheduleRuns', 'listAgentScheduleTargets', 'previewAgentScheduleNewMessages',
   'getAgentExtensions', 'saveAgentMcpServer', 'deleteAgentMcpServer', 'setAgentMcpServerEnabled', 'setAgentExtensionTools',
-  'listAgentMcpImportCandidates', 'importAgentMcpServers',
+  'listAgentMcpImportCandidates', 'importAgentMcpServers', 'listAgentMcpServerChats', 'setAgentMcpServerChats',
   'getChatWorkNotes', 'getChatWorkNoteVersion', 'saveChatWorkNote',
   'listAgentTasks', 'getAgentTask',
   'listTodos', 'addTodo', 'updateTodo', 'setTodoPinned', 'getTodoOpenCount', 'getTodoAutoCapture', 'setTodoAutoCapture',

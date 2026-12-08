@@ -62,9 +62,7 @@ describe('AgentService folded jobs', () => {
     expect(settleCalls).toEqual(['lead']);
     expect(lifecycle).toContainEqual(['f1', 'completed']);
     expect(lifecycle).toContainEqual(['f2', 'completed']);
-    for (const [jobId, messageId] of [['lead', '101'], ['f1', '102'], ['f2', '103']] as const) {
-      expect(reactions).toContainEqual([jobId, messageId, 'NICE']);
-      expect(reactions).toContainEqual([jobId, messageId, 'UNDO']);
-    }
+    // One status message for the chat: the newest folded message carries NICE, then UNDO. The followers have no reaction of their own.
+    expect(reactions).toEqual([['lead', '103', 'NICE'], ['lead', '103', 'UNDO']]);
   });
 });
