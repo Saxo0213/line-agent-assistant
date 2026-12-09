@@ -1,137 +1,168 @@
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AttachmentStorageService } from './attachment-storage-service.js';
+import { AttachmentStorageService, FIXED_DOWNLOAD_FOLDER_REPLY } from './attachment-storage-service.js';
 
-const oneFolder = (root: string, kind: 'classified' | 'default' = 'classified') => ({ folderId: 'folder-1', kind, root, description: '' });
+const folder = (folderId: string, kind: 'classified' | 'default', relativeRoot: string) =>
+  ({ folderId, kind, root: '', description: '', placement: 'chat_attachments' as const, relativeRoot });
+const defaultFolder = folder('default-1', 'default', '');
+const noBackfill = { listBackfillChatPage: vi.fn().mockResolvedValue({ chats: [], next: null }), listRecoveryChats: vi.fn().mockResolvedValue([]) };
 
-describe('AttachmentStorageService folder command', () => {
+describe('AttachmentStorageService folder rules', () => {
   let directory: string | undefined;
   afterEach(async () => { if (directory) await rm(directory, { recursive: true, force: true }); directory = undefined; });
 
-  it('returns after persisting the root while historical pagination continues in the background', async () => {
-    directory = await mkdtemp(path.join(tmpdir(), 'line-secondary-root-'));
-    const root = path.join(directory, 'secondary');
-    await mkdir(root);
-    let finishAdmission!: () => void;
-    const admission = new Promise<void>((resolve) => { finishAdmission = resolve; });
-    const repository = {
-      addFolder: vi.fn().mockResolvedValue({ folder: oneFolder(root), folders: [oneFolder(root)] }),
-      admitReadyPage: vi.fn().mockReturnValue(admission),
-      claimJobs: vi.fn().mockResolvedValue([]),
-      releaseClaim: vi.fn(),
-      listRecoveryChats: vi.fn().mockResolvedValue([]),
-    };
-    const onError = vi.fn();
-    const service = new AttachmentStorageService({
-      repository: repository as never,
-      messages: { getAttachment: vi.fn() } as never,
-      attachmentRoot: path.join(directory, 'primary'),
-      onError,
-    });
-    try {
-      const reply = await Promise.race([
-        service.executeFolderCommand({ accountId: 'account', chatType: 'group', chatId: 'chat' }, 'admin',
-          { type: 'folder', action: 'temp_set', path: root }),
-        new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error('folder command waited for backfill')), 250)),
-      ]);
-      expect(reply, String(onError.mock.calls[0]?.[0])).toContain('歷史附件正在背景補複製');
-      expect(onError).not.toHaveBeenCalled();
-      expect(repository.addFolder).toHaveBeenCalledOnce();
-      expect(repository.admitReadyPage).toHaveBeenCalledOnce();
-    } finally {
-      finishAdmission();
-      await service.shutdown();
+  it('answers every /folder temp form with the fixed reply and changes nothing', async () => {
+    const repository = { addFolder: vi.fn(), removeFolder: vi.fn(), retryFailed: vi.fn(), claimJobs: vi.fn().mockResolvedValue([]) };
+    const service = new AttachmentStorageService({ repository: repository as never, messages: { getAttachment: vi.fn() } as never, attachmentRoot: path.join(tmpdir(), 'primary') });
+    const key = { accountId: 'account', chatType: 'group' as const, chatId: 'chat' };
+    for (const command of [{ action: 'temp_show' }, { action: 'temp_off' }, { action: 'temp_retry' }, { action: 'temp_set', path: 'D:\\x' }] as const) {
+      expect(await service.executeFolderCommand(key, 'admin', { type: 'folder', ...command } as never)).toBe(FIXED_DOWNLOAD_FOLDER_REPLY);
     }
-  });
-
-  (process.platform === 'win32' && process.env.SystemRoot ? it : it.skip)('rejects the canonical Windows system root before persistence or copy admission', async () => {
-    const repository = {
-      addFolder: vi.fn(),
-      admitReadyPage: vi.fn(),
-      claimJobs: vi.fn().mockResolvedValue([]),
-    };
-    const service = new AttachmentStorageService({ repository: repository as never,
-      messages: { getAttachment: vi.fn() } as never, attachmentRoot: path.join(tmpdir(),'primary') });
-    const reply = await service.executeFolderCommand({ accountId: 'account', chatType: 'direct', chatId: 'peer' }, 'admin',
-      { type: 'folder', action: 'temp_set', path: process.env.SystemRoot! });
-    expect(reply).toContain('設定失敗');
+    expect(FIXED_DOWNLOAD_FOLDER_REPLY).toBe('下載資料夾已固定為本聊天室資料夾的「附件」');
     expect(repository.addFolder).not.toHaveBeenCalled();
-    expect(repository.admitReadyPage).not.toHaveBeenCalled();
+    expect(repository.removeFolder).not.toHaveBeenCalled();
+    expect(repository.retryFailed).not.toHaveBeenCalled();
     await service.shutdown();
   });
 
-  it('returns a stable error code from addFolder and writes nothing', async () => {
-    directory = await mkdtemp(path.join(tmpdir(), 'line-secondary-code-'));
-    const repository = { addFolder: vi.fn(), setDefaultRoot: vi.fn(), admitReadyPage: vi.fn(), claimJobs: vi.fn().mockResolvedValue([]) };
-    // The primary root exists, so its real path matches the real path of the parent folder.
-    await mkdir(path.join(directory, 'primary'));
+  it('adds a folder by name inside 附件 and refuses absolute paths, invalid names and a fixed default folder', async () => {
+    directory = await mkdtemp(path.join(tmpdir(), 'line-attachments-name-'));
+    const attachments = path.join(directory, 'attachments');
+    await mkdir(attachments);
+    const added = folder('folder-1', 'classified', 'invoices/2026');
+    const repository = {
+      ensureChatAttachmentsFolder: vi.fn().mockResolvedValue(defaultFolder),
+      listFolders: vi.fn().mockResolvedValue([defaultFolder]),
+      addFolder: vi.fn().mockResolvedValue({ folder: added, folders: [defaultFolder, added] }),
+      setDefaultRoot: vi.fn(), admitReadyPage: vi.fn(), claimJobs: vi.fn().mockResolvedValue([]),
+    };
     const onError = vi.fn();
-    const service = new AttachmentStorageService({ repository: repository as never,
-      messages: { getAttachment: vi.fn() } as never, attachmentRoot: path.join(directory, 'primary'), onError });
-    const key = { accountId: 'account', chatType: 'direct' as const, chatId: 'peer' };
-    expect(await service.addFolder(key, 'relative/folder')).toEqual({ ok: false, code: 'NOT_ABSOLUTE' });
-    expect(await service.addFolder(key, path.join(directory, 'missing'))).toEqual({ ok: false, code: 'NOT_DIRECTORY' });
-    expect(await service.setDefaultFolder(key, directory)).toEqual({ ok: false, code: 'PROTECTED_FOLDER' });
+    const service = new AttachmentStorageService({ repository: repository as never, messages: { getAttachment: vi.fn() } as never,
+      attachmentRoot: path.join(directory, 'primary'), chatAttachmentsRoot: async () => attachments, onError });
+    const key = { accountId: 'account', chatType: 'group' as const, chatId: 'chat' };
+    const result = await service.addFolder(key, 'invoices/2026', ' bills ');
+    expect(result).toMatchObject({ ok: true, count: 1, folderId: 'folder-1', backfill: false });
+    expect(repository.addFolder).toHaveBeenCalledWith(key, 'invoices/2026', 'bills');
+    expect((await stat(path.join(attachments, 'invoices', '2026'))).isDirectory()).toBe(true);
+    repository.addFolder.mockClear();
+    for (const absolute of [path.join(directory, 'other'), 'C:\\Data', '\\\\server\\share']) expect(await service.addFolder(key, absolute)).toEqual({ ok: false, code: 'FIXED_FOLDER' });
+    for (const bad of ['..', 'a/../b', 'bad:name', 'con']) expect(await service.addFolder(key, bad)).toEqual({ ok: false, code: 'INVALID_FOLDER' });
+    expect(await service.setDefaultFolder(key, directory)).toEqual({ ok: false, code: 'FIXED_FOLDER' });
     expect(repository.addFolder).not.toHaveBeenCalled();
     expect(repository.setDefaultRoot).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
     await service.shutdown();
   });
 
-  it.skipIf(process.platform !== 'win32')('accepts a network path of a real share, stores the network form, and still refuses device paths and a path without a share', async () => {
-    directory = await mkdtemp(path.join(tmpdir(), 'line-secondary-unc-'));
-    await mkdir(path.join(directory, 'primary'));
-    await mkdir(path.join(directory, 'share'));
-    const unc = (value: string) => `\\\\localhost\\${value[0]}$${value.slice(2)}`;
-    const share = unc(path.join(directory, 'share'));
-    const reachable = (await import('node:fs')).existsSync(share);
-    const repository = { addFolder: vi.fn().mockImplementation(async (_key: unknown, root: string) => ({ folder: oneFolder(root), folders: [oneFolder(root)] })),
-      setDefaultRoot: vi.fn(), admitReadyPage: vi.fn().mockResolvedValue({ selected: 0, lastAttachmentId: null }), claimJobs: vi.fn().mockResolvedValue([]) };
-    const service = new AttachmentStorageService({ repository: repository as never,
-      messages: { getAttachment: vi.fn() } as never, attachmentRoot: path.join(directory, 'primary') });
+  it('maps a repository INVALID_FOLDER refusal to its code', async () => {
+    directory = await mkdtemp(path.join(tmpdir(), 'line-attachments-invalid-'));
+    const { AttachmentStorageFolderError } = await import('@line-agent/database');
+    const repository = {
+      ensureChatAttachmentsFolder: vi.fn().mockResolvedValue(defaultFolder), listFolders: vi.fn().mockResolvedValue([defaultFolder]),
+      addFolder: vi.fn().mockRejectedValue(new AttachmentStorageFolderError('INVALID_FOLDER')), claimJobs: vi.fn().mockResolvedValue([]),
+    };
+    const service = new AttachmentStorageService({ repository: repository as never, messages: { getAttachment: vi.fn() } as never,
+      attachmentRoot: path.join(directory, 'primary'), chatAttachmentsRoot: async () => directory! });
+    expect(await service.addFolder({ accountId: 'account', chatType: 'direct', chatId: 'peer' }, 'ok')).toEqual({ ok: false, code: 'INVALID_FOLDER' });
+    await service.shutdown();
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a link inside 附件 and creates nothing outside', async () => {
+    directory = await mkdtemp(path.join(tmpdir(), 'line-attachments-link-'));
+    const attachments = path.join(directory, 'attachments');
+    const outside = path.join(directory, 'outside');
+    await mkdir(attachments);
+    await mkdir(outside);
+    await symlink(outside, path.join(attachments, 'link'));
+    const repository = { ensureChatAttachmentsFolder: vi.fn().mockResolvedValue(defaultFolder), listFolders: vi.fn().mockResolvedValue([defaultFolder]),
+      addFolder: vi.fn(), claimJobs: vi.fn().mockResolvedValue([]) };
+    const service = new AttachmentStorageService({ repository: repository as never, messages: { getAttachment: vi.fn() } as never,
+      attachmentRoot: path.join(directory, 'primary'), chatAttachmentsRoot: async () => attachments });
+    expect(await service.addFolder({ accountId: 'account', chatType: 'direct', chatId: 'peer' }, 'link/escape')).toEqual({ ok: false, code: 'REPARSE_POINT' });
+    await expect(stat(path.join(outside, 'escape'))).rejects.toThrow();
+    expect(repository.addFolder).not.toHaveBeenCalled();
+    await service.shutdown();
+  });
+
+  it('walks the backfill pages with the cursor, ensures the default folder and marks the chat after the last page', async () => {
+    const chatA = { accountId: 'account', chatType: 'group' as const, chatId: 'chat-a' };
+    const chatB = { accountId: 'account', chatType: 'direct' as const, chatId: 'chat-b' };
+    const repository = {
+      listBackfillChatPage: vi.fn().mockResolvedValueOnce({ chats: [chatA], next: chatA }).mockResolvedValueOnce({ chats: [chatB], next: null }),
+      ensureChatAttachmentsFolder: vi.fn().mockResolvedValue(defaultFolder),
+      listRecoveryChats: vi.fn().mockResolvedValue([]),
+      admitReadyPage: vi.fn().mockResolvedValue({ selected: 0, lastAttachmentId: null }),
+      markBackfilled: vi.fn().mockResolvedValue(true),
+      claimJobs: vi.fn().mockResolvedValue([]),
+    };
+    const service = new AttachmentStorageService({ repository: repository as never, messages: { getAttachment: vi.fn() } as never, attachmentRoot: path.join(tmpdir(), 'primary') });
+    service.start();
+    await vi.waitFor(() => expect(repository.markBackfilled).toHaveBeenCalledTimes(2));
+    expect(repository.listBackfillChatPage).toHaveBeenNthCalledWith(1, null, expect.any(Number));
+    expect(repository.listBackfillChatPage).toHaveBeenNthCalledWith(2, chatA, expect.any(Number));
+    expect(repository.admitReadyPage).toHaveBeenCalledWith(chatA, 'default-1', 'secondary', null, 200);
+    expect(repository.markBackfilled).toHaveBeenCalledWith(chatB, 'default-1');
+    await service.shutdown();
+  });
+
+  it('recovers old year/month paths at startup for chats that are already backfilled', async () => {
+    const chat = { accountId: 'account', chatType: 'group' as const, chatId: 'old-chat' };
+    const repository = {
+      listBackfillChatPage: vi.fn().mockResolvedValue({ chats: [], next: null }),
+      listRecoveryChats: vi.fn().mockResolvedValue([chat]),
+      admitReadyPage: vi.fn().mockResolvedValue({ selected: 0, lastAttachmentId: null }),
+      claimJobs: vi.fn().mockResolvedValue([]),
+    };
+    const service = new AttachmentStorageService({ repository: repository as never, messages: { getAttachment: vi.fn() } as never, attachmentRoot: path.join(tmpdir(), 'primary') });
+    service.start();
+    await vi.waitFor(() => expect(repository.admitReadyPage).toHaveBeenCalledWith(chat, null, 'reclassify', null, 200));
+    await service.shutdown();
+  });
+
+  it('does not mark a chat when the history walk fails', async () => {
+    const chat = { accountId: 'account', chatType: 'direct' as const, chatId: 'chat' };
+    const repository = {
+      listBackfillChatPage: vi.fn().mockResolvedValue({ chats: [chat], next: null }), listRecoveryChats: vi.fn().mockResolvedValue([]),
+      ensureChatAttachmentsFolder: vi.fn().mockResolvedValue(defaultFolder),
+      admitReadyPage: vi.fn().mockRejectedValue(new Error('database down')),
+      markBackfilled: vi.fn(), claimJobs: vi.fn().mockResolvedValue([]),
+    };
+    const onError = vi.fn();
+    const service = new AttachmentStorageService({ repository: repository as never, messages: { getAttachment: vi.fn() } as never, attachmentRoot: path.join(tmpdir(), 'primary'), onError });
+    service.start();
+    await vi.waitFor(() => expect(onError).toHaveBeenCalled());
+    expect(repository.markBackfilled).not.toHaveBeenCalled();
+    await service.shutdown();
+  });
+
+  it('admits a new attachment to 附件 even when the chat had no folder row before', async () => {
+    const repository = {
+      ensureChatAttachmentsFolder: vi.fn().mockResolvedValue(defaultFolder),
+      listFolders: vi.fn().mockResolvedValue([defaultFolder]),
+      admitReadyAttachment: vi.fn().mockResolvedValue(true),
+      claimJobs: vi.fn().mockResolvedValue([]),
+    };
+    const service = new AttachmentStorageService({ repository: repository as never, messages: { getAttachment: vi.fn() } as never, attachmentRoot: path.join(tmpdir(), 'primary') });
     const key = { accountId: 'account', chatType: 'direct' as const, chatId: 'peer' };
-    for (const bad of ['\\\\?\\C:\\Data', '\\\\.\\C:\\Data', '\\\\server', '\\\\server\\']) expect(await service.addFolder(key, bad)).toEqual({ ok: false, code: 'NOT_ABSOLUTE' });
-    if (reachable) {
-      const result = await service.addFolder(key, share);
-      expect(result).toMatchObject({ ok: true });
-      expect(repository.addFolder).toHaveBeenCalledWith(key, expect.stringMatching(/^\\\\localhost\\[A-Za-z]\$\\/i));
-      // The administrative share of this computer is checked as the local path, so it cannot reach a protected folder.
-      expect(await service.addFolder(key, unc(process.env.SystemRoot ?? 'C:\\Windows'))).toEqual({ ok: false, code: 'PROTECTED_FOLDER' });
-    }
+    await service.onPrimaryReady(key, 'attachment-1');
+    expect(repository.ensureChatAttachmentsFolder).toHaveBeenCalledWith(key);
+    expect(repository.admitReadyAttachment).toHaveBeenCalledWith(key, 'attachment-1', 'default-1');
     await service.shutdown();
   });
 
-  it('keeps the current chat workspace exception for a temp directory inside its own chat folder', async () => {
-    directory = await mkdtemp(path.join(tmpdir(), 'line-secondary-workspace-'));
-    const workspace = path.join(directory,'workspace');
-    const ownChatFolder = path.join(workspace,'chats','group-chat');
-    const root = path.join(ownChatFolder,'temp');
-    await mkdir(root,{recursive:true});
-    const repository = { addFolder: vi.fn().mockResolvedValue({ folder: oneFolder(root), folders: [oneFolder(root)] }),
-      admitReadyPage: vi.fn().mockResolvedValue({selected:0,lastAttachmentId:null}), claimJobs: vi.fn().mockResolvedValue([]) };
-    const service = new AttachmentStorageService({ repository:repository as never,messages:{getAttachment:vi.fn()} as never,
-      attachmentRoot:path.join(directory,'primary'),workspaceRoot:async()=>workspace,ownChatWorkspaceFolder:async()=>ownChatFolder });
-    const reply=await service.executeFolderCommand({accountId:'account',chatType:'group',chatId:'chat'},'admin',
-      {type:'folder',action:'temp_set',path:root});
-    expect(reply).toContain('已新增本聊天室第二儲存位置');
-    expect(repository.addFolder).toHaveBeenCalledOnce();
-    await service.shutdown();
-  });
-
-  it('lets an idle chat change its root while another chat copy remains held', async () => {
+  it('lets an idle chat change its folders while another chat copy remains held', async () => {
     let finishLookup!: (value: null) => void;
     let lookupStarted!: () => void;
     const lookupGate = new Promise<null>((resolve) => { finishLookup = resolve; });
     const started = new Promise<void>((resolve) => { lookupStarted = resolve; });
     const chatA = { accountId: 'account', chatType: 'group' as const, chatId: 'chat-a' };
-    const chatB = { accountId: 'account', chatType: 'group' as const, chatId: 'chat-b' };
     const jobB = { accountId: 'account', chatType: 'group', chatId: 'chat-b', attachmentId: 'attachment-b',
       targetKind: 'secondary', generation: 1, claimToken: 'claim-b' };
     const repository = {
-      claimJobs: vi.fn().mockResolvedValueOnce([jobB]).mockResolvedValue([]),
-      listRecoveryChats: vi.fn().mockResolvedValue([]),
-      listFolders: vi.fn().mockResolvedValue([oneFolder('C:/extra', 'default')]),
+      claimJobs: vi.fn().mockResolvedValueOnce([jobB]).mockResolvedValue([]), ...noBackfill,
+      listFolders: vi.fn().mockResolvedValue([defaultFolder, folder('folder-1', 'classified', 'a')]),
       removeFolder: vi.fn().mockResolvedValue({ remaining: [] }),
       failClaim: vi.fn().mockResolvedValue(undefined), releaseClaim: vi.fn().mockResolvedValue(undefined),
     };
@@ -141,11 +172,11 @@ describe('AttachmentStorageService folder command', () => {
     service.start();
     try {
       await started;
-      const reply = await Promise.race([
-        service.executeFolderCommand(chatA, 'admin', { type: 'folder', action: 'temp_off' }),
+      const result = await Promise.race([
+        service.removeFolder(chatA, 'folder-1'),
         new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error('idle chat waited on other chat')), 250)),
       ]);
-      expect(reply).toContain('已停用');
+      expect(result.ok).toBe(true);
       expect(repository.removeFolder).toHaveBeenCalledWith(chatA, 'folder-1');
       finishLookup(null);
       await service.shutdown();
@@ -155,7 +186,7 @@ describe('AttachmentStorageService folder command', () => {
     }
   });
 
-  it('drains an old-generation active job for the same chat before changing its root', async () => {
+  it('drains an old-generation active job for the same chat before removing a folder', async () => {
     let finishLookup!: (value: null) => void;
     let lookupStarted!: () => void;
     const lookupGate = new Promise<null>((resolve) => { finishLookup = resolve; });
@@ -164,9 +195,8 @@ describe('AttachmentStorageService folder command', () => {
     const job = { accountId: 'account', chatType: 'direct', chatId: 'peer', attachmentId: 'attachment-a',
       targetKind: 'secondary', generation: 1, claimToken: 'claim-a' };
     const repository = {
-      claimJobs: vi.fn().mockResolvedValueOnce([job]).mockResolvedValue([]),
-      listRecoveryChats: vi.fn().mockResolvedValue([]),
-      listFolders: vi.fn().mockResolvedValue([oneFolder('C:/extra', 'default')]),
+      claimJobs: vi.fn().mockResolvedValueOnce([job]).mockResolvedValue([]), ...noBackfill,
+      listFolders: vi.fn().mockResolvedValue([defaultFolder, folder('folder-1', 'classified', 'a')]),
       removeFolder: vi.fn().mockResolvedValue({ remaining: [] }),
       failClaim: vi.fn().mockResolvedValue(undefined), completeClaim: vi.fn(), releaseClaim: vi.fn().mockResolvedValue(undefined),
     };
@@ -176,11 +206,11 @@ describe('AttachmentStorageService folder command', () => {
     service.start();
     try {
       await started;
-      const change = service.executeFolderCommand(chat, 'admin', { type: 'folder', action: 'temp_off' });
+      const change = service.removeFolder(chat, 'folder-1');
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(repository.removeFolder).not.toHaveBeenCalled();
       finishLookup(null);
-      expect(await change).toContain('已停用');
+      expect((await change).ok).toBe(true);
       expect(repository.completeClaim).not.toHaveBeenCalled();
       expect(repository.removeFolder).toHaveBeenCalledOnce();
     } finally {
@@ -199,10 +229,9 @@ describe('AttachmentStorageService folder command', () => {
     const job = { accountId: 'account', chatType: 'group', chatId: 'chat-a', attachmentId: 'attachment-a',
       targetKind: 'secondary', generation: 1, claimToken: 'claim-a' };
     const repository = {
-      claimJobs: vi.fn().mockImplementationOnce(() => { claimRequestStarted(); return claimRequest; }).mockResolvedValue([]),
-      listRecoveryChats: vi.fn().mockResolvedValue([]),
+      claimJobs: vi.fn().mockImplementationOnce(() => { claimRequestStarted(); return claimRequest; }).mockResolvedValue([]), ...noBackfill,
       releaseClaim: vi.fn().mockImplementation(async () => { events.push('release'); }),
-      listFolders: vi.fn().mockResolvedValue([oneFolder('C:/extra', 'default')]),
+      listFolders: vi.fn().mockResolvedValue([defaultFolder, folder('folder-1', 'classified', 'a')]),
       removeFolder: vi.fn().mockImplementation(async () => { events.push('setting'); return { remaining: [] }; }),
     };
     const getAttachment = vi.fn();
@@ -211,11 +240,11 @@ describe('AttachmentStorageService folder command', () => {
     service.start();
     try {
       await started;
-      const change = service.executeFolderCommand(chat, 'admin', { type: 'folder', action: 'temp_off' });
+      const change = service.removeFolder(chat, 'folder-1');
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(repository.removeFolder).not.toHaveBeenCalled();
       finishClaimRequest([job]);
-      expect(await change).toContain('已停用');
+      expect((await change).ok).toBe(true);
       expect(repository.releaseClaim).toHaveBeenCalledWith(job);
       expect(getAttachment).not.toHaveBeenCalled();
       expect(events).toEqual(['release', 'setting']);

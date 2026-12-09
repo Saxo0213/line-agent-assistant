@@ -4,7 +4,7 @@
 // It sets no argument, header, timer, retry or request that linejs does not set in the same flow.
 // The engine files call only `Client` (through `client`) and this class. No other file reads the linejs `BaseClient`.
 import { BaseClient } from '@evex/linejs/base';
-import { Chat, Client, TalkMessage } from '@evex/linejs';
+import { Chat, Client, SquareChat, TalkMessage } from '@evex/linejs';
 import { trafficLabel } from './traffic-log.js';
 
 export type LinejsFetchOption = ConstructorParameters<typeof BaseClient>[0]['fetch'];
@@ -152,6 +152,32 @@ export class LinejsFullClient {
   }
   /** linejs `base.talk.unsendMessage({ messageId })` (cli/src/commands/messages.ts:103). */
   unsend(messageId: string) { return this.#base.talk.unsendMessage({ messageId }); }
+
+  // ---- community (Square) writes: native linejs methods only ----
+
+  /**
+   * linejs `base.square.sendMessage({ squareChatMid, text, contentMetadata, relatedMessageId })` (base/service/square/mod.ts:131),
+   * the call of `SquareChat.sendMessage` (client/features/square/mod.ts:92-107). linejs sets the REPLY relation from `relatedMessageId`.
+   */
+  squareSend(args: Parameters<BaseClient['square']['sendMessage']>[0]) { return this.#base.square.sendMessage(args); }
+  /**
+   * `SquareChat.sendImage` (client/features/square/mod.ts:122-145): an OBS upload without `oid`, so that
+   * LINE creates the message itself. The SquareChat object is built from the chat MID only; its constructor makes no request.
+   * The linejs method gives no reply relation and no message id (only the OBS object id).
+   */
+  squareSendImage(squareChatMid: string, data: Blob, filename: string) {
+    const chat = new SquareChat({ client: this.#client, raw: { squareChatMid } as never });
+    return chat.sendImage(data, filename);
+  }
+  /** linejs `base.square.unsendMessage({ messageId, squareChatMid })` (base/service/square/mod.ts:459), as `SquareMessage.unsend` (client/features/message/square.ts:147). */
+  squareUnsend(args: Parameters<BaseClient['square']['unsendMessage']>[0]) { return this.#base.square.unsendMessage(args); }
+  /**
+   * linejs `base.square.reactToMessage({ request: { reqSeq: 0, reactionType, messageId, squareChatMid } })` (base/service/square/mod.ts:69),
+   * the call of `SquareMessage.react` (client/features/message/square.ts:102-111).
+   */
+  squareReact(args: Parameters<BaseClient['square']['reactToMessage']>[0]) { return this.#base.square.reactToMessage(args); }
+  /** linejs `base.square.getSquareChat({ squareChatMid })` (base/service/square/mod.ts), the raw reply of `SquareChat.update`. */
+  squareChat(squareChatMid: string) { return this.#base.square.getSquareChat({ squareChatMid }); }
 
   // ---- relation ----
 

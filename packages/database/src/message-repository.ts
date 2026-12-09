@@ -3,7 +3,7 @@ import { currentRoleAccountSql } from './account-ref.js';
 import { captureScheduleForward } from './schedule-forward-repository.js';
 import { captureTaskTriggersSafely } from './agent-task-repository.js';
 import { captureTodoSafely } from './todo-repository.js';
-import { ArchiveInboundEnvelopeSchema, SQUARE_BATCH_MAX_ENVELOPES, type ArchiveInboundEnvelope, InboundEnvelopeSchema, normalizeMentionRanges, ReadReceiptSchema, type ReadReceiptDto, UnsendSchema, type UnsendDto, TalkCursorV1Schema, type MessageContent, type AgentProvider, type ConversationKey, type InboundEnvelope, type JsonValue, type LineWorkerEvent, type McpActiveChat, type McpMessageRecord, type McpTargetSummary, type MessageSearchScope, type MentionRange, type TalkCursorV1Dto } from '@line-agent/contracts';
+import { ArchiveInboundEnvelopeSchema, SQUARE_BATCH_MAX_ENVELOPES, type ArchiveInboundEnvelope, TalkInboundEnvelopeSchema, normalizeMentionRanges, ReadReceiptSchema, type ReadReceiptDto, UnsendSchema, type UnsendDto, TalkCursorV1Schema, type MessageContent, type AgentProvider, type ConversationKey, type InboundEnvelope, type JsonValue, type LineWorkerEvent, type McpActiveChat, type McpMessageRecord, type McpTargetSummary, type MessageSearchScope, type MentionRange, type TalkCursorV1Dto } from '@line-agent/contracts';
 import type { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
 import { parseLineStickerDescriptor, type StickerDescriptor } from './sticker-descriptor.js';
 import { CONVERSATION_TITLE_SQL, MEMBER_NAME_SQL, NAME_RESOLUTION_GROUP_COLUMNS, nameFragments, ownMessageSql, PEER_CONTACT_JOIN, SENDER_CONTACT_JOIN, SENDER_NAME_SQL, upsertLineContacts, type LineContactInput } from './name-resolution.js';
@@ -36,7 +36,14 @@ function parseRecallOriginal(value: unknown): NativeSourceEnvelope | null {
 }
 
 
-import { lockAndCheckAgentAuthorization, type AgentAdmissionAuthorization } from './agent-authorization.js';
+import { lockAndCheckAgentAuthorization, lockAndCheckCommunityPrimaryAdmin, type AgentAdmissionAuthorization } from './agent-authorization.js';
+
+/**
+ * The part of a worker batch that admission, route recording and the route lookup read. A Talk batch fits it, and so does the
+ * set of live community (Square) envelopes of one square batch, which has no Talk cursor.
+ */
+export type AdmissionBatch = Pick<Extract<LineWorkerEvent, { type: 'batch' }>, 'accountId' | 'workerInstanceId' | 'controlEpoch'>
+  & { envelopes: readonly InboundEnvelope[] };
 export type { AgentAdmissionAuthorization };
 
 /** Layer 2 at insert time: content, rule version and reply id bridged from the live raw inside the insert transaction. */
@@ -61,7 +68,9 @@ function systemLoginObservation(envelope: InboundEnvelope, receipt?: { controlEp
 export type SquareCursorState = Readonly<{ syncToken: string; lastBatchId: string | null; lastDigest: string | null }>;
 export type SquareBatchInput = Readonly<{
   accountId: string; batchId: string; tokenBefore: string | null; tokenAfter: string;
-  envelopes: readonly ArchiveInboundEnvelope[]; titles?: readonly { chatId: string; title: string }[];
+  envelopes: readonly ArchiveInboundEnvelope[];
+  /** `squareMid` (the community, s...) and `ownMemberMid` (this account's member in it, p...) come from the same getSquareChat read as the title. */
+  titles?: readonly { chatId: string; title?: string | undefined; squareMid?: string | undefined; ownMemberMid?: string | undefined }[];
   /** When given, the worker lease must match the account binding, as for a Talk batch. */
   lease?: Readonly<{ workerInstanceId: string; controlEpoch: number }>;
 }>;
@@ -424,8 +433,11 @@ Promise<{ current: boolean; mode: string | null }> {
 }
 
 /** True when no Primary Admin sender is required, or when that sender is still bound as Primary Admin of the Agent role. */
-async function isPrimaryAdminStillBound(client: PoolClient, accountId: string, primaryAdminSenderId: string | undefined): Promise<boolean> {
+async function isPrimaryAdminStillBound(client: PoolClient, accountId: string, primaryAdminSenderId: string | undefined,
+  chatType: ConversationKey['chatType'], chatId: string): Promise<boolean> {
   if (primaryAdminSenderId === undefined) return true;
+  // A community sender is a Square member: the mark PRIMARY_ADMIN of its ACTIVE grant is the binding.
+  if (chatType === 'community') return lockAndCheckCommunityPrimaryAdmin(client, accountId, chatId, primaryAdminSenderId);
   return (await client.query(
     `SELECT 1 FROM account_administrators WHERE agent_role='AGENT' AND role='PRIMARY_ADMIN' AND user_id=$2
        AND ${currentRoleAccountSql('$1', 'AGENT')} FOR SHARE OF account_administrators`,
@@ -510,6 +522,10 @@ export class MessageRepository {
   private pendingAttachmentConnections = 0;
   private readonly pendingReadFences = new Set<Promise<void>>();
   private static readonly MAX_PENDING_ATTACHMENT_CONNECTIONS = 4;
+  /** Each attachment recovery transaction reads at most this number of rows. */
+  private static readonly ATTACHMENT_RECOVERY_PAGE_SIZE = 500;
+  /** Maximum number of candidate ids that one `recoverAttachments` call returns. */
+  private static readonly ATTACHMENT_CANDIDATE_LIMIT = 256;
   constructor(private readonly pool: Pool) {}
 
   private async boundedRead<T extends QueryResultRow>(query: string, values: unknown[] = [], timeoutMs = 2000): Promise<QueryResult<T>> {
@@ -565,7 +581,7 @@ export class MessageRepository {
 
   private async withAttachmentTransaction<T>(operation: (client: PoolClient) => Promise<T>): Promise<T> {
     if (this.pendingAttachmentConnections >= MessageRepository.MAX_PENDING_ATTACHMENT_CONNECTIONS) {
-      throw new Error('Attachment database connection admission limit exceeded');
+      throw Object.assign(new Error('Attachment database connection admission limit exceeded'), { code: 'ATTACHMENT_DB_ADMISSION_LIMIT' });
     }
     this.pendingAttachmentConnections += 1;
     let client: PoolClient | undefined;
@@ -587,7 +603,8 @@ export class MessageRepository {
     });
     let timer: ReturnType<typeof setTimeout> | undefined;
     let rejectDeadline!: (error: Error) => void;
-    const deadlineError = new Error('Attachment database transaction deadline exceeded');
+    // The code reaches the audit detail (`code:<CODE>`) through diagnosticFailure.
+    const deadlineError = Object.assign(new Error('Attachment database transaction deadline exceeded'), { code: 'ATTACHMENT_DB_DEADLINE' });
     const deadline = new Promise<never>((_resolve, reject) => { rejectDeadline = reject; });
     timer = setTimeout(() => {
       timedOut = true;
@@ -917,11 +934,23 @@ export class MessageRepository {
       await client.query(`INSERT INTO external_source_batches(source_id,account_id,generation,batch_id,payload_digest,result)
         VALUES ($1,$2,$3,$4,$5,'{}'::jsonb) ON CONFLICT(source_id,generation,batch_id) DO NOTHING`,
       [sourceId, input.accountId, generation, sourceBatchId, digest]);
-      for (const item of titles) await client.query(
-        `INSERT INTO conversations(account_id,chat_type,chat_id,title) VALUES($1,'community',$2,$3)
-         ON CONFLICT(account_id,chat_type,chat_id) DO UPDATE SET title=EXCLUDED.title,
-           updated_at=CASE WHEN conversations.title IS DISTINCT FROM EXCLUDED.title THEN now() ELSE conversations.updated_at END`,
-        [input.accountId, item.chatId, item.title]);
+      for (const item of titles) {
+        // The community id (s...) goes to native_metadata.communityId. A title or id that is absent keeps the stored value.
+        await client.query(
+          `INSERT INTO conversations(account_id,chat_type,chat_id,title,native_metadata)
+           VALUES($1,'community',$2,COALESCE($3::text,''),jsonb_build_object('midType',NULL::text,'parentChatId',NULL::text,'communityId',$4::text))
+           ON CONFLICT(account_id,chat_type,chat_id) DO UPDATE SET title=COALESCE($3::text,conversations.title),
+             native_metadata=CASE WHEN $4::text IS NULL THEN conversations.native_metadata
+               ELSE jsonb_set(conversations.native_metadata,'{communityId}',to_jsonb($4::text)) END,
+             updated_at=CASE WHEN conversations.title IS DISTINCT FROM COALESCE($3::text,conversations.title) THEN now() ELSE conversations.updated_at END`,
+          [input.accountId, item.chatId, item.title ?? null, item.squareMid ?? null]);
+        // The own member needs both ids. The row is replaced when LINE gives another member id for the community.
+        if (item.squareMid !== undefined && item.ownMemberMid !== undefined) await client.query(
+          `INSERT INTO community_own_members(account_id,square_mid,own_member_mid) VALUES($1,$2,$3)
+           ON CONFLICT(account_id,square_mid) DO UPDATE SET own_member_mid=EXCLUDED.own_member_mid,
+             updated_at=CASE WHEN community_own_members.own_member_mid IS DISTINCT FROM EXCLUDED.own_member_mid THEN now() ELSE community_own_members.updated_at END`,
+          [input.accountId, item.squareMid, item.ownMemberMid]);
+      }
       let inserted = 0;
       const observations: ExternalObservation[] = [];
       for (const envelope of envelopes) {
@@ -957,7 +986,7 @@ export class MessageRepository {
     }
   }
 
-  async admitLiveBatch(batch: Extract<LineWorkerEvent, { type: 'batch' }>, decisions: readonly RoutingDecision[], monitorReceipt?: ExternalMonitorAgentReceipt): Promise<{
+  async admitLiveBatch(batch: AdmissionBatch, decisions: readonly RoutingDecision[], monitorReceipt?: ExternalMonitorAgentReceipt): Promise<{
     jobIds: string[]; jobMessageIds: string[]; jobStatuses: NonNullable<IngestResult['jobStatus']>[]; primaryAdminActionMessageIds: string[];
     routeDecisions: RoutingDecision[];
   }> {
@@ -1004,7 +1033,8 @@ export class MessageRepository {
         }
         if (priorRoute.rowCount) continue;
         const requested = decisions[index]!;
-        const primaryAdminStillBound = await isPrimaryAdminStillBound(client, batch.accountId, requested.primaryAdminSenderId);
+        const primaryAdminStillBound = await isPrimaryAdminStillBound(client, batch.accountId, requested.primaryAdminSenderId,
+          envelope.chatType, envelope.chatId);
         const requestedAuthorization = requested.eligible || 'workspaceFailure' in requested ? requested.authorization : undefined;
         const grantAuthorized = requestedAuthorization ? await this.lockAndCheckAgentAuthorization(client, batch.accountId,
           envelope.chatType, envelope.chatId, envelope.senderId, requestedAuthorization) : true;
@@ -1059,7 +1089,7 @@ export class MessageRepository {
     if (!authority.current || authority.mode !== 'ACTIVE_CONTROL') return { kind: 'no_binding' };
     const decision = input.decision;
     const authorization = decision.authorization;
-    const primaryAdminBound = await isPrimaryAdminStillBound(client, input.accountId, decision.primaryAdminSenderId);
+    const primaryAdminBound = await isPrimaryAdminStillBound(client, input.accountId, decision.primaryAdminSenderId, input.chatType, input.chatId);
     const grantAuthorized = authorization ? await lockAndCheckAgentAuthorization(client, input.accountId, input.chatType, input.chatId, input.senderId, authorization) : true;
     if (!primaryAdminBound || !grantAuthorized) return { kind: 'not_authorized' };
     const failure = !decision.eligible && 'workspaceFailure' in decision ? decision.workspaceFailure : undefined;
@@ -1107,7 +1137,7 @@ export class MessageRepository {
     });
   }
 
-  async recordBatchRoutes(batch: Extract<LineWorkerEvent, { type: 'batch' }>, decisions: readonly RoutingDecision[], completedPrompts: ReadonlySet<string>): Promise<void> {
+  async recordBatchRoutes(batch: AdmissionBatch, decisions: readonly RoutingDecision[], completedPrompts: ReadonlySet<string>): Promise<void> {
     if (batch.envelopes.length !== decisions.length) throw new Error('One routing decision is required per envelope');
     for (const [index, envelope] of batch.envelopes.entries()) {
       if (envelope.ingestion.source !== 'live') continue;
@@ -1125,7 +1155,7 @@ export class MessageRepository {
     }
   }
 
-  async existingLiveRoutes(batch: Extract<LineWorkerEvent, { type: 'batch' }>): Promise<Set<string>> {
+  async existingLiveRoutes(batch: AdmissionBatch): Promise<Set<string>> {
     const messageIds = batch.envelopes.filter((envelope) => envelope.ingestion.source === 'live'
       && envelope.accountId === batch.accountId).map((envelope) => envelope.messageId);
     if (!messageIds.length) return new Set();
@@ -1167,7 +1197,7 @@ export class MessageRepository {
       [input.accountId, input.workerInstanceId, input.controlEpoch, input.afterObservationId ?? '', limit]);
     return result.rows.map((row) => {
       const recovery = row.recovery ?? {};
-      const parsed = InboundEnvelopeSchema.safeParse(recovery.envelope);
+      const parsed = TalkInboundEnvelopeSchema.safeParse(recovery.envelope);
       const receiptMode = recovery.receiptMode === 'ACTIVE_CONTROL' || recovery.receiptMode === 'MONITOR_ONLY' || recovery.receiptMode === 'PAUSED'
         ? recovery.receiptMode : 'PAUSED';
       const receiptControlEpoch = Number.isSafeInteger(recovery.controlEpoch) && Number(recovery.controlEpoch) >= 0
@@ -1981,28 +2011,91 @@ export class MessageRepository {
   }
 
   async recoverAttachments(accountId?: string, afterAttachmentId?: string, automaticAttemptLimit = 3): Promise<string[]> {
+    // The first call of a scan (no cursor) runs the paged expire and lease pass once. The pass is not part of the candidate transactions.
+    if (afterAttachmentId === undefined) await this.recoverAttachmentRows(accountId, automaticAttemptLimit);
+    const ids: string[] = [];
+    let cursor: string | null = afterAttachmentId ?? null;
+    while (ids.length < MessageRepository.ATTACHMENT_CANDIDATE_LIMIT) {
+      const page = await this.readAttachmentCandidatePage(accountId ?? null, cursor, automaticAttemptLimit);
+      for (const row of page) {
+        if (row.candidate) ids.push(row.attachment_id);
+        if (ids.length >= MessageRepository.ATTACHMENT_CANDIDATE_LIMIT) break;
+      }
+      if (page.length < MessageRepository.ATTACHMENT_RECOVERY_PAGE_SIZE) break;
+      cursor = page[page.length - 1]!.attachment_id;
+    }
+    return ids;
+  }
+
+  /**
+   * Read one keyset page (at most ATTACHMENT_RECOVERY_PAGE_SIZE rows) of `queued`/`failed` rows in attachment_id order.
+   * `candidate` is true when the row can start an automatic download now. The page has its own bounded transaction.
+   */
+  private async readAttachmentCandidatePage(accountId: string | null, afterAttachmentId: string | null, automaticAttemptLimit: number): Promise<Array<{
+    attachment_id: string; account_id: string; created_us: string; candidate: boolean;
+  }>> {
     return this.withAttachmentTransaction(async (client) => {
-      await this.recoverAttachmentRows(client, accountId, automaticAttemptLimit);
-      const result = await client.query<{ attachment_id: string }>(
-        `SELECT attachment_id FROM attachments WHERE status IN ('queued','failed')
-           AND ($1::text IS NULL OR account_id = $1)
-           AND ($2::uuid IS NULL OR attachment_id > $2::uuid)
-           AND NOT EXISTS (SELECT 1 FROM message_source_provenance p WHERE p.account_id=attachments.account_id
-             AND p.message_id=attachments.message_id AND p.origin='EXTERNAL_MONITOR')
-           AND retry_count < $3 AND retry_after IS DISTINCT FROM 'infinity'::timestamptz
-           AND COALESCE(expires_at, created_at + interval '7 days') > now()
-           AND (retry_after <= now() OR (status = 'queued' AND retry_after IS NULL) OR (retry_after IS NULL AND updated_at + LEAST(interval '300 seconds', interval '10 seconds' * power(2, GREATEST(retry_count - 1, 0))) <= now())) ORDER BY attachment_id LIMIT 256`, [accountId ?? null, afterAttachmentId ?? null, automaticAttemptLimit],
+      const result = await client.query<{ attachment_id: string; account_id: string; created_us: string; candidate: boolean }>(
+        `SELECT page.attachment_id, page.account_id, (extract(epoch FROM page.created_at) * 1000000)::bigint::text AS created_us,
+           (em.hit IS NULL
+           AND page.retry_count < $3::integer AND page.retry_after IS DISTINCT FROM 'infinity'::timestamptz
+           AND COALESCE(page.expires_at, page.created_at + interval '7 days') > now()
+           AND (page.retry_after <= now() OR (page.status = 'queued' AND page.retry_after IS NULL) OR (page.retry_after IS NULL AND page.updated_at + LEAST(interval '300 seconds', interval '10 seconds' * power(2, GREATEST(page.retry_count - 1, 0))) <= now()))) IS TRUE AS candidate
+         FROM (SELECT attachment_id, account_id, message_id, status, retry_count, retry_after, expires_at, created_at, updated_at
+           FROM attachments WHERE status IN ('queued','failed')
+             AND ($1::text IS NULL OR account_id = $1)
+             AND ($2::uuid IS NULL OR attachment_id > $2::uuid)
+           ORDER BY attachment_id LIMIT ${MessageRepository.ATTACHMENT_RECOVERY_PAGE_SIZE}) page
+         -- LIMIT 1 forces one index probe for each page row. A hashed anti-join would read all External Monitor provenance rows for each page.
+         LEFT JOIN LATERAL (SELECT 1 AS hit FROM message_source_provenance p WHERE p.account_id=page.account_id
+           AND p.message_id=page.message_id AND p.origin='EXTERNAL_MONITOR' LIMIT 1) em ON true
+         ORDER BY page.attachment_id`, [accountId, afterAttachmentId, automaticAttemptLimit],
       );
-      return result.rows.map((row) => row.attachment_id);
+      return result.rows;
     });
   }
 
-  private async recoverAttachmentRows(client: PoolClient, accountId?: string, automaticAttemptLimit = 3): Promise<void> {
+  /**
+   * One recovery pass: the expire check, then the lease recovery. Each runs in keyset pages by attachment_id,
+   * and each page is its own bounded transaction, so a large table never exceeds the transaction deadline.
+   */
+  private async recoverAttachmentRows(accountId: string | undefined, automaticAttemptLimit = 3): Promise<void> {
+    for (const phase of ['expire', 'lease'] as const) {
+      let cursor: string | null = null;
+      for (;;) {
+        const after: string | null = cursor;
+        const next: string | null = await this.withAttachmentTransaction((client) =>
+          this.recoverAttachmentRowsPage(client, phase, accountId ?? null, after, automaticAttemptLimit));
+        if (next === null) break;
+        cursor = next;
+      }
+    }
+  }
+
+  /** Select one page of rows for a phase and apply the phase UPDATE to the rows of the page. Returns the next cursor, or null at the end. */
+  private async recoverAttachmentRowsPage(client: PoolClient, phase: 'expire' | 'lease', accountId: string | null,
+    afterAttachmentId: string | null, automaticAttemptLimit: number): Promise<string | null> {
+    const size = MessageRepository.ATTACHMENT_RECOVERY_PAGE_SIZE;
+    const statuses = phase === 'expire' ? "'queued','failed'" : "'downloading'";
+    const page = await client.query<{ attachment_id: string }>(
+      `SELECT attachment_id FROM attachments WHERE status IN (${statuses})
+         AND ($1::text IS NULL OR account_id = $1) AND ($2::uuid IS NULL OR attachment_id > $2::uuid)
+       ORDER BY attachment_id LIMIT ${size}`, [accountId, afterAttachmentId],
+    );
+    const ids = page.rows.map((row) => row.attachment_id);
+    if (ids.length > 0) {
+      if (phase === 'expire') await this.expireAttachmentRows(client, accountId, ids);
+      else await this.recoverAttachmentLeases(client, accountId, ids, automaticAttemptLimit);
+    }
+    return ids.length < size ? null : ids[ids.length - 1]!;
+  }
+
+  private async expireAttachmentRows(client: PoolClient, accountId: string | null, ids: string[]): Promise<void> {
     await client.query(
       `UPDATE attachments SET status = 'expired', download_attempt_token = NULL, download_owner_id = NULL,
          download_worker_instance_id = NULL, download_worker_binding_epoch = NULL, download_lease_expires_at = NULL,
          error = COALESCE(NULLIF(error, ''), 'Attachment retry expired'), updated_at = now()
-       WHERE ($1::text IS NULL OR account_id = $1) AND status IN ('queued','failed')
+       WHERE ($1::text IS NULL OR account_id = $1) AND attachment_id = ANY($2::uuid[]) AND status IN ('queued','failed')
          AND ((expires_at IS NOT NULL AND expires_at <= now()) OR (NOT EXISTS (SELECT 1 FROM message_source_provenance p
            WHERE p.account_id=attachments.account_id AND p.message_id=attachments.message_id AND p.origin='EXTERNAL_MONITOR')
            AND created_at + interval '7 days' <= now())
@@ -2011,8 +2104,11 @@ export class MessageRepository {
              WHERE p.account_id=attachments.account_id AND p.message_id=attachments.message_id AND p.origin='EXTERNAL_MONITOR')
            AND EXISTS (SELECT 1 FROM messages m WHERE m.account_id=attachments.account_id AND m.chat_type=attachments.chat_type
              AND m.chat_id=attachments.chat_id AND m.message_id=attachments.message_id
-             AND m.occurred_at < now() - interval '7 days')))`, [accountId ?? null],
+             AND m.occurred_at < now() - interval '7 days')))`, [accountId, ids],
     );
+  }
+
+  private async recoverAttachmentLeases(client: PoolClient, accountId: string | null, ids: string[], automaticAttemptLimit: number): Promise<void> {
     await client.query(
       `UPDATE attachments a SET status = CASE WHEN a.expires_at <= now() THEN 'expired' ELSE 'failed' END,
          retry_after = CASE WHEN a.retry_after = 'infinity'::timestamptz THEN a.retry_after
@@ -2020,14 +2116,14 @@ export class MessageRepository {
            ELSE now() + LEAST(interval '300 seconds', interval '10 seconds' * power(2, GREATEST(a.retry_count - 1, 0))) END,
          download_attempt_token = NULL, download_owner_id = NULL, download_worker_instance_id = NULL, download_worker_binding_epoch = NULL,
          download_lease_expires_at = NULL, updated_at = now()
-       WHERE ($1::text IS NULL OR a.account_id = $1) AND a.status = 'downloading'
+       WHERE ($1::text IS NULL OR a.account_id = $1) AND a.attachment_id = ANY($3::uuid[]) AND a.status = 'downloading'
          AND (a.download_attempt_token IS NULL OR a.download_owner_id IS NULL OR a.download_lease_expires_at IS NULL
            OR a.download_lease_expires_at <= now() OR (a.download_worker_instance_id IS DISTINCT FROM '${OFFICIAL_BRIDGE_WORKER_ID}' AND NOT EXISTS (
            SELECT 1 FROM line_accounts owner
            WHERE owner.account_id = a.account_id AND owner.worker_instance_id = a.download_worker_instance_id
              AND owner.worker_binding_epoch = a.download_worker_binding_epoch
          )) OR NOT EXISTS (SELECT 1 FROM attachment_execution_owners attempt_owner
-           WHERE attempt_owner.owner_id = a.download_owner_id AND attempt_owner.revoked_at IS NULL))`, [accountId ?? null, automaticAttemptLimit],
+           WHERE attempt_owner.owner_id = a.download_owner_id AND attempt_owner.revoked_at IS NULL))`, [accountId, automaticAttemptLimit, ids],
     );
   }
 
@@ -2035,37 +2131,35 @@ export class MessageRepository {
     items: Array<{ accountId: string; attachmentId: string }>;
     hasMore: boolean;
   }> {
-    return this.withAttachmentTransaction(async (client) => {
-      await this.recoverAttachmentRows(client, undefined, automaticAttemptLimit);
-      const result = await client.query<{ account_id: string; attachment_id: string }>(
-        `SELECT accounts.account_id, candidate.attachment_id
-         FROM (SELECT DISTINCT account_id FROM attachments WHERE status IN ('queued','failed')
-           AND retry_count < $3::integer AND retry_after IS DISTINCT FROM 'infinity'::timestamptz
-           AND NOT EXISTS (SELECT 1 FROM message_source_provenance p WHERE p.account_id=attachments.account_id
-             AND p.message_id=attachments.message_id AND p.origin='EXTERNAL_MONITOR')
-           AND COALESCE(expires_at, created_at + interval '7 days') > now()
-           AND (retry_after <= now() OR (status = 'queued' AND retry_after IS NULL) OR (retry_after IS NULL AND updated_at + LEAST(interval '300 seconds', interval '10 seconds' * power(2, GREATEST(retry_count - 1, 0))) <= now()))
-           AND ($1::text IS NULL OR account_id > $1)) accounts
-         CROSS JOIN LATERAL (
-           SELECT attachment_id FROM attachments WHERE account_id = accounts.account_id
-             AND status IN ('queued','failed') AND retry_count < $3::integer AND retry_after IS DISTINCT FROM 'infinity'::timestamptz
-             AND NOT EXISTS (SELECT 1 FROM message_source_provenance p WHERE p.account_id=attachments.account_id
-               AND p.message_id=attachments.message_id AND p.origin='EXTERNAL_MONITOR')
-             AND COALESCE(expires_at, created_at + interval '7 days') > now() AND (retry_after <= now() OR (status = 'queued' AND retry_after IS NULL) OR (retry_after IS NULL AND updated_at + LEAST(interval '300 seconds', interval '10 seconds' * power(2, GREATEST(retry_count - 1, 0))) <= now()))
-           ORDER BY created_at, attachment_id LIMIT 1
-         ) candidate
-         ORDER BY accounts.account_id LIMIT $2`, [afterAccountId, Math.max(1, Math.min(64, limit)), automaticAttemptLimit],
-      );
-      const items = result.rows.map((row) => ({ accountId: row.account_id, attachmentId: row.attachment_id }));
-      const hasMore = items.length > 0 && Boolean((await client.query(
-        `SELECT 1 FROM attachments WHERE status IN ('queued','failed') AND retry_count < $2::integer AND retry_after IS DISTINCT FROM 'infinity'::timestamptz
-         AND NOT EXISTS (SELECT 1 FROM message_source_provenance p WHERE p.account_id=attachments.account_id
-           AND p.message_id=attachments.message_id AND p.origin='EXTERNAL_MONITOR')
-         AND COALESCE(expires_at, created_at + interval '7 days') > now() AND (retry_after <= now() OR (status = 'queued' AND retry_after IS NULL) OR (retry_after IS NULL AND updated_at + LEAST(interval '300 seconds', interval '10 seconds' * power(2, GREATEST(retry_count - 1, 0))) <= now()))
-         AND account_id > $1 LIMIT 1`, [items.at(-1)!.accountId, automaticAttemptLimit],
-      )).rowCount);
-      return { items, hasMore };
-    });
+    // The first call of a scan (no cursor) runs the paged expire and lease pass once, outside the candidate transactions.
+    if (afterAccountId === null) await this.recoverAttachmentRows(undefined, automaticAttemptLimit);
+    // Walk all rows in keyset pages (one bounded transaction each). Keep the oldest candidate of each account:
+    // order by created_at (microseconds), then attachment_id (uuid text order equals uuid byte order).
+    const oldest = new Map<string, { attachmentId: string; createdUs: bigint }>();
+    let cursor: string | null = null;
+    for (;;) {
+      const page = await this.readAttachmentCandidatePage(null, cursor, automaticAttemptLimit);
+      for (const row of page) {
+        if (!row.candidate) continue;
+        const createdUs = BigInt(row.created_us);
+        const current = oldest.get(row.account_id);
+        if (!current || createdUs < current.createdUs || (createdUs === current.createdUs && row.attachment_id < current.attachmentId)) {
+          oldest.set(row.account_id, { attachmentId: row.attachment_id, createdUs });
+        }
+      }
+      if (page.length < MessageRepository.ATTACHMENT_RECOVERY_PAGE_SIZE) break;
+      cursor = page[page.length - 1]!.attachment_id;
+    }
+    if (oldest.size === 0) return { items: [], hasMore: false };
+    // The database orders and filters the accounts, so the account order keeps the collation of the account_id column.
+    const accountIds = [...oldest.keys()];
+    const bound = Math.max(1, Math.min(64, limit));
+    const ordered = await this.withAttachmentTransaction((client) => client.query<{ account_id: string }>(
+      `SELECT account_id FROM unnest($1::text[]) AS t(account_id) WHERE ($2::text IS NULL OR account_id > $2)
+       ORDER BY account_id LIMIT ${bound + 1}`, [accountIds, afterAccountId],
+    ));
+    const items = ordered.rows.slice(0, bound).map((row) => ({ accountId: row.account_id, attachmentId: oldest.get(row.account_id)!.attachmentId }));
+    return { items, hasMore: items.length > 0 && ordered.rows.length > bound };
   }
 
   async nextAttachmentWakeAt(automaticAttemptLimit = 3): Promise<number | null> {
@@ -2528,10 +2622,16 @@ export class MessageRepository {
         'INSERT INTO work_records (work_record_id, title, account_id, chat_type, chat_id) VALUES ($1, $2, $3, $4, $5)',
         [workRecordId, title, first?.key.accountId ?? null, first?.key.chatType ?? null, first?.key.chatId ?? null],
       );
-      for (const reference of references) {
+      if (references.length > 0) {
+        // One statement inserts the rows in message_id order (the database collation, like the ORDER BY of the import purge). The foreign key
+        // checks then lock the message rows in the same order as the purge, so the two cannot wait for each other in a cycle.
         await client.query(
-          'INSERT INTO work_record_messages (work_record_id, account_id, chat_type, chat_id, message_id) VALUES ($1, $2, $3, $4, $5)',
-          [workRecordId, reference.key.accountId, reference.key.chatType, reference.key.chatId, reference.messageId],
+          `INSERT INTO work_record_messages (work_record_id, account_id, chat_type, chat_id, message_id)
+           SELECT $1::uuid, r.account_id, r.chat_type, r.chat_id, r.message_id
+           FROM unnest($2::text[], $3::text[], $4::text[], $5::text[]) AS r(account_id, chat_type, chat_id, message_id)
+           ORDER BY r.message_id, r.account_id`,
+          [workRecordId, references.map((reference) => reference.key.accountId), references.map((reference) => reference.key.chatType),
+            references.map((reference) => reference.key.chatId), references.map((reference) => reference.messageId)],
         );
       }
       await client.query('COMMIT');

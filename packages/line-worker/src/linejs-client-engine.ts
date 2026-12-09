@@ -2,6 +2,7 @@
 // This file only connects linejs to the LineTransport interface. It sets no argument, header, timer, retry or request
 // that linejs does not set in the same flow. The linejs CLI file and line that each method follows is named at the method.
 import { InternalError } from '@evex/linejs/base';
+import { enums } from '@evex-dev/linejs-types';
 import type { Chat, Client } from '@evex/linejs';
 import {
   buildMentionContentMetadata, contactRelationOfContactStatus, normalizeNativePicturePath, type AccountMode, type ChatResourceReadCommand, type ConversationCatalogItem,
@@ -20,7 +21,7 @@ import { authInvalidationDetailOfName, decodeLinejsServerRejection, decodeSquare
 import { classifyLinejsFailure, hasLinejsMethodTag, tagLinejsFailure } from './login-failure-detail.js';
 import { contactRelationOfEntry } from './linejs-contact-relation.js';
 import type { ContactRelationOutcome, FriendAddResult, FriendRelation, FriendRelationDiagnostic, LineTransport, OwnTicketResult, RelationCancellation,
-  SquareSyncResult, SyncItem, SyncResult, TransportIdentity } from './worker-loop.js';
+  SquareChatInfo, SquareSyncResult, SyncItem, SyncResult, TransportIdentity } from './worker-loop.js';
 import { ObservedMemoryStorage } from './linejs-client-engine-storage.js';
 import { OperationCollector, decimal } from './linejs-client-engine-ops.js';
 import { readLinejsChatResource, type ChatResourceValue } from './linejs-client-engine-resources.js';
@@ -32,7 +33,7 @@ function isApiNotCapable(error: unknown): boolean {
 }
 
 type EventName = 'qr' | 'pin' | 'token' | 'qrCert' | 'storage' | 'credentials' | 'authInvalidated' | 'refreshFailure';
-type Conversation = { chatType: 'direct' | 'group' | 'room'; chatId: string };
+type Conversation = { chatType: 'direct' | 'group' | 'room' | 'community'; chatId: string };
 type FetchOption = LinejsFetchOption;
 
 export type LinejsClientEngineOptions = Readonly<ControlLease & {
@@ -57,7 +58,7 @@ const REQUEST_ERROR_NAME = /^Request internal failed, ([A-Za-z0-9_]{1,64})\((\/[
 const INT64_MAX = 9223372036854775807n;
 /** The most operations that one `sync` call returns: the bounded batch limit of the worker loop. */
 const MAX_BATCH = 100;
-const MID_PREFIX = { direct: 'u', group: 'c', room: 'r' } as const;
+const MID_PREFIX = { direct: 'u', group: 'c', room: 'r', community: 'm' } as const;
 
 function ownData(error: unknown): Record<string, unknown> | null {
   if (!(error instanceof InternalError) || error.type !== 'RequestError') return null;
@@ -87,6 +88,12 @@ function picturePath(value: unknown, present: boolean): string | null | undefine
 }
 function chatKind(chatId: string): 'direct' | 'group' | 'room' | null {
   return chatId.startsWith('u') ? 'direct' : chatId.startsWith('c') ? 'group' : chatId.startsWith('r') ? 'room' : null;
+}
+/** The message id in a linejs `SendMessageResponse` (`createdSquareMessage.message.id`). A reply without one is an error: nothing proves the send. */
+function squareSentMessageId(reply: unknown): string {
+  const id = (reply as { createdSquareMessage?: { message?: { id?: unknown } } } | null | undefined)?.createdSquareMessage?.message?.id;
+  if (typeof id !== 'string' || id.length === 0) throw new Error('Community send reply has no message id');
+  return id;
 }
 function int64(value: string): boolean { return /^(?:0|[1-9][0-9]*)$/.test(value) && BigInt(value) <= INT64_MAX; }
 function aborted(signal: AbortSignal): Promise<never> {
@@ -616,11 +623,20 @@ export class LinejsClientEngine implements LineTransport {
     return { events, syncToken: this.#full.getSquareToken() ?? null, continuationToken: null };
   }
 
-  /** `client.getSquareChat(mid)` (client/client.ts). */
-  async getSquareChatTitle(squareChatMid: string): Promise<string | null> {
-    const chat = await this.#linejs(() => this.#client.getSquareChat(squareChatMid), 'getSquareChat');
-    const name = (chat.raw as { name?: unknown }).name;
-    return typeof name === 'string' && name.length > 0 ? name : null;
+  /**
+   * `base.square.getSquareChat({ squareChatMid })`: the request of `client.getSquareChat(mid)` (client/client.ts:439-442).
+   * `client.getSquareChat` keeps only `squareChat` of the reply. This method also reads `squareChatMember.squareMemberMid`
+   * (the own member of this account in the community, as client/features/message/square.ts:396) and `squareChat.squareMid`.
+   */
+  async getSquareChatTitle(squareChatMid: string): Promise<SquareChatInfo> {
+    const reply = await this.#linejs(() => this.#full.squareChat(squareChatMid), 'getSquareChat') as unknown as
+      { squareChat?: { name?: unknown; squareMid?: unknown }; squareChatMember?: { squareMemberMid?: unknown } } | null | undefined;
+    const name = reply?.squareChat?.name;
+    const squareMid = reply?.squareChat?.squareMid;
+    const ownMemberMid = reply?.squareChatMember?.squareMemberMid;
+    return { title: typeof name === 'string' && name.length > 0 ? name : null,
+      squareMid: typeof squareMid === 'string' && squareMid.length > 0 ? squareMid : null,
+      ownMemberMid: typeof ownMemberMid === 'string' && ownMemberMid.length > 0 ? ownMemberMid : null };
   }
 
   // ---- history, resources, download ----
@@ -631,6 +647,8 @@ export class LinejsClientEngine implements LineTransport {
    * Later pages: the same getPreviousMessagesV2WithRequest call as client/features/chat/fetcher.ts, with the given cursor.
    */
   async history(conversation: Conversation, cursor: HistoryCursorV1 | null, limit: number): Promise<readonly unknown[]> {
+    // A community has no history read in this engine.
+    if (conversation.chatType === 'community') throw new EffectDeniedError('community history is not supported');
     if (cursor && (cursor.accountId !== this.#options.accountId || cursor.chatType !== conversation.chatType
       || cursor.chatId !== conversation.chatId)) throw new EffectDeniedError('history cursor conversation mismatch');
     const full = this.#full;
@@ -723,6 +741,15 @@ export class LinejsClientEngine implements LineTransport {
     this.#requireConversation(conversation);
     const contentMetadata = mentions.length > 0 ? { MENTION: buildMentionContentMetadata(mentions) } : undefined;
     const relatedMessageId = replyToMessageId === null ? undefined : replyToMessageId;
+    if (conversation.chatType === 'community') {
+      // Community: `base.square.sendMessage` (the call of `SquareChat.sendMessage`). The MENTION format is the Talk format with p... ids.
+      if (mentions.some((mention) => !/^p[0-9a-fA-F]{32}$/.test(mention.userId))) throw new EffectDeniedError('community mention must be a Square member MID');
+      const sent = await this.#linejs(() => this.#full.squareSend({ squareChatMid: conversation.chatId, text,
+        ...(contentMetadata === undefined ? {} : { contentMetadata }),
+        ...(relatedMessageId === undefined ? {} : { relatedMessageId }) }), 'sendMessage');
+      return { messageId: squareSentMessageId(sent) };
+    }
+    if (mentions.some((mention) => !/^u[0-9a-fA-F]{32}$/.test(mention.userId))) throw new EffectDeniedError('Talk mention must be a user MID');
     if (conversation.chatType === 'direct') {
       const sent = await this.#linejs(() => this.#full.sendToUser({ to: conversation.chatId, text,
         ...(contentMetadata === undefined ? {} : { contentMetadata }),
@@ -740,14 +767,31 @@ export class LinejsClientEngine implements LineTransport {
    * CLI chats.ts:237-266 (`chats send-media`) and media.ts (`media upload`):
    * `LinejsFullClient.sendMedia` (`uploadMediaByE2EE`). The type follows the CLI rule: a GIF file is `gif`.
    */
-  async sendMedia(conversation: { chatType: 'direct' | 'group'; chatId: string },
-    media: Readonly<{ kind: 'image' | 'file'; bytes: Buffer; fileName: string }>, lease: ControlLease, manual = false): Promise<{ messageId: string }> {
+  async sendMedia(conversation: { chatType: 'direct' | 'group' | 'community'; chatId: string },
+    media: Readonly<{ kind: 'image' | 'file'; bytes: Buffer; fileName: string }>, lease: ControlLease, manual = false): Promise<{ messageId: string | null }> {
     this.#requireWrite(lease, manual);
     this.#requireConversation(conversation);
+    if (conversation.chatType === 'community') {
+      // linejs has no community file send. The worker loop answers COMMUNITY_SEND_UNSUPPORTED first; this is the second guard.
+      if (media.kind !== 'image') throw new EffectDeniedError('community supports image only');
+      return await this.sendCommunityImage(conversation.chatId, media.bytes, media.fileName, lease, manual);
+    }
     const oType = media.kind === 'image' && /\.gif$/i.test(media.fileName) ? 'gif' : media.kind;
     const sent = await this.#linejs(() => this.#full.sendMedia({ data: new Blob([new Uint8Array(media.bytes)]),
       oType, to: conversation.chatId, filename: media.fileName }));
     return { messageId: String(sent.id) };
+  }
+
+  /**
+   * Community image: `SquareChat.sendImage` (client/features/square/mod.ts:122-145).
+   * linejs gives no reply relation and no message id (the OBS object id is not a Square message id), so the result has none.
+   */
+  async sendCommunityImage(squareChatMid: string, bytes: Buffer, fileName: string,
+    lease: ControlLease, manual = false): Promise<{ messageId: null }> {
+    this.#requireWrite(lease, manual);
+    this.#requireConversation({ chatType: 'community', chatId: squareChatMid });
+    await this.#linejs(() => this.#full.squareSendImage(squareChatMid, new Blob([new Uint8Array(bytes)]), fileName));
+    return { messageId: null };
   }
 
   /** CLI messages.ts:58 (`messages react`: `LinejsFullClient.react`) and messages.ts:78-83 (`LinejsFullClient.cancelReaction` for UNDO). */
@@ -756,6 +800,16 @@ export class LinejsClientEngine implements LineTransport {
     this.#requireWrite(lease);
     this.#requireConversation(conversation);
     if (!int64(messageId)) throw new EffectDeniedError('message ID is not a LINE int64');
+    if (conversation.chatType === 'community') {
+      // `base.square.reactToMessage`. linejs has no community cancel-reaction method, so UNDO is refused.
+      if (reaction === 'UNDO') throw new EffectDeniedError('community reaction cannot be undone');
+      // The same name-to-number conversion as `SquareMessage.react` (client/features/message/square.ts:102-112).
+      const reactionType = enums.MessageReactionType[reaction as keyof typeof enums.MessageReactionType];
+      if (typeof reactionType !== 'number') throw new EffectDeniedError('community reaction type has no LINE number');
+      await this.#linejs(() => this.#full.squareReact({ request: { reqSeq: 0, squareChatMid: conversation.chatId, messageId,
+        reactionType: reactionType as never } }), 'reactToMessage');
+      return;
+    }
     if (reaction === 'UNDO') {
       await this.#linejs(() => this.#full.cancelReaction(BigInt(messageId)));
       return;
@@ -764,10 +818,19 @@ export class LinejsClientEngine implements LineTransport {
   }
 
   /** CLI messages.ts:103 (`messages unsend`) and TalkMessage.unsend: `LinejsFullClient.unsend`. */
-  async unsend(conversation: Conversation, messageId: string, lease: ControlLease): Promise<void> {
+  async unsend(conversation: Conversation, messageId: string, lease: ControlLease, senderMid?: string): Promise<void> {
     this.#requireWrite(lease, true);
     this.#requireConversation(conversation);
     if (!int64(messageId)) throw new EffectDeniedError('message ID is not a LINE int64');
+    if (conversation.chatType === 'community') {
+      // The flow of `SquareMessage.unsend` (client/features/message/square.ts:146-154): `isMyMessage` first (getSquareChat, compare the
+      // sender with squareChatMember.squareMemberMid, :386-397), then `base.square.unsendMessage`. A message that is not own sends no unsend request.
+      if (senderMid === undefined) throw new EffectDeniedError('community unsend needs the sender of the message');
+      const chat = await this.#linejs(() => this.#full.squareChat(conversation.chatId), 'getSquareChat');
+      if (chat.squareChatMember?.squareMemberMid !== senderMid) throw new EffectDeniedError('the message is not own');
+      await this.#linejs(() => this.#full.squareUnsend({ messageId, squareChatMid: conversation.chatId }), 'unsendMessage');
+      return;
+    }
     await this.#linejs(() => this.#full.unsend(messageId));
   }
 

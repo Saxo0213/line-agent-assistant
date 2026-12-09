@@ -62,7 +62,11 @@ export function codexArguments(request:AgentRunRequest,workspace:string,options:
   // Codex 0.163 fails the run with "Unknown feature flag" for an unknown `--disable` name, and ignores an unknown `-c features.<name>` key.
   const disabled=[...offFeatures.flatMap(feature=>['--disable',feature]),...CODEX_MEMORY_FEATURES.flatMap(feature=>['-c',`features.${feature}=false`])];
   // `--add-dir` (an exec-level option, so it also precedes `resume`) adds writable roots to the workspace-write sandbox only; reading is never limited by directory.
-  const writableDirs=sandbox==='workspace-write'?(request.tools.projectDirs??[]).filter(dir=>dir.writable).flatMap(dir=>['--add-dir',dir.path]):[];
+  // The system attachment root (operator and admin jobs) is one more writable dir; a read_only level already gives the read-only sandbox.
+  // A free-mode job (`chatAttachmentsBlocked`) gets no writable entry for `<chat folder>\附件`; the workspace-write sandbox cannot exclude a
+  // folder below its working directory and Codex reads are not limited by directory, so the permission answer of the app (PreToolUse hook) refuses that path.
+  const attachmentDirs=request.tools.attachmentRootDir&&level!=='read_only'?[request.tools.attachmentRootDir]:[];
+  const writableDirs=sandbox==='workspace-write'?[...(request.tools.projectDirs??[]).filter(dir=>dir.writable).map(dir=>dir.path),...attachmentDirs].flatMap(path=>['--add-dir',path]):[];
   const images=codexImageArguments(request);
   const resume=request.resumeSessionId!==undefined;
   const model=request.model?.trim();

@@ -5,7 +5,7 @@ export const ENVIRONMENT_CHECK_CHANNEL = 'line-agent:environment-check';
 /** Main sends this event (no payload) when a visible install window closes. The page then runs the check again. */
 export const ENVIRONMENT_CHECK_CHANGED_CHANNEL = 'line-agent:environment-check-changed';
 
-export const ENVIRONMENT_ITEM_IDS = ['chrome', 'lineExtension', 'lineDesktop', 'nodejs', 'claude', 'codex'] as const;
+export const ENVIRONMENT_ITEM_IDS = ['chrome', 'lineExtension', 'lineDesktop', 'nodejs', 'git', 'claude', 'codex', 'agy'] as const;
 export const EnvironmentItemIdSchema = z.enum(ENVIRONMENT_ITEM_IDS);
 export type EnvironmentItemId = z.infer<typeof EnvironmentItemIdSchema>;
 

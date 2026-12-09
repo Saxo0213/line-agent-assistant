@@ -24,8 +24,8 @@ export const isSessionDistillRequestId = (requestId: string | null | undefined):
  * A distill never mixes principals: each principal (`<accountId>:<mid>`) has its own claim and its own run.
  */
 export type DistillTarget =
-  | { kind: 'chat'; chatId: string; provider: 'codex' | 'claude'; generation: number }
-  | { kind: 'room'; provider: 'codex' | 'claude'; generation: number };
+  | { kind: 'chat'; chatId: string; provider: 'codex' | 'claude' | 'agy'; generation: number }
+  | { kind: 'room'; provider: 'codex' | 'claude' | 'agy'; generation: number };
 
 /** One Turn or room job for the distill: the texts of the person and the reply of the Agent. No injected block is part of them. */
 export interface DistillItem { itemId: string; at: Date; userTexts: string[]; assistantText: string }
@@ -104,7 +104,7 @@ async function roomCandidates(client: Queryable, target: { provider: string; gen
   return rows.map((row) => ({ itemId: row.job_id, kind: 'job' as const, at: row.created_at }));
 }
 
-async function readTurnItem(client: Queryable, turnId: string, at: Date, target: { provider: 'codex' | 'claude'; generation: number }): Promise<DistillItem> {
+async function readTurnItem(client: Queryable, turnId: string, at: Date, target: { provider: 'codex' | 'claude' | 'agy'; generation: number }): Promise<DistillItem> {
   const messages = (await client.query<{ kind: string; text_content: string | null }>(
     `SELECT m.kind, m.text_content FROM conversation_messages cm
        JOIN messages m ON m.account_id = cm.account_id AND m.message_id = cm.message_id
@@ -127,7 +127,7 @@ async function readJobItem(client: Queryable, jobId: string, at: Date): Promise<
  * Makes the distill run inside the caller's transaction (the transaction that claimed the items): a schedule-queue job with the prompt, and the
  * row that holds the principal and the scope. Returns the job id.
  */
-export async function createDistillRun(client: PoolClient, input: { provider: 'codex' | 'claude'; workspacePath: string; prompt: string; principalId: string; scope: string }): Promise<string> {
+export async function createDistillRun(client: PoolClient, input: { provider: 'codex' | 'claude' | 'agy'; workspacePath: string; prompt: string; principalId: string; scope: string }): Promise<string> {
   const jobId = randomUUID();
   await client.query(
     `INSERT INTO agent_jobs (job_id, provider, source_type, source_request_id, prompt, workspace_path, generation)

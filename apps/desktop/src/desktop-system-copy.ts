@@ -16,8 +16,9 @@ export const SYSTEM_DISPLAY_COPY = {
   '新增使用者：加入 LINE 好友': 'Add user: add LINE friend', '新增使用者：重新確認好友': 'Add user: recheck friendship',
   '新增使用者：授權預檢': 'Add user: authorization preflight', '新增使用者：寫入白名單': 'Add user: save allowlist',
   '相簿照片下載': 'Album photo download',
-  '自由模式回覆判斷': 'Free mode reply decision', '自由模式中斷回覆': 'Free mode reply interrupted', '下載橋接訊息驗證': 'Download bridge message check', '自動更新': 'Automatic update', '聊天室規則檔已還原': 'Chat rules file restored', 'Agent 回覆稽核': 'Agent reply audit', '本機快取收集': 'Local cache collection', 'LOG 匯出': 'Log export', 'LINE 重新啟動指令': 'LINE restart command',
+  '自由模式回覆判斷': 'Free mode reply decision', '自由模式中斷回覆': 'Free mode reply interrupted', '下載橋接訊息驗證': 'Download bridge message check', '自動更新': 'Automatic update', '聊天室規則檔已還原': 'Chat rules file restored', 'Agent 回覆稽核': 'Agent reply audit', '本機快取收集': 'Local cache collection', 'LOG 匯出': 'Log export', 'LINE 重新啟動指令': 'LINE restart command', '取消首次匯入並刪除資料': 'Cancel first import and delete data',
   'LINE 訊息延遲（LINE 至本機）': 'LINE message delay (LINE to app)', 'LINE 訊息延遲（本機佇列／寫入）': 'LINE message delay (app queue / save)',
+  'ACP Bot 啟動': 'ACP bot started', 'ACP Bot 結束': 'ACP bot stopped', 'ACP Bot 對話輪次': 'ACP bot turn', 'ACP Bot 工具許可': 'ACP bot tool permission', 'ACP Bot 設定變更': 'ACP bot settings change', '社群成員授權變更': 'Community member grant change', 'LINE 連線自檢': 'LINE connection self-check',
   '已提出': 'Requested', '已完成': 'Completed', '失敗': 'Failed', '已記錄': 'Recorded',
   '等待下載': 'Waiting to download', '下載中': 'Downloading', '已過期': 'Expired', '重試中': 'Retrying', '下載失敗': 'Download failed',
 } as const;
@@ -186,8 +187,9 @@ const JAPANESE_SYSTEM_LABELS: Record<keyof typeof SYSTEM_DISPLAY_COPY, string> =
   'LINE 操作失敗': 'LINE 操作失敗', 'LINE 聯絡人／群組清單更新': 'LINE 連絡先／グループ一覧を更新', '新增使用者（好友授權）': 'ユーザー追加（友だち認証）', '新增使用者：確認 LINE 好友關係': 'ユーザー追加：LINE の友だち関係を確認',
   '新增使用者：加入 LINE 好友': 'ユーザー追加：LINE の友だちに追加', '新增使用者：重新確認好友': 'ユーザー追加：友だち関係を再確認', '新增使用者：授權預檢': 'ユーザー追加：認証を事前確認', '新增使用者：寫入白名單': 'ユーザー追加：許可リストに保存',
   '相簿照片下載': 'アルバム写真をダウンロード',
-  '自由模式回覆判斷': 'フリーモード返信の判定', '自由模式中斷回覆': 'フリーモード返信の中断', '下載橋接訊息驗證': 'ダウンロードブリッジのメッセージ検証', '自動更新': '自動アップデート', '聊天室規則檔已還原': 'チャットのルールファイルを復元しました', 'Agent 回覆稽核': 'Agent 返信の監査', '本機快取收集': 'ローカルキャッシュの収集', 'LOG 匯出': 'ログのエクスポート', 'LINE 重新啟動指令': 'LINE 再起動コマンド',
+  '自由模式回覆判斷': 'フリーモード返信の判定', '自由模式中斷回覆': 'フリーモード返信の中断', '下載橋接訊息驗證': 'ダウンロードブリッジのメッセージ検証', '自動更新': '自動アップデート', '聊天室規則檔已還原': 'チャットのルールファイルを復元しました', 'Agent 回覆稽核': 'Agent 返信の監査', '本機快取收集': 'ローカルキャッシュの収集', 'LOG 匯出': 'ログのエクスポート', 'LINE 重新啟動指令': 'LINE 再起動コマンド', '取消首次匯入並刪除資料': '初回インポートの取り消しとデータ削除',
   'LINE 訊息延遲（LINE 至本機）': 'LINE メッセージ遅延（LINE からアプリ）', 'LINE 訊息延遲（本機佇列／寫入）': 'LINE メッセージ遅延（アプリのキュー／保存）',
+  'ACP Bot 啟動': 'ACP ボット起動', 'ACP Bot 結束': 'ACP ボット終了', 'ACP Bot 對話輪次': 'ACP ボットのターン', 'ACP Bot 工具許可': 'ACP ボットのツール許可', 'ACP Bot 設定變更': 'ACP ボットの設定変更', '社群成員授權變更': 'コミュニティメンバー権限の変更', 'LINE 連線自檢': 'LINE 接続セルフチェック',
   '已提出': 'リクエスト済み', '已完成': '完了', '失敗': '失敗', '已記錄': '記録済み', '等待下載': 'ダウンロード待ち', '下載中': 'ダウンロード中', '已過期': '期限切れ', '重試中': '再試行中', '下載失敗': 'ダウンロード失敗',
 };
 const KOREAN_SYSTEM_LABELS: Record<keyof typeof SYSTEM_DISPLAY_COPY, string> = {
@@ -201,8 +203,9 @@ const KOREAN_SYSTEM_LABELS: Record<keyof typeof SYSTEM_DISPLAY_COPY, string> = {
   'LINE 操作失敗': 'LINE 작업 실패', 'LINE 聯絡人／群組清單更新': 'LINE 연락처／그룹 목록 업데이트', '新增使用者（好友授權）': '사용자 추가(친구 인증)', '新增使用者：確認 LINE 好友關係': '사용자 추가: LINE 친구 관계 확인',
   '新增使用者：加入 LINE 好友': '사용자 추가: LINE 친구 추가', '新增使用者：重新確認好友': '사용자 추가: 친구 관계 재확인', '新增使用者：授權預檢': '사용자 추가: 인증 사전 확인', '新增使用者：寫入白名單': '사용자 추가: 허용 목록 저장',
   '相簿照片下載': '앨범 사진 다운로드',
-  '自由模式回覆判斷': '자유 모드 답장 판단', '自由模式中斷回覆': '자유 모드 답장 중단', '下載橋接訊息驗證': '다운로드 브리지 메시지 검증', '自動更新': '자동 업데이트', '聊天室規則檔已還原': '채팅방 규칙 파일을 복원했습니다', 'Agent 回覆稽核': 'Agent 답장 감사', '本機快取收集': '로컬 캐시 수집', 'LOG 匯出': '로그 내보내기', 'LINE 重新啟動指令': 'LINE 재시작 명령',
+  '自由模式回覆判斷': '자유 모드 답장 판단', '自由模式中斷回覆': '자유 모드 답장 중단', '下載橋接訊息驗證': '다운로드 브리지 메시지 검증', '自動更新': '자동 업데이트', '聊天室規則檔已還原': '채팅방 규칙 파일을 복원했습니다', 'Agent 回覆稽核': 'Agent 답장 감사', '本機快取收集': '로컬 캐시 수집', 'LOG 匯出': '로그 내보내기', 'LINE 重新啟動指令': 'LINE 재시작 명령', '取消首次匯入並刪除資料': '첫 가져오기 취소 및 데이터 삭제',
   'LINE 訊息延遲（LINE 至本機）': 'LINE 메시지 지연(LINE에서 앱)', 'LINE 訊息延遲（本機佇列／寫入）': 'LINE 메시지 지연(앱 대기열/저장)',
+  'ACP Bot 啟動': 'ACP 봇 시작', 'ACP Bot 結束': 'ACP 봇 종료', 'ACP Bot 對話輪次': 'ACP 봇 턴', 'ACP Bot 工具許可': 'ACP 봇 도구 허용', 'ACP Bot 設定變更': 'ACP 봇 설정 변경', '社群成員授權變更': '커뮤니티 멤버 권한 변경', 'LINE 連線自檢': 'LINE 연결 자체 점검',
   '已提出': '요청됨', '已完成': '완료', '失敗': '실패', '已記錄': '기록됨', '等待下載': '다운로드 대기', '下載中': '다운로드 중', '已過期': '만료됨', '重試中': '재시도 중', '下載失敗': '다운로드 실패',
 };
 
@@ -218,26 +221,22 @@ const NATIVE_ENGLISH_COPY = {
   agentWorkspace: 'Choose an Agent workspace', showConsole: 'Show console', quit: 'Quit',
   chromeLtsmFolder: 'Choose the LINE Chrome extension folder',
   projectFolder: 'Choose a project folder',
-  chatExtraFolder: 'Choose an extra folder for this chat\'s attachments',
 } as const;
 const NATIVE_TRADITIONAL_COPY: Record<keyof typeof NATIVE_ENGLISH_COPY, string> = {
   newAttachmentFolder: '選擇新的 LINE 附件儲存資料夾', attachmentFolder: '選擇 LINE 附件儲存資料夾',
   agentWorkspace: '選擇 Agent 工作目錄', showConsole: '顯示操作台', quit: '結束',
   chromeLtsmFolder: '選擇 LINE Chrome 擴充功能資料夾',
   projectFolder: '選擇專案資料夾',
-  chatExtraFolder: '選擇此聊天室的額外附件儲存資料夾',
 };
 const NATIVE_JAPANESE_COPY: Record<keyof typeof NATIVE_ENGLISH_COPY, string> = {
   newAttachmentFolder: '新しい LINE 添付ファイルフォルダーを選択', attachmentFolder: 'LINE 添付ファイルフォルダーを選択', agentWorkspace: 'Agent ワークスペースを選択', showConsole: 'コンソールを表示', quit: '終了',
   chromeLtsmFolder: 'LINE Chrome 拡張機能のフォルダーを選択',
   projectFolder: 'プロジェクトフォルダーを選択',
-  chatExtraFolder: 'このチャットの追加の添付ファイル保存先を選択',
 };
 const NATIVE_KOREAN_COPY: Record<keyof typeof NATIVE_ENGLISH_COPY, string> = {
   newAttachmentFolder: '새 LINE 첨부 파일 폴더 선택', attachmentFolder: 'LINE 첨부 파일 폴더 선택', agentWorkspace: 'Agent 작업 공간 선택', showConsole: '콘솔 표시', quit: '종료',
   chromeLtsmFolder: 'LINE Chrome 확장 프로그램 폴더 선택',
   projectFolder: '프로젝트 폴더 선택',
-  chatExtraFolder: '이 채팅의 추가 첨부 파일 저장 폴더 선택',
 };
 export function nativeDesktopText(locale: import('./locale.js').Locale, key: keyof typeof NATIVE_ENGLISH_COPY): string {
   return ({ en: NATIVE_ENGLISH_COPY, 'zh-TW': NATIVE_TRADITIONAL_COPY, ja: NATIVE_JAPANESE_COPY, ko: NATIVE_KOREAN_COPY }[locale] ?? NATIVE_ENGLISH_COPY)[key];

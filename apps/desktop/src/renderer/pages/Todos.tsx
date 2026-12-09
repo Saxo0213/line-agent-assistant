@@ -3,6 +3,7 @@ import type { AppSnapshot, Todo, TodoListFilter, TodoPage, TodoSettableStatus, T
 import { TODO_TEXT_MAX } from '@line-agent/contracts';
 import type { DesktopApi } from '../../preload/api.js';
 import { useDesktopLocale, useDesktopText, useSafeErrorText } from '../desktop-i18n.js';
+import { TodoJudgeSettingsPanel } from './TodoJudgeSettingsPanel.js';
 
 type Range = '24h' | '72h' | '7d' | 'custom';
 type Tab = 'open' | 'history';
@@ -161,7 +162,7 @@ export function Todos({ api, accounts, conversations, headingRef, revision, onCo
     finally { setAdding(false); }
   }
 
-  const sourceLabel = (source: TodoSource) => ({ mention: text('todoSourceMention'), reply: text('todoSourceReply'), rule: text('todoSourceRule'), agent: text('todoSourceAgent'), admin: text('todoSourceAdmin') })[source];
+  const sourceLabel = (source: TodoSource) => ({ mention: text('todoSourceMention'), reply: text('todoSourceReply'), keyword: text('todoSourceKeyword'), rule: text('todoSourceRule'), agent: text('todoSourceAgent'), admin: text('todoSourceAdmin') })[source];
   const statusLabel = (value: TodoStatus | 'all') => ({ pending: text('todoStatusOpen'), merged: text('todoStatusOpen'), open: text('todoStatusOpen'), skipped: text('todoStatusSkipped'),
     done: text('todoStatusDone'), dismissed: text('todoStatusDismissed'), archived: text('todoStatusArchived'), all: text('todoStatusAll') })[value];
   const tabs: ReadonlyArray<{ id: Tab; label: string }> = [{ id: 'open', label: text('todoStatusOpen') }, { id: 'history', label: text('todoTabHistory') }];
@@ -182,23 +183,23 @@ export function Todos({ api, accounts, conversations, headingRef, revision, onCo
 
   return <div className="page todos-page">
     <header className="page-header compact"><div><div className="page-title-row"><h1 tabIndex={-1} ref={headingRef}>{text('todosPageTitle')}</h1>
-      {page && <p>{text('todoOpenCount', { arg0: page.openCount })}</p>}</div></div></header>
+      {page && <p>{text('todoOpenCount', { arg0: page.openCount })}</p>}</div></div><TodoJudgeSettingsPanel api={api} /></header>
     {error && <p role="alert" className="error-banner">{error}</p>}
     <div className="todo-tabs" role="tablist" aria-label={text('todoTabsLabel')} onKeyDown={tabKeyDown}>
       {tabs.map((item) => <button key={item.id} id={`todo-tab-${item.id}`} type="button" role="tab" aria-selected={tab === item.id} tabIndex={tab === item.id ? 0 : -1}
         onClick={() => setTab(item.id)}>{item.label}</button>)}
     </div>
     <div className="todo-filters">
-      <label>{text('todoFilterRange')}<select value={range} onChange={(event) => setRange(event.target.value as Range)}>
+      <label className="field">{text('todoFilterRange')}<select value={range} onChange={(event) => setRange(event.target.value as Range)}>
         <option value="24h">{text('todoRange24h')}</option><option value="72h">{text('todoRange72h')}</option>
         <option value="7d">{text('todoRange7d')}</option><option value="custom">{text('todoRangeCustom')}</option></select></label>
-      {range === 'custom' && <label>{text('todoRangeSince')}<input type="datetime-local" value={customSince} onChange={(event) => setCustomSince(event.target.value)} /></label>}
-      {tab === 'history' && <label>{text('todoFilterType')}<select value={historyType} onChange={(event) => setHistoryType(event.target.value as HistoryType)}>
+      {range === 'custom' && <label className="field">{text('todoRangeSince')}<input type="datetime-local" value={customSince} onChange={(event) => setCustomSince(event.target.value)} /></label>}
+      {tab === 'history' && <label className="field">{text('todoFilterType')}<select value={historyType} onChange={(event) => setHistoryType(event.target.value as HistoryType)}>
         {HISTORY_TYPES.map((value) => <option key={value} value={value}>{statusLabel(value)}</option>)}</select></label>}
-      <label>{text('todoFilterChat')}<select value={chat} onChange={(event) => { setChat(event.target.value); setSender(''); }}>
+      <label className="field">{text('todoFilterChat')}<select value={chat} onChange={(event) => { setChat(event.target.value); setSender(''); }}>
         <option value="">{text('todoChatAll')}</option>
         {(page?.chats ?? []).map((item) => <option key={chatKey(item.chatType, item.chatId)} value={chatKey(item.chatType, item.chatId)}>{item.chatTitle || text('todoUnknownChat')}</option>)}</select></label>
-      {chat !== '' && <label>{text('todoFilterSender')}<select value={sender} onChange={(event) => setSender(event.target.value)}>
+      {chat !== '' && <label className="field">{text('todoFilterSender')}<select value={sender} onChange={(event) => setSender(event.target.value)}>
         <option value="">{text('todoSenderAll')}</option>
         {(page?.senders ?? []).map((item) => <option key={item.senderId} value={item.senderId}>{senderOf(item.senderName, item.senderId)}</option>)}</select></label>}
     </div>
@@ -247,10 +248,10 @@ export function Todos({ api, accounts, conversations, headingRef, revision, onCo
     </li>)}</ul>
     {tab === 'open' && <form className="todo-add panel" onSubmit={(event) => void add(event)}>
       <h2>{text('todoAddTitle')}</h2>
-      <label>{text('todoAddChat')}<select value={addChat} onChange={(event) => setAddChat(event.target.value)}>
+      <label className="field">{text('todoAddChat')}<select value={addChat} onChange={(event) => setAddChat(event.target.value)}>
         <option value="">{text('todoAddChoose')}</option>
         {options.map((option) => <option key={option.key} value={option.key}>{option.title || text('todoUnknownChat')}</option>)}</select></label>
-      <label>{text('todoAddText')}<textarea value={addText} maxLength={TODO_TEXT_MAX} onChange={(event) => setAddText(event.target.value)} /></label>
+      <label className="field">{text('todoAddText')}<textarea value={addText} maxLength={TODO_TEXT_MAX} onChange={(event) => setAddText(event.target.value)} /></label>
       <div className="button-row"><button type="submit" className="primary" disabled={adding || !addChat || addText.trim() === ''}>{text('todoAddSubmit')}</button></div>
     </form>}
   </div>;

@@ -348,7 +348,9 @@ export class AttachmentPreviewService {
   }
 
   async readImage(attachmentId: string, key: { accountId: string; chatType: ChatType; chatId: string }, requester: PreviewRequester,
-    maxBytes = 8 * 1024 * 1024, signal?: AbortSignal): Promise<{ bytes: Buffer; mimeType: string } | null> {
+    maxBytes = 8 * 1024 * 1024, signal?: AbortSignal,
+    /** Internal: the file was restored from a copy and is read one more time. */
+    retried = false): Promise<{ bytes: Buffer; mimeType: string } | null> {
     maxBytes = Math.min(maxBytes, 8 * 1024 * 1024);
     if (this.#shutDown || signal?.aborted || !UUID.test(attachmentId) || !Number.isSafeInteger(requester.senderId) || requester.senderId < 0) return null;
     const controller = new AbortController();
@@ -381,19 +383,28 @@ export class AttachmentPreviewService {
       }
       // Abort and shutdown stay silent. A file that is absent or cannot be opened is an integrity failure of a ready row.
       if (readSignal.aborted || this.#shutDown) { await source?.close(); return null; }
-      if (!source) { await this.#integrity?.settle(ready, { kind: 'missing' }); return null; }
+      if (!source) {
+        const settled = await this.#integrity?.settle(ready, { kind: 'missing' });
+        if (settled?.action === 'restored' && !retried && !readSignal.aborted && !this.#shutDown) return await this.readImage(attachmentId, key, requester, maxBytes, readSignal, true);
+        return null;
+      }
       let bytes: Buffer | null;
       try { bytes = await readHeldBytes(source, maxBytes, readSignal); }
       finally { await source.close(); }
       if (readSignal.aborted || this.#shutDown) return null;
-      if (!bytes) { await this.#integrity?.settle(ready, { kind: 'missing' }); return null; }
+      if (!bytes) {
+        const settled = await this.#integrity?.settle(ready, { kind: 'missing' });
+        if (settled?.action === 'restored' && !retried && !readSignal.aborted && !this.#shutDown) return await this.readImage(attachmentId, key, requester, maxBytes, readSignal, true);
+        return null;
+      }
       const format = imageFormat(bytes);
       const observation: IntegrityObservation = { kind: 'read', byteLength: bytes.byteLength,
         sha256: createHash('sha256').update(bytes).digest('hex') };
       const verdict = classifyReadyFile(ready, observation);
       if (verdict.kind !== 'ok') {
         // A correct file with a wrong row size is served. Any other failure moves the row out of ready and starts a new download.
-        await this.#integrity?.settle(ready, observation);
+        const settled = await this.#integrity?.settle(ready, observation);
+        if (settled?.action === 'restored' && !retried && !readSignal.aborted && !this.#shutDown) return await this.readImage(attachmentId, key, requester, maxBytes, readSignal, true);
         if (verdict.kind !== 'size_record_wrong') return null;
       }
       // A content check failure is not an integrity failure: the file is the downloaded file. No repair, no move of the row.
@@ -522,7 +533,8 @@ export class AttachmentPreviewService {
     await abortable(next, signal);
   }
 
-  async open(attachmentId: string, requester: PreviewRequester): Promise<boolean> {
+  /** `retried` is internal: the file was restored from a copy and is read one more time. */
+  async open(attachmentId: string, requester: PreviewRequester, retried = false): Promise<boolean> {
     if (this.#shutDown || !UUID.test(attachmentId) || !Number.isSafeInteger(requester.senderId) || requester.senderId < 0) return false;
     const generation = this.#generation;
     const identity = { requestId: attachmentId, correlationId: randomUUID() };
@@ -543,17 +555,26 @@ export class AttachmentPreviewService {
         source = null;
       }
       if (!this.#isCurrent(generation)) { if (source) await closeQuietly(source.handle); return false; }
-      if (!source) { await this.#integrity?.settle(ready, { kind: 'missing' }); return false; }
+      if (!source) {
+        const settled = await this.#integrity?.settle(ready, { kind: 'missing' });
+        if (settled?.action === 'restored' && !retried && this.#isCurrent(generation)) return await this.open(attachmentId, requester, true);
+        return false;
+      }
       let bytes: Buffer | null;
       try { bytes = await readHeldBytes(source, this.#limits.maxFileBytes); }
       finally { await closeQuietly(source.handle); }
       if (!this.#isCurrent(generation)) return false;
-      if (!bytes) { await this.#integrity?.settle(ready, { kind: 'missing' }); return false; }
+      if (!bytes) {
+        const settled = await this.#integrity?.settle(ready, { kind: 'missing' });
+        if (settled?.action === 'restored' && !retried && this.#isCurrent(generation)) return await this.open(attachmentId, requester, true);
+        return false;
+      }
       const format = declared ?? imageFormat(bytes);
       const observation: IntegrityObservation = { kind: 'read', byteLength: bytes.byteLength, sha256: createHash('sha256').update(bytes).digest('hex') };
       const verdict = classifyReadyFile(ready, observation);
       if (verdict.kind !== 'ok') {
-        await this.#integrity?.settle(ready, observation);
+        const settled = await this.#integrity?.settle(ready, observation);
+        if (settled?.action === 'restored' && !retried && this.#isCurrent(generation)) return await this.open(attachmentId, requester, true);
         if (verdict.kind !== 'size_record_wrong') return false;
       }
       // A content check failure is not an integrity failure: no repair, no move of the row.

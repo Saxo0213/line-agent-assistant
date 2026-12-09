@@ -75,7 +75,9 @@ export class ChromeForeignCursorError extends Error {
   constructor() { super('cursor belongs to another LINE transport'); this.name = 'ChromeForeignCursorError'; }
 }
 
-function assertConversation(conversation: { chatType: 'direct' | 'group' | 'room'; chatId: string }): void {
+function assertConversation(conversation: { chatType: 'direct' | 'group' | 'room' | 'community'; chatId: string }): void {
+  // CHROMEOS is Talk only: it has no Square transport, so a community is refused here before any request.
+  if (conversation.chatType === 'community') throw new EffectDeniedError('community is not supported by this transport');
   const prefix = { direct: 'u', group: 'c', room: 'r' }[conversation.chatType];
   if (!conversation.chatId.startsWith(prefix)) throw new EffectDeniedError('conversation type/MID mismatch');
 }
@@ -464,6 +466,7 @@ export class ChromeAdapter implements LineTransport {
   async history(conversation: { chatType: 'direct' | 'group' | 'room'; chatId: string },
     cursor: HistoryCursorV1 | null, limit: number): Promise<readonly unknown[]> {
     this.#assertUsable();
+    if ((conversation.chatType as string) === 'community') throw new EffectDeniedError('community is not supported by this transport');
     if (cursor && (cursor.accountId !== this.#options.accountId || cursor.chatType !== conversation.chatType ||
       cursor.chatId !== conversation.chatId)) throw new EffectDeniedError('history cursor conversation mismatch');
     return this.#run(this.#readContext(), async () => {
@@ -500,6 +503,8 @@ export class ChromeAdapter implements LineTransport {
   async sendMedia(conversation: { chatType: 'direct' | 'group'; chatId: string },
     media: Readonly<{ kind: 'image' | 'file'; bytes: Buffer; fileName: string }>, lease: ControlLease, manual = false): Promise<{ messageId: string }> {
     this.#assertCanSend(manual);
+    // CHROMEOS is Talk only. A community has no prefix here, so it is refused.
+    if ((conversation.chatType as string) === 'community') throw new EffectDeniedError('community is not supported by this transport');
     const prefix = conversation.chatType === 'direct' ? 'u' : conversation.chatType === 'group' ? 'c' : undefined;
     if (prefix === undefined || !conversation.chatId.startsWith(prefix)) throw new EffectDeniedError('conversation type/MID mismatch');
     if (media.kind !== 'image' && media.kind !== 'file') throw new EffectDeniedError('unsupported media kind');

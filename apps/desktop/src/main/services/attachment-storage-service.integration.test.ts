@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -19,6 +19,7 @@ database('attachment storage service with isolated PostgreSQL and native broker'
   let repository: AttachmentStorageRepository;
   let helperPath: string;
   let primaryRoot: string;
+  let attachmentsRoot: string;
   const backgroundErrors: unknown[]=[];
   const primaryRelative = 'legacy/2026/10/original file.pdf';
   const bytes = Buffer.from('%PDF-1.7 focused attachment archive fixture\n');
@@ -50,7 +51,12 @@ database('attachment storage service with isolated PostgreSQL and native broker'
     helperPath = path.join(path.dirname(workerEntry),'native','AttachmentBroker.exe');
     await mkdir(path.dirname(helperPath),{recursive:true});
     await copyFile(path.resolve('packages/line-worker/dist/native/AttachmentBroker.exe'),helperPath);
+    attachmentsRoot = await realpath(path.join(directory, 'secondary'));
+    // The history copy is not part of this test: mark the default folder of the chat as backfilled before the service starts.
+    const defaultFolder = (await repository.ensureChatAttachmentsFolder({ accountId, chatType: 'group', chatId }))!;
+    await repository.markBackfilled({ accountId, chatType: 'group', chatId }, defaultFolder.folderId);
     service = new AttachmentStorageService({ repository, messages: new MessageRepository(pool), attachmentRoot: primaryRoot,
+      chatAttachmentsRoot: async () => attachmentsRoot,
       windowsSafetyBroker: createWindowsAttachmentBroker({ helperPath }), onError: (error) => { backgroundErrors.push(error); } });
     service.start();
   }, 20_000);
@@ -85,8 +91,8 @@ database('attachment storage service with isolated PostgreSQL and native broker'
     expect(await readFile(primaryFile)).toEqual(bytes);
     await expect(readFile(path.join(directory,'primary',...primaryRelative.split('/')))).rejects.toMatchObject({code:'ENOENT'});
 
-    const tempRoot=path.join(directory,'secondary');
-    await service.executeFolderCommand({accountId,chatType:'group',chatId},'admin',{type:'folder',action:'temp_set',path:tempRoot});
+    const tempRoot=attachmentsRoot;
+    await service.onPrimaryReady({accountId,chatType:'group',chatId},attachmentId);
     await waitForStatus('secondary','completed');
     const tempRow=(await pool.query<{target_relative_path:string}>(`SELECT target_relative_path FROM attachment_storage_jobs WHERE attachment_id=$1 AND target_kind='secondary'`,[attachmentId])).rows[0]!;
     const expectedGroupTempPath=buildAttachmentLocation({root:tempRoot,identity:{accountId,chatType:'group',chatId,messageId,
@@ -112,8 +118,10 @@ database('attachment storage service with isolated PostgreSQL and native broker'
       VALUES ($1,'external-direct',$2,'direct',$3,$4,'file','direct source.txt','text/plain',$5,'ready',$6,$7)`,
       [directAttachmentId,accountId,directChatId,directMessageId,directBytes.byteLength,directRelative,createHash('sha256').update(directBytes).digest('hex')]);
     const directKey={accountId,chatType:'direct' as const,chatId:directChatId};
-    const directFolder=(await repository.addFolder(directKey,tempRoot)).folder;
-    expect(await repository.admitReadyAttachment(directKey,directAttachmentId,directFolder.folderId)).toBe(true);
+    // A chat without a folder row gets its 附件 row and the copy at the first ready attachment.
+    expect(await repository.listFolders(directKey)).toEqual([]);
+    await service.onPrimaryReady(directKey,directAttachmentId);
+    expect(await repository.listFolders(directKey)).toMatchObject([{kind:'default',placement:'chat_attachments',relativeRoot:''}]);
     await waitForStatus('secondary','completed',directAttachmentId);
     const directTarget=(await pool.query<{target_relative_path:string}>(`SELECT target_relative_path FROM attachment_storage_jobs WHERE attachment_id=$1 AND target_kind='secondary'`,[directAttachmentId])).rows[0]!.target_relative_path;
     expect(directTarget).toBe(buildAttachmentLocation({root:tempRoot,identity:{accountId,chatType:'direct',chatId:directChatId,
@@ -155,7 +163,7 @@ database('attachment storage service with isolated PostgreSQL and native broker'
       return nativeBroker.storeAnchored(request);
     }};
     const drainingService=new AttachmentStorageService({repository,messages:new MessageRepository(pool),attachmentRoot:primaryRoot,
-      windowsSafetyBroker:pendingBroker,onError:(error)=>backgroundErrors.push(error)});
+      chatAttachmentsRoot:async()=>attachmentsRoot,windowsSafetyBroker:pendingBroker,onError:(error)=>backgroundErrors.push(error)});
     drainingService.start();
     await Promise.race([entered,new Promise<never>((_resolve,reject)=>setTimeout(()=>reject(new Error('pending copy did not start')),10_000))]);
     let shutdownFinished=false;

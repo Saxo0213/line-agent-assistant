@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AGENT_SCHEDULE_DEFAULT_TIMEZONE, AGENT_SCHEDULE_MAX_ENABLED, scheduleForwardActions, type AgentSchedule, type AgentScheduleCreateInput, type AgentScheduleRun, type AgentScheduleRunOutcome, type ProviderStatus } from '@line-agent/contracts';
+import { AGENT_SCHEDULE_DEFAULT_TIMEZONE, AGENT_SCHEDULE_MAX_ENABLED, scheduleForwardActions, type AgentProvider, type AgentSchedule,type AgentScheduleCreateInput, type AgentScheduleRun, type AgentScheduleRunOutcome, type ProviderStatus } from '@line-agent/contracts';
 import type { DesktopApi } from '../../preload/api.js';
 import { useDesktopLocale } from '../desktop-i18n.js';
 import { scheduleTextFor, type ScheduleCopyKey } from '../../desktop-schedule-copy.js';
@@ -63,7 +63,7 @@ export function describeRunAt(schedule: AgentSchedule, now: Date = new Date()): 
 }
 
 export function Schedules({ api, defaultProvider, providers, accounts, headingRef, onNotice }: {
-  api: DesktopApi; defaultProvider: 'codex' | 'claude'; providers?: readonly ProviderStatus[];
+  api: DesktopApi; defaultProvider: AgentProvider; providers?: readonly ProviderStatus[];
   /** The accounts with their roles; a stored account reference (role:AGENT) becomes the live account id in the edit form. */
   accounts?: ScheduleAccountRoles; headingRef: React.RefObject<HTMLHeadingElement | null>; onNotice?: (message: string) => void;
 }) {

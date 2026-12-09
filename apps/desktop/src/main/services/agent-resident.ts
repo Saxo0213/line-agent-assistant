@@ -19,33 +19,36 @@ export function residentIdentity(key: ResidentSessionKey): ResidentIdentity {
   return ['line', key.chatType, key.chatId];
 }
 
-/** Resident key = JSON of ["claude", identity, generation, sourceId]. The key has no arguments hash. */
-export function residentKey(identity: ResidentIdentity, generation: number, sourceId: string): string {
-  return JSON.stringify(['claude', identity, generation, sourceId]);
+/** The providers that have a resident process: Claude (stream-json process) and AGY (ACP process). */
+export type ResidentProvider = 'claude' | 'agy';
+
+/** Resident key = JSON of [provider, identity, generation, sourceId]. The key has no arguments hash. The provider is `claude` unless given. */
+export function residentKey(identity: ResidentIdentity, generation: number, sourceId: string, provider: ResidentProvider = 'claude'): string {
+  return JSON.stringify([provider, identity, generation, sourceId]);
 }
 
 /** Splits a resident key. Returns null when the text is not a valid key. */
-export function parseResidentKey(key: string): { identity: ResidentIdentity; generation: number; sourceId: string } | null {
+export function parseResidentKey(key: string): { provider: ResidentProvider; identity: ResidentIdentity; generation: number; sourceId: string } | null {
   let value: unknown;
   try { value = JSON.parse(key); } catch { return null; }
-  if (!Array.isArray(value) || value.length !== 4 || value[0] !== 'claude') return null;
-  const [, identity, generation, sourceId] = value as [string, unknown, unknown, unknown];
+  if (!Array.isArray(value) || value.length !== 4 || (value[0] !== 'claude' && value[0] !== 'agy')) return null;
+  const [provider, identity, generation, sourceId] = value as [ResidentProvider, unknown, unknown, unknown];
   if (typeof generation !== 'number' || !Number.isInteger(generation)) return null;
   if (typeof sourceId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(sourceId)) return null;
   if (!Array.isArray(identity)) return null;
-  if (identity.length === 1 && identity[0] === 'ui') return { identity: ['ui'], generation, sourceId };
+  if (identity.length === 1 && identity[0] === 'ui') return { provider, identity: ['ui'], generation, sourceId };
   if (identity.length === 3 && identity[0] === 'line' && identity.slice(1).every((part) => typeof part === 'string')) {
-    return { identity: ['line', identity[1] as string, identity[2] as string], generation, sourceId };
+    return { provider, identity: ['line', identity[1] as string, identity[2] as string], generation, sourceId };
   }
   return null;
 }
 
-/** The provider session key of a resident identity, as the pump builds it (Claude only). A LINE chat key has no account. */
-export function residentSessionKey(identity: ResidentIdentity):
-  { accountId: null; chatType: null; chatId: null; provider: 'claude'; sourceType: 'ui' }
-  | { chatType: string; chatId: string; provider: 'claude'; sourceType: 'line' } {
-  if (identity[0] === 'ui') return { accountId: null, chatType: null, chatId: null, provider: 'claude', sourceType: 'ui' };
-  return { chatType: identity[1], chatId: identity[2], provider: 'claude', sourceType: 'line' };
+/** The provider session key of a resident identity, as the pump builds it (Claude, or AGY when given). A LINE chat key has no account. */
+export function residentSessionKey<P extends ResidentProvider = 'claude'>(identity: ResidentIdentity, provider: P = 'claude' as P):
+  { accountId: null; chatType: null; chatId: null; provider: P; sourceType: 'ui' }
+  | { chatType: string; chatId: string; provider: P; sourceType: 'line' } {
+  if (identity[0] === 'ui') return { accountId: null, chatType: null, chatId: null, provider, sourceType: 'ui' };
+  return { chatType: identity[1], chatId: identity[2], provider, sourceType: 'line' };
 }
 
 export interface ResidentPromptInput {

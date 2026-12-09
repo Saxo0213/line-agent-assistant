@@ -13,3 +13,4 @@ export * from './chat-folder.js';
 export * from './files.js';
 export * from './codex.js';
 export * from './permission-prompt.js';
+export * from './acp-bot.js';

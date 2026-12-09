@@ -28,6 +28,9 @@ const actionLabels: Record<AuditAction, SystemActionLabel> = {
   free_mode_judge: '自由模式回覆判斷', free_mode_interrupt: '自由模式中斷回覆',
   bridge_message_verify: '下載橋接訊息驗證', app_auto_update: '自動更新', chat_rules_restored: '聊天室規則檔已還原',
   agent_reply_audit: 'Agent 回覆稽核', local_media_cache_extract: '本機快取收集', log_export: 'LOG 匯出', restart_command: 'LINE 重新啟動指令',
+  external_import_purge: '取消首次匯入並刪除資料',
+  acp_bot_start: 'ACP Bot 啟動', acp_bot_stop: 'ACP Bot 結束', acp_bot_turn: 'ACP Bot 對話輪次', acp_bot_permission: 'ACP Bot 工具許可',
+  acp_bot_settings_change: 'ACP Bot 設定變更', community_member_grant_change: '社群成員授權變更', line_watchdog: 'LINE 連線自檢',
   line_ingest_slow_upstream: 'LINE 訊息延遲（LINE 至本機）', line_ingest_slow_main: 'LINE 訊息延遲（本機佇列／寫入）',
 };
 const phaseLabels: Record<SafeAuditRecord['phase'], Extract<SystemActivity, { kind: 'audit' }>['phase']> = {
@@ -36,7 +39,8 @@ const phaseLabels: Record<SafeAuditRecord['phase'], Extract<SystemActivity, { ki
 const reasonErrorCodes: Record<AuditReasonCode, SystemErrorRow['code']> = {
   operator_action: 'OPERATOR_ACTION_FAILED', startup: 'STARTUP_FAILED', shutdown: 'SHUTDOWN_FAILED',
   worker_exit: 'WORKER_EXITED', auth_invalidated: 'AUTH_INVALIDATED', recovery: 'RECOVERY_FAILED',
-  provider_status: 'PROVIDER_STATUS_FAILED', unknown: 'UNKNOWN_ERROR',
+  provider_status: 'PROVIDER_STATUS_FAILED', auto_restart: 'WORKER_EXITED',
+  watchdog_relogin: 'RECOVERY_FAILED', watchdog_restart: 'RECOVERY_FAILED', watchdog_limit: 'RECOVERY_FAILED', watchdog_suspended: 'LINE_CONNECTION_SUSPENDED', unknown: 'UNKNOWN_ERROR',
 };
 const attachmentLabels: Record<AttachmentActivityRecord['kind'], Extract<SystemActivity, { kind: 'attachment' }>['action']> = {
   image: '圖片下載', video: '影片下載', audio: '語音下載', file: '檔案下載',

@@ -16,6 +16,7 @@ import {
   McpInternalToolNameSchema,
 } from '@line-agent/contracts';
 import {
+  authenticateAcpBotToken,
   findSharedAdminChat,
   McpDomainError,
   type InternalAgentExecutionContext,
@@ -47,6 +48,7 @@ import { type MessageAttachmentAccess } from './mcp-attachment-read.js';
 import type { SafeDiagnostic } from '@line-agent/contracts';
 import { REQUEST_PERMISSION_TOOL_NAME } from './mcp/definitions/index.js';
 import { externalToolList, internalToolList } from './mcp/catalog.js';
+import { ACP_BOT_TOOLS } from './mcp/definitions/acp-bot.js';
 
 import { McpRequestSlots } from './mcp/request-slots.js';
 import { FixedWindowRateLimiter, RATE_LIMIT_WINDOW_MS } from './mcp/rate-limit.js';
@@ -59,6 +61,8 @@ import { externalSendHandler } from './mcp/external/send.js';
 import { externalSessionsHandler } from './mcp/external/sessions.js';
 import { externalReadMessageAttachmentHandler } from './mcp/external/read-message-attachment.js';
 import { externalScheduleHandler } from './mcp/external/schedule.js';
+import { externalAcpBotsHandler } from './mcp/external/acp-bots.js';
+import type { ExternalToolCaller } from './mcp/external/types.js';
 import type { McpToolDeps } from './mcp/tools/types.js';
 import { roomHistoryHandler } from './mcp/tools/room-history.js';
 import { summaryGuideHandler } from './mcp/tools/summary-guide.js';
@@ -70,6 +74,7 @@ import { readMessageAttachmentHandler } from './mcp/tools/read-message-attachmen
 import { codexAssistHandler } from './mcp/tools/codex-assist.js';
 import { taskHandler } from './mcp/tools/task.js';
 import { deleteFilesHandler } from './mcp/tools/delete-files.js';
+import { saveMessageAttachmentHandler } from './mcp/tools/save-message-attachment.js';
 import { chatFolderHandler } from './mcp/tools/chat-folder.js';
 import { sendHandler } from './mcp/tools/send.js';
 import { replyPlanHandler } from './mcp/tools/reply-plan.js';
@@ -147,11 +152,12 @@ export class McpService {
   private readonly toolDeps: McpToolDeps;
   private readonly internalTools = createInternalToolTable([
     roomHistoryHandler, summaryGuideHandler, chatRulesHandler, notesHandler, todoHandler,
-    forwardToSessionHandler, readMessageAttachmentHandler, codexAssistHandler, taskHandler, deleteFilesHandler, chatFolderHandler,
+    forwardToSessionHandler, readMessageAttachmentHandler, codexAssistHandler, taskHandler, deleteFilesHandler, saveMessageAttachmentHandler, chatFolderHandler,
     sendHandler, replyPlanHandler, workerHandler, memoryHandler, scheduleHandler,
   ]);
   private readonly externalTools = createExternalToolTable([
     externalChatNotesHandler, externalTodoListHandler, externalSendHandler, externalSessionsHandler, externalReadMessageAttachmentHandler, externalScheduleHandler,
+    externalAcpBotsHandler,
   ]);
   readonly internalCapabilities: InternalMcpCapabilityRegistry;
 
@@ -314,9 +320,14 @@ export class McpService {
     return { enrichedPrompt };
   }
 
+  /**
+   * `bearerToken` is the text of an ACP bot token (see acp-bot-token-repository.ts). Without it the call is the token-less local client.
+   * A token that is not valid gets HTTP 401. A valid token narrows the call to the account roles and the tools of that token.
+   */
   async handleExternalJsonRpc(
     rawPayload: unknown,
     parentSignal?: AbortSignal,
+    bearerToken?: string | null,
   ): Promise<{ httpStatus: number; body: Record<string, unknown> | null }> {
     const diagnosticIdentity = { correlationId: crypto.randomUUID() };
     return this.track(async (signal, releaseRequestSlot) => {
@@ -324,10 +335,21 @@ export class McpService {
       if (!envelope.ok) return envelope.response;
       const rpc = { method: envelope.method, params: envelope.params };
       const id = envelope.id;
+      let caller: ExternalToolCaller | undefined;
+      if (bearerToken) {
+        const identity = await authenticateAcpBotToken(this.options.pool, bearerToken).catch(() => null);
+        if (!identity) {
+          return { httpStatus: 401, body: { jsonrpc: '2.0', id, error: { code: -32001, message: 'The token is not valid.' } } };
+        }
+        caller = identity;
+      }
+      const tokens: Pick<McpTokenRepository, 'executeLocalClientRead'> = caller
+        ? { executeLocalClientRead: (args) => this.options.tokens.executeLocalClientRead({ ...args, caller }) }
+        : this.options.tokens;
 
       try {
         if (rpc.method === 'initialize') {
-          await this.options.tokens.executeLocalClientRead({
+          await tokens.executeLocalClientRead({
             toolName: null,
             signal,
             rateLimiter: () => this.rateLimiter.tryTake(),
@@ -348,7 +370,7 @@ export class McpService {
         }
 
         if (rpc.method === 'notifications/initialized') {
-          await this.options.tokens.executeLocalClientRead({
+          await tokens.executeLocalClientRead({
             toolName: null,
             signal,
             rateLimiter: () => this.rateLimiter.tryTake(),
@@ -358,7 +380,7 @@ export class McpService {
         }
 
         if (rpc.method === 'ping') {
-          await this.options.tokens.executeLocalClientRead({
+          await tokens.executeLocalClientRead({
             toolName: null,
             signal,
             rateLimiter: () => this.rateLimiter.tryTake(),
@@ -371,11 +393,14 @@ export class McpService {
         }
 
         if (rpc.method === 'tools/list') {
-          const tools = await this.options.tokens.executeLocalClientRead({
+          const tools = await tokens.executeLocalClientRead({
             toolName: null,
             signal,
             rateLimiter: () => this.rateLimiter.tryTake(),
-            execute: async ({ toolScopes }) => ({ data: externalToolList(this.options, toolScopes) }),
+            execute: async ({ toolScopes }) => ({
+              // The ACP bot tools go only to a token whose tool scopes list them (the scope list of the token-less client has none).
+              data: [...externalToolList(this.options, toolScopes), ...ACP_BOT_TOOLS.filter((definition) => toolScopes.includes(definition.name))],
+            }),
           });
           return {
             httpStatus: 200,
@@ -390,7 +415,7 @@ export class McpService {
               : {};
           const toolNameCheck = McpInternalToolNameSchema.safeParse(params.name);
           if (!toolNameCheck.success) {
-            await this.options.tokens.executeLocalClientRead({
+            await tokens.executeLocalClientRead({
               toolName: null,
               signal,
               rateLimiter: () => this.rateLimiter.tryTake(),
@@ -424,14 +449,14 @@ export class McpService {
               body: await runExternalTool(
                 external,
                 { options: this.options, rateLimiter: () => this.rateLimiter.tryTake() },
-                { toolName, rawArgs, requestedAccountId, signal, releaseRequestSlot, isClosing: () => this.slots.closing },
+                { toolName, rawArgs, requestedAccountId, caller, signal, releaseRequestSlot, isClosing: () => this.slots.closing },
                 id,
               ),
             };
           }
 
           // Verify tool and account scope first, then validate arguments and execute
-          const output = await this.options.tokens.executeLocalClientRead({
+          const output = await tokens.executeLocalClientRead({
             toolName,
             signal,
             ...(requestedAccountId ? { requestedAccountId } : {}),

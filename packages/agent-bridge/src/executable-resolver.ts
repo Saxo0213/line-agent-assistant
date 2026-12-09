@@ -36,6 +36,8 @@ export class WindowsExecutableResolver implements ExecutableResolver {
       env.USERPROFILE && join(env.USERPROFILE,'.local','bin'),
       env.USERPROFILE && join(env.USERPROFILE,'.local','share','claude'),
       env.LOCALAPPDATA && join(env.LOCALAPPDATA,'Microsoft','WinGet'),
+      // The official AGY (Antigravity CLI) install folder.
+      env.LOCALAPPDATA && join(env.LOCALAPPDATA,'agy'),
       env.PROGRAMFILES && join(env.PROGRAMFILES,'nodejs'),
     ].filter((p):p is string=>Boolean(p));
     const trustedRoots=(await Promise.all((this.options.trustedRoots ?? defaults).map(p=>realpath(p).catch(()=>null)))).filter((p):p is string=>p!==null);
@@ -50,6 +52,8 @@ export class WindowsExecutableResolver implements ExecutableResolver {
     const nativeCandidates=[...(this.options.knownInstallations?.[provider] ?? []),...directories.map(d=>join(d,`${provider}.exe`))];
     // The official Claude installer puts claude.exe here and does not always add the folder to PATH.
     if(provider==='claude' && env.USERPROFILE) nativeCandidates.push(join(env.USERPROFILE,'.local','bin','claude.exe'));
+    // AGY: the official install path is checked first, then the PATH folders (already in the list above).
+    if(provider==='agy' && env.LOCALAPPDATA) nativeCandidates.unshift(join(env.LOCALAPPDATA,'agy','bin','agy.exe'));
     if(provider === 'codex') {
       for(const directory of directories) {
         nativeCandidates.push(join(directory,'node_modules','@openai','codex','node_modules','@openai','codex-win32-x64','vendor','x86_64-pc-windows-msvc','bin','codex.exe'));
@@ -63,6 +67,8 @@ export class WindowsExecutableResolver implements ExecutableResolver {
       const version=await this.version(file,[],provider,env);
       if(version) return {file,prefixArgs:[],version,kind:'native'};
     }
+    // AGY has no npm shim: a missing native file means not installed.
+    if(provider==='agy') return null;
     const packageName=provider==='codex'?'@openai/codex':'@anthropic-ai/claude-code';
     const entryRelative=provider==='codex'?'bin/codex.js':'cli.js';
     for(const directory of directories) {
@@ -98,6 +104,8 @@ export class WindowsExecutableResolver implements ExecutableResolver {
     try {
       const result=await captureProcess(this.options.runner,{file,args:[...prefixArgs,'--version'],env});
       if(result.code!==0) return null;
+      // AGY: the version text format is not fixed. Any successful `--version` is accepted; the first x.y.z is the version.
+      if(provider==='agy') return /(\d+\.\d+\.\d+)/.exec(result.stdout)?.[1] ?? 'unknown';
       const match=result.stdout.trim().match(provider==='codex'?/^codex-cli (\d+\.\d+\.\d+)$/:/^(\d+\.\d+\.\d+) \(Claude Code\)$/);
       return match?.[1] ?? null;
     } catch {return null;}

@@ -57,5 +57,6 @@ export async function removeAccountDirectory(root:string,id:string):Promise<'rem
 
 /** The login file of a provider inside its config directory. */
 export function accountCredentialFile(provider:AgentProvider):string {
+  if(provider==='agy') throw new Error('AGY has no account credential file');
   return provider==='claude'?'.credentials.json':'auth.json';
 }

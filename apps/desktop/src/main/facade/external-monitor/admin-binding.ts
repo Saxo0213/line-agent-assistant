@@ -32,7 +32,7 @@ export interface ExternalAdminBindingDeps {
 
 export interface ExternalAdminBinding {
   previewExternalAdminBinding(requestId: string): Promise<IpcResult>;
-  startExternalMonitorAsAdmin(requestId: string, mid: string): Promise<IpcResult>;
+  startExternalMonitorAsAdmin(requestId: string, mid: string, importHistory?: boolean): Promise<IpcResult>;
   /** Aborts the running official identity read. It has no effect when no read runs. */
   abortIdentityRead(): void;
 }
@@ -106,7 +106,7 @@ export function createExternalAdminBinding(deps: ExternalAdminBindingDeps): Exte
       otherCandidates: Math.max(0, read.candidateCount - 1) };
   }
 
-  async function startExternalMonitorAsAdmin(requestId: string, mid: string): Promise<IpcResult> {
+  async function startExternalMonitorAsAdmin(requestId: string, mid: string, importHistory = true): Promise<IpcResult> {
     // The renderer's MID is only a confirmation token: the authority is the fresh native read.
     const read = await readBindableOfficialIdentity(requestId);
     if ('type' in read) return read;
@@ -124,9 +124,13 @@ export function createExternalAdminBinding(deps: ExternalAdminBindingDeps): Exte
     }
     console.info(`[external-admin-binding] primary admin bound from official LINE ${maskMid(mid)}`);
     await deps.publishSnapshot().catch(() => undefined);
+    // "Bind only": the admin stays bound and unmonitored. The user starts the first import later with the start control.
+    if (!importHistory) {
+      return { type: 'startExternalMonitorAsAdmin', requestId, ok: true, bound: true, started: false, importSkipped: true, message: null };
+    }
     // The admin is confirmed by the user and now bound; a failed start leaves the card to retry.
     const started = await beginExternalImport(requestId, bound.accountId);
-    return { type: 'startExternalMonitorAsAdmin', requestId, ok: true, bound: true, started: started.ok,
+    return { type: 'startExternalMonitorAsAdmin', requestId, ok: true, bound: true, started: started.ok, importSkipped: false,
       message: started.ok ? null : started.message };
   }
 

@@ -51,7 +51,7 @@ export const ChatExtraFolderStatusSchema = z.strictObject({
 });
 export type ChatExtraFolderStatus = z.infer<typeof ChatExtraFolderStatusSchema>;
 export const CHAT_EXTRA_FOLDER_ERROR_CODES = ['NOT_ABSOLUTE', 'NOT_DIRECTORY', 'REPARSE_POINT', 'PROTECTED_FOLDER', 'OTHER_CHAT_FOLDER',
-  'ACCESS_DENIED', 'UNREACHABLE', 'DUPLICATE_FOLDER', 'LIMIT_REACHED', 'NOT_FOUND', 'FAILED'] as const;
+  'ACCESS_DENIED', 'UNREACHABLE', 'DUPLICATE_FOLDER', 'LIMIT_REACHED', 'NOT_FOUND', 'FAILED', 'INVALID_FOLDER', 'FIXED_FOLDER'] as const;
 export const ChatExtraFolderResultSchema = z.union([
   z.strictObject({ ok: z.literal(true) }),
   z.strictObject({ ok: z.literal(false), code: z.enum(CHAT_EXTRA_FOLDER_ERROR_CODES) }),

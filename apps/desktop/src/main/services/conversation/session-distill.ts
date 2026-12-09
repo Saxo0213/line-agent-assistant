@@ -5,7 +5,7 @@ import { buildDistillPrompt, hasSubstantiveItems, isEmptyDistillOutput, parseMem
 
 export interface SessionDistillDeps {
   pool: Pool;
-  /** The provider of the run: the same default Agent that schedules use. */
+  /** The provider of the run: the same default Agent that schedules use. An AGY default runs the distill as an AGY job (no MCP, no tools). */
   provider(): Promise<AgentProvider>;
   workspace: { current(): Promise<string> };
   /** Starts the schedule queue after the commit (AgentService.kick of the schedule queue). */

@@ -2,6 +2,7 @@ import { useSafeErrorText, useDesktopText } from '../desktop-i18n.js';
 import React, {useState} from 'react';
 import type {ProviderStatus} from '@line-agent/contracts';
 import type {DesktopApi} from '../../preload/api.js';
+import { providerLabel } from '../providerLabel.js';
 
 export function AgentProviderAuthControl({api,providerStatus,onStatus}: {
   api:DesktopApi;
@@ -11,7 +12,10 @@ export function AgentProviderAuthControl({api,providerStatus,onStatus}: {
   const desktopText = useDesktopText();
   const safeErrorText = useSafeErrorText();
   const [busy,setBusy]=useState(false);
-  const providerName=providerStatus.provider==='codex'?'Codex':'Claude';
+  // AGY has one Google login that the app does not manage: show a hint, no login or logout button.
+  if(providerStatus.provider==='agy') return <p className="hint">{desktopText('agyLoginInTerminal')}</p>;
+  const provider:'codex'|'claude'=providerStatus.provider;
+  const providerName=providerLabel(provider);
   if(providerStatus.status==='not_installed') return null;
   const refresh=providerStatus.status==='unknown'||providerStatus.status==='error';
   const loggedIn=providerStatus.status==='logged_in';
@@ -21,8 +25,8 @@ export function AgentProviderAuthControl({api,providerStatus,onStatus}: {
     if(loggedIn && !window.confirm(desktopText('logOutOfArg0Cli', { arg0: providerName }))) return;
     setBusy(true);
     try {
-      const result=refresh?await api.agentRefreshStatus(providerStatus.provider)
-        :loggedIn?await api.agentLogout(providerStatus.provider):await api.agentLogin(providerStatus.provider);
+      const result=refresh?await api.agentRefreshStatus(provider)
+        :loggedIn?await api.agentLogout(provider):await api.agentLogin(provider);
       onStatus(result.ok?desktopText('arg0StatusActionCompleted', { arg0: providerName }):safeErrorText(result));
     } catch {
       onStatus(desktopText('arg0StatusActionFailed', { arg0: providerName }));

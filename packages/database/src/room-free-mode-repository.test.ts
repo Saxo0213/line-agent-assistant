@@ -76,6 +76,17 @@ database('Group free mode repository (real database)', () => {
     expect(await repo.deactivate(KEY)).toBe(false);
   });
 
+  it('stores and reads the audience; the default is whitelist and each activate sets it', async () => {
+    const until = new Date(Date.now() + 5 * 60_000);
+    expect((await repo.activate(KEY, 'mid-admin', until)).audience).toBe('whitelist');
+    expect((await repo.get(KEY))?.audience).toBe('whitelist');
+    expect((await repo.activate(KEY, 'mid-admin', until, 'all')).audience).toBe('all');
+    expect((await repo.get(KEY))?.audience).toBe('all');
+    expect((await repo.list())[0]?.audience).toBe('all');
+    expect((await repo.activate(KEY, 'mid-admin', until, 'whitelist')).audience).toBe('whitelist');
+    expect(await repo.deactivate(KEY)).toBe(true);
+  });
+
   it('resolves member display names', async () => {
     expect((await repo.memberNames(KEY, ['user-a', 'nobody'])).get('user-a')).toBe('Alice');
   });

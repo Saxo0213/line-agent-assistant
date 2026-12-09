@@ -13,6 +13,7 @@ import { createForwardNotifier } from './services/forward-notifier.js';
 import { MAX_INTERNAL_MCP_CAPABILITIES } from './services/internal-mcp-capabilities.js';
 import { createConnectedFacade, type OfficialSnapshotImporter } from './connected-facade.js';
 import { createUtilityWorkerGateway, MAX_UTILITY_WORKERS } from './utility-worker-gateway.js';
+import { createReconnectSequence } from './services/reconnect-sequence.js';
 import { createDesktopLifecycle, parseDesktopCommand, routeSecondInstance, runSessionEndSteps, shutdownServices, type DesktopLifecycleFailure } from './desktop-lifecycle.js';
 import { createElectronPreviewPresenter } from './electron-preview-presenter.js';
 import { createDomainEventPublisher } from './domain-event-publisher.js';
@@ -45,7 +46,7 @@ import { createNodeProvisionerDeps, createServerDeps, createSidReader, resolveCu
 import { embeddedPaths } from './services/embedded-postgres/pin.js';
 import { runProcess } from './services/embedded-postgres/process.js';
 import { changeEmbeddedPassword, connectWithPasswordRecovery, passwordFromDatabaseUrl, resetAdminPasswordViaLocalSocket, setRolePassword } from './services/embedded-postgres/password.js';
-import { AgentCliBridge, NodeProcessRunner } from '@line-agent/agent-bridge';
+import { AgentCliBridge, NodeProcessRunner, cleanupAgyConversations } from '@line-agent/agent-bridge';
 import { prepareAgentUpgradeNotice } from './services/agent-upgrade-notice.js';
 import { AccountRepository, AgentRepository, MessageRepository, SettingsRepository, createPool, migrate } from '@line-agent/database';
 import { StartupCleanup } from './startup-cleanup.js';
@@ -320,7 +321,20 @@ async function initializeServices(): Promise<void> {
   }
   await refreshProcessPath().catch(() => undefined);
   const segmentResume: NonNullable<Parameters<typeof createConnectedFacade>[0]['segmentResume']> = {};
-  const bridge = new AgentCliBridge({ enabled: agentBridgeEnabled(process.env), resolveWorkspaceRoots: async () => [await workspaceAuthority.current()], runner: new NodeProcessRunner({ hostFile: jobHostFile }),
+  // AGY data folder and the app-private folders that an AGY file tool never reaches (secrets, logs, the bootstrap file, CLI account homes,
+  // spawn arguments, the embedded PostgreSQL folder).
+  const agyHomeDirectory = path.join(app.getPath('userData'), 'agy');
+  // The same set as the project folder protected paths, plus the secrets, the logs, the bootstrap file, the embedded PostgreSQL folder and the
+  // LTSM profile. The path rule of AGY lets the most specific match win: the job workspace (<bootstrap root>\data\agent-workspace) is inside
+  // the protected bootstrap root and stays allowed, while the secrets and PostgreSQL folders stay refused.
+  const agyProtectedDirectories = [
+    app.getPath('userData'), app.getAppPath(), path.dirname(process.execPath), process.resourcesPath,
+    ...(process.env.LOCALAPPDATA ? [path.join(process.env.LOCALAPPDATA, 'LineAgentAssistant'), path.join(process.env.LOCALAPPDATA, 'LINEJS')] : []),
+    bootstrapSettings.root, path.join(bootstrapSettings.root, 'secrets'), path.join(bootstrapSettings.root, 'logs'), path.join(bootstrapSettings.root, 'bootstrap.json'),
+    path.join(app.getPath('userData'), 'llm-accounts'), path.join(app.getPath('userData'), 'agent'), path.join(app.getPath('userData'), 'line-chrome', 'ltsm'),
+    ...(bootstrap.embedded ? [embeddedPaths(await resolveCurrentEmbeddedRoot(), bootstrap.embedded.version).postgres] : []),
+  ].filter((entry): entry is string => typeof entry === 'string' && entry !== '');
+  const bridge = new AgentCliBridge({ agyHomeDirectory, agyProtectedDirectories, enabled: agentBridgeEnabled(process.env), resolveWorkspaceRoots: async () => [await workspaceAuthority.current()], runner: new NodeProcessRunner({ hostFile: jobHostFile }),
     // A segment job resumes its own thread (known in memory only); every other resume is checked against the stored sessions.
     validateResumeSession: async (request) => (await segmentResume.check?.(request)) ?? agents.validateResumeSession(request),
     spillDirectory: path.join(app.getPath('userData'), 'agent', 'spawn-args'),
@@ -332,6 +346,10 @@ async function initializeServices(): Promise<void> {
     maxResidents: MAX_INTERNAL_MCP_CAPABILITIES - 3 });
   environmentBridge = bridge;
   startupCleanup.add(() => bridge.shutdown());
+  // Old AGY conversation data holds the job token string, so it goes after 7 days. A failure is logged and never blocks the start.
+  void cleanupAgyConversations(agyHomeDirectory).catch((error: unknown) => {
+    console.warn(`[agy] conversation cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+  });
   // Local log of the HTTP requests to LINE hosts. It only observes; a failure inside it never reaches a request.
   const trafficLogDir = path.join(app.getPath('userData'), 'logs', 'line-traffic');
   try {
@@ -339,7 +357,10 @@ async function initializeServices(): Promise<void> {
     startupCleanup.add(() => trafficLog.stop());
     startupCleanup.add(startTrafficLogRetention(trafficLogDir));
   } catch { /* The traffic log is optional. */ }
+  // One reconnect sequence per account: the gateway restart policy and the facade (restore, watchdog) share it.
+  const reconnectSequence = createReconnectSequence();
   const workers = createUtilityWorkerGateway({
+    restartPolicy: { nextTry: (accountId) => reconnectSequence.nextTry(accountId) },
     trafficLogDir,
     onDiagnostic: (diagnostic, accountId) => audit.failure(diagnostic, { ...(accountId ? { accountId } : {}) }),
     onIngestLatency: (report) => audit.observed(report.kind === 'main' ? 'line_ingest_slow_main' : 'line_ingest_slow_upstream',
@@ -377,7 +398,7 @@ async function initializeServices(): Promise<void> {
   // The "restarted" reply that the LINE `/restart` command owes. It is read before the facade exists, so the first ready event sees it.
   const restartNotices = createRestartNoticeStore(path.join(app.getPath('userData'), 'restart-notice.json'));
   await restartNotices.load();
-  const connected = await createConnectedFacade({ pool, workers, agent: bridge, segmentResume, workspaceAuthority, attachmentRoot: bootstrap.attachmentRoot, agentUpgradeNotice,
+  const connected = await createConnectedFacade({ pool, workers, reconnectSequence, agent: bridge, segmentResume, workspaceAuthority, attachmentRoot: bootstrap.attachmentRoot, agentUpgradeNotice,
     // delete_files moves files to the Windows Recycle Bin; it never unlinks.
     trashItem: (target) => shell.trashItem(target),
     accountsDirectory: path.join(app.getPath('userData'), 'llm-accounts'),
@@ -430,10 +451,6 @@ async function initializeServices(): Promise<void> {
     openAttachmentPath: (file) => shell.openPath(file), openFolderPath: (folder) => shell.openPath(folder),
     chooseProjectFolder: async () => {
       const result = await dialog.showOpenDialog(window!, { title: nativeDesktopText(getEffectiveLocale(), 'projectFolder'), properties: ['openDirectory'] });
-      return result.canceled || result.filePaths.length === 0 ? null : result.filePaths[0]!;
-    },
-    chooseChatExtraFolder: async () => {
-      const result = await dialog.showOpenDialog(window!, { title: nativeDesktopText(getEffectiveLocale(), 'chatExtraFolder'), properties: ['openDirectory', 'createDirectory'] });
       return result.canceled || result.filePaths.length === 0 ? null : result.filePaths[0]!;
     },
     secretStore, audit, previewPresenter,
@@ -630,6 +647,11 @@ async function createWindow(setupOnly = false) {
     providerStatus: async (provider) => {
       if (!environmentBridge) throw new Error('Agent bridge is not ready');
       return environmentBridge.getAuthStatus(provider);
+    },
+    agyInstall: async () => {
+      if (!environmentBridge) throw new Error('Agent bridge is not ready');
+      const health = await environmentBridge.health('agy');
+      return { installed: health.installed, version: 'version' in health ? health.version : null };
     },
     openExternal: (url) => shell.openExternal(url),
     onChange: () => { if (window && !window.isDestroyed()) window.webContents.send(ENVIRONMENT_CHECK_CHANGED_CHANNEL); },

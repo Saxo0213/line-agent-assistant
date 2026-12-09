@@ -11,6 +11,7 @@ import {
   type Todo,
   type TodoAddFromAdminInput,
   type TodoListFilter,
+  type TodoJudgeSettings,
   type TodoPage,
   type TodoSettableStatus,
   type AgentResidentLimits,
@@ -60,6 +61,7 @@ import {
   type AgentAttachmentUpload,
   type AgentEvent,
   type AgentPersona,
+  type AgentCliProvider,
   type AgentProvider,
   type AppSnapshot,
   type AlbumFailureContextDto,
@@ -70,7 +72,7 @@ import {
   type StoredAttachmentSenders,
   type ChatExtraFolderStatus,
   type ChatExtraFolderResult,
-  type WritableConversationKey,
+  type TalkConversationKey,
   type IpcEvent,
   type IpcRequest,
   type IpcResult,
@@ -142,19 +144,19 @@ export type DesktopApi = {
   listSystemActivity(): Promise<ReturnType<typeof SystemActivityResultSchema.parse>>;
   listSystemErrors(): Promise<ReturnType<typeof SystemErrorsResultSchema.parse>>;
   getControlState(): Promise<{ activeAccountId: string | null; epoch: number; pendingOutbound: number }>;
-  getJobEvents(key: WritableConversationKey, jobId: string): Promise<AgentEvent[]>;
+  getJobEvents(key: TalkConversationKey, jobId: string): Promise<AgentEvent[]>;
   searchMessages(query: { key?: ConversationKey; accountId?: string; scope?: MessageSearchScope; senderId?: string; text?: string; limit: number }): Promise<MessageSearchResult[]>;
   searchAgentJobs(query: AgentJobSearchQuery): Promise<{ jobs: AgentJobSummary[]; nextCursor: NonNullable<AgentJobSearchQuery['cursor']> | null }>;
-  sendText(key: WritableConversationKey, text: string, mentions?: readonly OutgoingMention[]): Promise<IpcResult>;
-  replyText(key: WritableConversationKey, replyToMessageId: string, text: string, mentions?: readonly OutgoingMention[]): Promise<IpcResult>;
+  sendText(key: TalkConversationKey, text: string, mentions?: readonly OutgoingMention[]): Promise<IpcResult>;
+  replyText(key: TalkConversationKey, replyToMessageId: string, text: string, mentions?: readonly OutgoingMention[]): Promise<IpcResult>;
   /** A manual reaction on one message. `UNDO` removes the own reaction. */
-  reactMessage?(key: WritableConversationKey, messageId: string, reaction: 'NICE' | 'AMAZING' | 'FUN' | 'LOVE' | 'SAD' | 'OMG' | 'UNDO'): Promise<IpcResult>;
+  reactMessage?(key: TalkConversationKey, messageId: string, reaction: 'NICE' | 'AMAZING' | 'FUN' | 'LOVE' | 'SAD' | 'OMG' | 'UNDO'): Promise<IpcResult>;
   /** Add the sender of a chat as a LINE friend. Main chooses the basis. The result carries `status` and the real `error` code. */
   addFriendFromChat?(key: ConversationKey, targetMid: string): Promise<IpcResult>;
   /** Read the contact relation of a group or room member and whether the add-friend button shows. Main decides; the result carries `relation` and `addable`. */
   readChatMemberCard?(key: ConversationKey, targetMid: string): Promise<IpcResult>;
   setLineAddFriendBasis?(enabled: boolean): Promise<IpcResult>;
-  sendManualMedia?(key: WritableConversationKey, files: AgentAttachmentUpload[]): Promise<IpcResult>;
+  sendManualMedia?(key: TalkConversationKey, files: AgentAttachmentUpload[]): Promise<IpcResult>;
   unsendMessage(key: ConversationKey, messageId: string): Promise<IpcResult>;
   getManualUnsendWindow(): Promise<'1h' | '7d'>;
   setManualUnsendWindow(window: '1h' | '7d'): Promise<'1h' | '7d'>;
@@ -176,17 +178,15 @@ export type DesktopApi = {
   openAttachment(attachmentId: string): Promise<boolean>;
   openStoredAttachmentsFolder(route: ConversationKey): Promise<boolean>;
   /** The extra attachment folders of one chat, their progress, the classifier queue and the last decisions. The fixed location never changes. */
-  listChatExtraFolders(key: WritableConversationKey): Promise<ChatExtraFolderStatus>;
-  /** Opens the folder picker in Main and adds the folder. Resolves to null when the user cancels. */
-  addChatExtraFolder(key: WritableConversationKey): Promise<ChatExtraFolderResult | null>;
-  removeChatExtraFolder(key: WritableConversationKey, folderId: string): Promise<ChatExtraFolderResult>;
-  /** Opens the folder picker in Main and sets (or replaces) the default folder. Resolves to null when the user cancels. */
-  setDefaultChatExtraFolder(key: WritableConversationKey): Promise<ChatExtraFolderResult | null>;
-  setChatExtraFolderDescription(key: WritableConversationKey, folderId: string, description: string): Promise<ChatExtraFolderResult>;
-  retryChatExtraFolders(key: WritableConversationKey): Promise<number>;
-  openChatExtraFolder(key: WritableConversationKey, folderId: string): Promise<boolean>;
+  listChatExtraFolders(key: TalkConversationKey): Promise<ChatExtraFolderStatus>;
+  /** Adds a classification folder by name (a relative path) inside the chat folder 附件. No folder picker opens. */
+  addChatExtraFolder(key: TalkConversationKey, name: string, description?: string): Promise<ChatExtraFolderResult>;
+  removeChatExtraFolder(key: TalkConversationKey, folderId: string): Promise<ChatExtraFolderResult>;
+  setChatExtraFolderDescription(key: TalkConversationKey, folderId: string, description: string): Promise<ChatExtraFolderResult>;
+  retryChatExtraFolders(key: TalkConversationKey): Promise<number>;
+  openChatExtraFolder(key: TalkConversationKey, folderId: string): Promise<boolean>;
   openExternalUrl(url: string): Promise<IpcResult>;
-  downloadAttachment(key: WritableConversationKey, attachmentId: string): Promise<IpcResult>;
+  downloadAttachment(key: TalkConversationKey, attachmentId: string): Promise<IpcResult>;
   resolveFileTypeIcon(extension: string): Promise<string | null>;
   lineAddAccountQr(lineTransport?: LineTransportKind): Promise<IpcResult>;
   lineLoginQr(accountId: string, lineTransport?: LineTransportKind): Promise<IpcResult>;
@@ -214,19 +214,21 @@ export type DesktopApi = {
   lineStart(accountId: string): Promise<IpcResult>;
   externalImportStart(accountId: string): Promise<IpcResult>;
   externalImportStop(accountId: string): Promise<IpcResult>;
+  /** Stops an unfinished first import and deletes the data that it wrote. The deletion runs in the background. */
+  externalImportCancel(accountId: string): Promise<IpcResult>;
   /** Operator-only: reads the official LINE identity for the admin-binding confirmation dialog. */
   previewExternalAdminBinding(): Promise<IpcResult>;
-  /** Operator-only: binds `mid` (re-verified natively) as Primary Admin, then starts External Monitor. */
-  startExternalMonitorAsAdmin(mid: string): Promise<IpcResult>;
+  /** Operator-only: binds `mid` (re-verified natively) as Primary Admin, then starts External Monitor. `importHistory` false only binds. */
+  startExternalMonitorAsAdmin(mid: string, importHistory?: boolean): Promise<IpcResult>;
   officialLineApproveSigner(): Promise<IpcResult>;
-  lineSyncHistory?(key: WritableConversationKey, cursor: string | null, limit?: number): Promise<IpcResult>;
-  agentLogin(provider: AgentProvider): Promise<IpcResult>;
-  agentLogout(provider: AgentProvider): Promise<IpcResult>;
+  lineSyncHistory?(key: TalkConversationKey, cursor: string | null, limit?: number): Promise<IpcResult>;
+  agentLogin(provider: AgentCliProvider): Promise<IpcResult>;
+  agentLogout(provider: AgentCliProvider): Promise<IpcResult>;
   agentRefreshStatus(provider: AgentProvider): Promise<IpcResult>;
-  agentSourceAdd(provider: AgentProvider, label: string): Promise<IpcResult>;
+  agentSourceAdd(provider: AgentCliProvider, label: string): Promise<IpcResult>;
   agentSourceRename(id: string, label: string): Promise<IpcResult>;
   agentSourceRemove(id: string): Promise<IpcResult>;
-  agentSourceSetDefault(provider: AgentProvider, id: string): Promise<IpcResult>;
+  agentSourceSetDefault(provider: AgentCliProvider, id: string): Promise<IpcResult>;
   agentSourceMove(id: string, direction: 'up' | 'down'): Promise<IpcResult>;
   agentSourceSetFallback(id: string, enabled: boolean): Promise<IpcResult>;
   agentSourceSetAutoFailover(enabled: boolean): Promise<IpcResult>;
@@ -234,8 +236,8 @@ export type DesktopApi = {
   agentSourceLogout(id: string): Promise<IpcResult>;
   agentSourceRefresh(id: string): Promise<IpcResult>;
   agentSourceUsage(id: string, force: boolean): Promise<IpcResult>;
-  stopJob(key: WritableConversationKey, jobId: string): Promise<IpcResult>;
-  retryJob(key: WritableConversationKey, jobId: string): Promise<IpcResult>;
+  stopJob(key: TalkConversationKey, jobId: string): Promise<IpcResult>;
+  retryJob(key: TalkConversationKey, jobId: string): Promise<IpcResult>;
   setWorkspace(workspacePath: string): Promise<IpcResult>;
   setDefaultAgent(provider: AgentProvider): Promise<IpcResult>;
   getConversationSettings(): Promise<Extract<IpcResult, { type: 'getConversationSettings' }>['settings']>;
@@ -285,6 +287,8 @@ export type DesktopApi = {
   getTodoOpenCount(): Promise<number>;
   getTodoAutoCapture(): Promise<boolean>;
   setTodoAutoCapture(enabled: boolean): Promise<boolean>;
+  getTodoJudgeSettings(): Promise<TodoJudgeSettings>;
+  setTodoJudgeSettings(settings: TodoJudgeSettings): Promise<TodoJudgeSettings>;
   /** Settings → 助理 → Jev. The API key is never returned. Each rejects with the error code of an error result. */
   getJevSettings(): Promise<JevSettingsStatus>;
   setJevApiKey(apiKey: string): Promise<JevSettingsStatus>;
@@ -306,6 +310,18 @@ export type DesktopApi = {
   listAgentMcpImportCandidates(): Promise<AgentMcpImportListing>;
   importAgentMcpServers(items: Array<{ source: 'claude-code' | 'claude-desktop' | 'codex'; sourceName: string }>): Promise<IpcResult>;
   listAgentMcpServerChats(serverId: string): Promise<IpcResult>;
+  /** ACP external bots (Settings → ACP Bot). Each resolves to the result of its type or an error result (`NAME_TAKEN`, `NOT_FOUND`, `NOT_PENDING`, `NOT_APPROVED`, `ACP_*`). */
+  acpBotList?(): Promise<IpcResult>;
+  acpBotSave?(bot: Extract<IpcRequest, { type: 'acpBotSave' }>['bot']): Promise<IpcResult>;
+  acpBotDelete?(botId: string): Promise<IpcResult>;
+  acpBotTest?(input: { command: string; args: string[]; cwd: string }): Promise<IpcResult>;
+  acpBotStop?(botId: string): Promise<IpcResult>;
+  acpBotApprove?(botId: string): Promise<IpcResult>;
+  acpBotReject?(botId: string): Promise<IpcResult>;
+  /** Community (Square) member grants. Set in the App only; the renderer UI comes with C3. */
+  listCommunityMembers?(accountId: string, chatId: string): Promise<IpcResult>;
+  setCommunityMemberGrant?(input: { accountId: string; chatId: string; memberMid: string;
+    role: 'MEMBER' | 'PRIMARY_ADMIN'; level: 'AGENT_USE'; status: 'ACTIVE' | 'REVOKED' }): Promise<IpcResult>;
   setAgentMcpServerChats(serverId: string, chats: AgentMcpServerChat[]): Promise<IpcResult>;
   /** Scheduled Agent triggers. Live updates arrive as an `agentSchedulesChanged` event on onEvent; re-read with listAgentSchedules. */
   listAgentSchedules(): Promise<AgentSchedule[]>;
@@ -454,9 +470,8 @@ export function createDesktopApi(transport: Transport): DesktopApi {
     openExternalUrl: (url) => request({ type: 'openExternalUrl', url }),
     async openStoredAttachmentsFolder(route) { const result = await request({ type: 'openStoredAttachmentsFolder', accountId: route.accountId, chatType: route.chatType, chatId: route.chatId }); return result.type === 'openStoredAttachmentsFolder' && result.opened; },
     async listChatExtraFolders(key) { const result = await request({ type: 'listChatExtraFolders', accountId: key.accountId, chatType: key.chatType, chatId: key.chatId }); if (result.type !== 'listChatExtraFolders') throwIpcErrorOrUnexpected(result, 'Unexpected extra folder response'); return result.status; },
-    async addChatExtraFolder(key) { const result = await request({ type: 'addChatExtraFolder', accountId: key.accountId, chatType: key.chatType, chatId: key.chatId }); if (result.type !== 'addChatExtraFolder') throwIpcErrorOrUnexpected(result, 'Unexpected extra folder response'); return result.result; },
+    async addChatExtraFolder(key, name, description = '') { const result = await request({ type: 'addChatExtraFolder', accountId: key.accountId, chatType: key.chatType, chatId: key.chatId, name, description }); if (result.type !== 'addChatExtraFolder') throwIpcErrorOrUnexpected(result, 'Unexpected extra folder response'); return result.result; },
     async removeChatExtraFolder(key, folderId) { const result = await request({ type: 'removeChatExtraFolder', accountId: key.accountId, chatType: key.chatType, chatId: key.chatId, folderId }); if (result.type !== 'removeChatExtraFolder') throwIpcErrorOrUnexpected(result, 'Unexpected extra folder response'); return result.result; },
-    async setDefaultChatExtraFolder(key) { const result = await request({ type: 'setDefaultChatExtraFolder', accountId: key.accountId, chatType: key.chatType, chatId: key.chatId }); if (result.type !== 'setDefaultChatExtraFolder') throwIpcErrorOrUnexpected(result, 'Unexpected extra folder response'); return result.result; },
     async setChatExtraFolderDescription(key, folderId, description) { const result = await request({ type: 'setChatExtraFolderDescription', accountId: key.accountId, chatType: key.chatType, chatId: key.chatId, folderId, description }); if (result.type !== 'setChatExtraFolderDescription') throwIpcErrorOrUnexpected(result, 'Unexpected extra folder response'); return result.result; },
     async retryChatExtraFolders(key) { const result = await request({ type: 'retryChatExtraFolders', accountId: key.accountId, chatType: key.chatType, chatId: key.chatId }); if (result.type !== 'retryChatExtraFolders') throwIpcErrorOrUnexpected(result, 'Unexpected extra folder response'); return result.count; },
     async openChatExtraFolder(key, folderId) { const result = await request({ type: 'openChatExtraFolder', accountId: key.accountId, chatType: key.chatType, chatId: key.chatId, folderId }); return result.type === 'openChatExtraFolder' && result.opened; },
@@ -486,7 +501,8 @@ export function createDesktopApi(transport: Transport): DesktopApi {
     externalImportStart: (accountId) => request({ type: 'externalImportStart', accountId }),
     externalImportStop: (accountId) => request({ type: 'externalImportStop', accountId }),
     previewExternalAdminBinding: () => request({ type: 'previewExternalAdminBinding' }),
-    startExternalMonitorAsAdmin: (mid) => request({ type: 'startExternalMonitorAsAdmin', mid }),
+    externalImportCancel: (accountId) => request({ type: 'externalImportCancel', accountId }),
+    startExternalMonitorAsAdmin: (mid, importHistory = true) => request({ type: 'startExternalMonitorAsAdmin', mid, importHistory }),
     officialLineApproveSigner: () => request({ type: 'officialLineApproveSigner' }),
     lineSyncHistory: (key, cursor, limit = 50) => request({ type: 'lineSyncHistory', ...key, cursor, limit }),
     agentLogin: (provider) => request({ type: 'agentLogin', provider }),
@@ -595,6 +611,8 @@ export function createDesktopApi(transport: Transport): DesktopApi {
     async getTodoOpenCount() { const result = await request({ type: 'getTodoOpenCount' }); if (result.type !== 'getTodoOpenCount') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.count; },
     async getTodoAutoCapture() { const result = await request({ type: 'getTodoAutoCapture' }); if (result.type !== 'getTodoAutoCapture') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.enabled; },
     async setTodoAutoCapture(enabled) { const result = await request({ type: 'setTodoAutoCapture', enabled }); if (result.type !== 'setTodoAutoCapture') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.enabled; },
+    async getTodoJudgeSettings() { const result = await request({ type: 'getTodoJudgeSettings' }); if (result.type !== 'getTodoJudgeSettings') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.settings; },
+    async setTodoJudgeSettings(settings) { const result = await request({ type: 'setTodoJudgeSettings', settings }); if (result.type !== 'setTodoJudgeSettings') throwIpcErrorOrUnexpected(result, 'Unexpected todo response'); return result.settings; },
     async getJevSettings() { const result = await request({ type: 'getJevSettings' }); if (result.type !== 'getJevSettings') throwIpcErrorOrUnexpected(result, 'Unexpected Jev settings response'); return { enabled: result.enabled, hasKey: result.hasKey, dailyLimit: result.dailyLimit, usage: result.usage }; },
     async setJevApiKey(apiKey) { const result = await request({ type: 'setJevApiKey', apiKey }); if (result.type !== 'setJevApiKey') throwIpcErrorOrUnexpected(result, 'Unexpected Jev settings response'); return { enabled: result.enabled, hasKey: result.hasKey, dailyLimit: result.dailyLimit, usage: result.usage }; },
     async disableJev() { const result = await request({ type: 'disableJev' }); if (result.type !== 'disableJev') throwIpcErrorOrUnexpected(result, 'Unexpected Jev settings response'); return { enabled: result.enabled, hasKey: result.hasKey, dailyLimit: result.dailyLimit, usage: result.usage }; },
@@ -620,6 +638,16 @@ export function createDesktopApi(transport: Transport): DesktopApi {
     importAgentMcpServers: (items) => request({ type: 'importAgentMcpServers', items }),
     listAgentMcpServerChats: (serverId) => request({ type: 'listAgentMcpServerChats', serverId }),
     setAgentMcpServerChats: (serverId, chats) => request({ type: 'setAgentMcpServerChats', serverId, chats }),
+    acpBotList: () => request({ type: 'acpBotList' }),
+    acpBotSave: (bot) => request({ type: 'acpBotSave', bot }),
+    acpBotDelete: (botId) => request({ type: 'acpBotDelete', botId }),
+    acpBotTest: (input) => request({ type: 'acpBotTest', command: input.command, args: input.args, cwd: input.cwd }),
+    acpBotStop: (botId) => request({ type: 'acpBotStop', botId }),
+    acpBotApprove: (botId) => request({ type: 'acpBotApprove', botId }),
+    acpBotReject: (botId) => request({ type: 'acpBotReject', botId }),
+    listCommunityMembers: (accountId, chatId) => request({ type: 'listCommunityMembers', accountId, chatId }),
+    setCommunityMemberGrant: (input) => request({ type: 'setCommunityMemberGrant', accountId: input.accountId, chatId: input.chatId,
+      memberMid: input.memberMid, role: input.role, level: input.level, status: input.status }),
     async listAgentSchedules() {
       const result = await request({ type: 'listAgentSchedules' });
       if (result.type !== 'listAgentSchedules') throw new Error(result.type === 'error' ? result.message : 'Unexpected schedules response');

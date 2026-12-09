@@ -67,7 +67,18 @@ export function codexExtensionPlan(extensions:AgentRunExtensions|undefined):Code
 /** Codex live web search, from the built-in toggle. */
 export const codexWebSearchOverrides=(extensions:AgentRunExtensions|undefined,webTools=false):string[]=>webTools||extensions?.tools.webSearch?['-c','web_search="live"']:[];
 
+/** Names of the extra MCP servers that the final provider configuration of a run contains (Claude `--mcp-config`, Codex `-c mcp_servers.*`). */
+export function extensionServerNames(provider:'claude'|'codex'|'agy',extensions:AgentRunExtensions|undefined):string[] {
+  // AGY has no extension servers (G1).
+  if(provider==='agy') return [];
+  if(provider==='claude') return Object.keys(claudeExtensionPlan(extensions).servers);
+  const skipped=new Set(codexExtensionPlan(extensions).skipped);
+  return [...new Set(forProvider(extensions,'codex').map(server=>server.name))].filter(name=>!skipped.has(name));
+}
+
 /** Extra child-environment variables for a run (secrets of extension servers). Empty when the request carries no extensions. */
 export function extensionEnvironment(request:AgentRunRequest):Record<string,string> {
+  // AGY has no extension servers (G1): no secrets reach its child.
+  if(request.provider==='agy') return {};
   return request.provider==='codex'?codexExtensionPlan(request.extensions).env:claudeExtensionPlan(request.extensions).env;
 }

@@ -98,13 +98,18 @@ export interface McpServiceOptions {
    * `trash` moves a file to the Recycle Bin. Absent means the tool is never offered.
    */
   deleteFiles?: { writableFolders(jobId: string): Promise<WritableFolder[]>; trash: TrashItem };
+  /**
+   * The files tool save_message_attachment. `writableFolders` is the same set that delete_files uses (read again for every list and every call);
+   * `resolveReadyPath` is the only source of the stored file path of an attachment. Absent means the tool is never offered.
+   */
+  saveAttachments?: { writableFolders(jobId: string): Promise<WritableFolder[]>; resolveReadyPath(attachmentId: string): Promise<string | null> };
   /** Clock for schedule conveniences such as once.inMinutes (tests). */
   now?: () => Date;
   chatResources?: McpChatResourceReader;
   /** Local file access behind read_message_attachment; absent means the tool is never offered. */
   /** The prepared run directory and file-read grant of a running Agent job (late wiring to the Agent service). */
   jobFileAccess?: (jobId: string) => { workspacePath: string; fileRead: boolean } | null;
-  attachments?: Pick<MessageAttachmentAccess, 'recoverFromLocalDownloads' | 'resolveReadyPath' | 'downloadById' | 'registerDownloadWait'>;
+  attachments?: Pick<MessageAttachmentAccess, 'recoverFromLocalDownloads' | 'resolveReadyPath' | 'downloadById' | 'registerDownloadWait' | 'settleMissingReady'>;
   /** The summary rules behind get_summary_guide and set_summary_guide; absent means the tools are never offered. */
   summaryGuide?: McpSummaryGuideAccess;
   /** The chat rules behind get_chat_rules and set_chat_rules; absent means the tools are never offered. */

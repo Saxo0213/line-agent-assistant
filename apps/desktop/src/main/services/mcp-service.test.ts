@@ -144,6 +144,8 @@ database('McpService, McpHttpServer loopback transport, ConnectedFacade IPC, and
         'query_target_messages',
         'query_target_messages_by_time',
         'list_active_chats',
+        'register_acp_bot',
+        'get_acp_bot_registration',
       ]);
       const listTargetsResp = await fetch(endpoint, {
         method: 'POST',

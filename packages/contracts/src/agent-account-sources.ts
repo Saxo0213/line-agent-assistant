@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { AgentProviderSchema } from './agent.js';
+import { AgentCliProviderSchema } from './agent.js';
 
 /** Id of a CLI account source: the system ids `claude` and `codex`, or a managed id such as `acct-0123456789`. */
 export const AccountSourceIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
@@ -11,7 +11,7 @@ export const AgentAccountSourceStatusSchema = z.enum(['unknown', 'logged_in', 'l
 /** One CLI account source as the renderer sees it. It has no path and no email. */
 export const AgentAccountSourceSchema = z.strictObject({
   id: AccountSourceIdSchema,
-  provider: AgentProviderSchema,
+  provider: AgentCliProviderSchema,
   kind: z.enum(['system', 'managed']),
   label: z.string().min(1).max(80),
   isDefault: z.boolean(),

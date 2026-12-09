@@ -24,10 +24,12 @@ import {
   GET_CHAT_RULES_TOOL_DEFINITION,
   GET_SUMMARY_GUIDE_TOOL_DEFINITION,
   MCP_TOOL_DEFINITIONS,
+  MEMBER_SEND_TO_TARGET_TOOL_DEFINITION,
   OWN_CHAT_FOLDER_TOOLS,
   READ_MESSAGE_ATTACHMENT_TOOL_DEFINITION,
   REPLY_PLAN_TOOL_DEFINITIONS,
   REQUEST_PERMISSION_TOOL_DEFINITION,
+  SAVE_MESSAGE_ATTACHMENT_TOOL_DEFINITION,
   SCHEDULE_TOOLS,
   SEND_TOOLS,
   SET_CHAT_RULES_TOOL_DEFINITION,
@@ -55,7 +57,7 @@ export function externalToolList(options: McpServiceOptions, toolScopes: readonl
 
 /** The tools/list rule of the internal endpoint. */
 export async function internalToolList(options: McpServiceOptions, verified: VerifiedInternalAccess, capability: InternalMcpCapability) {
-  const { permissions, roomHistory, lineSend, chatFolders, chatFolderScope, forwardToSession, summaryGuideWrite, chatRules, chatNotes, todoTools, replyTools, workerTools, memoryTools, taskCaller, codexAssist } = verified;
+  const { permissions, roomHistory, lineSend, lineSendOwnChatFiles, chatFolders, chatFolderScope, forwardToSession, summaryGuideWrite, chatRules, chatNotes, todoTools, replyTools, workerTools, memoryTools, taskCaller, codexAssist } = verified;
   const allowedTools = (permissions: EffectivePermissions) => MCP_TOOL_DEFINITIONS.filter(
     (definition) => MCP_TOOL_PERMISSIONS[definition.name].some((permission) => permissions[permission] === 'ALLOW')
       && !DISABLED_NOTE_TOOLS.has(definition.name)
@@ -64,9 +66,12 @@ export async function internalToolList(options: McpServiceOptions, verified: Ver
   const tools: Array<McpToolDefinition | typeof AGENT_ROOM_HISTORY_TOOL_DEFINITION | typeof REQUEST_PERMISSION_TOOL_DEFINITION
     | (typeof SEND_TOOLS)[number] | (typeof SCHEDULE_TOOLS)[number] | (typeof CHAT_FOLDER_TOOLS)[number] | (typeof OWN_CHAT_FOLDER_TOOLS)[number] | typeof READ_MESSAGE_ATTACHMENT_TOOL_DEFINITION
     | typeof FORWARD_TO_SESSION_TOOL_DEFINITION | typeof GET_SUMMARY_GUIDE_TOOL_DEFINITION | typeof SET_SUMMARY_GUIDE_TOOL_DEFINITION
-    | typeof GET_CHAT_RULES_TOOL_DEFINITION | typeof SET_CHAT_RULES_TOOL_DEFINITION | typeof GET_CHAT_NOTES_TOOL_DEFINITION | typeof UPDATE_CHAT_NOTES_TOOL_DEFINITION | (typeof TODO_TOOL_DEFINITIONS)[TodoToolName] | (typeof REPLY_PLAN_TOOL_DEFINITIONS)[number] | (typeof WORKER_TOOL_DEFINITIONS)[number] | (typeof AGENT_MEMORY_TOOL_DEFINITIONS)[number] | (typeof ADMIN_TASK_TOOLS)[number] | (typeof JOB_TASK_TOOLS)[number] | typeof CODEX_ASSIST_TOOL_DEFINITION | typeof DELETE_FILES_TOOL_DEFINITION> = allowedTools(permissions);
-  // delete_files goes only to a job that has a writable folder now; tools/call resolves the folders again.
+    | typeof GET_CHAT_RULES_TOOL_DEFINITION | typeof SET_CHAT_RULES_TOOL_DEFINITION | typeof GET_CHAT_NOTES_TOOL_DEFINITION | typeof UPDATE_CHAT_NOTES_TOOL_DEFINITION | (typeof TODO_TOOL_DEFINITIONS)[TodoToolName] | (typeof REPLY_PLAN_TOOL_DEFINITIONS)[number] | (typeof WORKER_TOOL_DEFINITIONS)[number] | (typeof AGENT_MEMORY_TOOL_DEFINITIONS)[number] | (typeof ADMIN_TASK_TOOLS)[number] | (typeof JOB_TASK_TOOLS)[number] | typeof CODEX_ASSIST_TOOL_DEFINITION | typeof DELETE_FILES_TOOL_DEFINITION | typeof SAVE_MESSAGE_ATTACHMENT_TOOL_DEFINITION | typeof MEMBER_SEND_TO_TARGET_TOOL_DEFINITION> = allowedTools(permissions);
+  // delete_files and save_message_attachment go only to a job that has a writable folder now; tools/call resolves the folders again.
   if (options.deleteFiles && (await options.deleteFiles.writableFolders(capability.jobId).catch(() => [])).length > 0) tools.push(DELETE_FILES_TOOL_DEFINITION);
+  // The call needs the permission to read the messages of the chat, so the offer needs it too.
+  if (options.saveAttachments && MCP_TOOL_PERMISSIONS.query_target_messages.some((permission) => permissions[permission] === 'ALLOW')
+    && (await options.saveAttachments.writableFolders(capability.jobId).catch(() => [])).length > 0) tools.push(SAVE_MESSAGE_ATTACHMENT_TOOL_DEFINITION);
   // codex_assist goes only to the desktop operator, the Primary Admin and a task run, and only when the bridge can run it.
   if (options.codexAssist && codexAssist === true) tools.push(CODEX_ASSIST_TOOL_DEFINITION);
   // The task tools go only to a principal that may call at least one of them: the admin tools to the admin principals, the job tools to a task job.
@@ -74,6 +79,9 @@ export async function internalToolList(options: McpServiceOptions, verified: Ver
   if (forwardToSession === true && options.externalSessions) tools.push(FORWARD_TO_SESSION_TOOL_DEFINITION);
   if (roomHistory) tools.push(AGENT_ROOM_HISTORY_TOOL_DEFINITION);
   if (lineSend && options.lineSend) tools.push(...SEND_TOOLS);
+  // A whitelisted member gets send_to_target only (no list_send_targets), and only when a project folder of this chat is readable now.
+  else if (lineSendOwnChatFiles === true && options.lineSend
+    && ((await options.lineSend.readableProjectFolders?.(capability.jobId).catch(() => [])) ?? []).length > 0) tools.push(MEMBER_SEND_TO_TARGET_TOOL_DEFINITION);
   if (lineSend && options.schedules) tools.push(...SCHEDULE_TOOLS);
   if (chatFolders && options.chatFolders) tools.push(...(chatFolderScope === 'own_chat' ? OWN_CHAT_FOLDER_TOOLS : CHAT_FOLDER_TOOLS));
   if (options.attachments && MCP_TOOL_PERMISSIONS.query_target_messages.some((permission) => permissions[permission] === 'ALLOW')) tools.push(READ_MESSAGE_ATTACHMENT_TOOL_DEFINITION);

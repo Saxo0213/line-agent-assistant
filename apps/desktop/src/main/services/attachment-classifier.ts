@@ -1,5 +1,5 @@
 import { safeErrorCode, type WritableConversationKey } from '@line-agent/contracts';
-import { singleCopyTarget, type AttachmentStorageRepository, type ClassificationClaim, type ClassificationContext } from '@line-agent/database';
+import { folderDisplayName, singleCopyTarget, type AttachmentStorageRepository, type ClassificationClaim, type ClassificationContext } from '@line-agent/database';
 
 /** One classifier run must end within this time. */
 export const CLASSIFIER_TIMEOUT_MS = 60_000;
@@ -138,14 +138,15 @@ export class AttachmentClassifier {
     };
     const all = await this.options.repository.listFolders(key);
     const folders = all.filter((folder) => folder.kind === 'classified');
-    // The folders can change while an attachment waits. When the single-folder rule applies now, copy there and store no decision.
+    // The folders can change while an attachment waits. With no classification folder, the always-present default folder (附件) gets the
+    // copy and no decision is stored. Otherwise the classifier picks among the classification folders; 附件 is the fallback.
     // No folder at all: the row is dropped.
     const single = singleCopyTarget(all);
     if (single || folders.length === 0) { await finish({ folderId: single?.folderId ?? null, decidedBy: null, reason: null }); return; }
     const context = await this.options.repository.getClassificationContext(claim.attachmentId);
     if (!context) { await finish({ folderId: null, decidedBy: null, reason: null }); return; }
     const input: ClassifierInput = {
-      folders: folders.map((folder) => ({ id: folder.folderId, description: folder.description, name: folder.root.split(/[\\/]+/).filter(Boolean).pop() ?? folder.root })),
+      folders: folders.map((folder) => ({ id: folder.folderId, description: folder.description, name: folderDisplayName(folder) })),
       attachment: { name: context.name, kind: context.kind, mimeType: context.mimeType, sizeBytes: context.sizeBytes },
       ownText: context.ownText, nearby: context.nearby.map(({ senderDisplayName, text }) => ({ senderDisplayName, text })),
     };

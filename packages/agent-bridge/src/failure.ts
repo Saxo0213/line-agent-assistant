@@ -56,7 +56,7 @@ export function providerMessage(data:Record<string,unknown>):string|undefined {
   const first=parts[0];
   return first===undefined?undefined:parts.filter((part,index)=>parts.indexOf(part)===index).join(' ');
 }
-export function classifyProviderFailure(name:'Codex'|'Claude',raw:string|undefined,observedAt=Date.now()):AgentEvent {
+export function classifyProviderFailure(name:'Codex'|'Claude'|'AGY',raw:string|undefined,observedAt=Date.now()):AgentEvent {
   // Classify on the full redacted text; only the displayed text is truncated.
   const full=raw===undefined?'':redactSensitive(raw).replace(/\s+/g,' ').trim();
   const message=full.slice(0,MAX_PROVIDER_MESSAGE);

@@ -3,7 +3,7 @@ import { IMAGE_EXTENSION_BY_MIME, type AttachmentBlockReason, type SafeDiagnosti
 import { isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { createReadStream } from 'node:fs';
 import { lstat, readdir, realpath, rm, stat } from 'node:fs/promises';
-import { isWritableChatType, type AttachmentResult, type LineWorkerCommand, type WorkerBinding } from '@line-agent/contracts';
+import { isTalkChatType, type AttachmentResult, type LineWorkerCommand, type WorkerBinding } from '@line-agent/contracts';
 import { OFFICIAL_BRIDGE_WORKER_ID, type Attachment, type AttachmentAttemptMutation, type AttachmentPriorState, type MessageRepository } from '@line-agent/database';
 import { pickWorkerBinding } from '../worker-binding-fields.js';
 import {
@@ -54,6 +54,11 @@ export interface SentMediaInput {
 export type LocalRecoveryResult = 'recovered' | 'not_found' | 'not_eligible';
 
 const LOCAL_RECOVERY_MAX_DUPLICATE = 20;
+
+/** A managed relative path: `/` separators only, no empty part, no `.` or `..` part, not absolute. The one guard for the removal of a stored copy. */
+export function isSafeManagedRelativePath(relativePath: string): boolean {
+  return !relativePath.startsWith('/') && !relativePath.split('/').some((part) => !part || part === '..' || part === '.');
+}
 
 /** A safe plain file name: no path part, no stream marker, no control character. */
 function isSafeLocalFileName(name: string | null): name is string {
@@ -349,9 +354,12 @@ export class AttachmentService {
             ...(source?.sourceStatus === 'thumb_ready' && !holdsPreview && outcome.stored === null ? { clearPreview: true } : {}) });
         } catch (error) { this.reportFailure('persist', error, identity); }
       }
-      try {
-        cache.recordExtract({ accountId: attachment.accountId, attachmentId, correlationId, code: outcome.code, sourceKind: outcome.sourceKind });
-      } catch { /* An audit record must not change attachment handling. */ }
+      // `source` holds the status that was stored BEFORE this run. An unchanged result writes no audit row.
+      if (source?.sourceStatus !== LOCAL_CACHE_SOURCE_STATUS[outcome.code]) {
+        try {
+          cache.recordExtract({ accountId: attachment.accountId, attachmentId, correlationId, code: outcome.code, sourceKind: outcome.sourceKind });
+        } catch { /* An audit record must not change attachment handling. */ }
+      }
       if (outcome.stored) {
         const cacheIdentity = identity;
         void Promise.resolve(this.onPrimaryReady?.({ accountId: attachment.accountId, chatType: attachment.chatType as import('@line-agent/contracts').WritableConversationKey['chatType'], chatId: attachment.chatId }, attachmentId))
@@ -598,7 +606,7 @@ export class AttachmentService {
   }
 
   private async removeStoredCopy(relativePath: string): Promise<void> {
-    if (!this.root || relativePath.startsWith('/') || relativePath.split('/').some((part) => !part || part === '..' || part === '.')) return;
+    if (!this.root || !isSafeManagedRelativePath(relativePath)) return;
     try { await rm(resolve(this.root, ...relativePath.split('/')), { force: true }); } catch { /* A partial copy that stays is only unused bytes. */ }
   }
 
@@ -943,7 +951,7 @@ export class AttachmentService {
   private async downloadClaimed(attachmentId: string, signal: AbortSignal, manual: boolean, live = false): Promise<boolean> {
     const attachment = await this.messages.getAttachment(attachmentId);
     if (attachment?.externalSource && this.bridge) return this.downloadExternalClaimed(attachment, signal, manual, live);
-    if (!signal.aborted && attachment && !manual && attachment.externalSource && isWritableChatType(attachment.chatType)
+    if (!signal.aborted && attachment && !manual && attachment.externalSource && isTalkChatType(attachment.chatType)
       && (attachment.status === 'queued' || attachment.status === 'failed') && !this.externalSourceExpired(attachment)) {
       await this.recordBlock(attachment, 'EXTERNAL_SOURCE_DOWNLOAD_UNAVAILABLE');
     }
@@ -956,7 +964,7 @@ export class AttachmentService {
       return false;
     }
     if (signal.aborted || !attachment || attachment.status === 'ready' || attachment.status === 'downloading'
-      || !isWritableChatType(attachment.chatType)
+      || !isTalkChatType(attachment.chatType)
       || attachment.externalSource
       || (!manual && attachment.status === 'expired')
       || (manual && attachment.status !== 'expired' && !(attachment.status === 'failed'

@@ -1,4 +1,4 @@
-import { AgentScheduleForwardTaskSchema, agentScheduleShapeError, scheduleForwardActions, type AgentScheduleForwardTask } from '@line-agent/contracts';
+import { AgentScheduleForwardTaskSchema, agentScheduleShapeError, scheduleForwardActions, type AgentProvider, type AgentScheduleForwardTask } from '@line-agent/contracts';
 import {
   AGENT_SCHEDULE_DEFAULT_TIMEZONE, AGENT_SCHEDULE_FOCUS_MAX, AGENT_SCHEDULE_JITTER_MAX_MINUTES, AGENT_SCHEDULE_INTERVAL_MAX_MINUTES, AGENT_SCHEDULE_INTERVAL_MIN_MINUTES,
   AGENT_SCHEDULE_KEYWORDS_MAX, AGENT_SCHEDULE_KEYWORD_MAX, AGENT_SCHEDULE_LOOKBACK_MAX_MINUTES, AGENT_SCHEDULE_LOOKBACK_MIN_MINUTES,
@@ -53,7 +53,7 @@ export type ScheduleFormState = {
   lookbackMinutes: string;
   deliveryMode: 'primary_admin' | 'record_only' | 'line_target';
   deliveryTarget: AgentScheduleSendTarget | null;
-  provider: 'codex' | 'claude';
+  provider: AgentProvider;
   timezone: string;
   /** Random start delay of 0..5 minutes after the nominal time. */
   jitterMinutes: number;
@@ -102,7 +102,7 @@ export function shortWall(iso: string, timezone: string, now: Date = new Date())
   return display.replace(/-/g, '/');
 }
 
-export function defaultFormState(provider: 'codex' | 'claude', now = new Date()): ScheduleFormState {
+export function defaultFormState(provider: AgentProvider, now = new Date()): ScheduleFormState {
   const timezone = AGENT_SCHEDULE_DEFAULT_TIMEZONE;
   const nextHour = new Date(Math.ceil((now.getTime() + 60_000) / 3_600_000) * 3_600_000);
   return {

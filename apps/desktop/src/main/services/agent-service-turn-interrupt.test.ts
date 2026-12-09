@@ -209,6 +209,18 @@ describe('Turn interrupt port of AgentService', () => {
     expect(h.portCalls.end).toEqual([{ id: 'gen-1', status: 'completed', reason: null }]);
   });
 
+  it('interrupted with unechoedSteers (held AGY steers) returns exactly those messages to the queue', async () => {
+    const h = harness({ latestGeneration: 'cancelled' });
+    await until(() => h.bridgeCalls.keys.length === 1, 'resident run');
+    await h.service.steerTurn(h.job.jobId, 'one', ['m-2']);
+    await h.service.steerTurn(h.job.jobId, 'two', ['m-3']);
+    const [first, second] = h.bridgeCalls.steer.map((item) => item.uuid);
+    h.state.status = 'cancelled';
+    h.runs[0]!.push({ type: 'interrupted', unechoedSteers: [first!, second!] });
+    await h.done;
+    expect(h.portCalls.notEchoed).toEqual([['m-2', 'm-3']]);
+  });
+
   it('interrupted with a cancelled generation ends the job as cancelled: no self-heal, no second cancel, the Turn ends', async () => {
     const h = harness({ latestGeneration: 'cancelled' });
     await until(() => h.bridgeCalls.keys.length === 1, 'resident run');

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { Socket } from 'node:net';
 import { INTERNAL_MCP_TOKEN_PREFIX } from './internal-mcp-capabilities.js';
 import { CODEX_ASSIST_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, WAIT_FOR_ADMIN_REPLY_TOOL_NAME } from '@line-agent/contracts';
+import { isAcpBotTokenText } from '@line-agent/database';
 import { REQUEST_PERMISSION_TOOL_NAME, type McpService } from './mcp-service.js';
 
 export const MCP_HTTP_HOST = '127.0.0.1' as const;
@@ -259,6 +260,8 @@ export class McpHttpServer {
         typeof authHeader === 'string' ? /^Bearer\s+(.+)$/i.exec(authHeader.trim()) : null;
       const bearerValue = bearerMatch?.[1]?.trim() ?? null;
       const internalToken = bearerValue?.startsWith(INTERNAL_MCP_TOKEN_PREFIX) ? bearerValue : null;
+      // The token of an ACP bot process narrows an external call to the roles and the tools of that token. Any other bearer value is ignored.
+      const acpBotToken = bearerValue && isAcpBotTokenText(bearerValue) ? bearerValue : null;
 
       // A built-in Agent permission prompt waits for the operator, bounded by the broker's policy timeout (<= 900 s).
       // Any send_to_target call can wait for the shared FIFO queue, so both local transports get the send backstop.
@@ -275,7 +278,9 @@ export class McpHttpServer {
 
       const response = internalToken
         ? await this.mcpService.handleInternalJsonRpc(internalToken, this.instanceId, parsedBody, controller.signal)
-        : await this.mcpService.handleExternalJsonRpc(parsedBody, controller.signal);
+        : acpBotToken
+          ? await this.mcpService.handleExternalJsonRpc(parsedBody, controller.signal, acpBotToken)
+          : await this.mcpService.handleExternalJsonRpc(parsedBody, controller.signal);
       if (res.writableEnded) return;
       if (response.body === null) {
         res.statusCode = response.httpStatus;

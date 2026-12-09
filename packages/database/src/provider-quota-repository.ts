@@ -173,10 +173,20 @@ export class ProviderQuotaRepository {
         AND a.mode='ACTIVE_CONTROL' AND a.connection_mode='SYSTEM_LOGIN' AND a.worker_instance_id=$3 AND a.worker_binding_epoch=$4
         AND (j.direct_friend_grant_id IS NULL OR EXISTS(SELECT 1 FROM line_friend_whitelist_grants f
           WHERE f.grant_id=j.direct_friend_grant_id AND f.target_mid=j.source_sender_id
-            AND f.version=j.direct_friend_grant_version AND f.state='ACTIVE'))
+            AND f.version=j.direct_friend_grant_version AND f.state='ACTIVE')
+          OR (j.chat_type='community' AND EXISTS(SELECT 1 FROM conversations c
+            JOIN community_member_grants g ON g.account_id=c.account_id AND g.square_mid=c.native_metadata->>'communityId'
+              AND g.member_mid=j.source_sender_id
+            WHERE c.account_id=j.account_id AND c.chat_type='community' AND c.chat_id=j.chat_id AND a.product_role='AGENT'
+              AND g.grant_id=j.direct_friend_grant_id AND g.version=j.direct_friend_grant_version AND g.status='ACTIVE')))
         AND ((j.direct_friend_grant_id IS NOT NULL OR j.free_mode)
           OR EXISTS(SELECT 1 FROM account_administrators aa WHERE aa.agent_role='AGENT' AND a.product_role='AGENT'
-            AND aa.user_id=j.source_sender_id AND aa.role='PRIMARY_ADMIN'))`,
+            AND aa.user_id=j.source_sender_id AND aa.role='PRIMARY_ADMIN')
+          OR (j.chat_type='community' AND EXISTS(SELECT 1 FROM conversations c
+            JOIN community_member_grants g ON g.account_id=c.account_id AND g.square_mid=c.native_metadata->>'communityId'
+              AND g.member_mid=j.source_sender_id
+            WHERE c.account_id=j.account_id AND c.chat_type='community' AND c.chat_id=j.chat_id AND a.product_role='AGENT'
+              AND g.role='PRIMARY_ADMIN' AND g.status='ACTIVE')))`,
       [input.jobId,input.accountId,input.workerInstanceId,input.controlEpoch]);
     return result.rowCount===1;
   }

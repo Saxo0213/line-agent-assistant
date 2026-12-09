@@ -25,14 +25,15 @@ database('attachment storage repository (isolated PostgreSQL)', () => {
   afterAll(async () => { await close?.(); });
 
   it('rejects completion for a removed folder and reads only durable ready identity', async () => {
-    const first = (await repository.addFolder(key, 'C:/archive-one', 'invoices')).folder;
-    expect(first).toMatchObject({ root: 'C:/archive-one', kind: 'classified', description: 'invoices' });
-    await expect(repository.addFolder(key, 'c:/ARCHIVE-one/')).rejects.toMatchObject({ code: 'DUPLICATE_FOLDER' });
+    expect(await repository.ensureChatAttachmentsFolder(key)).toMatchObject({ kind: 'default', placement: 'chat_attachments', relativeRoot: '' });
+    const first = (await repository.addFolder(key, 'archive-one', 'invoices')).folder;
+    expect(first).toMatchObject({ relativeRoot: 'archive-one', kind: 'classified', description: 'invoices' });
+    await expect(repository.addFolder(key, 'ARCHIVE-one')).rejects.toMatchObject({ code: 'DUPLICATE_FOLDER' });
     expect(await repository.admitReadyAttachment(key, attachmentId, first.folderId)).toBe(true);
     const [job] = await repository.claimJobs(1);
     expect(job).toMatchObject({ attachmentId, targetKind: 'secondary', folderId: first.folderId });
     await repository.removeFolder(key, first.folderId);
-    await repository.addFolder(key, 'C:/archive-two');
+    await repository.addFolder(key, 'archive-two');
     expect(await repository.completeClaim(job!, 'legacy/2026/10/file.pdf', 'secondary/Sender/file.pdf')).toBe(false);
     expect((await pool.query('SELECT relative_path FROM attachments WHERE attachment_id=$1',[attachmentId])).rows[0]?.relative_path)
       .toBe('legacy/2026/10/file.pdf');

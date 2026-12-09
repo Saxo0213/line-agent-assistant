@@ -37,9 +37,57 @@ export const TodoListStatusFilterSchema = z.union([TodoListStatusSchema, z.liter
 /** The statuses that a caller can set. Only the judge sets `pending` and `skipped`; a `skipped` todo can only move to `open`. */
 export const TodoSettableStatusSchema = z.enum(['open', 'done', 'dismissed', 'archived']);
 export type TodoSettableStatus = z.infer<typeof TodoSettableStatusSchema>;
-/** mention: the message mentions the Primary Admin. reply: the message replies to a message of the Primary Admin. */
-export const TodoSourceSchema = z.enum(['mention', 'reply', 'rule', 'agent', 'admin']);
+/** mention: the message mentions the Primary Admin. reply: the message replies to a message of the Primary Admin. keyword: the text has a keyword of the user list. */
+export const TodoSourceSchema = z.enum(['mention', 'reply', 'keyword', 'rule', 'agent', 'admin']);
 export type TodoSource = z.infer<typeof TodoSourceSchema>;
+
+// ---- Settings of the todo capture and the todo judge (global; a change applies only to new candidates) ----
+
+/** Most keywords in the list, and the length of one keyword in characters (code points). */
+export const TODO_KEYWORD_COUNT_MAX = 20;
+export const TODO_KEYWORD_LENGTH_MAX = 20;
+/** Length limit of one criteria text, in characters (code points). */
+export const TODO_CRITERIA_LENGTH_MAX = 500;
+/** The default criteria texts: the judge uses them until the user changes them. */
+export const TODO_CRITERIA_TODO_DEFAULT = '請求、向他提問、交辦任務、約定或安排時間、需要他做決定、回報問題。';
+export const TODO_CRITERIA_NOT_TODO_DEFAULT = '玩笑、閒聊、問候、道謝、附和、貼圖、不需行動的陳述。';
+
+/** lenient: Jev threshold 0.3 and "when in doubt, a todo". normal: 0.5. strict: 0.7 and "when in doubt, not a todo". */
+export const TodoJudgeStrictnessSchema = z.enum(['lenient', 'normal', 'strict']);
+export type TodoJudgeStrictness = z.infer<typeof TodoJudgeStrictnessSchema>;
+export const TODO_JUDGE_THRESHOLDS: Record<TodoJudgeStrictness, number> = { lenient: 0.3, normal: 0.5, strict: 0.7 };
+
+const codePoints = (value: string): number => Array.from(value).length;
+const TodoKeywordSchema = z.string().trim().refine((value) => codePoints(value) >= 1 && codePoints(value) <= TODO_KEYWORD_LENGTH_MAX, 'Keyword must have 1 to 20 characters.');
+const TodoCriteriaSchema = z.string().trim().refine((value) => codePoints(value) >= 1 && codePoints(value) <= TODO_CRITERIA_LENGTH_MAX, 'Criteria text must have 1 to 500 characters.');
+
+/** The same text twice (NFC, no case) is one keyword. */
+const keywordKey = (value: string): string => value.normalize('NFC').toLowerCase();
+
+export const TodoJudgeSettingsSchema = z.strictObject({
+  /** Condition 1: a structured mention of the Primary Admin. */
+  captureMention: z.boolean(),
+  /** Condition 2: a quote of a message of the Primary Admin. */
+  captureReply: z.boolean(),
+  /** Condition 3: the text has one of these keywords. Empty list: the condition is off. */
+  keywords: z.array(TodoKeywordSchema).max(TODO_KEYWORD_COUNT_MAX)
+    .refine((list) => new Set(list.map(keywordKey)).size === list.length, 'Keywords must be different.'),
+  criteriaTodo: TodoCriteriaSchema,
+  criteriaNotTodo: TodoCriteriaSchema,
+  strictness: TodoJudgeStrictnessSchema,
+});
+export type TodoJudgeSettings = z.infer<typeof TodoJudgeSettingsSchema>;
+
+export const DEFAULT_TODO_JUDGE_SETTINGS: TodoJudgeSettings = {
+  captureMention: true, captureReply: true, keywords: [],
+  criteriaTodo: TODO_CRITERIA_TODO_DEFAULT, criteriaNotTodo: TODO_CRITERIA_NOT_TODO_DEFAULT, strictness: 'normal',
+};
+
+/** The settings from a stored value. A missing or malformed value gives the defaults. */
+export function parseTodoJudgeSettings(value: unknown): TodoJudgeSettings {
+  const parsed = TodoJudgeSettingsSchema.safeParse(value);
+  return parsed.success ? parsed.data : { ...DEFAULT_TODO_JUDGE_SETTINGS };
+}
 
 const TodoTextSchema = z.string().trim().min(1).max(TODO_TEXT_MAX);
 const MessageIdSchema = z.string().trim().min(1).max(256);

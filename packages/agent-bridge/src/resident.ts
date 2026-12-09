@@ -96,6 +96,8 @@ interface Entry {
   stderrTail:Buffer;needsDrain:boolean;
   turn:TurnQueue|null;lock:Promise<void>;pending:number;
   closed:boolean;exited:boolean;
+  /** True for a resident whose process the host does not read (AGY over ACP). The owner runs the turns (`beginExternalTurn`). */
+  external:boolean;
   /** Relay signals (CliTalkAgent sink): see stream_json_host.rs StreamEntry. */
   sawActivitySinceResult:boolean;originTaskNotification:boolean;resultSeq:number;
   relayQueue:RelayItem[];relayHighWater:number;
@@ -270,7 +272,7 @@ export class ResidentHost {
    * An entry with another argsHash, or a stale entry, is killed and removed first.
    * Returns fresh=true when this call started a new process.
    */
-  ensure(key:string,argsHash:string,spawn:()=>RunningProcess,options:{cwd?:string;claudeConfigDir?:string}={}):{fresh:boolean} {
+  ensure(key:string,argsHash:string,spawn:()=>RunningProcess,options:{cwd?:string;claudeConfigDir?:string;external?:boolean}={}):{fresh:boolean} {
     const existing=this.entries.get(key);
     if(existing) {
       if(existing.argsHash===argsHash&&!existing.stale) return {fresh:false};
@@ -284,15 +286,63 @@ export class ResidentHost {
       toolCallsInFlight:0,turnLocked:false,syncActive:false,currentJobId:undefined,lastJobId:undefined,subagents:new Map(),
       turnsCompleted:0,capturedSessionId:undefined,stale:false,
       stderrTail:Buffer.alloc(0),needsDrain:true,turn:null,lock:Promise.resolve(),pending:0,
-      closed:false,exited:false,
+      closed:false,exited:false,external:options.external===true,
       sawActivitySinceResult:false,originTaskNotification:false,resultSeq:0,relayQueue:[],relayHighWater:0,
       turnWritten:false,resultTaken:false,finalTaken:false,interruptRequested:false,steerPending:[],
     };
     this.entries.set(key,entry);
-    this.watch(entry);
+    if(entry.external) this.watchExternal(entry);
+    else this.watch(entry);
     this.startReaper();
     this.startRelay();
     return {fresh:true};
+  }
+
+  /**
+   * Get the entry for a key, or register a resident whose process the host does not read (AGY: one `agy acp` process with an open ACP
+   * session). The host keeps the registry rules for it: key lock, idle reap, capacity, stale mark, reset, close listeners. It runs no turn
+   * itself: the owner calls `beginExternalTurn` and `endExternalTurn`. When `process.exited` settles, the entry is removed with reason `ended`.
+   */
+  ensureExternal(key:string,argsHash:string,spawn:()=>{cancel():Promise<void>;exited:Promise<unknown>},options:{cwd?:string}={}):{fresh:boolean} {
+    return this.ensure(key,argsHash,()=>{
+      const process=spawn();
+      async function* nothing():AsyncGenerator<Uint8Array> {/* The host does not read this process. */}
+      return {stdout:nothing(),stderr:nothing(),exited:process.exited.then(()=>({code:null,signal:null})),cancel:()=>process.cancel()};
+    },{...options,external:true});
+  }
+
+  /** Mark the start of a turn of an external entry. False when the entry is gone or is not external. */
+  beginExternalTurn(key:string,jobId:string):boolean {
+    const entry=this.entries.get(key);
+    if(!entry||entry.closed||!entry.external) return false;
+    entry.turnLocked=true;
+    entry.syncActive=true;
+    entry.currentJobId=jobId;
+    entry.lastJobId=jobId;
+    entry.toolCallsInFlight=0;
+    entry.lastActivity=this.now();
+    return true;
+  }
+  /** Mark the end of a turn of an external entry. `completed` counts the turn for the checkpoint and slim counts. */
+  endExternalTurn(key:string,completed:boolean):void {
+    const entry=this.entries.get(key);
+    if(!entry||!entry.external) return;
+    entry.turnLocked=false;
+    entry.syncActive=false;
+    entry.currentJobId=undefined;
+    entry.toolCallsInFlight=0;
+    entry.lastActivity=this.now();
+    if(completed) entry.turnsCompleted++;
+  }
+  /** Record agent activity of an external entry, so the idle reaper counts from now. */
+  touchExternal(key:string):void {
+    const entry=this.entries.get(key);
+    if(entry?.external) entry.lastActivity=this.now();
+  }
+  /** Store the agent session id of an external entry (the reap event reports it). */
+  setCapturedSessionId(key:string,sessionId:string):void {
+    const entry=this.entries.get(key);
+    if(entry?.external) entry.capturedSessionId=sessionId;
   }
 
   /**
@@ -621,6 +671,11 @@ export class ResidentHost {
       // A process that ended while no turn runs is removed too. CliTalkAgent keeps a dead entry (known defect).
       this.close(entry,'ended');
     });
+  }
+
+  /** An external entry has no readers: it ends when its process has exited. */
+  private watchExternal(entry:Entry):void {
+    void entry.child.exited.then(()=>{entry.exited=true;this.close(entry,'ended');},()=>{entry.exited=true;this.close(entry,'ended');});
   }
 
   /** Remove the entry, kill the process, wake the turn, call the listeners. */

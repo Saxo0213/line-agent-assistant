@@ -7,11 +7,12 @@ import { AgentLevelMenu } from './AgentLevelMenu.js';
 import type { DesktopApi } from '../../preload/api.js';
 import { MarkdownText } from './MarkdownText.js';
 import { readAgentProvider, writeAgentProvider } from '../agentProviderMemory.js';
+import { PROVIDER_OPTIONS, providerLabel } from '../providerLabel.js';
 import { AgentApprovalCards } from './AgentApprovalCards.js';
 import { AvatarPlaceholder } from '../LineMediaImage.js';
 import { formatMessageTime } from './Conversations.js';
 
-const providerName = (provider: AgentProvider) => provider === 'codex' ? 'Codex' : 'Claude';
+const providerName = providerLabel;
 
 export function mergeAgentEventStreams(history: AgentEvent[], existing: AgentEvent[]) {
   const encodedHistory = history.map((event) => JSON.stringify(event));
@@ -371,7 +372,7 @@ export function AgentRoom({ api, conversation, jobs, providers }: {
       <div className="composer-actions"><span className="composer-actions-hint">{desktopText('ctrlEnterToSendEnterForANewLine')}</span><ComposerStatus message={status} onDismiss={clearStatus} />
         {!canSubmit && <span className="agent-provider-warning" role="status">{providerName(provider)}：{statusText}</span>}
         <select className="agent-provider-select" aria-label="Agent" title={`${providerName(provider)}：${statusText}`} value={provider} onChange={(event) => { providerPicked.current = true; const next = event.target.value as AgentProvider; setProvider(next); writeAgentProvider(route, next); }}>
-          <option value="codex">Codex</option><option value="claude">Claude</option>
+          {PROVIDER_OPTIONS.map((item) => <option key={item} value={item}>{providerLabel(item)}</option>)}
         </select>
         <AgentLevelMenu api={api} sending={sending} />
         <button type="button" className="attach-button" aria-label={desktopText('attachFiles')} title={desktopText('attachFiles')} disabled={sending} onClick={() => fileInput.current?.click()}>

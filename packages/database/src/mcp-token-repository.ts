@@ -1,9 +1,9 @@
-import { CODEX_ASSIST_TOOL_NAME, DELETE_FILES_TOOL_NAME, isAgentMemoryToolName, isAgentWorkerToolName, isReplyPlanToolName, type ChatNotesChat, type TodoChat, type TodoToolName, TODO_ADD_TOOL_NAME, TODO_LIST_TOOL_NAME, TODO_UPDATE_TOOL_NAME, isTodoToolName, GET_CHAT_NOTES_TOOL_NAME, UPDATE_CHAT_NOTES_TOOL_NAME, AGENT_TASK_ADMIN_TOOL_NAMES,AGENT_TASK_JOB_TOOL_NAMES, isAgentTaskToolName, EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME, GET_CHAT_RULES_TOOL_NAME, SET_CHAT_RULES_TOOL_NAME, GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, isExternalSessionToolName, AGENT_ROOM_HISTORY_TOOL_NAME, isChatDownloadFolderToolName, SET_CHAT_DEFAULT_DOWNLOAD_FOLDER_TOOL_NAME,LIST_SEND_TARGETS_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, SCHEDULE_TOOL_NAMES, isScheduleToolName, MCP_TOOL_EFFECTS, MCP_TOOL_PERMISSIONS, MCP_TOOL_NAMES, McpToolNameSchema, type McpInternalToolName, type EffectivePermissions, type ConversationKey, type McpToolName } from '@line-agent/contracts';
+import { ACP_BOT_TOOL_NAMES, isAcpBotToolName, CODEX_ASSIST_TOOL_NAME, DELETE_FILES_TOOL_NAME, SAVE_MESSAGE_ATTACHMENT_TOOL_NAME,isAgentMemoryToolName, isAgentWorkerToolName, isReplyPlanToolName, type ChatNotesChat, type TodoChat, type TodoToolName, TODO_ADD_TOOL_NAME, TODO_LIST_TOOL_NAME, TODO_UPDATE_TOOL_NAME, isTodoToolName, GET_CHAT_NOTES_TOOL_NAME, UPDATE_CHAT_NOTES_TOOL_NAME, AGENT_TASK_ADMIN_TOOL_NAMES,AGENT_TASK_JOB_TOOL_NAMES, isAgentTaskToolName, EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME, GET_CHAT_RULES_TOOL_NAME, SET_CHAT_RULES_TOOL_NAME, GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, isExternalSessionToolName, AGENT_ROOM_HISTORY_TOOL_NAME, isChatDownloadFolderToolName, SET_CHAT_DEFAULT_DOWNLOAD_FOLDER_TOOL_NAME,LIST_SEND_TARGETS_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, SCHEDULE_TOOL_NAMES, isScheduleToolName, MCP_TOOL_EFFECTS, MCP_TOOL_PERMISSIONS, MCP_TOOL_NAMES, McpToolNameSchema, type McpInternalToolName, type EffectivePermissions, type ConversationKey, type McpToolName } from '@line-agent/contracts';
 import { createHash } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { lockAndCheckAgentAuthorization, lockAndCheckFreeMode } from './agent-authorization.js';
 import { findSharedAdminChat, type SharedAdminChat } from './agent-repository.js';
-import { FREE_MODE_MEMBER_ID, allPermissions, findPrimaryAdminUser, isGroupAdmin, resolveLinkedChats, resolveUserPermissions } from './agent-permissions.js';
+import { FREE_MODE_MEMBER_ID, allPermissions, findPrimaryAdminUser, isGroupAdmin, resolveLinkedChats, resolveUserPermissions, type JobPrincipal } from './agent-permissions.js';
 import { parseRoleScope, type ProductRole } from './managed-mcp-scopes.js';
 import { resolveAccountRefs } from './account-ref.js';
 import { resolveAgentMemoryActor, type AgentMemoryActor } from './agent-memory-actor.js';
@@ -42,6 +42,50 @@ export class McpDomainError extends Error {
 export const mayLineSend = (principalId: string): boolean =>
   principalId === 'internal:ui' || principalId === SCHEDULE_PRINCIPAL_ID || principalId.startsWith('internal:primary_admin:')
   || principalId.startsWith(TASK_PRINCIPAL_PREFIX);
+
+/**
+ * What a principal may do with `send_to_target`.
+ * - `full`: every send and schedule tool (see `mayLineSend`).
+ * - `own_chat_files`: a whitelisted member (chat-scoped or account-scoped principal). Only `send_to_target`, only to the chat of the job,
+ *   only `file` items that are inside a project folder bound to that chat. Never `list_send_targets`, never the schedule tools.
+ * - `null`: no send tool.
+ */
+export type LineSendAbility = 'full' | 'own_chat_files';
+
+/** True for the principal id of a whitelisted member job (also a group free-mode job): `internal:chat_scoped:...` or `internal:account_scoped:...`. */
+export const isMemberPrincipalId = (principalId: string): boolean =>
+  principalId.startsWith('internal:chat_scoped:') || principalId.startsWith('internal:account_scoped:');
+
+/** The one decision of the send ability of a principal id. The MCP server and the prompt both use it. */
+export const lineSendAbility = (principalId: string): LineSendAbility | null =>
+  mayLineSend(principalId) ? 'full' : isMemberPrincipalId(principalId) ? 'own_chat_files' : null;
+
+/**
+ * The send ability of a resolved internal principal. `own_chat_files` needs a WHITELISTED member: `chatFolderScope === 'own_chat'`
+ * (resolveInternalPrincipal gives null to a group free-mode job, which has a chat-scoped id too). The tools/call gate and tools/list both use this.
+ */
+export const resolvedLineSendAbility = (principalId: string, chatFolderScope: ChatFolderScope | null): LineSendAbility | null => {
+  const ability = lineSendAbility(principalId);
+  return ability === 'own_chat_files' && chatFolderScope !== 'own_chat' ? null : ability;
+};
+
+/**
+ * `lineSendAbility` for the principal of a job policy. It builds the same principal id that `resolveInternalPrincipal` gives to the job,
+ * so the prompt and the MCP server use one decision. A user principal has a chat-scoped id: it has `own_chat_files`. An unresolved principal has none.
+ */
+export const jobPrincipalLineSendAbility = (principal: JobPrincipal): LineSendAbility | null => {
+  switch (principal.kind) {
+    case 'operator': return lineSendAbility('internal:ui');
+    case 'task': return lineSendAbility(`${TASK_PRINCIPAL_PREFIX}${principal.taskId}`);
+    case 'admin': return lineSendAbility(`internal:primary_admin:${principal.userId}`);
+    // A group free-mode job is a `user` principal with the free-mode member id: not a whitelisted member, so no send.
+    case 'user': return resolvedLineSendAbility('internal:chat_scoped:', principal.senderMid === FREE_MODE_MEMBER_ID ? null : 'own_chat');
+    default: return null;
+  }
+};
+
+/** True when the principal of a job policy has the full send ability (`mayLineSend`). A member has `own_chat_files` only: this is false. */
+export const jobPrincipalMayLineSend = (principal: JobPrincipal): boolean => jobPrincipalLineSendAbility(principal) === 'full';
 
 /** Principal of a task run: `internal:task:<taskId>`. Same data scope and permissions as the room operator, one audit identity per task. */
 export const TASK_PRINCIPAL_PREFIX = 'internal:task:';
@@ -228,6 +272,11 @@ export class McpTokenRepository {
     /** A unique identity for one external MCP request; never supplied by the client. */
     principalId?: string;
     requestedAccountId?: string;
+    /**
+     * The identity of an ACP bot token that the HTTP layer verified. The call then runs as that principal, only with the account roles and
+     * the tools of the token. A call without it is the token-less local client.
+     */
+    caller?: { tokenId: string; principalId: string; accountScopes: readonly string[]; toolScopes: readonly string[] };
     rateLimiter?: () => boolean;
     signal?: AbortSignal;
     execute: (context: {
@@ -238,10 +287,13 @@ export class McpTokenRepository {
     }) => Promise<{ data: T; resultCount?: number }>;
   }): Promise<T> {
     return this.withMcpTransaction(input.signal, async (client) => {
-      const principalId = input.principalId ?? LOCAL_CLIENT_PRINCIPAL_ID;
+      const principalId = input.caller?.principalId ?? input.principalId ?? LOCAL_CLIENT_PRINCIPAL_ID;
+      const callerTokenId = input.caller?.tokenId ?? null;
+      const effectiveAccountScopes: readonly string[] = input.caller
+        ? LOCAL_CLIENT_ACCOUNT_SCOPES.filter((scope) => input.caller!.accountScopes.includes(scope)) : LOCAL_CLIENT_ACCOUNT_SCOPES;
       const reject = async (accountScopes: readonly string[], disposition: McpAuditRecord['disposition']): Promise<void> => {
         await this.insertAudit(client, {
-          tokenId: null, principalId, initiator: 'external_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
+          tokenId: callerTokenId, principalId, initiator: 'external_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
           accountScopes, grantVersion: null, disposition, resultCount: null,
         });
         await client.query('COMMIT');
@@ -258,10 +310,17 @@ export class McpTokenRepository {
       const externalTool = input.toolName === null ? null : McpToolNameSchema.safeParse(input.toolName);
       const localEffectTool = input.toolName === LIST_SEND_TARGETS_TOOL_NAME || input.toolName === SEND_TO_TARGET_TOOL_NAME || isScheduleToolName(input.toolName)
         || isExternalSessionToolName(input.toolName) || input.toolName === READ_MESSAGE_ATTACHMENT_TOOL_NAME
-        || input.toolName === GET_CHAT_NOTES_TOOL_NAME || input.toolName === TODO_LIST_TOOL_NAME;
+        || input.toolName === GET_CHAT_NOTES_TOOL_NAME || input.toolName === TODO_LIST_TOOL_NAME
+        // The ACP bot registration tools belong to the token-less local client; a bot token never includes them (checked below).
+        || isAcpBotToolName(input.toolName);
       if (input.toolName !== null && !externalTool?.success && !localEffectTool) {
         await reject([], 'SCOPE_DENIED');
         throw new McpDomainError('SCOPE_DENIED', `The external MCP endpoint does not offer tool "${input.toolName}".`);
+      }
+      // A token reaches only the tools in its tool scopes.
+      if (input.caller && input.toolName !== null && !input.caller.toolScopes.includes(input.toolName)) {
+        await reject([], 'SCOPE_DENIED');
+        throw new McpDomainError('SCOPE_DENIED', `The token does not allow tool "${input.toolName}".`);
       }
 
       // Approval is fail-closed for every tool without an explicit read classification.
@@ -271,7 +330,7 @@ export class McpTokenRepository {
       }
 
       const requestedAccount = input.requestedAccountId?.trim();
-      const roleScopes = LOCAL_CLIENT_ACCOUNT_SCOPES.flatMap((scope) => {
+      const roleScopes = effectiveAccountScopes.flatMap((scope) => {
         const role = parseRoleScope(scope);
         return role ? [role] : [];
       });
@@ -293,10 +352,14 @@ export class McpTokenRepository {
         && authorizedAccountIds.includes(account.account_id));
       const controlEpoch = existingAccounts.rows[0]?.control_epoch;
       if (authorizedAccountIds.length === 0) {
-        await reject(LOCAL_CLIENT_ACCOUNT_SCOPES, 'SCOPE_DENIED');
+        await reject(effectiveAccountScopes, 'SCOPE_DENIED');
         throw new McpDomainError('SCOPE_DENIED', 'No authorized LINE accounts remain active for the external MCP client.');
       }
 
+      // The ACP registration tools are in the list of the token-less client only. A bot token cannot include them.
+      const offeredToolScopes: McpInternalToolName[] = [...MCP_TOOL_NAMES, LIST_SEND_TARGETS_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME, GET_CHAT_NOTES_TOOL_NAME, TODO_LIST_TOOL_NAME, ...SCHEDULE_TOOL_NAMES, ...EXTERNAL_SESSION_TOOL_NAMES];
+      const callerToolScopes = input.caller
+        ? offeredToolScopes.filter((name) => input.caller!.toolScopes.includes(name)) : [...offeredToolScopes, ...ACP_BOT_TOOL_NAMES];
       let data: T;
       let resultCount: number | undefined;
       try {
@@ -304,7 +367,7 @@ export class McpTokenRepository {
           client,
           principalId,
           authorizedAccountIds,
-          toolScopes: [...MCP_TOOL_NAMES, LIST_SEND_TARGETS_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME, GET_CHAT_NOTES_TOOL_NAME, TODO_LIST_TOOL_NAME, ...SCHEDULE_TOOL_NAMES, ...EXTERNAL_SESSION_TOOL_NAMES],
+          toolScopes: callerToolScopes,
         }));
       } catch (stepError) {
         if (stepError instanceof McpDomainError && stepError.code === 'INVALID_INPUT') {
@@ -332,7 +395,7 @@ export class McpTokenRepository {
 
       if (input.toolName !== null) {
         await this.insertAudit(client, {
-          tokenId: null,
+          tokenId: callerTokenId,
           principalId,
           initiator: 'external_agent',
           action: 'TOOL_CALLED',
@@ -500,7 +563,9 @@ export class McpTokenRepository {
    * Like verifyInternalAgent, plus whether the Agent room history and LINE send tools may be listed (hints; tools/call
    * re-checks). `lineSend` is true only for the Primary Admin and the desktop operator (internal:ui).
    */
-  async verifyInternalAgentAccess(input: { context: InternalAgentExecutionContext; signal?: AbortSignal }): Promise<{ permissions: EffectivePermissions; roomHistory: boolean; lineSend: boolean; chatFolders: boolean; chatFolderScope: ChatFolderScope | null;
+  async verifyInternalAgentAccess(input: { context: InternalAgentExecutionContext; signal?: AbortSignal }): Promise<{ permissions: EffectivePermissions; roomHistory: boolean; lineSend: boolean;
+    /** True only for a whitelisted member job: send_to_target of project folder files to its own chat (never list_send_targets). A hint; tools/call re-checks. */
+    lineSendOwnChatFiles: boolean; chatFolders: boolean; chatFolderScope: ChatFolderScope | null;
     /** True only for a job of the Primary Admin in the direct chat of the Agent account (forward_to_session). */
     forwardToSession: boolean;
     /** True only for a job of the Primary Admin in the 1:1 chat, or an Agent room job (set_summary_guide). */
@@ -526,6 +591,7 @@ export class McpTokenRepository {
       const adminDirect = (await this.primaryAdminDirectJobAccount(client, input.context, resolved.principalId)) !== null;
       return { taskCaller: agentTaskCallerOf(resolved.principalId), codexAssist: mayCodexAssist(resolved.principalId),
         permissions: resolved.permissions, roomHistory: resolved.history.allowed, lineSend: mayLineSend(resolved.principalId),
+        lineSendOwnChatFiles: resolvedLineSendAbility(resolved.principalId, resolved.chatFolderScope) === 'own_chat_files',
         chatFolders: resolved.chatFolderScope !== null, chatFolderScope: resolved.chatFolderScope,
         forwardToSession: adminDirect, summaryGuideWrite: adminDirect || resolved.principalId === 'internal:ui',
         chatRules: (await this.primaryAdminRulesChat(client, input.context, resolved.principalId)) !== null,
@@ -602,6 +668,17 @@ export class McpTokenRepository {
   }
 
   /**
+   * The chat of a LINE job row (account, chat type, chat id), or null. The job row was already checked by resolveInternalPrincipal.
+   * Only the job row decides: the value never comes from a tool argument.
+   */
+  private async jobChat(client: PoolClient, context: InternalAgentExecutionContext): Promise<ConversationKey | null> {
+    if (context.sourceType !== 'job' && context.sourceType !== 'line') return null;
+    const row = (await client.query<{ account_id: string; chat_type: ConversationKey['chatType']; chat_id: string }>(
+      "SELECT account_id, chat_type, chat_id FROM agent_jobs WHERE job_id = $1 AND source_type = 'line'", [context.jobId])).rows[0];
+    return row ? { accountId: row.account_id, chatType: row.chat_type, chatId: row.chat_id } : null;
+  }
+
+  /**
    * The group or room of a LINE job of the Primary Admin or of a group admin of that chat, or null. The job row was already checked by
    * resolveInternalPrincipal. A group admin job is a non-free-mode LINE job whose sender is an ACTIVE group admin of the job chat
    * (the covering grant is read in the same query).
@@ -659,8 +736,10 @@ export class McpTokenRepository {
       chatFolderScope?: ChatFolderScope;
       /** Download folder tools: the effective permissions of the principal, re-derived in this transaction. */
       permissions?: EffectivePermissions;
-      /** Chat rules tools only: the group or room of the job, read from the job row. */
+      /** Chat rules tools, member send_to_target and save_message_attachment: the chat of the job, read from the job row. */
       ownChat?: ConversationKey;
+      /** send_to_target of a whitelisted member only: the call may send project folder files to `ownChat` and nothing else. */
+      memberSendScope?: 'own_chat_files';
       /** Memory, skill and Dialogue State tools only: the principal of the job, derived from the job row. */
       memoryActor?: AgentMemoryActor;
       /** Chat notes tools only: the chat whose note the call reads or writes, derived from the job row (a chat job) or the call (Primary Admin, internal:ui). */
@@ -835,13 +914,34 @@ export class McpTokenRepository {
       // authorizes inside this transaction; any LINE effect happens after it commits, outside any transaction.
       // Schedule tools share the send tools' principals (Primary Admin and desktop operator only).
       if (input.toolName === LIST_SEND_TARGETS_TOOL_NAME || input.toolName === SEND_TO_TARGET_TOOL_NAME || isScheduleToolName(input.toolName)) {
-        if (!mayLineSend(principalId)) {
+        const sendAbility = resolvedLineSendAbility(principalId, chatFolderScope);
+        // A whitelisted member has send_to_target only (own chat, project folder files). list_send_targets and the schedule tools stay closed to it.
+        if (sendAbility === null || (sendAbility === 'own_chat_files' && input.toolName !== SEND_TO_TARGET_TOOL_NAME)) {
           await this.insertAudit(client, {
             tokenId: null, principalId, initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
             accountScopes: scope.kind === 'accounts' ? [...scope.accountIds] : [], grantVersion: null, disposition: 'PERMISSION_DENIED', resultCount: null,
           });
           await client.query('COMMIT');
           throw new McpDomainError('PERMISSION_DENIED', 'This Agent job does not have permission to use this tool.');
+        }
+        if (sendAbility === 'own_chat_files') {
+          // The chat of the member comes from the job row, never from the tool arguments. A job without a LINE chat row has no send.
+          const memberChat = await this.jobChat(client, input.context);
+          if (memberChat === null) {
+            await this.insertAudit(client, {
+              tokenId: null, principalId, initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
+              accountScopes: [], grantVersion: null, disposition: 'PERMISSION_DENIED', resultCount: null,
+            });
+            await client.query('COMMIT');
+            throw new McpDomainError('PERMISSION_DENIED', 'This Agent job does not have permission to use this tool.');
+          }
+          const { data, resultCount } = await input.execute({ client, principalId, authorizedAccountIds: [memberChat.accountId], ownLineNamesOnly: false,
+            ownChat: memberChat, memberSendScope: 'own_chat_files' });
+          await this.insertAudit(client, {
+            tokenId: null, principalId, initiator: 'internal_agent', action: 'TOOL_CALLED', toolName: input.toolName,
+            accountScopes: [memberChat.accountId], grantVersion: null, disposition: 'ALLOWED', resultCount: resultCount ?? null,
+          });
+          return data;
         }
         let authorizedAccountIds: string[] = [];
         let effectiveAccountScope: string[] | null = null;
@@ -889,7 +989,9 @@ export class McpTokenRepository {
       // delete_files: a LINE job of the Primary Admin or of a member. The tool body only authorizes (it resolves the writable folders at this
       // call); the files go to the Recycle Bin after this transaction commits. This row is the audit row before the effect: its
       // result_count is the number of requested paths. The caller writes a second row with the number of deleted files. No path, no content.
-      if (input.toolName === DELETE_FILES_TOOL_NAME) {
+      // save_message_attachment has the same principals, the same writable-folder gate and the same two audit rows. Its tool body also gets the chat
+      // of the job (read from the job row) and the effective permissions, so it can check that the attachment is in this chat and readable by the job.
+      if (input.toolName === DELETE_FILES_TOOL_NAME || input.toolName === SAVE_MESSAGE_ATTACHMENT_TOOL_NAME) {
         const refuse = async (disposition: 'PERMISSION_DENIED' | 'INVALID_INPUT'): Promise<never> => {
           await this.insertAudit(client, {
             tokenId: null, principalId, initiator: 'internal_agent', action: 'AUTH_REJECTED', toolName: input.toolName,
@@ -901,15 +1003,23 @@ export class McpTokenRepository {
         if (!principalId.startsWith('internal:primary_admin:') && !principalId.startsWith('internal:chat_scoped:') && !principalId.startsWith('internal:account_scoped:')) {
           return refuse('PERMISSION_DENIED');
         }
+        let savedChat: ConversationKey | null = null;
+        if (input.toolName === SAVE_MESSAGE_ATTACHMENT_TOOL_NAME) {
+          savedChat = await this.jobChat(client, input.context);
+          if (savedChat === null) return refuse('PERMISSION_DENIED');
+        }
         let executed: { data: T; resultCount?: number };
-        try { executed = await input.execute({ client, principalId, authorizedAccountIds: [], ownLineNamesOnly: false }); }
+        try {
+          executed = await input.execute({ client, principalId, authorizedAccountIds: savedChat ? [savedChat.accountId] : [], ownLineNamesOnly: false,
+            ...(savedChat ? { ownChat: savedChat, permissions } : {}) });
+        }
         catch (error) {
           if (error instanceof McpDomainError && (error.code === 'PERMISSION_DENIED' || error.code === 'INVALID_INPUT')) await refuse(error.code);
           throw error;
         }
         await this.insertAudit(client, {
           tokenId: null, principalId, initiator: 'internal_agent', action: 'TOOL_CALLED', toolName: input.toolName,
-          accountScopes: [], grantVersion: null, disposition: 'ALLOWED', resultCount: executed.resultCount ?? null,
+          accountScopes: savedChat ? [savedChat.accountId] : [], grantVersion: null, disposition: 'ALLOWED', resultCount: executed.resultCount ?? null,
         });
         return executed.data;
       }

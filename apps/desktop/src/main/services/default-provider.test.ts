@@ -12,3 +12,9 @@ describe('default provider rule', () => {
     expect(keys).toEqual(['default_provider']);
   });
 });
+
+describe('AGY default provider', () => {
+  it('keeps a stored agy value: judge and distill calls use the provider of the chat, with no fallback', () => {
+    expect(normalizeDefaultProvider('agy')).toBe('agy');
+  });
+});

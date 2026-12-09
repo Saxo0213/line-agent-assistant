@@ -13,9 +13,10 @@ import { pickWorkerBinding } from '../../worker-binding-fields.js';
 import type { ChromeLtsmUnavailableStatus, LineServerErrorCode } from '@line-agent/contracts';
 import { resolveLineTransport, safeErrorCode } from '@line-agent/contracts';
 import type { createCoalescedSnapshotPublisher } from '../../domain-event-publisher.js';
+import type { ExternalImportPurge } from '../external-monitor/import-purge.js';
 
 const LINE_ACCOUNT_REQUEST_TYPE_LIST = [
-  'lineStart', 'refreshLineCatalog', 'externalImportStop', 'externalImportStart',
+  'lineStart', 'refreshLineCatalog', 'externalImportStop', 'externalImportCancel', 'externalImportStart',
   'previewExternalAdminBinding', 'startExternalMonitorAsAdmin', 'officialLineApproveSigner', 'lineLogout',
   'lineSetAutoLogin', 'lineBeginAdminPairing', 'lineBeginAdminChange', 'lineCancelAdminChange',
   'adminDownloadBridgeSetAutoDownload', 'adminDownloadBridgeSetIntervals', 'adminDownloadBridgeSetDownloadEnabled',
@@ -55,8 +56,11 @@ export interface LineAccountDispatchDeps {
     set(key: 'externalBridgeAutoDownload' | 'externalBridgeDownloadEnabled', value: boolean): void;
     set(key: 'externalBridgeDownloadIntervals', value: Parameters<SettingsRepository['setExternalBridgeDownloadIntervals']>[0]): void;
   };
-  externalMonitor: Pick<ExternalMonitorRepository, 'getInitialImportState'>;
-  externalImportProgress: { get(accountId: string): { stage: string } | undefined };
+  externalMonitor: Pick<ExternalMonitorRepository, 'getInitialImportState' | 'beginInitialImportPurge' | 'listPendingImportPurges'>;
+  /** The background deletion of the data of a cancelled first import. */
+  externalImportPurge: Pick<ExternalImportPurge, 'start' | 'clearProgressLog'>;
+  externalImportProgress: { get(accountId: string): { stage: string } | undefined; delete(accountId: string): unknown;
+    set(accountId: string, progress: { stage: 'purging'; copiedBytes: null; totalBytes: null; committedRows: string; eligibleRows: null; message: null }): unknown };
   adminPairings: Pick<AdminPairingService, 'begin' | 'beginChange' | 'cancelChange'>;
   loginAttempts: { get(accountId: string): string | undefined };
   completedLoginAttempts: { get(accountId: string): string | undefined };
@@ -78,7 +82,7 @@ export interface LineAccountDispatchDeps {
   startStoredAccount: (account: NonNullable<Awaited<ReturnType<AccountRepository['getAccount']>>>) => Promise<Bound>;
   beginExternalImport: (requestId: string, accountId: string) => Promise<IpcResult>;
   previewExternalAdminBinding: (requestId: string) => Promise<IpcResult>;
-  startExternalMonitorAsAdmin: (requestId: string, mid: string) => Promise<IpcResult>;
+  startExternalMonitorAsAdmin: (requestId: string, mid: string, importHistory?: boolean) => Promise<IpcResult>;
   releaseAccountSession: (accountId: string, binding: WorkerBinding | null | undefined, loginAttemptId: string | undefined,
     initiator: 'user' | 'system') => Promise<void>;
   auditSecretClear: (accountId: string, initiator: 'user' | 'system', correlation?: { requestId?: string; loginAttemptId?: string },
@@ -91,7 +95,7 @@ export interface LineAccountDispatchDeps {
 /** Serve one line account request. An error goes to the caller, which maps it. */
 export async function handleLineAccountRequest(request: LineAccountRequest, deps: LineAccountDispatchDeps): Promise<IpcResult> {
   const { publishSnapshot, lineService, downloadBridge, externalImportOwner, supervisor, accounts, settings, runtimeSettings,
-    externalMonitor, externalImportProgress, adminPairings, loginAttempts, completedLoginAttempts, catalogRefreshAt, options,
+    externalMonitor, externalImportPurge, externalImportProgress, adminPairings, loginAttempts, completedLoginAttempts, catalogRefreshAt, options,
     stopExternalImportForAccount, chromeLtsmBlock, chromeLtsmUnavailable, transportOf, startStoredAccount,
     beginExternalImport, previewExternalAdminBinding, startExternalMonitorAsAdmin, releaseAccountSession, auditSecretClear,
     ADMIN_MONITOR_ONLY, accepted, failure } = deps;
@@ -152,9 +156,72 @@ export async function handleLineAccountRequest(request: LineAccountRequest, deps
       return accepted(request.requestId);
     });
   }
+  if (request.type === 'externalImportCancel') {
+    return await supervisor.runLifecycle(async () => {
+      const account = await accounts.getAccount(request.accountId);
+      if (!account?.ownMid || account.productRole !== 'PRIMARY_ADMIN') {
+        return failure(request.requestId, 'EXTERNAL_MONITOR_NOT_ACTIVE', '此帳號沒有有效的外部監控檢查點。');
+      }
+      const selectedSource = async () => {
+        const capability = await accounts.resolveCapabilities(request.accountId);
+        return capability?.selectedSourceType === 'EXTERNAL_MONITOR' && capability.selectedSourceId && capability.selectedSourceGeneration !== null
+          ? { sourceId: capability.selectedSourceId, generation: capability.selectedSourceGeneration } : null;
+      };
+      let source = await selectedSource();
+      const owner = externalImportOwner();
+      if (owner && owner.accountId !== request.accountId) return failure(request.requestId, 'EXTERNAL_MONITOR_BUSY', '目前由另一個帳號執行外部監控。');
+      if (source) {
+        const state = await externalMonitor.getInitialImportState({ accountId: request.accountId, ...source });
+        if (!state) return failure(request.requestId, 'EXTERNAL_MONITOR_NOT_ACTIVE', '此帳號沒有有效的外部監控檢查點。');
+        // A finished first import is never deleted by a cancel. Monitoring keeps running.
+        if (state.initialImportComplete) return failure(request.requestId, 'EXTERNAL_IMPORT_ALREADY_COMPLETE', '首次歷史匯入已完成，無法取消。');
+      } else if (!owner) {
+        // An early failure before any source existed leaves only the failed progress entry. The cancel removes it.
+        if (externalImportProgress.get(request.accountId)?.stage === 'failed') {
+          // A failed deletion keeps its entry. The next start continues it.
+          const pendingPurges = await externalMonitor.listPendingImportPurges();
+          if (pendingPurges.some((purge) => purge.accountId === request.accountId)) {
+            return failure(request.requestId, 'EXTERNAL_IMPORT_PURGING', '正在刪除已取消的匯入資料，請稍後再試。', true);
+          }
+          externalImportProgress.delete(request.accountId);
+          await externalImportPurge.clearProgressLog().catch(() => undefined);
+          await publishSnapshot()().catch(() => undefined);
+          return accepted(request.requestId);
+        }
+        return failure(request.requestId, 'EXTERNAL_MONITOR_NOT_ACTIVE', '此帳號沒有有效的外部監控檢查點。');
+      }
+      // Abort the import task and wait for it. No page commit can follow.
+      await stopExternalImportForAccount(request.accountId);
+      // The task may have bound its source before it stopped.
+      source ??= await selectedSource();
+      if (!source) {
+        // The import stopped before it wrote any data. Only the progress entry is left.
+        externalImportProgress.delete(request.accountId);
+        await externalImportPurge.clearProgressLog().catch(() => undefined);
+        await publishSnapshot()().catch(() => undefined);
+        return accepted(request.requestId);
+      }
+      try {
+        const begin = await externalMonitor.beginInitialImportPurge({ accountId: request.accountId, ...source });
+        // The entry exists before the answer, so the renderer never sees a gap. The purge runner updates the same entry.
+        externalImportProgress.set(request.accountId, { stage: 'purging', copiedBytes: null, totalBytes: null,
+          committedRows: String(begin.remainingMessages), eligibleRows: null, message: null });
+        await publishSnapshot()().catch(() => undefined);
+      } catch (error) {
+        if (error instanceof Error && error.message === 'Completed imports cannot be cancelled') {
+          return failure(request.requestId, 'EXTERNAL_IMPORT_ALREADY_COMPLETE', '首次歷史匯入已完成，無法取消。');
+        }
+        options.audit?.failure({ ...diagnosticFailure('external_monitor', 'persist', error), ipcAction: request.type }, { accountId: request.accountId, requestId });
+        return failure(request.requestId, 'EXTERNAL_IMPORT_CANCEL_FAILED', '無法取消首次匯入，請稍後再試。', true);
+      }
+      // The deletion runs in the background. The progress shows the stage `purging`.
+      void externalImportPurge.start({ accountId: request.accountId, ...source, initiator: 'user' });
+      return accepted(request.requestId);
+    });
+  }
   if (request.type === 'externalImportStart') return await beginExternalImport(request.requestId, request.accountId);
   if (request.type === 'previewExternalAdminBinding') return await previewExternalAdminBinding(request.requestId);
-  if (request.type === 'startExternalMonitorAsAdmin') return await startExternalMonitorAsAdmin(request.requestId, request.mid);
+  if (request.type === 'startExternalMonitorAsAdmin') return await startExternalMonitorAsAdmin(request.requestId, request.mid, request.importHistory);
   if (request.type === 'officialLineApproveSigner') {
     // Explicit user approval only: pins the signer recorded by the last rotation observation.
     if (!options.officialBuildTrust) return failure(requestId, 'OFFICIAL_SIGNER_UNAVAILABLE', '目前無法確認 LINE 簽署憑證。');

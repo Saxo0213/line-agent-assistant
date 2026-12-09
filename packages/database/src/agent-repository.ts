@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { AGENT_ROOM_KEY, AGENT_SCHEDULE_QUEUE_KEY, AGENT_TASK_QUEUE_KEY, AGENT_WORKER_LIMITS, AGENT_WORKER_QUEUE_KEY, AgentProviderSchema, isAgentScheduleQueueKey, isAgentTaskQueueKey, isAgentWorkerQueueKey, type AgentEvent, type AgentStoredAttachment, type AgentProvider, type AgentRoomKey, type AgentScheduleQueueKey, type AgentTaskQueueKey, type AgentWorkerQueueKey, type AgentRunRequest, type WritableConversationKey, type ResumeSessionValidationResult } from '@line-agent/contracts';
+import { AGENT_ROOM_KEY, AGENT_SCHEDULE_QUEUE_KEY, AGENT_TASK_QUEUE_KEY, AGENT_WORKER_LIMITS, AGENT_WORKER_QUEUE_KEY, AgentProviderSchema, isAgentScheduleQueueKey, isAgentTaskQueueKey, isAgentWorkerQueueKey, type AgentEvent, type AgentStoredAttachment, type AgentCliProvider, type AgentProvider, type AgentRoomKey, type AgentScheduleQueueKey, type AgentTaskQueueKey, type AgentWorkerQueueKey, type AgentRunRequest, type WritableConversationKey, type ResumeSessionValidationResult } from '@line-agent/contracts';
 import type { Pool, PoolClient } from 'pg';
 import { currentRoleAccountSql, toAccountRefs } from './account-ref.js';
 import { buildMemoryInjection } from './agent-memory-injection.js';
@@ -7,6 +7,7 @@ import type { MemoryEmbedder } from './memory-embedding.js';
 import { AgentMemoryRepository, type VectorMinMargin } from './agent-memory-repository.js';
 import { agentSessionParams,agentSessionWhere, chatQueueLockKey, compareProviderLockOrder, ensureAgentSessionRow, lockAgentSession, PROVIDER_LOCK_ORDER, providerLockOrderSql } from './agent-sessions.js';
 import { insertCommandRecord, readCommandRecord } from './command-scopes.js';
+import { lockAndCheckAgentAuthorization } from './agent-authorization.js';
 import { attachmentChainTail, failoverWaiting, listSettledAttachmentWaits, markAttachmentWaitsHandled, moveAttachmentWaits, registerAttachmentWaits, type SettledAttachmentWait } from './agent-attachment-waits.js';
 import { routeKeyFor } from './pending-turn-repository.js';
 import { AgentWorkerRepository } from './agent-worker-repository.js';
@@ -273,6 +274,9 @@ export interface JobIdentity {
 /** Members of one conversation the Agent may mention, and the Agent account's own MID (never mentioned). */
 export interface ChatMentionCandidates { members: Array<{ mid: string; name: string }>; selfMid: string | null }
 
+/** One recent message of a chat for the mention continuity check: its sender, its mention ranges and its time (epoch ms). */
+export interface ChatTailMessage { senderId: string | null; mentionRanges: Array<{ start: number; end: number; userId: string }>; occurredAtMs: number }
+
 export interface SharedAdminChat { accountId: string; adminMid: string }
 
 /** Plain read (no row locks), so it can run inside any claim/reset transaction without touching the lock order. */
@@ -332,6 +336,7 @@ export async function lockAccountSourceShared(client: Queryable, sourceId: strin
 /** The route of one session key: where new turns go now, and where the previous generation ran (migration 102). */
 export interface SessionRoute {
   provider: AgentProvider;
+  /** Null for AGY: it has no account source. */
   sourceId: string | null;
   generation: number;
   previousProvider: AgentProvider | null;
@@ -354,7 +359,7 @@ function sessionRowWhere(key: SessionKey, first: number): { sql: string; params:
 }
 
 /** Writes the route row. Only a switch changes the previous provider and generation. */
-async function upsertRoute(client: Queryable, routeKey: string, provider: AgentProvider, sourceId: string, generation: number,
+async function upsertRoute(client: Queryable, routeKey: string, provider: AgentProvider, sourceId: string | null, generation: number,
   previous: { provider: AgentProvider; generation: number } | null): Promise<void> {
   await client.query(
     `INSERT INTO agent_session_routes (route_key, provider, source_id, generation, previous_provider, previous_generation)
@@ -561,6 +566,23 @@ export class AgentRepository {
       members: result.rows.flatMap((row) => row.mid && row.name ? [{ mid: row.mid, name: row.name }] : []),
       selfMid: result.rows[0]?.own_mid ?? null,
     };
+  }
+
+  /** The newest messages of one chat, newest first (uses messages_chronology_idx). Feeds the mention continuity check of the delivery. */
+  async listChatTail(accountId: string, chatType: string, chatId: string, limit = 50): Promise<ChatTailMessage[]> {
+    const result = await this.pool.query<{ sender_id: string | null; mention_ranges: unknown; occurred_at: Date }>(
+      `SELECT sender_id, mention_ranges, occurred_at FROM messages
+       WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3
+       ORDER BY occurred_at DESC, message_id DESC LIMIT $4`, [accountId, chatType, chatId, limit]);
+    return result.rows.map((row) => ({
+      senderId: row.sender_id,
+      mentionRanges: Array.isArray(row.mention_ranges)
+        ? (row.mention_ranges as Array<Record<string, unknown>>).flatMap((range) =>
+          typeof range?.start === 'number' && typeof range.end === 'number' && typeof range.userId === 'string'
+            ? [{ start: range.start, end: range.end, userId: range.userId }] : [])
+        : [],
+      occurredAtMs: new Date(row.occurred_at).getTime(),
+    }));
   }
 
   async enqueueUiJob(request: UiJobRequest): Promise<{ disposition: 'inserted' | 'duplicate'; jobId: string }> {
@@ -819,7 +841,7 @@ export class AgentRepository {
    * route row remembers the previous provider and generation. A scheduled run has no session: it only takes the provider and
    * source, and it never writes a route row (D25).
    */
-  async applyRoute(input: { jobId: string; sessionKey?: SessionKey; sessionGeneration: number; provider: AgentProvider; sourceId: string }): Promise<AppliedRoute> {
+  async applyRoute(input: { jobId: string; sessionKey?: SessionKey; sessionGeneration: number; provider: AgentProvider; sourceId: string | null }): Promise<AppliedRoute> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -1009,7 +1031,13 @@ export class AgentRepository {
             || authority.worker_binding_epoch === null || Number(authority.worker_binding_epoch) !== controlEpoch))) {
           await client.query('ROLLBACK'); return null;
         }
-        if (origin.direct_friend_grant_id) {
+        if (origin.direct_friend_grant_id && peek.chat_type === 'community') {
+          // A community job holds the id and version of a community_member_grants row, not of a whitelist grant.
+          const stillGranted = origin.source_sender_id !== null && origin.direct_friend_grant_version !== null && peek.chat_id !== null
+            && await lockAndCheckAgentAuthorization(client, peek.account_id, 'community', peek.chat_id, origin.source_sender_id,
+              { directGrantId: origin.direct_friend_grant_id, directGrantVersion: Number(origin.direct_friend_grant_version) });
+          if (!stillGranted) { await client.query('ROLLBACK'); return null; }
+        } else if (origin.direct_friend_grant_id) {
           const grant = await client.query(
             `SELECT 1 FROM line_friend_whitelist_grants WHERE grant_id = $1 AND target_mid = $2
                AND version = $3 AND state = 'ACTIVE' AND (scope_kind = 'ACCOUNT' OR (scope_kind = 'CHAT' AND chat_type = $4 AND chat_id = $5)) FOR SHARE`,

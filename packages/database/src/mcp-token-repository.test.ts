@@ -310,7 +310,7 @@ database('MCP token & audit repository and target/time message queries', () => {
       execute: async ({ principalId, authorizedAccountIds, toolScopes }) => ({ data: { principalId, authorizedAccountIds, toolScopes }, resultCount: 2 }) });
     expect(seen).toEqual({ principalId: 'local-client', authorizedAccountIds: ['account-admin', 'account-agent'],
       toolScopes: [...MCP_TOOL_NAMES, 'list_send_targets', 'send_to_target', 'read_message_attachment', 'get_chat_notes', 'todo_list', 'list_schedules', 'create_schedule', 'update_schedule', 'delete_schedule',
-        'wait_for_admin_reply', 'list_admin_replies', 'close_session'] });
+        'wait_for_admin_reply', 'list_admin_replies', 'close_session', 'register_acp_bot', 'get_acp_bot_registration'] });
     const row = (await tokens.listAuditRecords(10)).find((entry) => entry.principalId === 'local-client' && entry.action === 'TOOL_CALLED');
     expect(row).toMatchObject({ tokenId: null, initiator: 'external_agent', toolName: 'list_targets',
       accountScopes: ['account-admin', 'account-agent'], grantVersion: null, disposition: 'ALLOWED', resultCount: 2 });
@@ -779,8 +779,14 @@ database('MCP token & audit repository and target/time message queries', () => {
       expect(await sendCall({ sourceType: 'line', jobId: adminGroupJob }, toolName)).toBe('authorized');
       expect(await sendCall({ sourceType: 'line', jobId: adminGrantJob }, toolName)).toBe('authorized');
       expect(await sendCall({ sourceType: 'ui' }, toolName)).toBe('authorized');
-      await expect(sendCall(friendCtx, toolName)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
-      await expect(sendCall(groupCtx, toolName)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      // A whitelisted member may call send_to_target only (own chat, project folder files; the service checks that). list_send_targets stays closed.
+      if (toolName === 'send_to_target') {
+        expect(await sendCall(friendCtx, toolName)).toBe('authorized');
+        expect(await sendCall(groupCtx, toolName)).toBe('authorized');
+      } else {
+        await expect(sendCall(friendCtx, toolName)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+        await expect(sendCall(groupCtx, toolName)).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+      }
     }
     expect((await tokens.verifyInternalAgentAccess({ context: adminDirectCtx })).lineSend).toBe(true);
     expect((await tokens.verifyInternalAgentAccess({ context: { sourceType: 'line', jobId: adminGroupJob } })).lineSend).toBe(true);
@@ -956,14 +962,13 @@ database('MCP token & audit repository and target/time message queries', () => {
       && row.disposition === 'SCOPE_DENIED' && row.principalId === 'internal:chat_scoped:direct:chat-friend-direct')).toBe(true);
 
     const sendAudits = (await tokens.listAuditRecords(500)).filter((row) => row.toolName === 'send_to_target');
-    expect(sendAudits.filter((row) => row.action === 'TOOL_CALLED' && row.disposition === 'ALLOWED' && row.resultCount === 2)).toHaveLength(4);
+    expect(sendAudits.filter((row) => row.action === 'TOOL_CALLED' && row.disposition === 'ALLOWED' && row.resultCount === 2)).toHaveLength(6);
     expect(sendAudits.filter((row) => row.action === 'AUTH_REJECTED' && row.disposition === 'PERMISSION_DENIED'
-      && row.principalId.startsWith('internal:chat_scoped:'))).toHaveLength(2);
+      && row.principalId.startsWith('internal:chat_scoped:'))).toHaveLength(0);
     // External send tools are allowed only through the separately authorized local-client path.
-    for (const toolName of ['list_send_targets', 'send_to_target'] as const) {
-      await expect(tokens.executeForInternalAgent({ context: friendCtx, toolName,
-        execute: async () => ({ data: 'unreachable' }) })).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
-    }
+    // A whitelisted member has send_to_target (own chat files only); list_send_targets stays closed.
+    await expect(tokens.executeForInternalAgent({ context: friendCtx, toolName: 'list_send_targets',
+      execute: async () => ({ data: 'unreachable' }) })).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
 
     // Missing job, non-running job, stale generation, and capability context mismatch are all denied.
     await expect(run({ sourceType: 'line', jobId: randomUUID() })).rejects.toMatchObject({ code: 'SCOPE_DENIED' });

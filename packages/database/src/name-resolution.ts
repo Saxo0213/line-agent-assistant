@@ -168,9 +168,10 @@ function cleanName(value: string | null | undefined): string | null {
  * Upserts a bounded batch of contacts for one account and returns how many rows changed.
  * Shared by both writers (native `_contact` pages and the live `getContactsV2` catalog):
  * the same columns, the same normalization, always keyed by (account_id, mid).
+ * `createdBySourceId` marks only the rows that this call inserts (an external import passes its source ID).
  */
 export async function upsertLineContacts(client: Pick<Pool, 'query'> | Pick<PoolClient, 'query'>,
-  accountId: string, contacts: readonly LineContactInput[]): Promise<number> {
+  accountId: string, contacts: readonly LineContactInput[], createdBySourceId: string | null = null): Promise<number> {
   const unique = new Map<string, Record<string, unknown>>();
   for (const contact of contacts) {
     if (typeof contact.mid !== 'string' || contact.mid.length === 0 || contact.mid.length > MAX_MID || contact.mid.includes('\0')) continue;
@@ -182,9 +183,10 @@ export async function upsertLineContacts(client: Pick<Pool, 'query'> | Pick<Pool
   if (unique.size === 0) return 0;
   const rows = JSON.stringify([...unique.values()]);
   const columns = 'row(mid text,display_name text,nickname text,nickname_set boolean,picture_path text,native_type integer,native_status integer)';
-  const inserted = await client.query(`INSERT INTO line_contacts(account_id,mid,display_name,nickname,native_type,native_status,picture_path)
-    SELECT $1,row.mid,row.display_name,row.nickname,row.native_type,row.native_status,row.picture_path
-      FROM jsonb_to_recordset($2::jsonb) AS ${columns} ON CONFLICT(account_id,mid) DO NOTHING`, [accountId, rows]);
+  // created_by_source_id is written only by this INSERT. The UPDATE below never changes it.
+  const inserted = await client.query(`INSERT INTO line_contacts(account_id,mid,display_name,nickname,native_type,native_status,picture_path,created_by_source_id)
+    SELECT $1,row.mid,row.display_name,row.nickname,row.native_type,row.native_status,row.picture_path,$3::uuid
+      FROM jsonb_to_recordset($2::jsonb) AS ${columns} ON CONFLICT(account_id,mid) DO NOTHING`, [accountId, rows, createdBySourceId]);
   // A known name is never blanked by a response that did not carry it; a nickname is cleared
   // only when the source states there is none (nickname_set with a null value).
   const updated = await client.query(`UPDATE line_contacts t SET

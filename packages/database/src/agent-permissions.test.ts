@@ -279,10 +279,10 @@ database('Agent permissions, chat folders and folder links', () => {
     const userJob = await seedJob('group', 'g1', 'user-a');
     const policy = (await resolveJobPolicy(pool, userJob))!;
     expect(policy.principal).toEqual({ kind: 'user', senderMid: 'user-a' });
-    expect(deriveToolPolicy(policy)).toEqual({ localTools: false, fileRead: true, fileWrite: true, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level: 'workspace_write', webTools: true, interactiveApproval:false, approvalMode: 'policy' });
+    expect(deriveToolPolicy(policy)).toEqual({ localTools: false, fileRead: true, fileWrite: true, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, attachmentRootDir: null, chatAttachmentsBlocked: false, level: 'workspace_write', webTools: true, interactiveApproval:false, approvalMode: 'policy' });
     await set({ kind: 'USER', mid: 'user-a' }, 'chat_folder.write', 'ALLOW', 0);
     await set({ kind: 'USER', mid: 'user-a' }, 'chat_folder.read', 'DENY', 0);
-    expect(deriveToolPolicy((await resolveJobPolicy(pool, userJob))!)).toEqual({ localTools: false, fileRead: false, fileWrite: true, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level: 'workspace_write', webTools: true, interactiveApproval:false, approvalMode: 'policy' });
+    expect(deriveToolPolicy((await resolveJobPolicy(pool, userJob))!)).toEqual({ localTools: false, fileRead: false, fileWrite: true, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, attachmentRootDir: null, chatAttachmentsBlocked: false, level: 'workspace_write', webTools: true, interactiveApproval:false, approvalMode: 'policy' });
     await set({ kind: 'USER', mid: 'user-a' }, 'agent.local_tools', 'ALLOW', 0);
     expect(deriveToolPolicy((await resolveJobPolicy(pool, userJob))!).localTools).toBe(true);
     const adminPolicy = (await resolveJobPolicy(pool, await seedJob('group', 'g1', 'mid-admin')))!;

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { diagnosticFailure, isLinejsTransport, resolveLineTransport, type IngestLatency, type SafeDiagnostic } from '@line-agent/contracts';
+import { diagnosticFailure, isLinejsTransport, resolveLineTransport, safeErrorCode, type IngestLatency, type SafeDiagnostic } from '@line-agent/contracts';
 import { isLocalAgentRoom, LineWorkerCommandSchema, LineWorkerEventSchema, WORKER_PROTOCOL_VERSION, type ComponentHealth, type LineWorkerCommand, type LineWorkerEvent, type TalkCursorV1Dto, type WorkerBinding } from '@line-agent/contracts';
 import type { IntegratedWorkerGateway, SendMediaRequest } from './connected-facade.js';
 import { ManualSendNotStartedError } from './services/manual-send-errors.js';
@@ -80,6 +80,10 @@ type AccountRuntime = { generation: number; transportGeneration: number; authori
   restartCount: number; lastError: string | undefined };
 
 export const MAX_UTILITY_WORKERS = 4;
+export type SendOutcomeReport = { accountId: string; workerInstanceId: string; outcome: 'unknown' | 'definite' };
+/** Transient ingest persist failures that get a retry: serialization failure, deadlock, lock not available, query cancelled, connection loss. */
+const TRANSIENT_INGEST_CODES: ReadonlySet<string> = new Set(['40001', '40P01', '55P03', '57014', 'DB_CONNECTION_TERMINATED',
+  'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE']);
 
 export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Child;
   onDiagnostic?: (diagnostic: SafeDiagnostic, accountId?: string) => void;
@@ -96,8 +100,15 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
   squareCursor?: (accountId: string) => Promise<string | null>;
   /** Absolute path of the LINE traffic log directory. The gateway sends it as `trafficLogDir` in the init of every worker. */
   trafficLogDir?: string;
+  /**
+   * Shared reconnect sequence for automatic restarts. `nextTry` gives the delay (ms) before the restart, or null when all tries
+   * failed. It replaces `restartDelayMs` and `maxRestarts`. `onRestartExhausted` listeners run when a restart is refused.
+   */
+  restartPolicy?: { nextTry(accountId: string): number | null };
   pollIntervalMs?: number; responseTimeoutMs?: number; restartDelayMs?: number; maxRestarts?: number; stopTimeoutMs?: number;
   lifecycleTimeoutMs?: number; maxWorkers?: number; maxSendsGlobal?: number;
+  /** Waits (ms) between the tries of one failed live batch persist. One wait per retry. Default: two retries after 250 ms and 1000 ms (three tries). */
+  ingestRetryDelaysMs?: readonly number[];
   /** Deterministic pacing hooks for tests: random in [0,1), clock in ms, cancellable timer. */
   random?: () => number; now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown; clearTimer?: (timer: unknown) => void }): IntegratedWorkerGateway {
@@ -122,9 +133,16 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
   let bindingListener: ((binding: Bound, signal: AbortSignal) => Promise<void> | void) | undefined;
   let restartBindingListener: ((binding: Bound, signal: AbortSignal) => Promise<void> | void) | undefined;
   let modeListener: ((binding: Bound, signal: AbortSignal) => Promise<void> | void) | undefined;
+  let sendOutcomeListener: ((outcome: SendOutcomeReport) => void) | undefined;
+  let restartExhaustedListener: ((accountId: string) => void) | undefined;
+  /** Observer only. 'unknown': the send timed out or the worker reported an unknown outcome. 'definite': LINE answered sent or failed. */
+  const notifySendOutcome = (state: State, outcome: SendOutcomeReport['outcome']) => {
+    try { sendOutcomeListener?.({ accountId: state.binding.accountId, workerInstanceId: state.binding.workerInstanceId, outcome }); } catch { /* observer only */ }
+  };
   const responseTimeoutMs = options.responseTimeoutMs ?? 30_000;
   const lifecycleTimeoutMs = options.lifecycleTimeoutMs ?? options.stopTimeoutMs ?? 5_000;
   const maxQueuedDomainEvents = 256;
+  const ingestRetryDelaysMs = options.ingestRetryDelaysMs ?? [250, 1_000];
   const maxSendsPerAccount = 64;
   const maxSendsGlobal = Math.max(1, Math.min(256, Math.floor(options.maxSendsGlobal ?? 256)));
   const maxUsedRelationRequests = 1024;
@@ -372,6 +390,7 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
         state.uncertainSends.set(requestId, { operationId: command.operationId!, attemptId: command.attemptId!,
           writeGrantVersion: command.writeGrantVersion! });
         pending.resolve(unknownSend(state, command));
+        notifySendOutcome(state, 'unknown');
         lifecycleFor(state.binding.accountId).lastError = 'LINE send outcome unknown';
       }, command.type === 'sendMedia' ? command.timeoutMs + 5_000 : responseTimeoutMs);
       try { state.child.postMessage(pending.command); }
@@ -500,10 +519,60 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
           messageCount: track.messageCount, reemitCount: track.reemitCount } });
     } catch { /* observer only */ }
   };
-  /** Processing ended: an unacked batch is forgotten so the worker's next re-emission is ingested again. */
+  /**
+   * The final outcome of an event is known (stored, or failed after all persist tries). `trackBatch` skips a re-sent batch whose id is
+   * still tracked. A `batch` that was NOT acked (failed or fenced) leaves the track map here, so the worker's re-send is ingested again.
+   * An acked batch stays for `BATCH_TRACK_ACKED_TTL_MS` (30 s), so a late re-send of a stored batch is not ingested twice.
+   */
   const settleBatch = (state: State, event: LineWorkerEvent) => {
     if (event.type !== 'batch') return;
     if (state.batches.get(event.batchId)?.ackedAt === undefined) state.batches.delete(event.batchId);
+  };
+  /**
+   * Safe diagnostic of a failed ingest persist. The error may wrap the real database or system error as `cause`.
+   * The first error in the cause chain that has a safe `code` (SQLSTATE or errno) gives the code. The stack is never read.
+   * The message of an error without a code is only matched against fixed patterns to select a fixed code (connection loss). It is never stored.
+   */
+  const classifyIngestFailure = (error: unknown): { code: string | undefined; transient: boolean } => {
+    // The whole cause chain counts: one transient code anywhere makes the failure transient.
+    // The reported code is the first code in the chain; a transient code wins over a non-transient one.
+    let candidate: unknown = error;
+    let first: string | undefined;
+    for (let depth = 0; depth < 4 && candidate && typeof candidate === 'object'; depth++) {
+      let code = safeErrorCode(candidate);
+      try {
+        // A pg connection loss or pool connect timeout has no code. The message only selects a fixed code here; it is never stored.
+        const message = (candidate as { message?: unknown }).message;
+        if (!code && typeof message === 'string'
+          && /connection terminated|connection (?:is )?closed|connection ended|timeout exceeded when trying to connect/i.test(message)) {
+          code = 'DB_CONNECTION_TERMINATED';
+        }
+        first ??= code;
+        if (code && (TRANSIENT_INGEST_CODES.has(code) || code.startsWith('08'))) return { code, transient: true };
+        candidate = (candidate as { cause?: unknown }).cause;
+      } catch { break; }
+    }
+    return { code: first, transient: false };
+  };
+  const ingestPersistDiagnostic = (error: unknown): SafeDiagnostic => {
+    const { code } = classifyIngestFailure(error);
+    return diagnosticFailure('line_ingest', 'persist', code ? { code } : error);
+  };
+  /**
+   * One live batch gets a bounded number of persist tries before the failure path retires the worker.
+   * The drain loop waits here, so later events of the account stay queued in order. Other event types fail at once.
+   */
+  const ingestEvent = async (accountId: string, state: State, event: LineWorkerEvent) => {
+    for (let attempt = 0; ; attempt++) {
+      try { await listener?.(event.workerInstanceId, event); return; }
+      catch (error) {
+        const delay = ingestRetryDelaysMs[attempt];
+        if (event.type !== 'batch' || delay === undefined || !classifyIngestFailure(error).transient) throw error;
+        try { options.onDiagnostic?.(ingestPersistDiagnostic(error), accountId); } catch { /* observer only */ }
+        await new Promise<void>((resolve) => { setTimer(resolve, delay); });
+        if (!isCurrentEventState(state, accountId, state.child, event)) return;
+      }
+    }
   };
   const drainDomainEvents = async (accountId: string, state: State) => {
     if (state.processingDomainEvents) return;
@@ -512,11 +581,11 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
       while (state.domainEvents.length > 0) {
         const event = state.domainEvents.shift()!;
         if (!isCurrentEventState(state, accountId, state.child, event)) continue;
-        try { await listener?.(event.workerInstanceId, event); }
+        try { await ingestEvent(accountId, state, event); }
         finally { settleBatch(state, event); }
       }
     } catch (error) {
-      try { options.onDiagnostic?.(diagnosticFailure('line_ingest', 'persist', error), accountId); } catch { /* observer only */ }
+      try { options.onDiagnostic?.(ingestPersistDiagnostic(error), accountId); } catch { /* observer only */ }
       failEventProcessing(accountId, state);
     } finally {
       state.processingDomainEvents = false;
@@ -593,7 +662,10 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
       const expected = pending?.command as { operationId?: string; attemptId?: string } | undefined
         ?? state.uncertainSends.get(event.requestId);
       if (expected && (event.operationId !== expected.operationId || event.attemptId !== expected.attemptId)) return;
-      if (pending) { state.sends.delete(event.requestId); if (pending.timer) clearTimeout(pending.timer); pending.cleanup?.(); pending.resolve(event); }
+      if (pending) {
+        state.sends.delete(event.requestId); if (pending.timer) clearTimeout(pending.timer); pending.cleanup?.(); pending.resolve(event);
+        notifySendOutcome(state, event.status === 'unknown' ? 'unknown' : 'definite');
+      }
       if (state.uncertainSends.delete(event.requestId) || state.activeSendId === event.requestId) {
         state.activeSendId = undefined;
         pacing.set(accountId, { endedAt: now(), gapMs: SEND_GAP_MIN_MS + Math.floor(random() * (SEND_GAP_MAX_MS - SEND_GAP_MIN_MS + 1)) });
@@ -800,10 +872,18 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
     if (!intent || intent.generation !== state.generation) {
       lifecycle.phase = intent ? 'launching' : 'stopped'; return;
     }
-    if (lifecycle.restartCount >= (options.maxRestarts ?? 3)) { lifecycle.lastError = 'Worker restart limit reached'; lifecycle.phase = 'failed'; return; }
+    const policy = options.restartPolicy;
+    // With a restart policy, the shared reconnect sequence of the account decides the delay and the limit (no own cap).
+    const policyDelayMs = policy ? policy.nextTry(state.binding.accountId) : undefined;
+    if (policy && policyDelayMs === null) {
+      lifecycle.lastError = 'Worker restart limit reached'; lifecycle.phase = 'failed';
+      try { restartExhaustedListener?.(state.binding.accountId); } catch { /* The notice cannot change the failed phase. */ }
+      return;
+    }
+    if (!policy && lifecycle.restartCount >= (options.maxRestarts ?? 3)) { lifecycle.lastError = 'Worker restart limit reached'; lifecycle.phase = 'failed'; return; }
     const sourceBinding = { ...state.binding };
     const ownerGeneration = intent.generation;
-    const delayMs = (options.restartDelayMs ?? 500) * 2 ** lifecycle.restartCount++;
+    const delayMs = policyDelayMs ?? (options.restartDelayMs ?? 500) * 2 ** lifecycle.restartCount++;
     const timer = setTimeout(() => {
       if (lifecycle.restart?.timer !== timer || lifecycle.generation !== ownerGeneration || lifecycle.intent !== intent) return;
       lifecycle.restart = undefined;
@@ -1083,6 +1163,20 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
     onWorkerExit(next) { return installListener(() => workerExitListener, (value) => { workerExitListener = value; }, next); },
     onRestartBinding(next) { return installListener(() => restartBindingListener, (value) => { restartBindingListener = value; }, next); },
     onModeChange(next) { return installListener(() => modeListener, (value) => { modeListener = value; }, next); },
+    onRestartExhausted(next) { return installListener(() => restartExhaustedListener, (value) => { restartExhaustedListener = value; }, next); },
+    onSendOutcome(next) { return installListener(() => sendOutcomeListener, (value) => { sendOutcomeListener = value; }, next); },
+    /**
+     * Kill the child of this exact binding and let the existing automatic restart start a replacement (it restores the login).
+     * The restart counter restarts at zero. With a `restartPolicy`, the shared reconnect sequence counts this restart.
+     */
+    requestRestart(binding) {
+      const lifecycle = runtimes.get(binding.accountId);
+      const state = lifecycle?.child;
+      if (!lifecycle || !state || state.stopping || state.retired || !bindingMatches(state.binding, binding)) return false;
+      lifecycle.restartCount = 0;
+      failEventProcessing(binding.accountId, state);
+      return true;
+    },
     async start(accountId, binding) {
       if (closing) throw new Error('Worker gateway is closing');
       const occupied = occupiedAccounts();
@@ -1439,7 +1533,10 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
       if (!lifecycle) return;
       const state = lifecycle.child;
       const ownsChild = !!state && bindingMatches(state.binding, binding);
-      const ownsIntent = bindingMatches(lifecycle.intent?.binding, binding);
+      // The intent keeps the first binding. An automatic replacement has a new workerInstanceId but the same intent generation,
+      // so its child owns the intent too. Without this, stopping a replacement would leave a stale intent.
+      const ownsIntent = bindingMatches(lifecycle.intent?.binding, binding)
+        || (ownsChild && !!lifecycle.intent && state!.generation === lifecycle.intent.generation);
       const ownsRestart = !!lifecycle.restart && bindingMatches(lifecycle.restart.sourceBinding, binding)
         && lifecycle.restart.generation === lifecycle.intent?.generation;
       const launch = lifecycle.launch;

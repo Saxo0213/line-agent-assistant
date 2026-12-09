@@ -242,6 +242,100 @@ describe('linejs client engine', () => {
       expect(sendMessage.mock.calls[0]![0]).toEqual({ to: PEER, text: 'hello', e2ee: true });
     });
 
+    describe('community (Square)', () => {
+      const SQUARE_CHAT = `m${'d'.repeat(32)}`;
+      const MEMBER = `p${'e'.repeat(32)}`;
+      const community = { chatType: 'community' as const, chatId: SQUARE_CHAT };
+      async function squareSpies() {
+        const { SquareService } = await import(new URL('../../../node_modules/@evex/linejs/base/service/square/mod.js', import.meta.url).href) as {
+          SquareService: { prototype: Record<string, (...args: any[]) => Promise<unknown>> };
+        };
+        const { LineObs: Obs } = await import(new URL('../../../node_modules/@evex/linejs/base/obs/mod.js', import.meta.url).href) as {
+          LineObs: { prototype: Record<string, (...args: any[]) => Promise<unknown>> };
+        };
+        return {
+          sendMessage: vi.spyOn(SquareService.prototype, 'sendMessage').mockResolvedValue({ createdSquareMessage: { message: { id: '7001' } } }),
+          unsendMessage: vi.spyOn(SquareService.prototype, 'unsendMessage').mockResolvedValue({}),
+          reactToMessage: vi.spyOn(SquareService.prototype, 'reactToMessage').mockResolvedValue({}),
+          getSquareChat: vi.spyOn(SquareService.prototype, 'getSquareChat').mockResolvedValue({
+            squareChat: { name: 'Synthetic Community', squareMid: `s${'f'.repeat(32)}` }, squareChatMember: { squareMemberMid: MEMBER } }),
+          uploadObjTalk: vi.spyOn(Obs.prototype, 'uploadObjTalk').mockResolvedValue({ objId: 'obj-1', objHash: 'hash', headers: new Headers() }),
+        };
+      }
+
+      it('sends text with a reply and a p... mention through base square.sendMessage, and returns the Square message id', async () => {
+        const spies = await squareSpies();
+        const { instance, calls } = engine(() => profileReply());
+        const result = await instance.send(community, 'hi @x', '4001', lease, false, [{ start: 3, end: 5, userId: MEMBER }]);
+        expect(result).toEqual({ messageId: '7001' });
+        expect(spies.sendMessage).toHaveBeenCalledOnce();
+        expect(spies.sendMessage.mock.calls[0]![0]).toEqual({ squareChatMid: SQUARE_CHAT, text: 'hi @x', relatedMessageId: '4001',
+          contentMetadata: { MENTION: JSON.stringify({ MENTIONEES: [{ S: '3', E: '5', M: MEMBER }] }) } });
+        expect(calls).toHaveLength(0);
+        // A Talk user MID is not a community mention, and a Square MID is not a Talk mention.
+        await expect(instance.send(community, 'hi @x', null, lease, false, [{ start: 3, end: 5, userId: PEER }])).rejects.toBeInstanceOf(EffectDeniedError);
+        await expect(instance.send({ chatType: 'group', chatId: GROUP }, 'hi @x', null, lease, false, [{ start: 3, end: 5, userId: MEMBER }]))
+          .rejects.toBeInstanceOf(EffectDeniedError);
+        expect(spies.sendMessage).toHaveBeenCalledOnce();
+      });
+
+      it('treats a send reply without a message id as an error, so the outcome stays unknown', async () => {
+        const spies = await squareSpies();
+        spies.sendMessage.mockResolvedValue({});
+        const { instance } = engine(() => profileReply());
+        await expect(instance.send(community, 'x', null, lease)).rejects.toThrow('no message id');
+      });
+
+      it('unsends and reacts through the base square calls and refuses UNDO', async () => {
+        const spies = await squareSpies();
+        const { instance } = engine(() => profileReply());
+        await instance.unsend(community, '7001', lease, MEMBER);
+        expect(spies.unsendMessage.mock.calls[0]![0]).toEqual({ messageId: '7001', squareChatMid: SQUARE_CHAT });
+        expect(spies.getSquareChat).toHaveBeenCalledOnce();
+        // A message of another member, or an unsend without a sender, sends no unsend request.
+        await expect(instance.unsend(community, '7002', lease, `p${'9'.repeat(32)}`)).rejects.toBeInstanceOf(EffectDeniedError);
+        await expect(instance.unsend(community, '7002', lease)).rejects.toBeInstanceOf(EffectDeniedError);
+        expect(spies.unsendMessage).toHaveBeenCalledOnce();
+        await instance.react(community, '7001', 'NICE', lease);
+        expect(spies.reactToMessage.mock.calls[0]![0]).toEqual({ request: { reqSeq: 0, squareChatMid: SQUARE_CHAT, messageId: '7001', reactionType: 2 } });
+        await expect(instance.react(community, '7001', 'UNDO', lease)).rejects.toBeInstanceOf(EffectDeniedError);
+        await expect(instance.react(community, '7001', 'BOGUS' as never, lease)).rejects.toBeInstanceOf(EffectDeniedError);
+        expect(spies.reactToMessage).toHaveBeenCalledOnce();
+      });
+
+      it('uploads an image through SquareChat.sendImage, refuses a file, and refuses a mismatched chat id', async () => {
+        const spies = await squareSpies();
+        const { instance } = engine(() => profileReply());
+        const result = await instance.sendMedia(community, { kind: 'image', bytes: Buffer.from('png'), fileName: 'a.png' }, lease);
+        expect(result).toEqual({ messageId: null });
+        expect(spies.uploadObjTalk.mock.calls[0]![0]).toBe(SQUARE_CHAT);
+        expect(spies.uploadObjTalk.mock.calls[0]![1]).toBe('image');
+        expect(spies.uploadObjTalk.mock.calls[0]![3]).toBeUndefined();
+        await expect(instance.sendMedia(community, { kind: 'file', bytes: Buffer.from('a'), fileName: 'a.txt' }, lease)).rejects.toBeInstanceOf(EffectDeniedError);
+        await expect(instance.sendMedia({ chatType: 'community', chatId: GROUP }, { kind: 'image', bytes: Buffer.from('a'), fileName: 'a.png' }, lease))
+          .rejects.toBeInstanceOf(EffectDeniedError);
+        expect(spies.uploadObjTalk).toHaveBeenCalledOnce();
+      });
+
+      it('denies a community write in a read-only mode and refuses community history', async () => {
+        const spies = await squareSpies();
+        const monitor = engine(() => profileReply(), { mode: 'MONITOR_ONLY' }).instance;
+        await expect(monitor.send(community, 'x', null, lease)).rejects.toBeInstanceOf(EffectDeniedError);
+        await expect(monitor.react(community, '7001', 'NICE', lease)).rejects.toBeInstanceOf(EffectDeniedError);
+        await expect(monitor.history(community, null, 10)).rejects.toBeInstanceOf(EffectDeniedError);
+        expect(spies.sendMessage).not.toHaveBeenCalled();
+        expect(spies.reactToMessage).not.toHaveBeenCalled();
+      });
+
+      it('reads the title, the community id and the own member id from one getSquareChat call', async () => {
+        const spies = await squareSpies();
+        const { instance } = engine(() => profileReply());
+        expect(await instance.getSquareChatTitle(SQUARE_CHAT)).toEqual({ title: 'Synthetic Community', squareMid: `s${'f'.repeat(32)}`, ownMemberMid: MEMBER });
+        expect(spies.getSquareChat).toHaveBeenCalledOnce();
+        expect(spies.getSquareChat.mock.calls[0]![0]).toEqual({ squareChatMid: SQUARE_CHAT });
+      });
+    });
+
     it('denies a write without a valid lease or in a read-only mode before any linejs call', async () => {
       const { sendMessage, getChats } = await talkSpies();
       const { instance, calls } = engine(() => profileReply());

@@ -3,7 +3,7 @@ import { CHAT_EXTRA_FOLDER_DESCRIPTION_MAX, ChatExtraFolderResultSchema, ChatExt
 import { isLineServerErrorCode } from './line-server-error.js';
 import { CONTACT_RELATIONS } from './worker-v2.js';
 import { ATTACHMENT_BLOCK_REASONS } from './attachment-block.js';
-import { AgentAttachmentSummarySchema, AgentAttachmentUploadsSchema, AgentEventSchema, AgentProviderSchema } from './agent.js';
+import { AgentAttachmentSummarySchema, AgentAttachmentUploadsSchema, AgentCliProviderSchema, AgentEventSchema, AgentProviderSchema } from './agent.js';
 import { AgentStatusIconsSchema } from './agent-status-icons.js';
 import { AgentPersonaSchema } from './agent-persona.js';
 import { AccountSourceIdSchema, AccountSourceLabelSchema, AgentAccountSourceSchema, AgentAccountSourceUsageSchema } from './agent-account-sources.js';
@@ -13,9 +13,9 @@ import { AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX, AGENT_STATUS_ROTATION_INTER
 import { DownloadBridgeIntervalsSchema } from './download-bridge-intervals.js';
 import { AgentResidentLimitsSchema } from './agent-resident-limits.js';
 import { AutoResponderRuleSchema, AutoResponderSettingsSchema, validateAutoresponderConfig } from './autoresponder.js';
-import { AccountModeSchema, ChatTypeSchema, ConversationKeySchema, LineTransportKindSchema, WritableConversationKeySchema } from './account.js';
+import { AccountModeSchema, ChatTypeSchema, ConversationKeySchema, LineTransportKindSchema, TalkConversationKeySchema } from './account.js';
 import { ChromeLtsmInstallResultSchema, ChromeLtsmStatusSchema, ChromeLtsmUnavailableStatusSchema } from './chrome-login.js';
-import { MentionRangeSchema, MessageContentSchema, MessageKindSchema, OutgoingMentionSchema, OUTGOING_MENTIONS_MAX, outgoingMentionsIssue, SticonRangeSchema } from './line.js';
+import { MentionRangeSchema, MessageContentSchema, MessageKindSchema, OutgoingMentionSchema, OUTGOING_MENTIONS_MAX, outgoingMentionIdsIssue, outgoingMentionsIssue, SticonRangeSchema } from './line.js';
 import {
   AgentPermissionsViewSchema,
   ChatFolderChatTypeSchema,
@@ -31,7 +31,13 @@ import {
 } from './agent-permissions.js';
 import { ChatNotesChatSchema, ChatNotesSaveResultSchema, ChatNotesVersionTextSchema, ChatNotesViewSchema } from './chat-work-notes.js';
 import { AgentTaskDetailSchema, AgentTaskGetInputSchema, AgentTaskListFilterSchema, AgentTaskListResultSchema } from './agent-task-view.js';
-import { TodoAddFromAdminInputSchema, TodoListFilterSchema, TodoPageSchema, TodoSchema, TodoSettableStatusSchema } from './todos.js';
+import { TodoAddFromAdminInputSchema, TodoJudgeSettingsSchema, TodoListFilterSchema, TodoPageSchema, TodoSchema, TodoSettableStatusSchema } from './todos.js';
+import {
+  AcpBotApproveRequestSchema, AcpBotApproveResultSchema, AcpBotDeleteRequestSchema, AcpBotDeleteResultSchema, AcpBotListRequestSchema,
+  AcpBotListResultSchema, AcpBotRejectRequestSchema, AcpBotRejectResultSchema, AcpBotSaveRequestSchema, AcpBotSaveResultSchema,
+  AcpBotStopRequestSchema, AcpBotStopResultSchema, AcpBotTestRequestSchema, AcpBotTestResultSchema,
+} from './acp-bot.js';
+import { ListCommunityMembersRequestSchema, ListCommunityMembersResultSchema, SetCommunityMemberGrantRequestSchema, SetCommunityMemberGrantResultSchema } from './community-grants.js';
 import { ProjectFolderBindInputSchema, ProjectFolderBindStatusSchema, ProjectFolderChatInputSchema, ProjectFolderEntrySchema, ProjectFolderUnbindInputSchema } from './project-folders.js';
 import {
   McpServerStatusSchema,
@@ -176,10 +182,13 @@ export const IpcRequestSchema = z.discriminatedUnion('type', [
   RequestIdSchema.extend({ type: z.literal('openChromeExtensionStore') }),
   RequestIdSchema.extend({ type: z.literal('externalImportStart'), accountId: IdSchema }),
   RequestIdSchema.extend({ type: z.literal('externalImportStop'), accountId: IdSchema }),
+  /** Cancels an unfinished first import and deletes the data that this import wrote. */
+  RequestIdSchema.extend({ type: z.literal('externalImportCancel'), accountId: IdSchema }),
   RequestIdSchema.extend({ type: z.literal('previewExternalAdminBinding') }),
-  RequestIdSchema.extend({ type: z.literal('startExternalMonitorAsAdmin'), mid: z.string().regex(/^u[0-9a-f]{32}$/) }),
+  /** `importHistory` false binds the administrator and does not start the first import. Absent means true. */
+  RequestIdSchema.extend({ type: z.literal('startExternalMonitorAsAdmin'), mid: z.string().regex(/^u[0-9a-f]{32}$/), importHistory: z.boolean().optional() }),
   RequestIdSchema.extend({ type: z.literal('officialLineApproveSigner') }),
-  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('lineSyncHistory'), cursor: IdSchema.nullable(),
+  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('lineSyncHistory'), cursor: IdSchema.nullable(),
     limit: z.number().int().min(1).max(100).default(50) }),
   // The shared Agent room belongs to the operator, not to a LINE account: none of these calls carries an account.
   // The prompt may be empty only when files are attached (Main then stores the default attachment prompt).
@@ -200,15 +209,15 @@ export const IpcRequestSchema = z.discriminatedUnion('type', [
   RequestIdSchema.merge(ConversationKeySchema).extend({ type: z.literal('openChatAlbum'), albumId: IdSchema.max(256) }),
   RequestIdSchema.merge(ConversationKeySchema).extend({ type: z.literal('openReadableChatAlbumFolder'), albumId: IdSchema.max(256) }),
   RequestIdSchema.extend({ type: z.literal('cancelChatResourceRequest'), targetRequestId: IdSchema }),
-  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('sendText'), text: z.string().min(1),
+  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('sendText'), text: z.string().min(1),
     mentions: z.array(OutgoingMentionSchema).max(OUTGOING_MENTIONS_MAX).optional() }),
-  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('replyText'), replyToMessageId: IdSchema, text: z.string().min(1),
+  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('replyText'), replyToMessageId: IdSchema, text: z.string().min(1),
     mentions: z.array(OutgoingMentionSchema).max(OUTGOING_MENTIONS_MAX).optional() }),
-  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('sendManualMedia'),
+  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('sendManualMedia'),
     files: AgentAttachmentUploadsSchema.min(1) }),
   RequestIdSchema.merge(ConversationKeySchema).extend({ type: z.literal('unsendMessage'), messageId: z.string().regex(/^(?:0|[1-9][0-9]*)$/) }),
   /** A manual reaction on one message. UNDO removes the own reaction. Main applies the same checks as a manual send. */
-  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('reactMessage'), messageId: z.string().regex(/^(?:0|[1-9][0-9]*)$/),
+  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('reactMessage'), messageId: z.string().regex(/^(?:0|[1-9][0-9]*)$/),
     reaction: z.enum(['NICE', 'AMAZING', 'FUN', 'LOVE', 'SAD', 'OMG', 'UNDO']) }),
   /** Add the sender of a chat as a LINE friend. Main chooses the basis from the chat; the renderer never sends a basis or a ticket. */
   RequestIdSchema.merge(ConversationKeySchema).extend({ type: z.literal('addFriendFromChat'), targetMid: z.string().regex(/^u[0-9a-f]{32}$/) }),
@@ -227,27 +236,27 @@ export const IpcRequestSchema = z.discriminatedUnion('type', [
   RequestIdSchema.extend({ type: z.literal('refreshLineCatalog'), accountId: IdSchema }),
   RequestIdSchema.extend({ type: z.literal('getAgentPersona') }),
   RequestIdSchema.extend({ type: z.literal('setAgentPersona'), persona: AgentPersonaSchema }),
-  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('stopJob'), jobId: IdSchema }),
-  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('retryJob'), jobId: IdSchema }),
-  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('newSession'), provider: AgentProviderSchema }),
-  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('getJobEvents'), jobId: IdSchema }),
+  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('stopJob'), jobId: IdSchema }),
+  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('retryJob'), jobId: IdSchema }),
+  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('newSession'), provider: AgentProviderSchema }),
+  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('getJobEvents'), jobId: IdSchema }),
   RequestIdSchema.extend({ type: z.literal('searchMessages'), query: z.strictObject({ key: ConversationKeySchema.optional(), accountId: IdSchema.optional(), scope: MessageSearchScopeSchema.optional(), senderId: IdSchema.optional(), text: z.string().optional(), from: TimestampSchema.optional(), to: TimestampSchema.optional(), hasAttachment: z.boolean().optional(), attachmentKind: z.enum(['image', 'video', 'audio', 'file']).optional(), limit: z.number().int().positive().max(500) }) }),
   RequestIdSchema.extend({ type: z.literal('openExternalUrl'), url: z.string().min(1).max(8192) }),
   RequestIdSchema.extend({ type: z.literal('openAttachment'), attachmentId: IdSchema }),
   RequestIdSchema.merge(ConversationKeySchema).extend({ type: z.literal('openStoredAttachmentsFolder') }),
-  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('listChatExtraFolders') }),
-  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('addChatExtraFolder') }),
-  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('removeChatExtraFolder'), folderId: z.uuid() }),
-  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('setDefaultChatExtraFolder') }),
-  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('setChatExtraFolderDescription'), folderId: z.uuid(),
+  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('listChatExtraFolders') }),
+  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('addChatExtraFolder'), name: z.string().trim().min(1).max(1024),
     description: z.string().max(CHAT_EXTRA_FOLDER_DESCRIPTION_MAX) }),
-  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('retryChatExtraFolders') }),
-  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('openChatExtraFolder'), folderId: z.uuid() }),
-  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('downloadAttachment'), attachmentId: IdSchema }),
+  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('removeChatExtraFolder'), folderId: z.uuid() }),
+  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('setChatExtraFolderDescription'), folderId: z.uuid(),
+    description: z.string().max(CHAT_EXTRA_FOLDER_DESCRIPTION_MAX) }),
+  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('retryChatExtraFolders') }),
+  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('openChatExtraFolder'), folderId: z.uuid() }),
+  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('downloadAttachment'), attachmentId: IdSchema }),
   RequestIdSchema.extend({ type: z.literal('revealAttachment'), attachmentId: IdSchema }),
   RequestIdSchema.extend({ type: z.literal('resolveFileTypeIcon'), extension: z.string().regex(/^[a-z0-9]{1,12}$/) }),
   RequestIdSchema.extend({ type: z.literal('subscribeEvents'), topics: z.array(z.enum(['snapshot', 'agentEvent', 'message', 'attachment', 'control', 'health'])).min(1) }),
-  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('setConversationAgent'), enabled: z.boolean(), provider: AgentProviderSchema }),
+  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('setConversationAgent'), enabled: z.boolean(), provider: AgentProviderSchema }),
   RequestIdSchema.extend({ type: z.literal('switchControl'), accountId: IdSchema, expectedEpoch: z.number().int().nonnegative() }),
   RequestIdSchema.extend({ type: z.literal('setDefaultAgent'), provider: AgentProviderSchema }),
   RequestIdSchema.extend({ type: z.literal('setWorkspace'), workspacePath: z.string().min(1) }),
@@ -263,13 +272,13 @@ export const IpcRequestSchema = z.discriminatedUnion('type', [
       const error = validateAutoresponderConfig(value);
       if (error) context.addIssue({ code: 'custom', message: error });
     }),
-  RequestIdSchema.extend({ type: z.literal('agentLogin'), provider: AgentProviderSchema }),
-  RequestIdSchema.extend({ type: z.literal('agentLogout'), provider: AgentProviderSchema }),
+  RequestIdSchema.extend({ type: z.literal('agentLogin'), provider: AgentCliProviderSchema }),
+  RequestIdSchema.extend({ type: z.literal('agentLogout'), provider: AgentCliProviderSchema }),
   RequestIdSchema.extend({ type: z.literal('agentRefreshStatus'), provider: AgentProviderSchema }),
-  RequestIdSchema.extend({ type: z.literal('agentSourceAdd'), provider: AgentProviderSchema, label: AccountSourceLabelSchema }),
+  RequestIdSchema.extend({ type: z.literal('agentSourceAdd'), provider: AgentCliProviderSchema, label: AccountSourceLabelSchema }),
   RequestIdSchema.extend({ type: z.literal('agentSourceRename'), id: AccountSourceIdSchema, label: AccountSourceLabelSchema }),
   RequestIdSchema.extend({ type: z.literal('agentSourceRemove'), id: AccountSourceIdSchema }),
-  RequestIdSchema.extend({ type: z.literal('agentSourceSetDefault'), provider: AgentProviderSchema, id: AccountSourceIdSchema }),
+  RequestIdSchema.extend({ type: z.literal('agentSourceSetDefault'), provider: AgentCliProviderSchema, id: AccountSourceIdSchema }),
   RequestIdSchema.extend({ type: z.literal('agentSourceMove'), id: AccountSourceIdSchema, direction: z.enum(['up', 'down']) }),
   RequestIdSchema.extend({ type: z.literal('agentSourceSetFallback'), id: AccountSourceIdSchema, enabled: z.boolean() }),
   RequestIdSchema.extend({ type: z.literal('agentSourceSetAutoFailover'), enabled: z.boolean() }),
@@ -333,22 +342,35 @@ export const IpcRequestSchema = z.discriminatedUnion('type', [
   RequestIdSchema.extend({ type: z.literal('getTodoOpenCount') }),
   RequestIdSchema.extend({ type: z.literal('getTodoAutoCapture') }),
   RequestIdSchema.extend({ type: z.literal('setTodoAutoCapture'), enabled: z.boolean() }),
+  RequestIdSchema.extend({ type: z.literal('getTodoJudgeSettings') }),
+  RequestIdSchema.extend({ type: z.literal('setTodoJudgeSettings'), settings: TodoJudgeSettingsSchema }),
   // Jev task-message judge (Settings > 助理). The API key is stored in the main process only and is never returned.
   RequestIdSchema.extend({ type: z.literal('getJevSettings') }),
   RequestIdSchema.extend({ type: z.literal('setJevApiKey'), apiKey: z.string().trim().min(1).max(512) }),
   RequestIdSchema.extend({ type: z.literal('disableJev') }),
   RequestIdSchema.extend({ type: z.literal('setJevDailyLimit'), dailyLimit: JevDailyLimitSchema }),
+  // ACP external bots (Settings > Agent > ACP Bot). Approval is possible here only, never by a LINE message or an MCP call.
+  RequestIdSchema.extend({ type: z.literal('acpBotList'), ...AcpBotListRequestSchema.shape }),
+  RequestIdSchema.extend({ type: z.literal('acpBotSave'), ...AcpBotSaveRequestSchema.shape }),
+  RequestIdSchema.extend({ type: z.literal('acpBotDelete'), ...AcpBotDeleteRequestSchema.shape }),
+  RequestIdSchema.extend({ type: z.literal('acpBotTest'), ...AcpBotTestRequestSchema.shape }),
+  RequestIdSchema.extend({ type: z.literal('acpBotStop'), ...AcpBotStopRequestSchema.shape }),
+  RequestIdSchema.extend({ type: z.literal('acpBotApprove'), ...AcpBotApproveRequestSchema.shape }),
+  RequestIdSchema.extend({ type: z.literal('acpBotReject'), ...AcpBotRejectRequestSchema.shape }),
+  // Community (Square) member grants. They are set in the App only (docs/architecture/agent-community-receive.md, C2).
+  RequestIdSchema.extend({ type: z.literal('listCommunityMembers'), ...ListCommunityMembersRequestSchema.shape }),
+  RequestIdSchema.extend({ type: z.literal('setCommunityMemberGrant'), ...SetCommunityMemberGrantRequestSchema.shape }),
 ]).superRefine((request, context) => {
   if (request.type === 'switchControl') context.addIssue({ code: 'custom', message: 'Account control is managed internally.' });
   if ((request.type === 'sendText' || request.type === 'replyText') && request.mentions && request.mentions.length > 0) {
-    const issue = outgoingMentionsIssue(request.text, request.mentions);
+    const issue = outgoingMentionsIssue(request.text, request.mentions) ?? outgoingMentionIdsIssue(request.chatType, request.mentions);
     if (issue) context.addIssue({ code: 'custom', path: ['mentions'], message: issue });
   }
 });
 export type IpcRequest = z.infer<typeof IpcRequestSchema>;
 
 export const ComponentHealthSchema = z.strictObject({
-  name: z.enum(['database', 'lineWorker', 'codex', 'claude']),
+  name: z.enum(['database', 'lineWorker', 'codex', 'claude', 'agy']),
   status: z.enum(['ready', 'degraded', 'stopped']),
   message: z.string().nullable(),
   lastSuccessAt: TimestampSchema.nullable(),
@@ -389,6 +411,8 @@ export const LineAccountSummarySchema = z.strictObject({
   avatarAvailable: z.boolean().optional(),
   canSendManually: z.boolean().optional(),
   canStartExternalImport: z.boolean().optional(),
+  /** Primary Admin only: set when the selected source is an active EXTERNAL_MONITOR source. True when its first import is complete, false when it is not. Absent in every other case. */
+  firstImportComplete: z.boolean().optional(),
   /** Primary Admin only: the official LINE build seen by the last reader session. Never carries paths, hashes or keys. */
   officialLineBuild: z.strictObject({
     version: z.string().regex(/^\d{1,5}(\.\d{1,5}){3}$/).nullable(),
@@ -401,7 +425,7 @@ export const LineAccountSummarySchema = z.strictObject({
     identity: z.enum(['pending', 'verified']).optional(),
     verification: z.strictObject({ image: DownloadBridgeVerificationKindSchema, file: DownloadBridgeVerificationKindSchema }).optional() }).optional(),
   externalImportProgress: z.strictObject({
-    stage: z.enum(['checking_source', 'closing_line_window', 'copying_snapshot', 'counting_rows', 'importing_history', 'syncing', 'monitoring', 'complete', 'failed']),
+    stage: z.enum(['checking_source', 'closing_line_window', 'copying_snapshot', 'counting_rows', 'importing_history', 'purging', 'syncing', 'monitoring', 'complete', 'failed']),
     copiedBytes: z.string().regex(/^\d+$/).nullable(),
     totalBytes: z.string().regex(/^\d+$/).nullable(),
     committedRows: z.string().regex(/^\d+$/),
@@ -640,7 +664,7 @@ export const IpcResultSchema = z.union([
       identity: z.strictObject({ mid: z.string().regex(/^u[0-9a-f]{32}$/), displayName: z.string().min(1).max(256).nullable(), picturePath: z.string().max(2048).nullable().optional() }),
       otherCandidates: z.number().int().min(0).max(7) }),
     z.strictObject({ type: z.literal('startExternalMonitorAsAdmin'), requestId: IdSchema, ok: z.literal(true),
-      bound: z.literal(true), started: z.boolean(), message: z.string().nullable() }),
+      bound: z.literal(true), started: z.boolean(), importSkipped: z.boolean(), message: z.string().nullable() }),
     z.strictObject({ type: z.literal('searchMessages'), requestId: IdSchema, ok: z.literal(true), messages: z.array(MessageSearchResultSchema) }),
     z.strictObject({ type: z.literal('listMessages'), requestId: IdSchema, ok: z.literal(true), messages: z.array(MessageListResultSchema), nextCursor: IdSchema.nullable() }),
     z.strictObject({ type: z.literal('listAttachments'), requestId: IdSchema, ok: z.literal(true), attachments: z.array(AttachmentSummarySchema), nextCursor: IdSchema.nullable() }),
@@ -661,10 +685,8 @@ export const IpcResultSchema = z.union([
     z.strictObject({ type: z.literal('openAttachment'), requestId: IdSchema, ok: z.literal(true), opened: z.boolean() }),
     z.strictObject({ type: z.literal('openStoredAttachmentsFolder'), requestId: IdSchema, ok: z.literal(true), opened: z.boolean() }),
     z.strictObject({ type: z.literal('listChatExtraFolders'), requestId: IdSchema, ok: z.literal(true), status: ChatExtraFolderStatusSchema }),
-    // result is null when the user cancels the folder picker.
-    z.strictObject({ type: z.literal('addChatExtraFolder'), requestId: IdSchema, ok: z.literal(true), result: ChatExtraFolderResultSchema.nullable() }),
+    z.strictObject({ type: z.literal('addChatExtraFolder'), requestId: IdSchema, ok: z.literal(true), result: ChatExtraFolderResultSchema }),
     z.strictObject({ type: z.literal('removeChatExtraFolder'), requestId: IdSchema, ok: z.literal(true), result: ChatExtraFolderResultSchema }),
-    z.strictObject({ type: z.literal('setDefaultChatExtraFolder'), requestId: IdSchema, ok: z.literal(true), result: ChatExtraFolderResultSchema.nullable() }),
     z.strictObject({ type: z.literal('setChatExtraFolderDescription'), requestId: IdSchema, ok: z.literal(true), result: ChatExtraFolderResultSchema }),
     z.strictObject({ type: z.literal('retryChatExtraFolders'), requestId: IdSchema, ok: z.literal(true), count: z.number().int().nonnegative() }),
     z.strictObject({ type: z.literal('openChatExtraFolder'), requestId: IdSchema, ok: z.literal(true), opened: z.boolean() }),
@@ -730,10 +752,21 @@ export const IpcResultSchema = z.union([
     z.strictObject({ type: z.literal('getTodoOpenCount'), requestId: IdSchema, ok: z.literal(true), count: z.number().int().min(0) }),
     z.strictObject({ type: z.literal('getTodoAutoCapture'), requestId: IdSchema, ok: z.literal(true), enabled: z.boolean() }),
     z.strictObject({ type: z.literal('setTodoAutoCapture'), requestId: IdSchema, ok: z.literal(true), enabled: z.boolean() }),
+    z.strictObject({ type: z.literal('getTodoJudgeSettings'), requestId: IdSchema, ok: z.literal(true), settings: TodoJudgeSettingsSchema }),
+    z.strictObject({ type: z.literal('setTodoJudgeSettings'), requestId: IdSchema, ok: z.literal(true), settings: TodoJudgeSettingsSchema }),
     z.strictObject({ type: z.literal('getJevSettings'), requestId: IdSchema, ok: z.literal(true), ...JevStatusFields }),
     z.strictObject({ type: z.literal('setJevApiKey'), requestId: IdSchema, ok: z.literal(true), ...JevStatusFields }),
     z.strictObject({ type: z.literal('disableJev'), requestId: IdSchema, ok: z.literal(true), ...JevStatusFields }),
     z.strictObject({ type: z.literal('setJevDailyLimit'), requestId: IdSchema, ok: z.literal(true), ...JevStatusFields }),
+    z.strictObject({ type: z.literal('acpBotList'), requestId: IdSchema, ok: z.literal(true), ...AcpBotListResultSchema.shape }),
+    z.strictObject({ type: z.literal('acpBotSave'), requestId: IdSchema, ok: z.literal(true), ...AcpBotSaveResultSchema.shape }),
+    z.strictObject({ type: z.literal('acpBotDelete'), requestId: IdSchema, ok: z.literal(true), ...AcpBotDeleteResultSchema.shape }),
+    z.strictObject({ type: z.literal('acpBotTest'), requestId: IdSchema, ok: z.literal(true), ...AcpBotTestResultSchema.shape }),
+    z.strictObject({ type: z.literal('acpBotStop'), requestId: IdSchema, ok: z.literal(true), ...AcpBotStopResultSchema.shape }),
+    z.strictObject({ type: z.literal('acpBotApprove'), requestId: IdSchema, ok: z.literal(true), ...AcpBotApproveResultSchema.shape }),
+    z.strictObject({ type: z.literal('acpBotReject'), requestId: IdSchema, ok: z.literal(true), ...AcpBotRejectResultSchema.shape }),
+    z.strictObject({ type: z.literal('listCommunityMembers'), requestId: IdSchema, ok: z.literal(true), ...ListCommunityMembersResultSchema.shape }),
+    z.strictObject({ type: z.literal('setCommunityMemberGrant'), requestId: IdSchema, ok: z.literal(true), ...SetCommunityMemberGrantResultSchema.shape }),
   ]),
   z.strictObject({ type: z.literal('error'), requestId: IdSchema, ok: z.literal(false), code: z.string().min(1),
     message: z.string().min(1), retryable: z.boolean(),

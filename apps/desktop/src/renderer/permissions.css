@@ -12,7 +12,7 @@
 .perm-scope-selectors { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 0 0 12px; }
 .perm-scope-mode { display: inline-flex; gap: 6px; }
 .perm-scope-field { display: inline-flex; align-items: center; gap: 8px; margin: 0; white-space: nowrap; }
-.perm-whitelist-card label.perm-scope-field, .perm-whitelist-embedded label.perm-scope-field { flex-direction: row; align-items: center; margin: 0; }
+.perm-whitelist-card label.perm-scope-field, .perm-whitelist-embedded label.perm-scope-field { display: flex; align-items: center; margin: 0; }
 .perm-scope-field select { min-width: 180px; max-width: min(360px, 55vw); }
 .perm-revoke-button { margin-left: auto; }
 .perm-whitelist-embedded .perm-list { margin-bottom: 0; }
@@ -31,7 +31,7 @@
 .perm-row:first-child { border-top: 0; }
 .perm-row-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
 .perm-row-copy small { color: var(--secondary); }
-.perm-settings .perm-execution-levels label.perm-execution-option { flex-direction: row; justify-content: flex-start; align-items: flex-start; gap: 12px; }
+.perm-settings .perm-execution-levels label.perm-execution-option { display: flex; justify-content: flex-start; align-items: flex-start; gap: 12px; }
 .perm-execution-option input[type="radio"] { margin-top: 4px; }
 .perm-segmented { display: inline-flex; flex: none; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
 .perm-seg { border: 0; border-radius: 0; background: var(--surface); min-width: 84px; white-space: nowrap; }
@@ -44,7 +44,7 @@
 .perm-subheading { margin: 12px 0 6px; font-size: 13px; color: var(--secondary); }
 .perm-hint { color: var(--secondary); margin: 0 0 10px; }
 .perm-timeout { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 12px 0 4px; }
-.perm-timeout>label { display: inline-flex; flex-direction: row; align-items: center; gap: 6px; margin: 0; white-space: nowrap; }
+.perm-timeout>label { display: inline-flex; align-items: center; gap: 6px; margin: 0; white-space: nowrap; }
 .perm-timeout input { width: 7rem; }
 .perm-timeout select { min-width: 112px; }
 .perm-allowlist-open { margin-left: auto; }

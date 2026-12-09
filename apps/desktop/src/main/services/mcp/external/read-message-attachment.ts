@@ -37,7 +37,8 @@ export const externalReadMessageAttachmentHandler: ExternalToolHandler<Attachmen
     const workspacePath = await workspaceOf().catch(() => null);
     const output = await readMessageAttachmentForJob(
       { getAttachment: (attachmentId) => messages.getAttachment(attachmentId), recoverFromLocalDownloads: (attachmentId) => access.recoverFromLocalDownloads(attachmentId),
-        resolveReadyPath: (attachmentId) => access.resolveReadyPath(attachmentId) },
+        resolveReadyPath: (attachmentId) => access.resolveReadyPath(attachmentId),
+        ...(access.settleMissingReady ? { settleMissingReady: (attachmentId: string) => access.settleMissingReady!(attachmentId) } : {}) },
       { attachmentId: authorized.attachmentId, displayName: authorized.displayName, jobId: EXTERNAL_ATTACHMENT_FOLDER_ID,
         fileAccess: workspacePath ? { workspacePath, fileRead: true } : null }, ctx.signal);
     return { kind: 'result', data: output, isError: false };

@@ -24,6 +24,8 @@
 :root[data-theme="dark"] .nav-item.selected,
 :root[data-theme="dark"] .conversation-row.selected,
 :root[data-theme="dark"] .segmented button.active  { background: #153936; color: var(--text); }
+:root[data-theme="dark"] .conversation-row.selected .conversation-copy strong { color: var(--text); }
+:root[data-theme="dark"] .conversation-row.selected .list-row-sub { color: var(--secondary); }
 :root[data-theme="dark"] .health.good,
 :root[data-theme="dark"] .status-banner,
 :root[data-theme="dark"] .inline-notice,
@@ -36,6 +38,8 @@
   :root:not([data-theme="light"]) .nav-item.selected,
   :root:not([data-theme="light"]) .conversation-row.selected,
   :root:not([data-theme="light"]) .segmented button.active { background: #153936; color: var(--text); }
+  :root:not([data-theme="light"]) .conversation-row.selected .conversation-copy strong { color: var(--text); }
+  :root:not([data-theme="light"]) .conversation-row.selected .list-row-sub { color: var(--secondary); }
   :root:not([data-theme="light"]) .health.good,
   :root:not([data-theme="light"]) .status-banner,
   :root:not([data-theme="light"]) .inline-notice,

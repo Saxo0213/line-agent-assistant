@@ -66,6 +66,9 @@ export function createExternalImport(deps: ExternalImportDeps): ExternalImport {
     if (!await ensureOfficialSnapshotImporter()) return failure(requestId, 'EXTERNAL_IMPORT_UNAVAILABLE', 'LINE history import is not available in this build.');
     return supervisor.runLifecycle(async () => {
       if (deps.externalImportOwner()) return failure(requestId, 'EXTERNAL_IMPORT_BUSY', 'An official LINE import is already running.', true);
+      // A cancel is deleting the data of an earlier first import. A new import waits until the deletion has finished.
+      const purging = await options.pool.query('SELECT 1 FROM line_account_sources WHERE account_id=$1 AND state=\'PURGING\' LIMIT 1', [accountId]);
+      if (purging.rowCount) return failure(requestId, 'EXTERNAL_IMPORT_PURGING', '正在刪除已取消的匯入資料，請稍後再試。', true);
       const account = await accounts.getAccount(accountId);
       const stored = await options.pool.query<{ status: string }>('SELECT status FROM line_accounts WHERE account_id=$1', [accountId]);
       const agent = (await accounts.listAuthenticatedAccounts()).find((item) => item.productRole === 'AGENT');
@@ -303,7 +306,32 @@ export function createExternalImport(deps: ExternalImportDeps): ExternalImport {
     });
   }
 
+  /**
+   * After a restart the progress map is empty. A first import that did not finish then shows the failed stage with the code
+   * `EXTERNAL_IMPORT_INTERRUPTED`, so the user can start it again or cancel it. An existing progress entry is never replaced.
+   */
+  async function markInterruptedFirstImport(): Promise<void> {
+    if (runtime.isClosing() || deps.externalImportOwner()) return;
+    const incomplete = await options.pool.query<{ account_id: string; source_id: string; generation: string }>(
+      `SELECT a.account_id,s.source_id,s.generation
+      FROM line_accounts a JOIN line_account_sources s ON s.account_id=a.account_id
+        AND s.source_id=a.selected_source_id AND s.generation=a.selected_source_generation
+      JOIN external_source_checkpoints c ON c.account_id=a.account_id AND c.source_id=s.source_id AND c.generation=s.generation
+      WHERE a.product_role='PRIMARY_ADMIN' AND s.source_type='EXTERNAL_MONITOR' AND s.state='ACTIVE'
+        AND c.initial_import_complete=false ORDER BY a.account_id LIMIT 2`);
+    if (incomplete.rowCount !== 1) return;
+    const row = incomplete.rows[0]!;
+    const generation = Number(row.generation);
+    if (!Number.isSafeInteger(generation) || generation < 1 || externalImportProgress.has(row.account_id)) return;
+    const state = await externalMonitor.getInitialImportState({ accountId: row.account_id, sourceId: row.source_id, generation });
+    if (!state || state.initialImportComplete || runtime.isClosing() || deps.externalImportOwner() || externalImportProgress.has(row.account_id)) return;
+    externalImportProgress.set(row.account_id, { stage: 'failed', copiedBytes: null, totalBytes: null,
+      committedRows: state.committedCount, eligibleRows: state.eligibleCount, message: 'EXTERNAL_IMPORT_INTERRUPTED' });
+    await publishSnapshot().catch(() => undefined);
+  }
+
   async function resumeExternalMonitorOnStartup(producer: ExternalMonitorDiagnosticProducer = 'startup_resume'): Promise<void> {
+    await supervisor.runLifecycle(markInterruptedFirstImport).catch(() => undefined);
     if (!deps.officialImporter()?.readOfficialMonitor) return;
     await supervisor.runLifecycle(async () => {
     if (runtime.isClosing() ||deps.externalImportOwner()) return;

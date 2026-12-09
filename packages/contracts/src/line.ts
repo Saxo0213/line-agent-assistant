@@ -77,13 +77,22 @@ export function normalizeMentionRanges(text: string | null, value: unknown): Men
 
 /** Most mentions one outgoing text may carry. */
 export const OUTGOING_MENTIONS_MAX = 20;
-/** One outgoing mention: UTF-16 code-unit offsets [start, end) of the `@name` text, and the mentioned member's user MID. */
+/**
+ * One outgoing mention: UTF-16 code-unit offsets [start, end) of the `@name` text, and the mentioned member's MID:
+ * a user MID (u...) in Talk, a Square member MID (p...) in a community. `outgoingMentionIdsIssue` checks the MID against the chat type.
+ */
 export const OutgoingMentionSchema = z.strictObject({
   start: z.number().int().nonnegative(),
   end: z.number().int().positive(),
-  userId: z.string().regex(/^u[0-9a-fA-F]{32}$/),
+  userId: z.string().regex(/^[up][0-9a-fA-F]{32}$/),
 });
 export type OutgoingMention = z.infer<typeof OutgoingMentionSchema>;
+
+/** Returns the reason an outgoing mention MID does not fit the chat type (community: p..., any other chat: u...), or null. */
+export function outgoingMentionIdsIssue(chatType: string, mentions: readonly OutgoingMention[]): string | null {
+  const prefix = chatType === 'community' ? 'p' : 'u';
+  return mentions.every((mention) => mention.userId.startsWith(prefix)) ? null : `Mention MID must start with ${prefix} in this chat`;
+}
 
 /**
  * Returns the reason an outgoing mention list is invalid for `text`, or null. Ranges must lie inside the text, must not split a
@@ -179,10 +188,37 @@ const InboundEnvelopeShape = {
   occurredAt: TimestampSchema,
   attachments: z.array(AttachmentDescriptorSchema),
   raw: JsonValueSchema,
+  /** Display name of the sender in a community, when LINE gave one. Community envelopes only. */
+  senderName: z.string().min(1).max(256).optional(),
 };
 
+const SQUARE_CHAT_MID = /^m[0-9a-f]{32}$/;
+const SQUARE_MEMBER_MID = /^p[0-9a-f]{32}$/;
+
 function refineInboundEnvelope(envelope: { kind: string; contact?: unknown; text: string | null; mentionIds: string[];
-  mentionRanges: { end: number; userId: string }[] }, context: z.RefinementCtx): void {
+  mentionRanges: { end: number; userId: string }[]; chatType: string; chatId: string; senderId: string; senderName?: string | undefined },
+  context: z.RefinementCtx): void {
+  if (envelope.chatType === 'community') {
+    // A community uses Square MIDs only: m... chat, p... sender and p... mentions.
+    if (!SQUARE_CHAT_MID.test(envelope.chatId)) context.addIssue({ code: 'custom', path: ['chatId'], message: 'Community chatId must be a Square chat MID' });
+    if (!SQUARE_MEMBER_MID.test(envelope.senderId)) context.addIssue({ code: 'custom', path: ['senderId'], message: 'Community senderId must be a Square member MID' });
+    for (const [index, id] of envelope.mentionIds.entries()) {
+      if (!SQUARE_MEMBER_MID.test(id)) context.addIssue({ code: 'custom', path: ['mentionIds', index], message: 'Community mention must be a Square member MID' });
+    }
+    for (const [index, range] of envelope.mentionRanges.entries()) {
+      if (!SQUARE_MEMBER_MID.test(range.userId)) context.addIssue({ code: 'custom', path: ['mentionRanges', index, 'userId'], message: 'Community mention must be a Square member MID' });
+    }
+  } else {
+    // A Talk envelope must never carry a Square member MID or a sender name.
+    for (const [index, id] of envelope.mentionIds.entries()) {
+      if (SQUARE_MEMBER_MID.test(id)) context.addIssue({ code: 'custom', path: ['mentionIds', index], message: 'Square member MID is allowed in community envelopes only' });
+    }
+    for (const [index, range] of envelope.mentionRanges.entries()) {
+      if (SQUARE_MEMBER_MID.test(range.userId)) context.addIssue({ code: 'custom', path: ['mentionRanges', index, 'userId'], message: 'Square member MID is allowed in community envelopes only' });
+    }
+    if (SQUARE_MEMBER_MID.test(envelope.senderId)) context.addIssue({ code: 'custom', path: ['senderId'], message: 'Square member MID is allowed in community envelopes only' });
+    if (envelope.senderName !== undefined) context.addIssue({ code: 'custom', path: ['senderName'], message: 'senderName is allowed in community envelopes only' });
+  }
   if ((envelope.kind === 'contact') !== (envelope.contact !== undefined)) {
     context.addIssue({ code: 'custom', path: ['contact'], message: 'Contact descriptor must appear only on contact envelopes' });
   }
@@ -199,17 +235,17 @@ function refineInboundEnvelope(envelope: { kind: string; contact?: unknown; text
 export const InboundEnvelopeSchema = z.strictObject(InboundEnvelopeShape).superRefine(refineInboundEnvelope);
 export type InboundEnvelope = z.infer<typeof InboundEnvelopeSchema>;
 
+/** An inbound Talk envelope: InboundEnvelopeSchema without community. The Talk batch, history and envelope events use it. */
+export const TalkInboundEnvelopeSchema = InboundEnvelopeSchema.refine((envelope) => envelope.chatType !== 'community',
+  { message: 'A community envelope is not a Talk envelope', path: ['chatType'] });
+
 /**
- * A community (Square) message seen by the login source. It is stored for archive only: it is not writable, so it is
- * not part of InboundEnvelopeSchema. chatId is a Square chat MID and senderId is a Square member MID.
+ * A community (Square) message seen by the login source: InboundEnvelopeSchema narrowed to chatType community.
+ * chatId is a Square chat MID and senderId is a Square member MID. The Square batch path uses this schema.
  */
 export const ArchiveInboundEnvelopeSchema = z.strictObject({
   ...InboundEnvelopeShape,
   chatType: z.literal('community'),
-  chatId: z.string().regex(/^m[0-9a-f]{32}$/),
-  senderId: z.string().regex(/^p[0-9a-f]{32}$/),
-  /** Display name of the sender in this community, when LINE gave one. */
-  senderName: z.string().min(1).max(256).optional(),
 }).superRefine(refineInboundEnvelope);
 export type ArchiveInboundEnvelope = z.infer<typeof ArchiveInboundEnvelopeSchema>;
 
@@ -255,7 +291,7 @@ export const WorkerEventSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('pin'), pin: z.string().min(1) }),
   z.strictObject({ type: z.literal('login'), accountId: IdSchema, workerInstanceId: IdSchema, displayName: z.string().nullable() }),
   z.strictObject({ type: z.literal('status'), accountId: IdSchema.nullable(), state: z.enum(['disconnected', 'connecting', 'ready', 'degraded', 'stopped']), message: z.string().nullable() }),
-  z.strictObject({ type: z.literal('envelope'), envelope: InboundEnvelopeSchema }),
+  z.strictObject({ type: z.literal('envelope'), envelope: TalkInboundEnvelopeSchema }),
   z.strictObject({ type: z.literal('sendResult'), requestId: IdSchema, status: z.enum(['sent', 'failed']), messageId: IdSchema.nullable(), error: z.string().nullable() }),
   z.strictObject({ type: z.literal('secretRotation'), accountId: IdSchema, workerInstanceId: IdSchema, secrets: z.strictObject({ token: z.string().nullable(), e2eeStorage: JsonValueSchema.nullable() }) }),
   z.strictObject({ type: z.literal('modeAck'), accountId: IdSchema, workerInstanceId: IdSchema, mode: AccountModeSchema, controlEpoch: ControlEpochSchema }),

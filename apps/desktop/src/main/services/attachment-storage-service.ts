@@ -4,9 +4,10 @@ import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, realpath, rmdir, unlink, writeFile, type FileHandle } from 'node:fs/promises';
 import path, { isAbsolute, relative, resolve, sep, win32 } from 'node:path';
 import type { Attachment, AttachmentStorageFolder, AttachmentStorageJob, AttachmentStorageRepository } from '@line-agent/database';
-import { AttachmentStorageFolderError, singleCopyTarget } from '@line-agent/database';
+import { AttachmentStorageFolderError, normalizeRelativeFolder, singleCopyTarget } from '@line-agent/database';
 import { CHAT_EXTRA_FOLDER_LIMIT, type ChatExtraFolderStatus, type WritableConversationKey } from '@line-agent/contracts';
-import { buildAttachmentLocation, isUncRoot, sanitizeAttachmentFilename, storeAttachment, type AttachmentFilesystemSafetyBroker } from '@line-agent/line-worker/attachment-storage';
+import { buildAttachmentLocation, sanitizeAttachmentFilename, storeAttachment, type AttachmentFilesystemSafetyBroker } from '@line-agent/line-worker/attachment-storage';
+import { removeManagedFile } from './managed-file-removal.js';
 import { AttachmentClassifier, type ClassifierRunRequest } from './attachment-classifier.js';
 
 type ActiveJob = { key: WritableConversationKey; controller: AbortController; promise: Promise<void> };
@@ -36,8 +37,10 @@ export function localPathOfAdminShare(value: string): string | null {
   return `${match[2]!.toUpperCase()}:\\${match[3] ?? ''}`;
 }
 
+/** The reply to every `/folder temp ...` command. */
+export const FIXED_DOWNLOAD_FOLDER_REPLY = '下載資料夾已固定為本聊天室資料夾的「附件」';
 export type SecondaryRootErrorCode = 'NOT_ABSOLUTE' | 'NOT_DIRECTORY' | 'REPARSE_POINT' | 'PROTECTED_FOLDER' | 'OTHER_CHAT_FOLDER' | 'ACCESS_DENIED' | 'UNREACHABLE' | 'FAILED';
-export type FolderActionErrorCode = SecondaryRootErrorCode | 'DUPLICATE_FOLDER' | 'LIMIT_REACHED' | 'NOT_FOUND';
+export type FolderActionErrorCode = SecondaryRootErrorCode | 'DUPLICATE_FOLDER' | 'LIMIT_REACHED' | 'NOT_FOUND' | 'INVALID_FOLDER' | 'FIXED_FOLDER';
 /** `count` is the number of classification folders after the change. `backfill` is true when the history copy started. */
 export type FolderActionResult = { ok: true; count: number; root?: string; folderId?: string; backfill?: boolean } | { ok: false; code: FolderActionErrorCode };
 export type SubfolderErrorCode = 'NO_DEFAULT_FOLDER' | 'INVALID_SUBFOLDER' | 'OUTSIDE_DEFAULT_FOLDER';
@@ -65,6 +68,8 @@ export interface AttachmentStorageServiceOptions {
   protectedPaths?: readonly string[];
   workspaceRoot?(): Promise<string | null>;
   ownChatWorkspaceFolder?(key: WritableConversationKey): Promise<string | null>;
+  /** The canonical path of the 附件 folder of a chat (Step 5 wires it to ChatFolderService.resolveAttachments). Absent or null: the copy fails and retries later. */
+  chatAttachmentsRoot?(key: WritableConversationKey): Promise<string | null>;
   onError?(error: unknown): void;
   /**
    * The Agent classifier for a chat with 2 or more extra folders. Absent: a waiting attachment stays in the queue.
@@ -103,120 +108,81 @@ export class AttachmentStorageService {
   }
 
   /**
-   * A ready attachment. Only a default folder, or only one classification folder: copy it there. No folder: nothing.
-   * Otherwise (2 or more classification folders, or classification folders and a default folder): the classifier decides.
+   * A ready attachment. The default 附件 folder row is ensured first, so every writable chat copies each attachment.
+   * No classification folder: copy it to 附件. Otherwise the classifier decides, and 附件 is the fallback.
    */
   onPrimaryReady(key: WritableConversationKey, attachmentId: string): Promise<void> {
     if (this.closed) return Promise.resolve();
     return this.trackAdmission((async () => {
+      if (!await this.options.repository.ensureChatAttachmentsFolder(key) || this.closed) return;
       const folders = await this.options.repository.listFolders(key);
       if (folders.length === 0 || this.closed) return;
       const single = singleCopyTarget(folders);
       if (single) await this.options.repository.admitReadyAttachment(key, attachmentId, single.folderId);
       else {
         const earlier = await this.options.repository.getClassification(attachmentId);
-        // A new file of an attachment that was decided before goes to the same folder again. A waiting one keeps its place.
-        if (earlier?.status === 'decided' && earlier.folderId) await this.options.repository.admitReadyAttachment(key, attachmentId, earlier.folderId);
-        else if (!earlier) await this.options.repository.enqueueClassification(key, attachmentId);
+        // A new file of an attachment that was decided before goes to the same folder again, when that folder is still active.
+        // Otherwise (the folder is retired or removed, so the folder id is old or null) it goes to the default 附件 folder.
+        // The result of the admit is not used: false also means that a job already targets the folder. A waiting one keeps its place.
+        if (earlier?.status === 'decided') {
+          const decided = earlier.folderId ? folders.find((folder) => folder.folderId === earlier.folderId) : undefined;
+          const target = decided ?? folders.find((folder) => folder.kind === 'default');
+          if (target) await this.options.repository.admitReadyAttachment(key, attachmentId, target.folderId);
+        } else if (!earlier) await this.options.repository.enqueueClassification(key, attachmentId);
       }
       void this.pump();
       void this.classifier?.tick();
     })());
   }
 
-  async executeFolderCommand(key: WritableConversationKey, _actor: string, command: import('./trigger-router.js').FolderCommand): Promise<string> {
-    try {
-      if (command.action === 'temp_show') {
-        const status = await this.getStatus(key);
-        if (status.folders.length === 0 && !status.defaultFolder) return '本聊天室的第二儲存位置：0 個。';
-        const progress = (entry: { queued: number; claimed: number; completed: number; failed: number }) =>
-          `複製進度：佇列 ${entry.queued}、處理中 ${entry.claimed}、完成 ${entry.completed}、失敗 ${entry.failed}`;
-        const lines = [`本聊天室第二儲存位置（分類資料夾 ${status.folders.length} 個）：`];
-        if (status.defaultFolder) lines.push(`預設資料夾：${status.defaultFolder.root}`, progress(status.defaultFolder));
-        status.folders.forEach((folder, index) => {
-          lines.push(`${index + 1}. ${folder.root}${folder.description ? `：${folder.description}` : ''}`, progress(folder));
-        });
-        if (status.waitingClassification > 0) lines.push(`等待分類：${status.waitingClassification}`);
-        return lines.join('\n');
-      }
-      if (command.action === 'temp_retry') {
-        const count = await this.retryFailed(key);
-        return count ? `已排入 ${count} 個失敗附件重試` : '失敗的第二份附件：0 個';
-      }
-      if (command.action === 'temp_off') {
-        const result = await this.removeAllFolders(key);
-        return result.ok ? '已停用本聊天室第二儲存位置；既有檔案會保留' : '第二儲存位置設定失敗，請檢查資料夾後重試';
-      }
-      if (command.action !== 'temp_set') throw new Error('Invalid secondary folder command');
-      const result = await this.addFolder(key, command.path);
-      if (!result.ok) return result.code === 'LIMIT_REACHED' ? '第二儲存位置最多 10 個，請先移除一個' : result.code === 'DUPLICATE_FOLDER' ? '這個資料夾已經設定為第二儲存位置'
-        : '第二儲存位置設定失敗，請檢查資料夾後重試';
-      return result.backfill
-        ? `已新增本聊天室第二儲存位置：${result.root}；歷史附件正在背景補複製`
-        : `已新增本聊天室第二儲存位置：${result.root}（目前共 ${result.count} 個分類資料夾，新附件由 Agent 判斷放哪個資料夾）`;
-    } catch (error) { this.options.onError?.(error); return '第二儲存位置設定失敗，請檢查資料夾後重試'; }
+  /** `/folder temp ...` in any form changes nothing. The download folder is fixed to the 附件 folder of the chat. */
+  async executeFolderCommand(_key: WritableConversationKey, _actor: string, _command: import('./trigger-router.js').FolderCommand): Promise<string> {
+    return FIXED_DOWNLOAD_FOLDER_REPLY;
   }
 
   /** The extra folders of one chat, the progress of each copy queue, the attachments that wait for the classifier and the last decisions. */
   async getStatus(key: WritableConversationKey): Promise<ChatExtraFolderStatus> {
+    await this.options.repository.ensureChatAttachmentsFolder(key);
+    const base = await this.attachmentsPathOf(key);
     const [folders, progress, waitingClassification, decisions] = await Promise.all([this.options.repository.listFolders(key),
       this.options.repository.getFolderProgress(key), this.options.repository.countWaitingClassifications(key), this.options.repository.listRecentClassifications(key, 10)]);
+    const rootOf = (folder: AttachmentStorageFolder) => this.displayRoot(base, folder);
     const counts = (folderId: string) => { const entry = progress.get(folderId);
       return { queued: entry?.queued ?? 0, claimed: entry?.claimed ?? 0, completed: entry?.completed ?? 0, failed: entry?.failed ?? 0 }; };
     const fallback = folders.find((folder) => folder.kind === 'default');
     return {
-      defaultFolder: fallback ? { folderId: fallback.folderId, root: fallback.root, ...counts(fallback.folderId) } : null,
-      folders: folders.filter((folder) => folder.kind === 'classified').map((folder) => ({ folderId: folder.folderId, root: folder.root,
+      defaultFolder: fallback ? { folderId: fallback.folderId, root: rootOf(fallback), ...counts(fallback.folderId) } : null,
+      folders: folders.filter((folder) => folder.kind === 'classified').map((folder) => ({ folderId: folder.folderId, root: rootOf(folder),
         description: folder.description, ...counts(folder.folderId) })),
       waitingClassification, decisions,
     };
   }
 
-  /** The path of one extra folder of a chat, or null. */
-  async getFolderRoot(key: WritableConversationKey, folderId: string): Promise<string | null> {
-    return (await this.options.repository.listFolders(key)).find((folder) => folder.folderId === folderId)?.root ?? null;
+  /** The path that a folder shows: 附件 path plus the relative root. Without a 附件 path, the names `附件` and `附件/a/b`. */
+  private displayRoot(base: string | null, folder: AttachmentStorageFolder): string {
+    const parts = folder.relativeRoot ? folder.relativeRoot.split('/') : [];
+    return base ? path.join(base, ...parts) : ['附件', ...parts].join('/');
   }
 
-  /** Start the history copy when the single-folder rule applies to these folders. */
+  /** The path of one extra folder of a chat, or null. Null also when 附件 cannot be resolved. */
+  async getFolderRoot(key: WritableConversationKey, folderId: string): Promise<string | null> {
+    const folder = (await this.options.repository.listFolders(key)).find((entry) => entry.folderId === folderId);
+    const base = await this.attachmentsPathOf(key);
+    return folder && base ? this.displayRoot(base, folder) : null;
+  }
+
+  /** Start the history copy to the default folder when the single-folder rule applies to these folders. */
   private backfill(key: WritableConversationKey, folders: readonly AttachmentStorageFolder[]): boolean {
     const target = singleCopyTarget(folders);
     if (target) void this.trackAdmission(this.admitPages(key, target.folderId, 'secondary')).catch((error: unknown) => this.options.onError?.(error));
     return target !== null;
   }
 
-  /** Check the path, then save it with `save`. Folder-rule refusals and path errors become result codes. */
-  private saveFolder(key: WritableConversationKey, candidate: string,
-    save: (root: string) => Promise<AttachmentStorageFolder[]>): Promise<FolderActionResult> {
-    return this.inLane(key, () => this.saveFolderLocked(key, candidate, save));
-  }
-
-  /** `saveFolder` without the lane; the caller already holds the lane of this chat. */
-  private async saveFolderLocked(key: WritableConversationKey, candidate: string,
-    save: (root: string) => Promise<AttachmentStorageFolder[]>): Promise<FolderActionResult> {
-    let root: string;
-    try { root = await this.validateSecondaryRoot(candidate, key); }
-    catch (error) {
-      if (!(error instanceof SecondaryRootError)) this.options.onError?.(error);
-      return { ok: false, code: error instanceof SecondaryRootError ? error.code : 'FAILED' };
-    }
-    try {
-      const folders = await save(root);
-      const saved = folders.find((folder) => samePath(folder.root, root));
-      return { ok: true, count: folders.filter((folder) => folder.kind === 'classified').length, root, ...(saved ? { folderId: saved.folderId } : {}),
-        backfill: this.backfill(key, folders) };
-    } catch (error) {
-      if (error instanceof AttachmentStorageFolderError) return { ok: false, code: error.code };
-      this.options.onError?.(error);
-      return { ok: false, code: 'FAILED' };
-    }
-  }
-
   /**
-   * Add a classification folder that is a subfolder of the default folder of the chat (a whitelisted user's request). `relativePath` is
-   * one name or `a/b` with `/` only; every part follows the attachment file name rules (no `..`, drive letter, reserved name, trailing dot
-   * or space, invalid character). Missing parts are created one by one, and a part that is a link or junction is refused before anything
-   * is created below it, so nothing is made outside the default folder. The result then passes the normal root checks and the same
-   * limit and duplicate rules as `addFolder`.
+   * Add a classification folder inside the 附件 folder of the chat. `relativePath` is one name or `a/b` with `/` only; every part follows
+   * the attachment file name rules (no `..`, drive letter, reserved name, trailing dot or space, invalid character). Missing parts are
+   * created one by one, and a part that is a link or junction is refused before anything is created below it, so nothing is made outside 附件.
+   * The default 附件 row is ensured first. The same limit and duplicate rules apply as in the repository.
    */
   addSubfolder(key: WritableConversationKey, relativePath: string, description = ''): Promise<SubfolderActionResult> {
     const text = description.trim();
@@ -224,11 +190,14 @@ export class AttachmentStorageService {
       const segments = subfolderSegments(relativePath);
       if (!segments) return { ok: false, code: 'INVALID_SUBFOLDER' };
       try {
-        const folders = await this.options.repository.listFolders(key);
-        const base = folders.find((folder) => folder.kind === 'default');
+        const base = await this.options.repository.ensureChatAttachmentsFolder(key);
         if (!base) return { ok: false, code: 'NO_DEFAULT_FOLDER' };
+        const folders = await this.options.repository.listFolders(key);
         if (folders.filter((folder) => folder.kind === 'classified').length >= CHAT_EXTRA_FOLDER_LIMIT) return { ok: false, code: 'LIMIT_REACHED' };
-        let current = base.root;
+        const attachments = await this.attachmentsPathOf(key);
+        if (!attachments) return { ok: false, code: 'FAILED' };
+        const realBase = await realpath(attachments).catch((error: unknown) => { throw this.rootFailure(error); });
+        let current = realBase;
         for (const segment of segments) {
           const next = path.join(current, segment);
           let info = await lstat(next).catch((error: unknown) => {
@@ -243,39 +212,40 @@ export class AttachmentStorageService {
           if (!info.isDirectory()) return { ok: false, code: 'NOT_DIRECTORY' };
           current = next;
         }
-        const [realBase, realTarget] = await Promise.all([realpath(base.root), realpath(current)]).catch((error: unknown) => { throw this.rootFailure(error); });
+        const realTarget = await realpath(current).catch((error: unknown) => { throw this.rootFailure(error); });
         if (!inside(realBase, realTarget) || samePath(realBase, realTarget)) return { ok: false, code: 'OUTSIDE_DEFAULT_FOLDER' };
-        return await this.saveFolderLocked(key, current, async (root) => (await (text ? this.options.repository.addFolder(key, root, text) : this.options.repository.addFolder(key, root))).folders);
+        const saved = await this.options.repository.addFolder(key, segments.join('/'), text);
+        return { ok: true, count: saved.folders.filter((folder) => folder.kind === 'classified').length, root: realTarget, folderId: saved.folder.folderId,
+          backfill: this.backfill(key, saved.folders) };
       } catch (error) {
         if (error instanceof SecondaryRootError) return { ok: false, code: error.code };
+        if (error instanceof AttachmentStorageFolderError) return { ok: false, code: error.code };
         this.options.onError?.(error);
         return { ok: false, code: 'FAILED' };
       }
     });
   }
 
-  /** Add a classification folder (at most 10). When the single-folder rule applies after the change, the history is copied in the background. */
-  addFolder(key: WritableConversationKey, candidate: string, description = ''): Promise<FolderActionResult> {
-    const text = description.trim();
-    return this.saveFolder(key, candidate, async (root) => (await (text ? this.options.repository.addFolder(key, root, text) : this.options.repository.addFolder(key, root))).folders);
+  /** Add a classification folder (at most 10) by name inside 附件. An absolute path gives FIXED_FOLDER; an invalid name gives INVALID_FOLDER. */
+  async addFolder(key: WritableConversationKey, name: string, description = ''): Promise<FolderActionResult> {
+    if (isAbsolute(name) || win32.isAbsolute(name) || /^[A-Za-z]:/.test(name.trim()) || /^[\\/]{2}/.test(name.trim())) return { ok: false, code: 'FIXED_FOLDER' };
+    const result = await this.addSubfolder(key, name.trim().replaceAll('\\', '/'), description);
+    if (result.ok) return result;
+    const code = result.code;
+    return { ok: false, code: code === 'INVALID_SUBFOLDER' ? 'INVALID_FOLDER' : code === 'NO_DEFAULT_FOLDER' ? 'FAILED' : code === 'OUTSIDE_DEFAULT_FOLDER' ? 'REPARSE_POINT' : code };
   }
 
   /** The fixed attachment location (the primary root). It never changes with the extra folders. */
   get fixedLocation(): string { return this.options.attachmentRoot; }
 
-  /** Set or replace the default folder. A replaced default folder stops receiving copies; its files stay. */
-  setDefaultFolder(key: WritableConversationKey, candidate: string): Promise<FolderActionResult> {
-    return this.saveFolder(key, candidate, async (root) => (await this.options.repository.setDefaultRoot(key, root)).folders);
+  /** The default folder is always the chat 附件 folder. It cannot be set or replaced. */
+  async setDefaultFolder(_key: WritableConversationKey, _candidate: string): Promise<FolderActionResult> {
+    return { ok: false, code: 'FIXED_FOLDER' };
   }
 
   /** Remove one folder of either kind. Its waiting copies stop; the files on disk stay. */
   removeFolder(key: WritableConversationKey, folderId: string): Promise<FolderActionResult> {
     return this.inLane(key, () => this.removeFoldersLocked(key, [folderId]));
-  }
-
-  /** Remove every extra folder of a chat (the LINE command `/folder temp off`). */
-  removeAllFolders(key: WritableConversationKey): Promise<FolderActionResult> {
-    return this.inLane(key, async () => this.removeFoldersLocked(key, (await this.options.repository.listFolders(key)).map((folder) => folder.folderId)));
   }
 
   private async removeFoldersLocked(key: WritableConversationKey, folderIds: readonly string[]): Promise<FolderActionResult> {
@@ -370,14 +340,41 @@ export class AttachmentStorageService {
     return task;
   }
 
+  /** The canonical path of the chat 附件 folder, or null when the option is absent or the folder cannot be resolved. */
+  private async attachmentsPathOf(key: WritableConversationKey): Promise<string | null> {
+    if (!this.options.chatAttachmentsRoot) return null;
+    try { return await this.options.chatAttachmentsRoot(key); } catch (error) { this.options.onError?.(error); return null; }
+  }
+
   /**
-   * A local absolute path or a network path `\\server\share\...`. A device path (`\\?\`, `\\.\`) and a network path without a share are refused.
-   * A mapped drive letter is accepted here; the stored value is the real path (a network path when the drive is a network drive).
+   * The target root of one folder row: the 附件 path of the chat plus the relative root (segments joined with the platform separator).
+   * Missing segments are created one by one; a segment that is a link or junction is refused. The canonical result must stay inside 附件.
    */
-  private assertRootShape(value: string): void {
-    const normalized = value.replaceAll('/', '\\');
-    if (!isAbsolute(value) || value.includes('\0') || (normalized.startsWith('\\\\') && !isUncRoot(value)))
-      throw new SecondaryRootError('NOT_ABSOLUTE', 'Secondary root must be an absolute local or network directory');
+  private async resolveFolderRoot(key: WritableConversationKey, folder: AttachmentStorageFolder): Promise<string> {
+    const base = await this.attachmentsPathOf(key);
+    if (!base) throw new Error('ATTACHMENTS_ROOT_UNAVAILABLE');
+    const realBase = await realpath(base).catch((error: unknown) => { throw this.rootFailure(error); });
+    const relativeRoot = folder.relativeRoot;
+    if (relativeRoot === null || (relativeRoot !== '' && normalizeRelativeFolder(relativeRoot) !== relativeRoot)) throw new Error('FOLDER_STALE');
+    if (relativeRoot === '') return realBase;
+    let current = realBase;
+    for (const segment of relativeRoot.split('/')) {
+      const next = path.join(current, segment);
+      let info = await lstat(next).catch((error: unknown) => {
+        if (error && typeof error === 'object' && 'code' in error && (error as { code: unknown }).code === 'ENOENT') return null;
+        throw this.rootFailure(error);
+      });
+      if (!info) {
+        await mkdir(next).catch((error: unknown) => { throw this.rootFailure(error); });
+        info = await lstat(next).catch((error: unknown) => { throw this.rootFailure(error); });
+      }
+      if (info.isSymbolicLink()) throw new SecondaryRootError('REPARSE_POINT', 'A folder inside the attachments folder cannot be a link');
+      if (!info.isDirectory()) throw new SecondaryRootError('NOT_DIRECTORY', 'A folder inside the attachments folder must be a directory');
+      current = next;
+    }
+    const realTarget = await realpath(current).catch((error: unknown) => { throw this.rootFailure(error); });
+    if (!inside(realBase, realTarget) || samePath(realBase, realTarget)) throw new SecondaryRootError('REPARSE_POINT', 'The folder leaves the attachments folder');
+    return realTarget;
   }
 
   /** Map a failed file system call to a result code: a missing path, no access, or a share that cannot be reached. */
@@ -388,49 +385,6 @@ export class AttachmentStorageService {
     if (['UNKNOWN', 'EIO', 'ENETUNREACH', 'ENETDOWN', 'EHOSTUNREACH', 'EHOSTDOWN', 'ETIMEDOUT', 'ECONNREFUSED', 'ECONNRESET', 'EBUSY'].includes(code))
       return new SecondaryRootError('UNREACHABLE', 'Secondary root cannot be reached');
     return error;
-  }
-
-  /** Each part of the path, from the volume or share root down, must be a real directory (no link or junction). */
-  private async assertPlainDirectories(target: string): Promise<void> {
-    const statEntry = (value: string) => lstat(value).catch((error: unknown) => { throw this.rootFailure(error); });
-    const rootInfo = await statEntry(target);
-    if (rootInfo.isSymbolicLink()) throw new SecondaryRootError('REPARSE_POINT', 'Secondary root cannot be a link');
-    if (!rootInfo.isDirectory()) throw new SecondaryRootError('NOT_DIRECTORY', 'Secondary root must be an existing real directory');
-    let current = path.parse(target).root;
-    for (const segment of target.slice(current.length).split(/[\\/]+/).filter(Boolean)) {
-      current = path.join(current,segment);
-      const entry = await statEntry(current);
-      if (entry.isSymbolicLink()) throw new SecondaryRootError('REPARSE_POINT', 'Secondary root cannot contain reparse points');
-      if (!entry.isDirectory()) throw new SecondaryRootError('NOT_DIRECTORY', 'Secondary root path must contain only directories');
-    }
-  }
-
-  private async validateSecondaryRoot(candidate: string,key: WritableConversationKey): Promise<string> {
-    this.assertRootShape(candidate);
-    const configured = resolve(candidate);
-    await this.assertPlainDirectories(configured);
-    const canonical = await realpath(configured).catch((error: unknown) => { throw this.rootFailure(error); });
-    // The stored value is the real path. A mapped drive then becomes `\\server\share\...`, which does not depend on the drive letter being mapped.
-    this.assertRootShape(canonical);
-    if (!samePath(canonical,configured)) await this.assertPlainDirectories(canonical);
-    // The administrative share of this computer (`\\localhost\C$\...`) is checked as the local path that it points to.
-    const comparable = localPathOfAdminShare(canonical) ?? canonical;
-    const protectedPaths = await Promise.all([this.options.attachmentRoot,...(this.options.protectedPaths ?? []),
-      process.env.SystemRoot,process.env.WINDIR,process.env.ProgramFiles,process.env['ProgramFiles(x86)'],process.env.ProgramData,
-      process.env.CommonProgramFiles,process.env['CommonProgramFiles(x86)']].filter((value): value is string => Boolean(value))
-      .map(async (value)=>realpath(resolve(value)).catch(()=>resolve(value))));
-    for (const protectedPath of protectedPaths) if (inside(protectedPath,comparable) || inside(comparable,protectedPath)) throw new SecondaryRootError('PROTECTED_FOLDER', 'Secondary root overlaps a protected system folder');
-    const workspace = await this.options.workspaceRoot?.();
-    if (workspace) {
-      const canonicalWorkspace = await realpath(workspace).catch(()=>resolve(workspace));
-      if (inside(canonicalWorkspace,comparable)) {
-        const own = await this.options.ownChatWorkspaceFolder?.(key);
-        if (!own) throw new SecondaryRootError('OTHER_CHAT_FOLDER', 'Secondary root cannot use another chat workspace folder');
-        const ownCanonical = await realpath(own);
-        if (!inside(ownCanonical,comparable)) throw new SecondaryRootError('OTHER_CHAT_FOLDER', 'Secondary root must stay in this chat workspace folder');
-      }
-    }
-    return canonical;
   }
 
   private async cancelAndDrain(key: WritableConversationKey): Promise<void> {
@@ -449,27 +403,50 @@ export class AttachmentStorageService {
     }
   }
 
+  /**
+   * Walks the chats that still need the history copy, one bounded page at a time (the cursor is the last chat of the page, so no full list is held).
+   * Each chat gets its default 附件 folder row; the history of the chat is admitted to that folder in pages of 200 rows.
+   * When a chat is walked to the end without an error, the default folder is marked as backfilled. A restart continues with the chats that are not marked.
+   */
   private async recoverQueues(): Promise<void> {
-    const chats=await this.options.repository.listRecoveryChats();
-    for(const chat of chats){
+    let after: WritableConversationKey|null=null;
+    for(let round=0;round<1_000_000&&!this.closed;round+=1){
+      const page: {chats: WritableConversationKey[];next: WritableConversationKey|null}=await this.options.repository.listBackfillChatPage(after,50);
+      for(const key of page.chats){
+        if(this.closed)return;
+        try{await this.backfillChat(key);}
+        catch(error){this.options.onError?.(error);}
+      }
+      if(!page.next)break;
+      after=page.next;
+    }
+    // Reclassification recovery does not depend on the backfill marker: every group or room chat with an old year/month path is walked.
+    for(const key of await this.options.repository.listRecoveryChats()){
       if(this.closed)return;
-      const key=chat as WritableConversationKey;
-      // The single-folder rule copies the history to its folder. With the classifier only new attachments are sorted, and they are already queued.
-      const single=singleCopyTarget(await this.options.repository.listFolders(key));
-      if(single)await this.admitPages(key,single.folderId,'secondary');
-      if(key.chatType!=='direct')await this.admitPages(key,null,'reclassify');
+      try{await this.admitPages(key,null,'reclassify');}
+      catch(error){this.options.onError?.(error);}
     }
     await this.pump();
   }
 
-  private async admitPages(key: WritableConversationKey,folderId: string|null,target: 'secondary'|'reclassify'): Promise<void> {
+  private async backfillChat(key: WritableConversationKey): Promise<void> {
+    const fallback=await this.options.repository.ensureChatAttachmentsFolder(key);
+    if(!fallback)return;
+    const complete=await this.admitPages(key,fallback.folderId,'secondary');
+    if(complete&&!this.closed)await this.options.repository.markBackfilled(key,fallback.folderId);
+  }
+
+  /** Admits the history in pages. Returns true when the walk reached the end of the history (an error rejects, a closed service returns false). */
+  private async admitPages(key: WritableConversationKey,folderId: string|null,target: 'secondary'|'reclassify'): Promise<boolean> {
     let after: string|null=null;
-    for(let page=0;page<100_000&&!this.closed;page+=1){
+    for(let page=0;page<100_000;page+=1){
+      if(this.closed)return false;
       const result=await this.options.repository.admitReadyPage(key,folderId,target,after,200);
-      if(!result.selected||!result.lastAttachmentId||result.lastAttachmentId===after)break;
+      if(!result.selected||!result.lastAttachmentId||result.lastAttachmentId===after)return true;
       after=result.lastAttachmentId;
-      if(result.selected<200)break;
+      if(result.selected<200)return true;
     }
+    return false;
   }
 
   private pump(): Promise<void> {
@@ -522,10 +499,12 @@ export class AttachmentStorageService {
     const attachment=await this.options.messages.getAttachment(job.attachmentId);
     if(signal.aborted)throw new Error('COPY_CANCELLED');
     if(!attachment||attachment.status!=='ready'||!attachment.relativePath||!attachment.sha256||attachment.sizeBytes===null)throw new Error('SOURCE_NOT_READY');
-    // A secondary job copies to the folder it carries. A folder that no longer exists makes the job stale.
+    // A secondary job copies to the folder it carries. A folder that no longer exists, or a legacy folder, makes the job stale.
     const folder=job.targetKind==='secondary'?(await this.options.repository.listFolders(key)).find((entry)=>entry.folderId===job.folderId):undefined;
-    if(job.targetKind==='secondary'&&!folder)throw new Error('FOLDER_STALE');
-    const root=job.targetKind==='secondary'?folder!.root:this.options.attachmentRoot;
+    if(job.targetKind==='secondary'&&(!folder||folder.placement!=='chat_attachments'))throw new Error('FOLDER_STALE');
+    // The target root is computed again for each copy from the chat 附件 folder and the relative root. The stored `root` is never used.
+    const root=job.targetKind==='secondary'?await this.resolveFolderRoot(key,folder!):this.options.attachmentRoot;
+    if(signal.aborted)throw new Error('COPY_CANCELLED');
     const identity={accountId:attachment.accountId,chatType:job.chatType,chatId:attachment.chatId,messageId:attachment.messageId,externalAttachmentId:attachment.externalAttachmentId};
     const sender={id:attachment.senderId??'unknown',displayName:attachment.senderDisplayName??null};
     // An unnamed attachment keeps the file name it already has, so a copy keeps the extension chosen from its bytes.
@@ -542,7 +521,13 @@ export class AttachmentStorageService {
       if(copied.sha256!==attachment.sha256||copied.size!==attachment.sizeBytes)throw new Error('COPY_VERIFY_FAILED');
       if(signal.aborted)throw new Error('COPY_CANCELLED');
       const committed=await this.options.repository.completeClaim(job,attachment.relativePath,copied.managedRelativePath);
-      if(!committed)throw new Error('FOLDER_STALE');
+      if(!committed){
+        // The attachment row is gone when a purge of an unfinished first import deleted it between the copy and this commit.
+        // The purge queue holds no path for this copy, so the file that this job just published is removed here (its path
+        // belongs to this attachment only). Any other cause of a stale job keeps the file, as before.
+        if(!await this.options.messages.getAttachment(job.attachmentId))await this.removeOrphanCopy(key,job,folder?.relativeRoot??null,target.managedRelativePath);
+        throw new Error('FOLDER_STALE');
+      }
       if(job.targetKind==='reclassify'&&!samePath(source.path,target.absolutePath)){
         await source.handle.close();
         await this.removeExactOldPath(source,attachment.relativePath);
@@ -581,6 +566,20 @@ export class AttachmentStorageService {
     if(!final.isFile()||final.dev!==source.dev||final.ino!==source.ino||final.size!==source.size||final.mtimeMs!==source.mtimeMs
       ||named.isSymbolicLink()||!named.isFile()||named.dev!==source.dev||named.ino!==source.ino||named.size!==source.size)throw new Error('SOURCE_IDENTITY_CHANGED');
     if(hash.digest('hex')!==attachment.sha256)throw new Error('SOURCE_HASH_MISMATCH');
+  }
+
+  /** Removes one published copy that no database row owns, then the empty folders above it up to (not including) the root. */
+  private async removeOrphanCopy(key:WritableConversationKey,job:AttachmentStorageJob,relativeRoot:string|null,managedRelativePath:string):Promise<void>{
+    try{
+      const secondary=job.targetKind==='secondary';
+      // Another row that owns this path keeps the file. One query right before the delete.
+      if(await this.options.repository.isCopyPathOwned(secondary?job.folderId:null,managedRelativePath))return;
+      if(!secondary){await removeManagedFile(this.options.attachmentRoot,managedRelativePath.split('/'));return;}
+      const base=await this.attachmentsPathOf(key);
+      if(!base||relativeRoot===null)return;
+      const rootSegments=relativeRoot===''?[]:relativeRoot.split('/');
+      await removeManagedFile(base,[...rootSegments,...managedRelativePath.split('/')],rootSegments.length);
+    }catch(error){this.options.onError?.(error);}
   }
 
   private async removeExactOldPath(source:{path:string;dev:number;ino:number},relativePath:string):Promise<void>{

@@ -39,6 +39,7 @@ export async function callReadMessageAttachment(
   return readMessageAttachmentForJob(
     { getAttachment: (attachmentId) => messages.getAttachment(attachmentId), recoverFromLocalDownloads: (attachmentId) => access.recoverFromLocalDownloads(attachmentId),
       resolveReadyPath: (attachmentId) => access.resolveReadyPath(attachmentId),
+      ...(access.settleMissingReady ? { settleMissingReady: (attachmentId: string) => access.settleMissingReady!(attachmentId) } : {}),
       ...(access.downloadById ? { downloadById: (attachmentId: string, downloadSignal?: AbortSignal) => access.downloadById!(attachmentId, downloadSignal) } : {}),
       ...(access.registerDownloadWait ? { registerDownloadWait: (jobId: string, attachmentId: string) => access.registerDownloadWait!(jobId, attachmentId) } : {}) },
     { attachmentId: authorized.attachmentId, displayName: authorized.displayName, jobId: context.jobId, fileAccess: deps.options.jobFileAccess?.(context.jobId) ?? null }, signal);

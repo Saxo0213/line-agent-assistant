@@ -26,11 +26,13 @@ database('AgentService: isolated scheduled runs', () => {
   let release: Map<string, () => void>;
   let hold: Set<string>;
   const cancelled: string[] = [];
+  const runOptions = new Map<string, { judge?: boolean } | undefined>();
   const services: Array<ReturnType<typeof newAgentService>> = [];
 
   const bridge = {
-    async *run(request: AgentRunRequest): AsyncIterable<AgentEvent> {
+    async *run(request: AgentRunRequest, options?: { judge?: boolean }): AsyncIterable<AgentEvent> {
       requests.push(request);
+      runOptions.set(request.jobId, options);
       const kind = request.source.type === 'schedule' ? 'schedule' : 'room';
       overlap[kind] += 1;
       overlap.maxSchedule = Math.max(overlap.maxSchedule, overlap.schedule);
@@ -122,6 +124,19 @@ database('AgentService: isolated scheduled runs', () => {
     const ordinary = await svc.submitScheduled({ provider: 'claude', requestId: slot(4), prompt: '[排程] ordinary' });
     await until(async () => await status(ordinary.jobId) === 'completed');
     expect(requests.find((item) => item.jobId === ordinary.jobId)!.mcp).toBeDefined();
+  });
+
+  it('runs the distill run of AGY with the judge semantics, and the distill run of Claude and an ordinary AGY schedule job without them', async () => {
+    const svc = service();
+    const agyDistill = await svc.submitScheduled({ provider: 'agy', requestId: sessionDistillRequestId(randomUUID()), prompt: '[排程] 對話整理\nthe distill prompt' });
+    await until(async () => await status(agyDistill.jobId) === 'completed');
+    expect(runOptions.get(agyDistill.jobId)?.judge).toBe(true);
+    const claudeDistill = await svc.submitScheduled({ provider: 'claude', requestId: sessionDistillRequestId(randomUUID()), prompt: '[排程] 對話整理\nthe distill prompt' });
+    await until(async () => await status(claudeDistill.jobId) === 'completed');
+    expect(runOptions.get(claudeDistill.jobId)?.judge).toBeUndefined();
+    const agyOrdinary = await svc.submitScheduled({ provider: 'agy', requestId: slot(5), prompt: '[排程] ordinary' });
+    await until(async () => await status(agyOrdinary.jobId) === 'completed');
+    expect(runOptions.get(agyOrdinary.jobId)?.judge).toBeUndefined();
   });
 
   it('injects the identity block and the hidden schedule context, with the schedule output channel and no room history hint', async () => {

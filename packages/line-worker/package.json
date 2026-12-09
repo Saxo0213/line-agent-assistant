@@ -22,6 +22,7 @@
     "typecheck": "tsc --noEmit --project tsconfig.json"
   },
   "dependencies": {
+    "@evex-dev/linejs-types": "3.6.13",
     "@evex/linejs": "npm:@jsr/evex__linejs@3.6.13",
     "@line-agent/contracts": "0.0.0",
     "@line-agent/line-chrome": "0.0.0"

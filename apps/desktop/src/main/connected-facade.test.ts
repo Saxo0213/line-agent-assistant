@@ -18,6 +18,7 @@ import { createConnectedFacade, createPermissionCommandService, resolveMcpLocalC
 import { isNativeNotePostNotification, type ChatResourceReadResult, type ChatResourceRequest, type ChatResourceStore } from './services/chat-resources.js';
 import type { PermissionCommandTransport } from './services/permission-command.js';
 import { SecretStore } from './services/secret-store.js';
+import { AccountSupervisor } from './services/line-service.js';
 import { OfficialBuildTrustService, type OfficialBuildTrustState } from './services/official-build-trust.js';
 import { createOperationalAudit, type AuditEvent } from './services/operational-audit.js';
 import { AttachmentPreviewService } from './attachment-preview.js';
@@ -27,6 +28,7 @@ import { createIpcAdapter } from './ipc.js';
 import { createDesktopApi } from '../preload/api.js';
 import { ExternalMonitorDiagnosticFailure } from './services/external-monitor-diagnostics.js';
 import { ChatResourceAccountAdmission } from './services/chat-resource-admission.js';
+import { createReconnectSequence } from './services/reconnect-sequence.js';
 import { PRIMARY_ADMIN_LINE_LOGIN_ENABLED } from '../primary-admin-line-login.js';
 
 const database = process.env.TEST_DATABASE_URL ? describe : describe.skip;
@@ -240,6 +242,9 @@ database('connected facade account login semantics', () => {
   let workerEventHandler: ((workerInstanceId: string, event: LineWorkerEvent) => Promise<void>) | undefined;
   let workerBindingHandler: ((binding: TestBinding, signal: AbortSignal) => Promise<void> | void) | undefined;
   let workerRestartBindingHandler: ((binding: TestBinding, signal: AbortSignal) => Promise<void> | void) | undefined;
+  let workerSendOutcomeHandler: ((report: { accountId: string; workerInstanceId: string; outcome: 'unknown' | 'definite' }) => void) | undefined;
+  let restartRequests: string[] = [];
+  let reconnectSequence = createReconnectSequence();
   let published: IpcEvent[];
   let agent: IntegratedAgent;
   let workers: IntegratedWorkerGateway;
@@ -319,6 +324,9 @@ database('connected facade account login semantics', () => {
     failedLoginTokenAccount = null;
     lineLogoutFailure = false;
     workerRestartBindingHandler = undefined;
+    workerSendOutcomeHandler = undefined;
+    restartRequests = [];
+    reconnectSequence = createReconnectSequence();
     manualSendFailure = null;
     manualUnsendFailure = null;
     manualUnsendFenced = false;
@@ -345,6 +353,11 @@ database('connected facade account login semantics', () => {
         workerRestartBindingHandler = listener;
         return () => { if (workerRestartBindingHandler === listener) workerRestartBindingHandler = previousHandler; };
       },
+      onSendOutcome(listener) {
+        workerSendOutcomeHandler = listener;
+        return () => { if (workerSendOutcomeHandler === listener) workerSendOutcomeHandler = undefined; };
+      },
+      requestRestart(binding) { restartRequests.push(binding.workerInstanceId); return true; },
       async start(accountId, binding) {
         starts.push({ accountId, mode: binding.mode, controlEpoch: binding.controlEpoch });
         bindings.set(accountId, binding);
@@ -498,7 +511,7 @@ database('connected facade account login semantics', () => {
       async shutdown() {},
     };
     await pool.query("INSERT INTO app_settings(key,value) VALUES ('workspace_path',$1::jsonb)", [JSON.stringify('Z:\\missing-workspace-recovery')]);
-    facade = await createConnectedFacade({ pool, workers, agent, attachmentRoot: 'C:\\attachments', mediaCacheRoot: join(secretRoot, 'line-media-cache'), accountsDirectory: join(secretRoot, 'llm-accounts'),
+    facade = await createConnectedFacade({ pool, workers, reconnectSequence, agent, attachmentRoot: 'C:\\attachments', mediaCacheRoot: join(secretRoot, 'line-media-cache'), accountsDirectory: join(secretRoot, 'llm-accounts'),
       previewPresenter: { async present() { return false; }, closeAll() {} }, secretStore, audit, runMigrations: false,
       chatResourceStore: archiveStore,
       publish(event) { published.push(event); } });
@@ -855,6 +868,8 @@ database('connected facade account login semantics', () => {
     await waitForState(async () => {
       const snapshot = await facade.dispatch({ type: 'getSnapshot', requestId: 'resume-complete-state' });
       if (snapshot.type !== 'getSnapshot' || !snapshot.ok) throw new Error('snapshot unavailable');
+      // The restart marks the unfinished import as failed at once, so the resumed run is awaited through its durable total.
+      expect(durableAtAck).toBe('2');
       expect(snapshot.snapshot.accounts.find((item) => item.accountId === 'resume-admin')?.externalImportProgress?.stage).toBe('failed');
     }, { timeout: 10_000, interval: 100 });
     expect(cursor).toEqual({ createdTime: '1', id: 'resume-prefix' });
@@ -1214,7 +1229,21 @@ database('connected facade account login semantics', () => {
       expect((await pool.query("SELECT status FROM line_accounts WHERE account_id='auto-fail-agent'")).rows[0]).toEqual({ status: 'degraded' });
     });
 
-    it('rebinds a replacement worker without automatically logging the LINE account in again', async () => {
+    it('a watchdog incident on a worker with an open login attempt sends no loginToken to it and requests a restart', async () => {
+      await addStoredAccounts('watchdog-open-agent');
+      await storeToken('watchdog-open-agent');
+      expect((await facade.dispatch({ type: 'lineStart', requestId: 'watchdog-open-start', accountId: 'watchdog-open-agent' })).ok).toBe(true);
+      const running = bindings.get('watchdog-open-agent')!;
+      // The start sent one loginToken and no login event came: the login attempt of this worker is open.
+      expect(commands.filter((command) => command.type === 'loginToken' && command.workerInstanceId === running.workerInstanceId)).toHaveLength(1);
+      commands.length = 0;
+      workerSendOutcomeHandler?.({ accountId: running.accountId, workerInstanceId: running.workerInstanceId, outcome: 'unknown' });
+      workerSendOutcomeHandler?.({ accountId: running.accountId, workerInstanceId: running.workerInstanceId, outcome: 'unknown' });
+      await vi.waitFor(() => expect(restartRequests).toEqual([running.workerInstanceId]));
+      expect(commands.filter((command) => command.type === 'loginToken')).toEqual([]);
+    });
+
+    it('restores the saved token login of an automatically restarted worker and audits worker_start auto_restart', async () => {
       await addStoredAccounts('worker-restart-agent');
       await storeToken('worker-restart-agent');
       expect((await facade.dispatch({ type: 'lineStart', requestId: 'worker-restart-start', accountId: 'worker-restart-agent' })).ok).toBe(true);
@@ -1222,9 +1251,84 @@ database('connected facade account login semantics', () => {
       expect(original).toBeDefined();
       const replacement = { ...original!, workerInstanceId: 'worker-restart-replacement' };
       bindings.set(replacement.accountId, replacement);
+      await workerBindingHandler?.(replacement, new AbortController().signal);
       commands.length = 0;
-      await workerRestartBindingHandler?.(replacement, new AbortController().signal);
-      expect(commands.some((command) => command.type === 'loginToken' || command.type === 'loginQr')).toBe(false);
+      const loginBeforeAdopt: boolean[] = [];
+      const adoptSpy = vi.spyOn(AccountSupervisor.prototype, 'adoptWithinLifecycle').mockImplementation(async (adopted) => {
+        loginBeforeAdopt.push(commands.some((command) => command.type === 'loginToken' && command.workerInstanceId === adopted.workerInstanceId));
+        return true;
+      });
+      try { await workerRestartBindingHandler?.(replacement, new AbortController().signal); } finally { adoptSpy.mockRestore(); }
+      expect(loginBeforeAdopt).toEqual([true]);
+      expect(commands.filter((command) => command.type === 'loginToken' && command.workerInstanceId === 'worker-restart-replacement')).toHaveLength(1);
+      expect(commands.some((command) => command.type === 'loginQr')).toBe(false);
+      await vi.waitFor(() => expect(auditEvents.filter((event) => event.action === 'worker_start' && event.reasonCode === 'auto_restart'
+        && event.workerInstanceId === 'worker-restart-replacement').map((event) => event.phase)).toEqual(['requested', 'succeeded']));
+    });
+
+    it('a dispatch failure of the token restore is one failed try: it asks for the next restart and abandons only after try 5', async () => {
+      await addStoredAccounts('worker-restart-retry-agent');
+      await storeToken('worker-restart-retry-agent');
+      expect((await facade.dispatch({ type: 'lineStart', requestId: 'worker-restart-retry-start', accountId: 'worker-restart-retry-agent' })).ok).toBe(true);
+      const replacement = { ...bindings.get('worker-restart-retry-agent')!, workerInstanceId: 'worker-restart-retry-replacement' };
+      bindings.set(replacement.accountId, replacement);
+      await workerBindingHandler?.(replacement, new AbortController().signal);
+      failedLoginTokenAccount = 'worker-restart-retry-agent';
+      const adoptSpy = vi.spyOn(AccountSupervisor.prototype, 'adoptWithinLifecycle').mockResolvedValue(true);
+      try {
+        reconnectSequence.nextTry('worker-restart-retry-agent');          // the gateway took try 1 for this restart
+        await workerRestartBindingHandler?.(replacement, new AbortController().signal);
+        expect(restartRequests).toContain('worker-restart-retry-replacement');
+        expect(stoppedWorkerInstances).not.toContain('worker-restart-retry-replacement');
+        expect((await pool.query("SELECT status FROM line_accounts WHERE account_id='worker-restart-retry-agent'")).rows[0]).not.toEqual({ status: 'degraded' });
+        for (let index = 0; index < 4; index += 1) reconnectSequence.nextTry('worker-restart-retry-agent');   // tries 2 to 5
+        restartRequests.length = 0;
+        await workerRestartBindingHandler?.(replacement, new AbortController().signal);
+        expect(restartRequests).toEqual([]);
+        await vi.waitFor(() => expect(stoppedWorkerInstances).toContain('worker-restart-retry-replacement'));
+        await vi.waitFor(async () => expect((await pool.query("SELECT status FROM line_accounts WHERE account_id='worker-restart-retry-agent'")).rows[0])
+          .toEqual({ status: 'degraded' }));
+        expect(adoptSpy.mock.calls.length).toBe(0);
+      } finally { adoptSpy.mockRestore(); }
+    });
+
+    it('a restart without a saved token is abandoned at once, stops the sequence and shows the limit notice', async () => {
+      await addStoredAccounts('worker-restart-notoken-agent');
+      await storeToken('worker-restart-notoken-agent');
+      expect((await facade.dispatch({ type: 'lineStart', requestId: 'worker-restart-notoken-start', accountId: 'worker-restart-notoken-agent' })).ok).toBe(true);
+      const replacement = { ...bindings.get('worker-restart-notoken-agent')!, workerInstanceId: 'worker-restart-notoken-replacement' };
+      bindings.set(replacement.accountId, replacement);
+      await workerBindingHandler?.(replacement, new AbortController().signal);
+      await secretStore.clear('worker-restart-notoken-agent');
+      const adoptSpy = vi.spyOn(AccountSupervisor.prototype, 'adoptWithinLifecycle').mockResolvedValue(true);
+      try {
+        await workerRestartBindingHandler?.(replacement, new AbortController().signal);
+        await vi.waitFor(() => expect(stoppedWorkerInstances).toContain('worker-restart-notoken-replacement'));
+        expect(restartRequests).toEqual([]);
+        expect(reconnectSequence.stopped('worker-restart-notoken-agent')).toBe(true);
+        await vi.waitFor(() => expect(auditEvents.some((event) => event.action === 'line_watchdog' && event.reasonCode === 'watchdog_limit')).toBe(true));
+        expect(adoptSpy.mock.calls.length).toBe(0);
+      } finally { adoptSpy.mockRestore(); }
+    });
+
+    it('stops the restarted worker, audits the failure and sets degraded when the token restore fails', async () => {
+      await addStoredAccounts('worker-restart-fail-agent');
+      await storeToken('worker-restart-fail-agent');
+      expect((await facade.dispatch({ type: 'lineStart', requestId: 'worker-restart-fail-start', accountId: 'worker-restart-fail-agent' })).ok).toBe(true);
+      const replacement = { ...bindings.get('worker-restart-fail-agent')!, workerInstanceId: 'worker-restart-fail-replacement' };
+      bindings.set(replacement.accountId, replacement);
+      await workerBindingHandler?.(replacement, new AbortController().signal);
+      failedLoginTokenAccount = 'worker-restart-fail-agent';
+      // All 5 tries of the sequence are used: the failed restore is the last try, so the replacement is abandoned.
+      for (let index = 0; index < 5; index += 1) reconnectSequence.nextTry('worker-restart-fail-agent');
+      const adoptSpy = vi.spyOn(AccountSupervisor.prototype, 'adoptWithinLifecycle').mockResolvedValue(true);
+      try { await workerRestartBindingHandler?.(replacement, new AbortController().signal); await vi.waitFor(() => expect(stoppedWorkerInstances).toContain('worker-restart-fail-replacement')); }
+      finally { var adoptCalls = adoptSpy.mock.calls.length; adoptSpy.mockRestore(); }
+      expect(adoptCalls).toBe(0);
+      await vi.waitFor(async () => expect((await pool.query("SELECT status, worker_instance_id FROM line_accounts WHERE account_id='worker-restart-fail-agent'")).rows[0])
+        .toEqual({ status: 'degraded', worker_instance_id: null }));
+      await vi.waitFor(() => expect(auditEvents.some((event) => event.action === 'worker_start' && event.reasonCode === 'auto_restart'
+        && event.phase === 'failed' && event.errorCode === 'CREDENTIAL_RESTORE_FAILED')).toBe(true));
     });
 
     it('persists the lineSetAutoLogin toggle, exposes it in the snapshot, and rejects unknown accounts', async () => {
@@ -3602,7 +3706,7 @@ database('connected facade account login semantics', () => {
       expect(await facade.dispatch({ type: 'previewExternalAdminBinding', requestId: 'bind-first-preview' }))
         .toMatchObject({ ok: true, identity: { mid: MID } });
       expect(await facade.dispatch({ type: 'startExternalMonitorAsAdmin', requestId: 'bind-start', mid: MID }))
-        .toEqual({ type: 'startExternalMonitorAsAdmin', requestId: 'bind-start', ok: true, bound: true, started: true, message: null });
+        .toEqual({ type: 'startExternalMonitorAsAdmin', requestId: 'bind-start', ok: true, bound: true, started: true, importSkipped: false, message: null });
       const rows = await bindingRows();
       expect(rows.admins).toEqual([{ chat_id: MID, user_id: MID }]);
       expect(rows.slots).toHaveLength(1);

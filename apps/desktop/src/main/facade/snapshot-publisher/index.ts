@@ -28,6 +28,8 @@ export interface SnapshotBuilderDeps {
   /** A hoisted function declaration of the facade. */
   transportOf: (accountId: string) => Promise<LineTransportKind>;
   externalImportProgress: Map<string, ExternalImportProgress>;
+  /** Reads the checkpoint of a source. True when the first import is complete, false when it is not, null when there is no checkpoint. */
+  initialImportComplete: (accountId: string, sourceId: string, generation: number) => Promise<boolean | null>;
   phoneRegisteredByAccount: Map<string, boolean | null>;
   bridgeVerificationSummary: (accountId: string) => Promise<{ image: BridgeVerificationKindSummary; file: BridgeVerificationKindSummary }>;
   runtimeSettings: {
@@ -48,14 +50,26 @@ export interface SnapshotBuilderDeps {
 
 /** Returns the async builder of the app snapshot. The builder runs on every publish and reads the late-bound values at call time. */
 export function createSnapshotBuilder(deps: SnapshotBuilderDeps): () => Promise<AppSnapshot> {
-  const { health, options, accounts, settings, externalAdminAuthorized, transportOf, externalImportProgress, phoneRegisteredByAccount,
+  const { health, options, accounts, settings, externalAdminAuthorized, transportOf, externalImportProgress, initialImportComplete, phoneRegisteredByAccount,
     bridgeVerificationSummary, runtimeSettings, officialImporter, externalImportOwner, lineService, downloadBridge, accountSourceService } = deps;
   return async () => {
     const snapshot = await health.snapshot();
     const buildTrustState = options.officialBuildTrust ? await options.officialBuildTrust.state().catch(() => null) : null;
     const officialBuildFor = (account: { productRole?: string | null | undefined }) => account.productRole === 'PRIMARY_ADMIN' && buildTrustState?.lastObserved
       ? { officialLineBuild: { version: buildTrustState.lastObserved.version, status: buildTrustState.lastObserved.verdict } } : {};
+    /** Only the Primary Admin account has the field. One plain checkpoint read per snapshot. Any other case, or a failed read, leaves the field out. */
+    const firstImportFor = async (account: { accountId: string; productRole?: string | null | undefined }): Promise<{ firstImportComplete?: boolean }> => {
+      if (account.productRole !== 'PRIMARY_ADMIN') return {};
+      try {
+        const capability = await accounts.resolveCapabilities(account.accountId);
+        if (capability?.selectedSourceType !== 'EXTERNAL_MONITOR' || capability.sourceState !== 'ACTIVE'
+          || !capability.selectedSourceId || capability.selectedSourceGeneration === null) return {};
+        const complete = await initialImportComplete(account.accountId, capability.selectedSourceId, capability.selectedSourceGeneration);
+        return complete === null ? {} : { firstImportComplete: complete };
+      } catch { return {}; }
+    };
     const accountsWithManualSend = await Promise.all(snapshot.accounts.map(async (account) => {
+      const firstImport = await firstImportFor(account);
       if (account.status !== 'connected') {
         const [stored, agentAccount] = await Promise.all([accounts.getAccount(account.accountId),
           account.productRole === 'PRIMARY_ADMIN' ? accounts.listAuthenticatedAccounts() : Promise.resolve([])]);
@@ -68,7 +82,7 @@ export function createSnapshotBuilder(deps: SnapshotBuilderDeps): () => Promise<
           : options.createOfficialSnapshotImporter !== undefined) && account.productRole === 'PRIMARY_ADMIN'
           && verifiedBinding && account.status === 'disconnected' && !externalImportOwner();
         return { ...account, canSendManually: false, canStartExternalImport, hasVerifiedLineIdentity: !!stored?.ownMid,
-          externalImportProgress: externalImportProgress.get(account.accountId) ?? null, ...officialBuildFor(account) };
+          externalImportProgress: externalImportProgress.get(account.accountId) ?? null, ...officialBuildFor(account), ...firstImport };
       }
       const [stored, capabilities, binding] = await Promise.all([
         accounts.getAccount(account.accountId), accounts.resolveCapabilities(account.accountId), options.workers.binding(account.accountId),
@@ -78,7 +92,7 @@ export function createSnapshotBuilder(deps: SnapshotBuilderDeps): () => Promise<
         && binding.mode !== 'PAUSED' && lineService().isAuthenticatedReady(binding)
         && options.workers.isCurrentManualSendBinding(binding);
       return { ...account, canSendManually, canStartExternalImport: false, hasVerifiedLineIdentity: !!stored?.ownMid,
-        externalImportProgress: externalImportProgress.get(account.accountId) ?? null, ...officialBuildFor(account) };
+        externalImportProgress: externalImportProgress.get(account.accountId) ?? null, ...officialBuildFor(account), ...firstImport };
     }));
     // Every device other than the default DESKTOPWIN shows its device value; DESKTOPWIN leaves the field absent.
     const accountsWithTransport = await Promise.all(accountsWithManualSend.map(async (account) => {

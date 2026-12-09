@@ -225,12 +225,12 @@ describe('inline account action status', () => {
     expect(screen.queryByText('尋找 LINE…')).toBeNull();
     preview.resolve({ type: 'previewExternalAdminBinding', requestId: 'x', ok: true,
       identity: { mid: 'u12345678901234567890123456789012', displayName: '管理者' }, otherCandidates: 0 } as unknown as IpcResult);
-    // The confirmation is one sentence with no step line and no spinner.
+    // The confirmation is one sentence and one note line, with no step line and no spinner.
     expect(await screen.findByText('將「管理者」設為主要管理者？')).toBeTruthy();
     expect(screen.queryByText('讀取使用者資料…')).toBeNull();
     expect(screen.queryByText('請確認以下設定')).toBeNull();
     expect(document.querySelector('.progress-spinner')).toBeNull();
-    expect(document.querySelectorAll('.progress-card p')).toHaveLength(1);
+    expect(document.querySelectorAll('.progress-card p')).toHaveLength(2);
     expect(unsubscribe).toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: '取消' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
@@ -267,7 +267,7 @@ describe('inline account action status', () => {
     expect(await screen.findByText('將「管理者」設為主要管理者？')).toBeTruthy();
     expect(document.querySelector('.app-shell button')?.textContent).toBe('任務');
     expect(document.querySelector('.app-shell')?.hasAttribute('inert')).toBe(true);
-    fireEvent.click(screen.getByRole('button', { name: '確定' }));
+    fireEvent.click(screen.getByRole('button', { name: '綁定並匯入' }));
     await waitFor(() => expect(api.startExternalMonitorAsAdmin).toHaveBeenCalledTimes(1));
     expect(lineSetAutoLogin).toHaveBeenCalledWith('buildAgent-1', false);
     expect(screen.getByRole('dialog')).toBeTruthy();
@@ -307,7 +307,7 @@ describe('inline account action status', () => {
     const page = (accounts: LineAccountSummary[]) => <LineLogin api={api} accounts={accounts} headingRef={React.createRef()} onNotice={() => undefined} />;
     const { rerender } = render(page(agentOnly));
     fireEvent.click(screen.getByRole('button', { name: '管理者帳號(LINE監控模式)' }));
-    fireEvent.click(await screen.findByRole('button', { name: '確定' }));
+    fireEvent.click(await screen.findByRole('button', { name: '綁定並匯入' }));
     expect(await screen.findByText('檢查 LINE 來源…')).toBeTruthy();
     rerender(page([{ ...agentOnly[0]!, hasPrimaryAdmin: true }, { ...buildAdmin(), externalImportProgress: { stage: 'failed', copiedBytes: null,
       totalBytes: null, committedRows: '0', eligibleRows: null, message: 'reader_source_unsupported:key_unavailable' } }]));

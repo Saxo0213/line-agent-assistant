@@ -14,6 +14,8 @@ export const AUDIT_ACTIONS = [
   'album_photo_download', 'line_ingest_slow_upstream', 'line_ingest_slow_main',
   'free_mode_judge', 'free_mode_interrupt', 'bridge_message_verify', 'app_auto_update', 'chat_rules_restored',
   'agent_reply_audit', 'local_media_cache_extract', 'log_export', 'restart_command',
+  'external_import_purge', 'acp_bot_start', 'acp_bot_stop', 'acp_bot_turn', 'acp_bot_permission',
+  'acp_bot_settings_change', 'community_member_grant_change', 'line_watchdog',
 ] as const;
 export type AuditAction = typeof AUDIT_ACTIONS[number];
 export const AUDIT_INITIATORS = ['user', 'system', 'worker'] as const;
@@ -21,7 +23,8 @@ export type AuditInitiator = typeof AUDIT_INITIATORS[number];
 export const AUDIT_PHASES = ['requested', 'succeeded', 'failed', 'observed'] as const;
 export type AuditPhase = typeof AUDIT_PHASES[number];
 export const AUDIT_REASON_CODES = [
-  'operator_action', 'startup', 'shutdown', 'worker_exit', 'auth_invalidated', 'recovery', 'provider_status', 'unknown',
+  'operator_action', 'startup', 'shutdown', 'worker_exit', 'auth_invalidated', 'recovery', 'provider_status', 'auto_restart',
+  'watchdog_relogin', 'watchdog_restart', 'watchdog_limit', 'watchdog_suspended', 'unknown',
 ] as const;
 export type AuditReasonCode = typeof AUDIT_REASON_CODES[number];
 export const AUDIT_ERROR_CODES = [
@@ -37,6 +40,7 @@ export const AUDIT_ERROR_CODES = [
   'PROFILE_REFRESH_FAILED', 'MESSAGE_SEND_FAILED', 'MESSAGE_UNSEND_FAILED', 'MESSAGE_REACTION_FAILED',
   'FRIEND_RELATION_CHECK_FAILED', 'FRIEND_ADD_FAILED', 'PRIMARY_ADMIN_NOT_FRIEND', 'ATTACHMENT_DOWNLOAD_OPERATION_FAILED',
   'CREDENTIAL_RESTORE_FAILED', 'LINE_SYNC_FAILED', 'LINE_CONNECTION_SUSPENDED', 'LINE_SQUARE_SUSPENDED', 'AGENT_JOB_FAILED',
+  'ACP_SPAWN_FAILED', 'ACP_PROTOCOL_ERROR', 'ACP_AUTH_REQUIRED', 'ACP_TURN_TIMEOUT', 'ACP_PROCESS_EXITED', 'ACP_CANCELLED',
   ...LINE_SERVER_ERROR_CODES,
 ] as const;
 export type AuditErrorCode = typeof AUDIT_ERROR_CODES[number];

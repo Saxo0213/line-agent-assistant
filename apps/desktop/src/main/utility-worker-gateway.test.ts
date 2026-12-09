@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { LineWorkerCommand } from '@line-agent/contracts';
 import { LineWorkerCommandSchema, WORKER_PROTOCOL_VERSION } from '@line-agent/contracts';
 import { createUtilityWorkerGateway } from './utility-worker-gateway.js';
+import { createReconnectSequence } from './services/reconnect-sequence.js';
 import { ManualSendNotStartedError } from './services/manual-send-errors.js';
 import { createHash } from 'node:crypto';
 import { ChatResourceArchiveService, type ChatResourceBinding, type ChatResourceReadResult, type ChatResourceStore } from './services/chat-resources.js';
@@ -2191,6 +2192,118 @@ describe('utility worker gateway', () => {
     await expect(gateway.binding('bounded')).resolves.toBeNull();
     releaseFirst();
     await gateway.shutdown();
+  });
+
+  it('requestRestart replaces the child of the exact binding through the automatic restart and refuses a stale binding', async () => {
+    vi.useFakeTimers();
+    const children: FakeChild[] = [];
+    const gateway = createUtilityWorkerGateway({ spawn: () => { const child = new FakeChild(); children.push(child); return child; },
+      restartDelayMs: 5, maxRestarts: 1, pollIntervalMs: 60_000 });
+    try {
+      const binding = { accountId: 'a', workerInstanceId: 'wa', controlEpoch: 1, mode: 'MONITOR_ONLY' as const };
+      await gateway.start('a', binding);
+      expect(gateway.requestRestart!({ ...binding, workerInstanceId: 'other' })).toBe(false);
+      expect(gateway.requestRestart!(binding)).toBe(true);
+      await vi.advanceTimersByTimeAsync(5);
+      expect(children).toHaveLength(2);
+      // The restart budget belongs to the watchdog: a second request still gets a replacement although maxRestarts is 1.
+      const replacement = (await gateway.binding('a'))!;
+      expect(gateway.requestRestart!(replacement)).toBe(true);
+      await vi.advanceTimersByTimeAsync(5);
+      expect(children).toHaveLength(3);
+    } finally {
+      await gateway.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
+  it('restartPolicy takes the delay and the limit of every automatic restart from the shared reconnect sequence', async () => {
+    vi.useFakeTimers();
+    const children: FakeChild[] = [];
+    const sequence = createReconnectSequence([20, 40, 80]);
+    const exhausted: string[] = [];
+    const gateway = createUtilityWorkerGateway({ spawn: () => { const child = new FakeChild(); children.push(child); return child; },
+      restartPolicy: { nextTry: (accountId) => sequence.nextTry(accountId) }, maxRestarts: 1, restartDelayMs: 1, pollIntervalMs: 60_000 });
+    gateway.onRestartExhausted!((accountId) => exhausted.push(accountId));
+    try {
+      const binding = { accountId: 'rp', workerInstanceId: 'rp-1', controlEpoch: 1, mode: 'MONITOR_ONLY' as const };
+      await gateway.start('rp', binding);
+      // A watchdog restart and a crash use the same sequence. The own cap (maxRestarts 1) and own delay do not apply.
+      expect(gateway.requestRestart!(binding)).toBe(true);
+      await vi.advanceTimersByTimeAsync(19);
+      expect(children).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(children).toHaveLength(2);
+      const second = (await gateway.binding('rp'))!;
+      expect(gateway.requestRestart!(second)).toBe(true);
+      await vi.advanceTimersByTimeAsync(39);
+      expect(children).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(children).toHaveLength(3);
+      expect(sequence.exhausted('rp')).toBe(false);
+      const replacement = (await gateway.binding('rp'))!;
+      expect(gateway.requestRestart!(replacement)).toBe(true);
+      await vi.advanceTimersByTimeAsync(80);
+      expect(children).toHaveLength(4);
+      // The fourth restart is refused: the sequence has no try left.
+      const last = (await gateway.binding('rp'))!;
+      expect(gateway.requestRestart!(last)).toBe(true);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(children).toHaveLength(4);
+      expect(exhausted).toEqual(['rp']);
+      expect(sequence.stopped('rp')).toBe(true);
+    } finally {
+      await gateway.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports a send that timed out as an unknown outcome to the send outcome observer', async () => {
+    vi.useFakeTimers();
+    const children: FakeChild[] = [];
+    const reports: Array<{ accountId: string; outcome: string }> = [];
+    const gateway = createUtilityWorkerGateway({ spawn: () => { const child = new FakeChild(); children.push(child); return child; },
+      pollIntervalMs: 60_000, responseTimeoutMs: 5 });
+    gateway.onSendOutcome!((report) => reports.push(report));
+    try {
+      const binding = { accountId: 'so', workerInstanceId: 'so-1', controlEpoch: 2, mode: 'ACTIVE_CONTROL' as const };
+      await gateway.start(binding.accountId, binding);
+      children[0]!.emit({ type: 'modeAck', ...binding, mode: 'ACTIVE_CONTROL', drained: true });
+      const send = gateway.send({ type: 'sendText', ...binding, requestId: 'timeout-send', chatType: 'direct', chatId: 'chat', text: 'x', replyToMessageId: null });
+      const settled = expect(send).resolves.toMatchObject({ status: 'unknown' });
+      await vi.advanceTimersByTimeAsync(5);
+      await settled;
+      expect(reports).toEqual([{ accountId: 'so', workerInstanceId: 'so-1', outcome: 'unknown' }]);
+    } finally {
+      for (const child of children) child.crash();
+      await gateway.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
+  it('retires the intent when a replacement binding of an automatic restart is stopped, so no stale intent restarts it', async () => {
+    vi.useFakeTimers();
+    const children: FakeChild[] = [];
+    const gateway = createUtilityWorkerGateway({ spawn: () => { const child = new FakeChild(); children.push(child); return child; },
+      restartDelayMs: 5, pollIntervalMs: 60_000 });
+    try {
+      await gateway.start('a', { accountId: 'a', workerInstanceId: 'wa', controlEpoch: 1, mode: 'MONITOR_ONLY' });
+      children[0]!.crash();
+      await vi.advanceTimersByTimeAsync(5);
+      expect(children).toHaveLength(2);
+      const replacement = await gateway.binding('a');
+      expect(replacement?.workerInstanceId).not.toBe('wa');
+      await gateway.stopBinding(replacement!);
+      expect(children[1]!.killCount).toBe(1);
+      children[1]!.crash();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(children).toHaveLength(2);
+      expect(await gateway.binding('a')).toBeNull();
+      expect((await gateway.health?.())?.message ?? '').not.toMatch(/restarting|awaiting/);
+    } finally {
+      await gateway.shutdown();
+      vi.useRealTimers();
+    }
   });
 
   it('restarts a crashed worker with its persisted nonzero cursor and ignores the retired child', async () => {

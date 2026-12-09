@@ -1,10 +1,11 @@
 import { generatedMessageText, useDesktopLocale, useDesktopText, useExtraText, useSafeErrorText } from '../desktop-i18n.js';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { type AgentAccountSource, type AgentJobSummary,AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN, DEFAULT_AGENT_STATUS_ICONS, DEFAULT_AUTORESPONDER_FALLBACK, normalizeAutoresponderTrigger, validateAutoresponderConfig, type AgentStatusIcons, type AutoResponderRule, type AutoResponderSettings, type ComponentHealth, type ConversationKey, type LineAccountSummary, type McpLocalClientKind, type McpLocalClientStatus, type McpServerStatus, type ProviderStatus } from '@line-agent/contracts';
+import { type AgentAccountSource, type AgentJobSummary, type AgentProvider,AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN, DEFAULT_AGENT_STATUS_ICONS, DEFAULT_AUTORESPONDER_FALLBACK, normalizeAutoresponderTrigger, validateAutoresponderConfig, type AgentStatusIcons, type AutoResponderRule, type AutoResponderSettings, type ComponentHealth, type ConversationKey, type LineAccountSummary, type McpLocalClientKind, type McpLocalClientStatus, type McpServerStatus, type ProviderStatus } from '@line-agent/contracts';
 import type { DesktopApi } from '../../preload/api.js';
 import { isValidEmbeddedPassword } from '../../setup-protocol.js';
 import { storeSettingsTab, type SettingsTabId } from '../settings-tab-storage.js';
 import {AgentProviderAuthControl} from './AgentProviderAuthControl.js';
+import { PROVIDER_OPTIONS, providerLabel } from '../providerLabel.js';
 import { AgentAccountSources, AgentAutoFailoverSwitch } from './AgentAccountSources.js';
 import { AgentPermissions } from './AgentPermissions.js';
 import { ProjectFolders, type ProjectFolderChat } from './ProjectFolders.js';
@@ -20,6 +21,8 @@ import { LoginGuideDialog, loginGuideState } from '../LoginGuide.js';
 import { AttentionDot } from '../HeaderDialog.js';
 import { environmentTextFor } from '../../desktop-environment-copy.js';
 import { AgentExtensionsSettings } from './AgentExtensionsSettings.js';
+import { AcpBotSettings } from './AcpBotSettings.js';
+import { acpBotTextFor } from '../../desktop-acp-bot-copy.js';
 import { AgentPersonaSettings } from './AgentPersonaSettings.js';
 import { AgentResidentSettings } from './AgentResidentSettings.js';
 import { JevSettings } from './JevSettings.js';
@@ -27,6 +30,8 @@ import { AutoStartSwitch } from './AutoStartSwitch.js';
 import { TodoAutoCaptureSwitch } from './TodoAutoCaptureSwitch.js';
 
 const EMPTY_PROVIDERS: ProviderStatus[] = [];
+/** Display order of the login panels. */
+const PROVIDER_ORDER: readonly AgentProvider[] = ['codex', 'claude', 'agy'];
 const EMPTY_ACCOUNTS: LineAccountSummary[] = [];
 const EMPTY_CONVERSATIONS: readonly ProjectFolderChat[] = [];
 const EMPTY_JOBS: AgentJobSummary[] = [];
@@ -51,7 +56,7 @@ function splitDisplayPath(path: string): { start: string; middle: string; tail: 
   };
 }
 
-export function Settings({ api, headingRef, defaultProvider = 'claude', providers = EMPTY_PROVIDERS, agentAccountSources, agentAutoFailoverEnabled = true, addFriendBasisEnabled = false, accounts = EMPTY_ACCOUNTS, components = [], initialTab = 'system', live = null, conversations = EMPTY_CONVERSATIONS, jobs = EMPTY_JOBS, onOpenWorkConversation = () => undefined, onNotice }: { conversations?: readonly ProjectFolderChat[]; jobs?: AgentJobSummary[]; api: DesktopApi; headingRef: React.RefObject<HTMLHeadingElement | null>; defaultProvider?: 'codex' | 'claude'; providers?: ProviderStatus[]; agentAccountSources?: AgentAccountSource[] | undefined; agentAutoFailoverEnabled?: boolean | undefined; addFriendBasisEnabled?: boolean | undefined; accounts?: LineAccountSummary[]; components?: ComponentHealth[]; initialTab?: SettingsTabId; live?: LineLoginView | null; onOpenWorkConversation?: (key: ConversationKey) => void; onNotice?: (message: string) => void }) {
+export function Settings({ api, headingRef, defaultProvider = 'claude', providers = EMPTY_PROVIDERS, agentAccountSources, agentAutoFailoverEnabled = true, addFriendBasisEnabled = false, accounts = EMPTY_ACCOUNTS, components = [], initialTab = 'system', live = null, conversations = EMPTY_CONVERSATIONS, jobs = EMPTY_JOBS, onOpenWorkConversation = () => undefined, onNotice }: { conversations?: readonly ProjectFolderChat[]; jobs?: AgentJobSummary[]; api: DesktopApi; headingRef: React.RefObject<HTMLHeadingElement | null>; defaultProvider?: AgentProvider; providers?: ProviderStatus[]; agentAccountSources?: AgentAccountSource[] | undefined; agentAutoFailoverEnabled?: boolean | undefined; addFriendBasisEnabled?: boolean | undefined; accounts?: LineAccountSummary[]; components?: ComponentHealth[]; initialTab?: SettingsTabId; live?: LineLoginView | null; onOpenWorkConversation?: (key: ConversationKey) => void; onNotice?: (message: string) => void }) {
   const [tab, setTabState] = useState<SettingsTabId>(initialTab);
   // Only the user's own tab choices are remembered; the app's default and redirects are stored by App.
   const setTab = (next: SettingsTabId) => { setTabState(next); storeSettingsTab(next); };
@@ -69,7 +74,7 @@ export function Settings({ api, headingRef, defaultProvider = 'claude', provider
   const [manualUnsendWindow, setManualUnsendWindow] = useState<'1h' | '7d'>('1h');
   const [manualUnsendBusy, setManualUnsendBusy] = useState(false);
   const [workspace, setWorkspace] = useState('');
-  const [provider, setProvider] = useState<'codex' | 'claude'>(defaultProvider);
+  const [provider, setProvider] = useState<AgentProvider>(defaultProvider);
   const [providerDirty, setProviderDirty] = useState(false);
   const [localStatus, setLocalStatus] = useState('');
   const setStatus = (message: string) => { setLocalStatus(message); if (message) onNotice?.(message); };
@@ -502,6 +507,7 @@ export function Settings({ api, headingRef, defaultProvider = 'claude', provider
       <button role="tab" aria-selected={tab === 'folders'} className={tab === 'folders' ? 'active' : ''} onClick={() => setTab('folders')}>{desktopText('folders')}</button>
       <button role="tab" aria-selected={tab === 'conversation'} className={tab === 'conversation' ? 'active' : ''} onClick={() => setTab('conversation')}>{desktopText('conversations')}</button>
       <button role="tab" aria-selected={tab === 'agent'} className={tab === 'agent' ? 'active' : ''} onClick={() => setTab('agent')}>{desktopText('assistant')}</button>
+      {typeof api.acpBotList === 'function' && <button role="tab" aria-selected={tab === 'acp'} className={tab === 'acp' ? 'active' : ''} onClick={() => setTab('acp')}>{acpBotTextFor(locale, 'tab')}</button>}
       <button role="tab" aria-selected={tab === 'help'} className={tab === 'help' ? 'active' : ''} onClick={() => setTab('help')}>{desktopText('commands')}</button>
       <button role="tab" aria-selected={tab === 'work'} className={tab === 'work' ? 'active' : ''} onClick={() => setTab('work')}>{desktopText('records')}</button>
       <button role="tab" aria-selected={tab === 'about'} className={tab === 'about' ? 'active' : ''} onClick={() => setTab('about')}>{desktopText('about')}</button>
@@ -564,7 +570,7 @@ export function Settings({ api, headingRef, defaultProvider = 'claude', provider
               } catch { /* Retain the draft if reconciliation also fails. */ }
             }).finally(() => setConversationSettingsBusy(false));
         }}>{desktopText('save')}</button></div>
-      <label>{desktopText('automaticAttachmentDownloadAttempts')}<input aria-label={desktopText('automaticAttachmentDownloadAttempts')} type="number" min={3} max={10} step={1} value={attachmentAttemptLimit} onChange={(event) => setAttachmentAttemptLimit(Number(event.target.value))} /></label>
+      <label className="field">{desktopText('automaticAttachmentDownloadAttempts')}<input aria-label={desktopText('automaticAttachmentDownloadAttempts')} type="number" min={3} max={10} step={1} value={attachmentAttemptLimit} onChange={(event) => setAttachmentAttemptLimit(Number(event.target.value))} /></label>
       <fieldset className="agent-status-icon-settings">
         <legend>{desktopText('statusIcons')}</legend>
         <p>{desktopText('eachStatusUsesAFixedLineReactionOnThe')}</p>
@@ -593,8 +599,8 @@ export function Settings({ api, headingRef, defaultProvider = 'claude', provider
         {autoRuleDialog && <div className="modal-scrim" onMouseDown={(event) => { if (!autoSaveInProgressRef.current && event.target === event.currentTarget) closeAutoRuleDialog(); }}><section ref={autoRuleDialogRef} className="modal autoresponder-rule-dialog" role="dialog" aria-modal="true" aria-labelledby="autoresponder-rule-dialog-title"><form onSubmit={submitAutoRule}>
           <h3 id="autoresponder-rule-dialog-title">{autoRuleDialog.mode === 'fallback' ? desktopText('editDefaultReply') : autoRuleDialog.mode === 'recovery' ? desktopText('ruleNoLongerExists') : autoRuleDialog.mode === 'add' || autoRuleDialog.mode === 'recreate' ? desktopText('addRule') : desktopText('editRule')}</h3>
           {autoRuleDialog.mode === 'recovery' && <p role="status">{desktopText('thisRuleWasDeletedElsewhereYourEditsAreKept')}</p>}
-          <label>{autoRuleDialog.mode === 'fallback' ? desktopText('replyType') : desktopText('trigger')}<input ref={autoRuleTriggerRef} value={autoRuleDialog.mode === 'fallback' ? desktopText('defaultReply') : autoRuleDialog.rule.trigger} disabled={autoRuleDialog.mode === 'fallback' || autoSaving} maxLength={256} onChange={(event) => { const next = { ...autoRuleDialog, rule: { ...autoRuleDialog.rule, trigger: event.target.value } }; delete next.duplicateTrigger; setAutoRuleDialog(next); }} /></label>
-          <label>{desktopText('replyMessage')}<textarea ref={autoRuleReplyRef} value={autoRuleDialog.rule.reply} disabled={autoSaving} maxLength={2000} onChange={(event) => { const next = { ...autoRuleDialog, rule: { ...autoRuleDialog.rule, reply: event.target.value } }; delete next.duplicateTrigger; setAutoRuleDialog(next); }} /></label>
+          <label className="field">{autoRuleDialog.mode === 'fallback' ? desktopText('replyType') : desktopText('trigger')}<input ref={autoRuleTriggerRef} value={autoRuleDialog.mode === 'fallback' ? desktopText('defaultReply') : autoRuleDialog.rule.trigger} disabled={autoRuleDialog.mode === 'fallback' || autoSaving} maxLength={256} onChange={(event) => { const next = { ...autoRuleDialog, rule: { ...autoRuleDialog.rule, trigger: event.target.value } }; delete next.duplicateTrigger; setAutoRuleDialog(next); }} /></label>
+          <label className="field">{desktopText('replyMessage')}<textarea ref={autoRuleReplyRef} value={autoRuleDialog.rule.reply} disabled={autoSaving} maxLength={2000} onChange={(event) => { const next = { ...autoRuleDialog, rule: { ...autoRuleDialog.rule, reply: event.target.value } }; delete next.duplicateTrigger; setAutoRuleDialog(next); }} /></label>
           <p className="muted">{desktopText('autoReplyMultiHint')}</p>
           {autoRuleError && <p role="alert">{generatedMessageText(autoRuleError)}</p>}
           {autoRuleDialog.duplicateTrigger !== undefined && <p role="status">{desktopText('aRuleAlreadyUsesTheTrigger')}{autoRules.find((rule) => normalizeAutoresponderTrigger(rule.trigger) === autoRuleDialog.duplicateTrigger)?.trigger}{desktopText('overwritingWillKeepOneRule')}</p>}
@@ -604,7 +610,7 @@ export function Settings({ api, headingRef, defaultProvider = 'claude', provider
     </div>
       : tab === 'work' ? <div role="tabpanel" className="settings-work-panel"><WorkRecords api={api} jobs={jobs} onOpen={onOpenWorkConversation} {...(onNotice ? { onNotice } : {})} headingRef={headingRef} /></div>
       : tab === 'agent' ? <div role="tabpanel" className="agent-settings">
-      <div className="cards secondary-settings"><section className="panel agent-basics"><div className="panel-top"><h2>{desktopText('agentSettings')}</h2><div className="agent-basics-actions"><label>{desktopText('defaultAgent')}<select aria-label={desktopText('defaultAgent')} value={provider} onChange={(event) => { setProvider(event.target.value as 'codex' | 'claude'); setProviderDirty(true); }}><option value="claude">Claude</option><option value="codex">Codex</option></select></label><button className="primary" disabled={!workspace.trim() || agentSaving} onClick={() => void saveAgentSettings()}>{agentSaving ? desktopText('saving') : desktopText('save')}</button></div></div>{agentAccountSources && <AgentAutoFailoverSwitch api={api} enabled={agentAutoFailoverEnabled} onStatus={setStatus} />}<div className="agent-login-row">{[...providers].sort((a, b) => (a.provider === b.provider ? 0 : a.provider === 'codex' ? -1 : 1)).map((item) => <section className="agent-login-panel" key={item.provider}><div className="panel-top"><h3>{item.provider === 'codex' ? 'Codex' : 'Claude'}</h3><span className="badge">{agentStatusLabel[item.status]}</span></div>{agentAccountSources ? <AgentAccountSources api={api} provider={item.provider} sources={agentAccountSources} onStatus={setStatus} /> : <AgentProviderAuthControl api={api} providerStatus={item} onStatus={setStatus} />}</section>)}</div><div className="agent-setting-section agent-workspace-row"><label htmlFor="agent-workspace-path">{desktopText('workspace')}</label><div className="path-picker"><input id="agent-workspace-path" aria-label={desktopText('agentWorkspace')} value={workspace} onChange={(event) => setWorkspace(event.target.value)} placeholder={desktopText('forExampleDProjectsWorkspace')} /><button onClick={() => void chooseAgentWorkspace()}>{desktopText('chooseFolder')}</button></div></div>
+      <div className="cards secondary-settings"><section className="panel agent-basics"><div className="panel-top"><h2>{desktopText('agentSettings')}</h2><div className="agent-basics-actions"><label>{desktopText('defaultAgent')}<select aria-label={desktopText('defaultAgent')} value={provider} onChange={(event) => { setProvider(event.target.value as AgentProvider); setProviderDirty(true); }}>{PROVIDER_OPTIONS.map((item) => <option key={item} value={item}>{providerLabel(item)}</option>)}</select></label><button className="primary" disabled={!workspace.trim() || agentSaving} onClick={() => void saveAgentSettings()}>{agentSaving ? desktopText('saving') : desktopText('save')}</button></div></div>{agentAccountSources && <AgentAutoFailoverSwitch api={api} enabled={agentAutoFailoverEnabled} onStatus={setStatus} />}<div className="agent-login-row">{[...providers].sort((a, b) => PROVIDER_ORDER.indexOf(a.provider) - PROVIDER_ORDER.indexOf(b.provider)).map((item) => <section className="agent-login-panel" key={item.provider}><div className="panel-top"><h3>{providerLabel(item.provider)}</h3><span className="badge">{agentStatusLabel[item.status]}</span></div>{agentAccountSources && item.provider !== 'agy' ?<AgentAccountSources api={api} provider={item.provider} sources={agentAccountSources} onStatus={setStatus} /> : <AgentProviderAuthControl api={api} providerStatus={item} onStatus={setStatus} />}</section>)}</div><div className="agent-setting-section agent-workspace-row"><label htmlFor="agent-workspace-path">{desktopText('workspace')}</label><div className="path-picker"><input id="agent-workspace-path" aria-label={desktopText('agentWorkspace')} value={workspace} onChange={(event) => setWorkspace(event.target.value)} placeholder={desktopText('forExampleDProjectsWorkspace')} /><button onClick={() => void chooseAgentWorkspace()}>{desktopText('chooseFolder')}</button></div></div>
         </section></div>
       <AgentPersonaSettings api={api} />
       {typeof api.mcpGetStatus === 'function' && <section className="panel mcp-settings">
@@ -630,7 +636,8 @@ export function Settings({ api, headingRef, defaultProvider = 'claude', provider
       <JevSettings api={api} />
       <AgentExtensionsSettings api={api} />
       <AgentPermissions api={api} accounts={accounts} />
-    </div> : tab === 'help' ? <section role="tabpanel" className="panel conversation-help">
+    </div> : tab === 'acp' ? <div role="tabpanel" className="settings-card-stack"><AcpBotSettings api={api} /></div>
+      : tab === 'help' ? <section role="tabpanel" className="panel conversation-help">
       <div className="panel-top"><div><h2>{desktopText('conversationCommands')}</h2><p>{desktopText('viewAgentPromptsAndLineUserAuthorizationCommands')}</p></div></div>
       <div className="conversation-help-table-wrap"><table aria-label={desktopText('conversationCommandList')}>
         <thead><tr><th scope="col">{desktopText('commandPrompt')}</th><th scope="col">{desktopText('purpose')}</th><th scope="col">{desktopText('description')}</th></tr></thead>
@@ -704,8 +711,8 @@ export function Settings({ api, headingRef, defaultProvider = 'claude', provider
     {passwordDialog && <div className="database-modal-scrim">
       <div className="panel database-settings database-settings-dialog" role="dialog" aria-modal="true" aria-labelledby="change-password-title">
         <div className="panel-top database-dialog-header"><div><h2 id="change-password-title">{desktopText('changePassword')}</h2></div></div>
-        <label>{desktopText('newPassword')}<input type="password" value={newPassword} autoComplete="new-password" disabled={passwordPhase !== 'idle'} onChange={(event) => setNewPassword(event.target.value)} /></label>
-        <label>{desktopText('confirmNewPassword')}<input type="password" value={confirmPassword} autoComplete="new-password" disabled={passwordPhase !== 'idle'} onChange={(event) => setConfirmPassword(event.target.value)} /></label>
+        <label className="field">{desktopText('newPassword')}<input type="password" value={newPassword} autoComplete="new-password" disabled={passwordPhase !== 'idle'} onChange={(event) => setNewPassword(event.target.value)} /></label>
+        <label className="field">{desktopText('confirmNewPassword')}<input type="password" value={confirmPassword} autoComplete="new-password" disabled={passwordPhase !== 'idle'} onChange={(event) => setConfirmPassword(event.target.value)} /></label>
         {passwordPhase === 'busy' && <p role="status">{desktopText('changing')}</p>}
         {passwordPhase === 'done' && <p role="status">{desktopText('passwordChangedRestarting')}</p>}
         {passwordError && <p role="alert">{generatedMessageText(passwordError.text)}{passwordError.code && <><br />{desktopText('errorCode')}<span>{passwordError.code}</span></>}</p>}

@@ -276,7 +276,7 @@ database('monitor Agent real ingress',()=>{
   });
   it('recovers a job committed before the dispatch kick',async()=>{
     const r=await receipt('admitted before crash');
-    await messages.admitLiveBatch({type:'batch',...binding,batchId:'crash-after-admission',cursorBefore:cursor('0'),cursorAfter:cursor('0'),envelopes:[live(r)]},
+    await messages.admitLiveBatch({...binding,envelopes:[live(r)]},
       [{eligible:true,provider:'codex',prompt:'admitted before crash',workspacePath:'C:\\trusted'}],r);
     const {instance,kick}=await service(); await instance.handleMonitorReceipt(r);
     expect(kick).toHaveBeenCalledTimes(1);
@@ -285,7 +285,7 @@ database('monitor Agent real ingress',()=>{
   });
   it('suppresses a stale pending monitor action without blocking subsequent live ingress',async()=>{
     const r=await receipt('/stop');
-    await messages.admitLiveBatch({type:'batch',...binding,batchId:'crash-command',cursorBefore:cursor('0'),cursorAfter:cursor('0'),envelopes:[live(r)]},
+    await messages.admitLiveBatch({...binding,envelopes:[live(r)]},
       [{eligible:false,action:'stop'}],r);
     await pool.query('DELETE FROM external_monitor_agent_receipts WHERE source_id=$1 AND generation=$2 AND observation_id=$3',[r.sourceId,r.generation,r.observationId]);
     const apply=vi.fn(async()=>{});

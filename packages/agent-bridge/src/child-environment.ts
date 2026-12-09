@@ -62,6 +62,11 @@ export interface AccountRef {id:string;kind:'system'|'managed'}
  * the child whitelist removes each `CLAUDE_*` and `ANTHROPIC_*` name, so only this value reaches the child.
  */
 export function accountEnvironment(provider:AgentProvider,account:AccountRef|undefined,accountsDirectory:string|undefined,parentEnv:NodeJS.ProcessEnv):AccountEnv {
+  // AGY has one Google login in the Windows credential manager. It has no account sources and no home variable.
+  if(provider==='agy') {
+    if(account!==undefined && account.kind==='managed') throw new Error('AGY has no managed account source');
+    return {};
+  }
   if(account===undefined || account.kind==='system') {
     if(provider==='claude') return {};
     const read=(name:string)=>Object.entries(parentEnv).find(([key])=>key.toUpperCase()===name)?.[1];

@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { AttachmentClassifier, buildClassifierPrompt, parseClassifierAnswer, type ClassifierInput } from './attachment-classifier.js';
 
 const key = { accountId: 'account', chatType: 'group' as const, chatId: 'chat' };
-const folder = (folderId: string, kind: 'classified' | 'default', root = `D:/${folderId}`) => ({ ...key, folderId, kind, root, description: `about ${folderId}` });
+const folder = (folderId: string, kind: 'classified' | 'default', relativeRoot = kind === 'default' ? '' : `name-${folderId}`) =>
+  ({ ...key, folderId, kind, root: '', placement: 'chat_attachments' as const, relativeRoot, description: `about ${folderId}` });
 const A = 'aaaaaaaa-0000-4000-8000-000000000001';
 const B = 'bbbbbbbb-0000-4000-8000-000000000002';
 const D = 'dddddddd-0000-4000-8000-000000000003';

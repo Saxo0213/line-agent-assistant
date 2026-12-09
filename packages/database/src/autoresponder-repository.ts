@@ -76,7 +76,7 @@ export class AutoResponderRepository {
     } finally { client.release(); }
   }
 
-  async beginReplyEffect(key: ConversationKey & { chatType: 'group' | 'room' }, sourceMessageId: string, replyText: string): Promise<'created' | 'duplicate' | 'rate_limited'> {
+  async beginReplyEffect(key: ConversationKey & { chatType: 'group' | 'room' | 'community' }, sourceMessageId: string, replyText: string): Promise<'created' | 'duplicate' | 'rate_limited'> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -105,7 +105,7 @@ export class AutoResponderRepository {
     } finally { client.release(); }
   }
 
-  async finishReplyEffect(key: ConversationKey & { chatType: 'group' | 'room' }, sourceMessageId: string, outcome: 'SENT' | 'UNKNOWN'): Promise<boolean> {
+  async finishReplyEffect(key: ConversationKey & { chatType: 'group' | 'room' | 'community' }, sourceMessageId: string, outcome: 'SENT' | 'UNKNOWN'): Promise<boolean> {
     const result = await this.pool.query(`UPDATE autoresponder_reply_effects SET state=$5, completed_at=clock_timestamp()
       WHERE account_id=$1 AND chat_type=$2 AND chat_id=$3 AND source_message_id=$4 AND state='MAY_HAVE_STARTED'`,
     [key.accountId, key.chatType, key.chatId, sourceMessageId, outcome]);

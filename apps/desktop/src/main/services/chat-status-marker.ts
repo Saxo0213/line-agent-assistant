@@ -270,6 +270,8 @@ export class ChatStatusMarker {
   /** At most one waiting entry for each message: a newer entry replaces it, except a waiting SAD. At the limit the oldest non-SAD entry goes. */
   private push(entry: Entry): void {
     if (!this.sink) return;
+    // A community gets no status reaction: linejs has no cancel-reaction method for Square, so a shown reaction could not be cleared.
+    if (entry.key.chatType === 'community') return;
     const slot = entry.key.accountId;
     let lane = this.lanes.get(slot);
     if (!lane) { lane = { active: false, current: null, queue: [] }; this.lanes.set(slot, lane); }

@@ -3,12 +3,13 @@ import { ChatTypeSchema } from './account.js';
 import { SCHEDULE_TOOL_NAMES } from './agent-schedule.js';
 import { AGENT_TASK_TOOL_NAMES } from './agent-task-tools.js';
 import { CHAT_DOWNLOAD_FOLDER_TOOL_NAMES } from './attachment-storage.js';
-import { CHAT_NOTES_TOOL_NAMES } from './chat-work-notes.js';
-import { TODO_TOOL_NAMES } from './todos.js';
+import { CHAT_NOTES_TOOL_NAMES, GET_CHAT_NOTES_TOOL_NAME } from './chat-work-notes.js';
+import { TODO_LIST_TOOL_NAME, TODO_TOOL_NAMES } from './todos.js';
 import { REPLY_PLAN_TOOL_NAMES } from './reply-plan.js';
 import { AGENT_MEMORY_TOOL_NAMES } from './agent-memory.js';
 import { AGENT_WORKER_TOOL_NAMES } from './agent-worker.js';
 import { SendDetailSchema } from './diagnostics.js';
+import { ACP_BOT_TOOL_NAMES } from './acp-bot.js';
 import { EXTERNAL_SESSION_TOOL_NAMES, ExternalSessionInputSchema, FORWARD_TO_SESSION_TOOL_NAME } from './external-session.js';
 
 export const McpToolNameSchema = z.enum([
@@ -397,6 +398,14 @@ export const LIST_SEND_TARGETS_TOOL_NAME = 'list_send_targets' as const;
 export const SEND_TO_TARGET_TOOL_NAME = 'send_to_target' as const;
 /** Internal-only tool: gives an Agent job a local copy of one message attachment. Never part of McpToolNameSchema. */
 export const READ_MESSAGE_ATTACHMENT_TOOL_NAME = 'read_message_attachment' as const;
+/**
+ * The linejs MCP tools that an ACP bot token can be given (docs/architecture/acp-bots.md). The settings page and the `/權限` command offer
+ * this one list. The two ACP registration tools are not in it.
+ */
+export const ACP_BOT_OFFERED_TOOL_NAMES: readonly string[] = [
+  ...McpToolNameSchema.options, LIST_SEND_TARGETS_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME,
+  GET_CHAT_NOTES_TOOL_NAME, TODO_LIST_TOOL_NAME, ...SCHEDULE_TOOL_NAMES, ...EXTERNAL_SESSION_TOOL_NAMES,
+];
 /** Internal-only tool: returns the rules for a LINE chat summary (linejs-summary), with the chat rule of one chat when given. */
 export const GET_SUMMARY_GUIDE_TOOL_NAME = 'get_summary_guide' as const;
 /** Internal-only tool: replaces the editable summary rules or restores the default. Only a job of the Primary Admin (1:1 chat or Agent room). */
@@ -433,9 +442,29 @@ export interface DeleteFilesOutput {
   /** The number of paths with each result. */
   counts: Record<DeleteFileResult, number>;
 }
+/**
+ * Internal-only tool: copies one stored attachment of the chat of the job into a writable folder of the job.
+ * A job gets it only when it has at least one writable folder (the same gate as delete_files).
+ */
+export const SAVE_MESSAGE_ATTACHMENT_TOOL_NAME = 'save_message_attachment' as const;
+export const SAVE_MESSAGE_ATTACHMENT_LIMITS = { attachmentIdLength: 64, pathLength: 1024 } as const;
+export const SaveMessageAttachmentToolInputSchema = z.strictObject({
+  attachmentId: z.string().min(1).max(SAVE_MESSAGE_ATTACHMENT_LIMITS.attachmentIdLength),
+  /** The target file path. It includes the file name, so the file can get a new name. */
+  path: z.string().min(1).max(SAVE_MESSAGE_ATTACHMENT_LIMITS.pathLength),
+});
+export type SaveMessageAttachmentToolInput = z.infer<typeof SaveMessageAttachmentToolInputSchema>;
+export const SAVE_ATTACHMENT_RESULTS = ['saved', 'outside_writable', 'protected', 'exists', 'not_found', 'not_ready', 'failed'] as const;
+export type SaveAttachmentResult = (typeof SAVE_ATTACHMENT_RESULTS)[number];
+export interface SaveMessageAttachmentOutput {
+  toolName: typeof SAVE_MESSAGE_ATTACHMENT_TOOL_NAME;
+  attachmentId: string;
+  path: string;
+  result: SaveAttachmentResult;
+}
 export const McpInternalToolNameSchema = z.enum([
-  ...McpToolNameSchema.options, CODEX_ASSIST_TOOL_NAME, DELETE_FILES_TOOL_NAME,AGENT_ROOM_HISTORY_TOOL_NAME, LIST_SEND_TARGETS_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME,
-  GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, GET_CHAT_RULES_TOOL_NAME, SET_CHAT_RULES_TOOL_NAME, ...CHAT_NOTES_TOOL_NAMES, ...TODO_TOOL_NAMES, ...SCHEDULE_TOOL_NAMES, ...AGENT_TASK_TOOL_NAMES, ...CHAT_DOWNLOAD_FOLDER_TOOL_NAMES, ...EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME, ...REPLY_PLAN_TOOL_NAMES, ...AGENT_MEMORY_TOOL_NAMES, ...AGENT_WORKER_TOOL_NAMES,
+  ...McpToolNameSchema.options, CODEX_ASSIST_TOOL_NAME, DELETE_FILES_TOOL_NAME, SAVE_MESSAGE_ATTACHMENT_TOOL_NAME, AGENT_ROOM_HISTORY_TOOL_NAME, LIST_SEND_TARGETS_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME,
+  GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, GET_CHAT_RULES_TOOL_NAME, SET_CHAT_RULES_TOOL_NAME, ...CHAT_NOTES_TOOL_NAMES, ...TODO_TOOL_NAMES, ...SCHEDULE_TOOL_NAMES, ...AGENT_TASK_TOOL_NAMES, ...CHAT_DOWNLOAD_FOLDER_TOOL_NAMES, ...EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME, ...REPLY_PLAN_TOOL_NAMES, ...AGENT_MEMORY_TOOL_NAMES, ...AGENT_WORKER_TOOL_NAMES, ...ACP_BOT_TOOL_NAMES,
 ]);
 export type McpInternalToolName = z.infer<typeof McpInternalToolNameSchema>;
 
@@ -448,7 +477,7 @@ export type McpInternalToolName = z.infer<typeof McpInternalToolNameSchema>;
 export const MCP_READ_ONLY_INTERNAL_TOOL_NAMES: readonly McpInternalToolName[] = [
   ...McpToolNameSchema.options, 'query_agent_room_history', 'list_send_targets', 'read_message_attachment', 'get_summary_guide', 'get_chat_rules',
   'get_chat_notes', 'todo_list', 'list_schedules', 'task_list', 'task_get', 'task_events', 'list_chat_download_folders', 'search_memory', 'search_skills',
-  'wait_for_admin_reply', 'list_admin_replies', 'reply_plan', 'reply_item_skip', 'list_workers',
+  'wait_for_admin_reply', 'list_admin_replies', 'reply_plan', 'reply_item_skip', 'list_workers', 'get_acp_bot_registration',
 ];
 export const MCP_OUTSIDE_EFFECT_TOOL_NAMES: readonly McpInternalToolName[] =
   McpInternalToolNameSchema.options.filter((name) => !MCP_READ_ONLY_INTERNAL_TOOL_NAMES.includes(name));
@@ -498,7 +527,7 @@ export function decodeAgentRoomHistoryCursor(value: string): AgentRoomHistoryCur
   return encodeAgentRoomHistoryCursor(cursor) === value ? cursor : null;
 }
 
-export const AgentRoomHistoryProviderSchema = z.enum(['codex', 'claude']);
+export const AgentRoomHistoryProviderSchema = z.enum(['codex', 'claude', 'agy']);
 export const AgentRoomHistoryStatusSchema = z.enum(['queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted']);
 
 export const McpAgentRoomHistoryInputSchema = z.strictObject({

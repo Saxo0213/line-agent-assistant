@@ -291,7 +291,7 @@ export class HealthService {
       this.pool.query<{ provider: string }>("SELECT value #>> '{}' AS provider FROM app_settings WHERE key = 'default_provider'"),
       this.lineWorker?.status(),
     ]);
-    const providerStatuses: ProviderStatus[] = (['codex', 'claude'] as const).map((provider) => this.providerStatuses.get(provider)
+    const providerStatuses: ProviderStatus[] = (['codex', 'claude', 'agy'] as const).map((provider) => this.providerStatuses.get(provider)
       ?? { provider, status: 'unknown', detail: '尚未觀察 CLI 登入狀態；執行結果會反映實際可用性。' });
     const timestamp = new Date().toISOString();
     return {
@@ -320,7 +320,9 @@ export class HealthService {
         workerHealth ?? { name: 'lineWorker', status: control.rows[0]?.active_account_id ? 'ready' : 'stopped', message: null,
           lastSuccessAt: control.rows[0]?.active_account_id ? timestamp : null, restartCount: 0 },
         ...providerStatuses.map((provider) => ({ name: provider.provider,
-          status: provider.status === 'logged_in' ? 'ready' as const : provider.status === 'error' ? 'degraded' as const : 'stopped' as const,
+          // AGY has no login probe: an installed AGY (status unknown) is ready; its login shows in a run.
+          status: provider.status === 'logged_in' || (provider.provider === 'agy' && provider.status === 'unknown') ? 'ready' as const
+            : provider.status === 'error' ? 'degraded' as const : 'stopped' as const,
           message: provider.detail, lastSuccessAt: null, restartCount: 0 })),
       ],
     };

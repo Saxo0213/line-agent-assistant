@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { resolveLineTransport } from './account.js';
-import { ArchiveInboundEnvelopeSchema, InboundEnvelopeSchema } from './line.js';
+import { ArchiveInboundEnvelopeSchema, InboundEnvelopeSchema, TalkInboundEnvelopeSchema } from './line.js';
 import { LineWorkerCommandSchema, LineWorkerEventSchema, SQUARE_BATCH_MAX_ENVELOPES } from './worker-v2.js';
 
 const binding = { accountId: 'account-A', workerInstanceId: 'worker-1', controlEpoch: 7 };
@@ -141,13 +141,14 @@ it('correlates a physical send with transport owner, grant, operation, attempt, 
     requestId: 'send-1', status: 'unknown', messageId: null, error: 'TRANSPORT_OUTCOME_UNKNOWN' }).success).toBe(true);
 });
 
-it('accepts sendMedia only for direct and group chats with bounded size, name and hash', () => {
+it('accepts sendMedia only for direct, group and community chats with bounded size, name and hash', () => {
   const command = { type: 'sendMedia', ...binding, chatType: 'group', chatId: 'c1', requestId: 'media-1', kind: 'image',
     filePath: 'C:\\work\\a.png', fileName: 'a.png', sizeBytes: 10, sha256: 'a'.repeat(64), timeoutMs: 120_000,
     operationId: 'op-1', attemptId: 'attempt-1', effectPermit: 'permit-1' };
   expect(LineWorkerCommandSchema.safeParse(command).success).toBe(true);
   expect(LineWorkerCommandSchema.safeParse({ ...command, chatType: 'direct', kind: 'file', sizeBytes: 100 * 1024 * 1024 }).success).toBe(true);
-  for (const chatType of ['room', 'community', 'thread']) {
+  expect(LineWorkerCommandSchema.safeParse({ ...command, chatType: 'community', chatId: `m${'1'.repeat(32)}` }).success).toBe(true);
+  for (const chatType of ['room', 'thread']) {
     expect(LineWorkerCommandSchema.safeParse({ ...command, chatType }).success).toBe(false);
   }
   expect(LineWorkerCommandSchema.safeParse({ ...command, sizeBytes: 20 * 1024 * 1024 + 1 }).success).toBe(false);
@@ -438,6 +439,37 @@ describe('community (Square) receive protocol', () => {
   const batch = { type: 'squareBatch', ...binding, batchId: 'sq-1', tokenBefore: null, tokenAfter: 'token-1', envelopes: [envelope],
     titles: [{ chatId, title: 'Synthetic Community' }] };
 
+  it('keeps mention ranges and mention ids of one chat family, in both directions', () => {
+    const p = `p${'3'.repeat(32)}`;
+    const u = `u${'3'.repeat(32)}`;
+    const range = (userId: string) => ({ text: '@A', mentionRanges: [{ start: 0, end: 2, userId }] });
+    expect(InboundEnvelopeSchema.safeParse({ ...envelope, mentionIds: [p], ...range(p) }).success).toBe(true);
+    expect(InboundEnvelopeSchema.safeParse({ ...envelope, mentionIds: [p, u], ...range(u) }).success).toBe(false);
+    const talk = { ...envelope, chatType: 'group', chatId: `c${'1'.repeat(32)}`, senderId: `u${'2'.repeat(32)}` };
+    expect(InboundEnvelopeSchema.safeParse({ ...talk, mentionIds: [u], ...range(u) }).success).toBe(true);
+    expect(InboundEnvelopeSchema.safeParse({ ...talk, mentionIds: [p], ...range(p) }).success).toBe(false);
+    expect(InboundEnvelopeSchema.safeParse({ ...talk, mentionIds: [u, p], ...range(u) }).success).toBe(false);
+  });
+
+  it('requires senderMid for a community unsend only, refuses a community chat resource read, and bounds the unsend detail', () => {
+    const unsend = { type: 'unsendMessage', ...binding, chatType: 'community', chatId, requestId: 'u-1', messageId: '9', senderMid: senderId };
+    expect(LineWorkerCommandSchema.safeParse(unsend).success).toBe(true);
+    expect(LineWorkerCommandSchema.safeParse({ ...unsend, senderMid: undefined }).success).toBe(false);
+    expect(LineWorkerCommandSchema.safeParse({ ...unsend, chatType: 'group', chatId: `c${'1'.repeat(32)}` }).success).toBe(false);
+    expect(LineWorkerCommandSchema.safeParse({ ...unsend, chatType: 'group', chatId: `c${'1'.repeat(32)}`, senderMid: undefined }).success).toBe(true);
+    expect(LineWorkerCommandSchema.safeParse({ type: 'chatResourceRead', ...binding, chatType: 'community', chatId, requestId: 'r-1',
+      action: 'listAlbums', timeoutMs: 10_000 }).success).toBe(false);
+    const result = { type: 'unsendResult', ...binding, chatType: 'community', chatId, requestId: 'u-1', messageId: '9', status: 'failed',
+      error: 'LINE_SQUARE_REJECTED', detail: 'square:NOT_FOUND:3' };
+    expect(LineWorkerEventSchema.safeParse(result).success).toBe(true);
+    expect(LineWorkerEventSchema.safeParse({ ...result, detail: 'has space' }).success).toBe(false);
+  });
+
+  it('accepts a squareBatch title item without a title', () => {
+    const item = { chatId, squareMid: `s${'4'.repeat(32)}`, ownMemberMid: `p${'5'.repeat(32)}` };
+    expect(LineWorkerEventSchema.safeParse({ ...batch, titles: [item] }).success).toBe(true);
+  });
+
   it('accepts a community envelope with m and p ids and rejects a Talk id or a Talk chat type', () => {
     expect(ArchiveInboundEnvelopeSchema.safeParse(envelope).success).toBe(true);
     expect(ArchiveInboundEnvelopeSchema.safeParse({ ...envelope, senderName: 'Synthetic Member' }).success).toBe(true);
@@ -446,8 +478,16 @@ describe('community (Square) receive protocol', () => {
     expect(ArchiveInboundEnvelopeSchema.safeParse({ ...envelope, chatType: 'group' }).success).toBe(false);
   });
 
-  it('keeps community out of the writable envelope', () => {
-    expect(InboundEnvelopeSchema.safeParse(envelope).success).toBe(false);
+  it('accepts a community envelope in InboundEnvelopeSchema and refuses Square ids in a Talk envelope', () => {
+    expect(InboundEnvelopeSchema.safeParse(envelope).success).toBe(true);
+    expect(InboundEnvelopeSchema.safeParse({ ...envelope, mentionIds: [`p${'3'.repeat(32)}`],
+      text: '@A', mentionRanges: [{ start: 0, end: 2, userId: `p${'3'.repeat(32)}` }] }).success).toBe(true);
+    expect(InboundEnvelopeSchema.safeParse({ ...envelope, mentionIds: [`u${'3'.repeat(32)}`] }).success).toBe(false);
+    expect(InboundEnvelopeSchema.safeParse({ ...envelope, senderId: `u${'2'.repeat(32)}` }).success).toBe(false);
+    const talk = { ...envelope, chatType: 'group', chatId: `c${'1'.repeat(32)}` };
+    expect(InboundEnvelopeSchema.safeParse({ ...talk, senderId: `u${'2'.repeat(32)}` }).success).toBe(true);
+    expect(InboundEnvelopeSchema.safeParse(talk).success).toBe(false);
+    expect(TalkInboundEnvelopeSchema.safeParse(envelope).success).toBe(false);
   });
 
   it('accepts squareBatch with a null first token and bounds its arrays', () => {

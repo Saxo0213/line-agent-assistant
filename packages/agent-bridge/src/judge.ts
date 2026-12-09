@@ -1,4 +1,4 @@
-import type {AgentProvider} from '@line-agent/contracts';
+import type {AgentProvider,AgentToolPolicy} from '@line-agent/contracts';
 import type {AccountRef} from './child-environment.js';
 
 /** The fast model the Claude judge uses (`claude --model` alias for the latest Haiku). */
@@ -7,11 +7,15 @@ export const CLAUDE_JUDGE_MODEL='haiku';
 export const CODEX_JUDGE_REASONING_OVERRIDE='model_reasoning_effort="low"';
 export const JUDGE_DEFAULT_TIMEOUT_MS=20_000;
 
+/** The tool policy of an AGY judge run: no tool at all. The run also has no MCP server, and the bridge refuses every permission request. */
+export const AGY_JUDGE_TOOLS:AgentToolPolicy={localTools:false,fileRead:false,fileWrite:false,linkedReadDirs:[],projectDirs:[],workspaceRootDir:null,
+  level:'read_only',webTools:false,interactiveApproval:false,approvalMode:'none'};
+
 export interface JudgeRequest {
   provider:AgentProvider;
   /** The user turn. */
   prompt:string;
-  /** Standing instructions: Claude receives them as the system prompt, Codex as a leading block of the prompt. */
+  /** Standing instructions: Claude receives them as the system prompt, AGY as `_meta.antigravity.systemPrompt.append`, Codex as a leading block of the prompt. */
   systemPrompt:string;
   /** An app-managed empty directory; never a group folder or the Agent workspace. */
   workspacePath:string;

@@ -41,6 +41,7 @@ export const JAPANESE_DESKTOP_COPY_PART2: Partial<Record<keyof typeof ENGLISH_DE
   deny129: '✕ 拒否',
   allow130: '✓ 許可',
   logOutOfArg0Cli: '{arg0} CLI からログアウトしますか？',
+  agyLoginInTerminal: 'ターミナルで agy を実行して Google アカウントでログインしてください。',
   arg0StatusActionCompleted: '{arg0} の状態操作が完了しました。',
   arg0StatusActionFailed: '{arg0} の状態操作に失敗しました。',
   recheckArg0: '{arg0} を再確認',

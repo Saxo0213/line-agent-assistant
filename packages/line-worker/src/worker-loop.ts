@@ -33,6 +33,10 @@ export type SyncResult = Readonly<{ cursorAfter: TalkCursorV1Dto; operations: re
   unsends?: readonly Readonly<{ chatId: string; messageId: string; kind: 'self' | 'notified'; observedAt: string }>[] }>;
 /** One community (Square) event fetch: raw LINE events plus the tokens of the response (null when LINE gave none). */
 export type SquareSyncResult = Readonly<{ events: readonly unknown[]; syncToken: string | null; continuationToken: string | null }>;
+/** One `getSquareChat` read: the chat name, the community (s...) and this account's own member in it (p...). Each is null when LINE gave none. */
+export type SquareChatInfo = Readonly<{ title: string | null; squareMid: string | null; ownMemberMid: string | null }>;
+/** Chat types that a transport can write to. A transport that cannot write to a community refuses it explicitly. */
+type TransportConversation = { chatType: 'direct' | 'group' | 'room' | 'community'; chatId: string };
 export type FriendRelation = 'friend' | 'not_friend' | 'unknown';
 export type FriendRelationDiagnostic = Readonly<{ status: FriendRelation; error: string | null; failureKind?: ChatResourceFailureKind;
   upstreamStatus?: number; upstreamCode?: ChatResourceResponseCode }>;
@@ -102,11 +106,11 @@ export interface LineTransport {
   lastSyncHttpStatus?(): number | null;
   /** Optional: one community (Square) event fetch. A transport without it (CHROMEOS) gets no community step. */
   syncSquare?(request: Readonly<{ syncToken?: string; continuationToken?: string }>): Promise<SquareSyncResult>;
-  /** Optional: name of one community chat, or null when LINE gave none. */
-  getSquareChatTitle?(squareChatMid: string): Promise<string | null>;
+  /** Optional: one `getSquareChat` read of a community chat: its name, its community and this account's own member id. */
+  getSquareChatTitle?(squareChatMid: string): Promise<SquareChatInfo>;
   /** Optional: physical HTTP status of the last `syncSquare` attempt, or null when none was seen. */
   lastSquareHttpStatus?(): number | null;
-  history(conversation: { chatType: 'direct' | 'group' | 'room'; chatId: string },
+  history(conversation: TransportConversation,
     cursor: HistoryCursorV1 | null, limit: number): Promise<readonly unknown[]>;
   readChatResource?(command: ChatResourceReadCommand, options: Readonly<{ signal: AbortSignal }>): Promise<Readonly<{
     nextCursor?: string | null; notes?: readonly unknown[]; note?: unknown; albums?: readonly unknown[];
@@ -117,14 +121,15 @@ export interface LineTransport {
     options: Readonly<{ signal: AbortSignal; maxBytes: number; identity: AttachmentDownloadIdentity }>): Promise<{
       name: string | null; source: AsyncIterable<Uint8Array>;
     }>;
-  send(conversation: { chatType: 'direct' | 'group' | 'room'; chatId: string }, text: string,
+  send(conversation: TransportConversation, text: string,
     replyToMessageId: string | null, lease: ControlLease, manual?: boolean, mentions?: readonly OutgoingMention[]): Promise<{ messageId: string }>;
   /** Optional: transports without media support leave it undefined and the loop denies the command. */
-  sendMedia?(conversation: { chatType: 'direct' | 'group'; chatId: string },
-    media: Readonly<{ kind: 'image' | 'file'; bytes: Buffer; fileName: string }>, lease: ControlLease, manual?: boolean): Promise<{ messageId: string }>;
-  react(conversation: { chatType: 'direct' | 'group' | 'room'; chatId: string }, messageId: string,
+  sendMedia?(conversation: { chatType: 'direct' | 'group' | 'community'; chatId: string },
+    media: Readonly<{ kind: 'image' | 'file'; bytes: Buffer; fileName: string }>, lease: ControlLease, manual?: boolean): Promise<{ messageId: string | null }>;
+  react(conversation: TransportConversation, messageId: string,
     reaction: Extract<LineWorkerCommand, { type: 'reactMessage' }>['reaction'], lease: ControlLease): Promise<void>;
-  unsend?(conversation: { chatType: 'direct' | 'group' | 'room'; chatId: string }, messageId: string, lease: ControlLease): Promise<void>;
+  /** `senderMid` (Square member MID) is set for a community: the transport unsends only an own message. */
+  unsend?(conversation: TransportConversation, messageId: string, lease: ControlLease, senderMid?: string): Promise<void>;
   checkFriendRelation(targetMid: string, lease: ControlLease, signal?: RelationCancellation): Promise<FriendRelation>;
   checkFriendRelationDiagnostic?(targetMid: string, lease: ControlLease, signal?: RelationCancellation): Promise<FriendRelationDiagnostic>;
   /** Optional: the relation read of the APK (`getContactsV3`). Only the linejs Client engine has it; the loop answers RELATION_STATUS_UNAVAILABLE when it is absent. */
@@ -207,6 +212,16 @@ export function mediaFailureDetail(error: unknown): string | undefined {
   return [stage, boundedErrorClass(error), boundedErrorNumber(error)].filter((part) => part !== undefined).join(':');
 }
 
+/**
+ * A community write that LINE refused: the outcome is known, so it is a failure. The code is stable; the detail keeps the
+ * upstream SquareErrorCode name and number (`square:NAME:CODE`), never LINE text.
+ */
+function squareRejectionFailure(error: unknown): { code: 'LINE_SQUARE_REJECTED'; detail: string } | null {
+  if (!isLineSquareRejection(error)) return null;
+  const detail = ['square', error.upstreamName ?? 'UNKNOWN', ...(error.upstreamCode === undefined ? [] : [String(error.upstreamCode)])].join(':');
+  return { code: 'LINE_SQUARE_REJECTED', detail };
+}
+
 class MediaFileError extends Error {
   constructor(readonly code: 'FILE_CHANGED' | 'FILE_UNREADABLE') { super(code); }
 }
@@ -274,6 +289,9 @@ export class LineWorkerLoop {
   #squarePagesInRow = 0;
   // True from a fetch without a token until a page without a continuation token: those pages hold old events.
   #squareHistoryChain = false;
+  // True from the start of this worker instance until the first fetch that reaches the end of the queue (a page without a continuation
+  // token). Every squareBatch in that time holds events that were queued before this instance started: it carries `startup: true`.
+  #squareStartup = true;
   #squarePending: { batchId: string; tokenAfter: string; nextDelayMs: number; event: LineWorkerEvent } | undefined;
   #squareLastAcked: { batchId: string; tokenAfter: string } | undefined;
   #squareFailures = 0;
@@ -1111,6 +1129,9 @@ export class LineWorkerLoop {
       { accountId: this.#binding!.accountId, source: this.#squareHistoryChain ? 'history' : 'live' });
     // The last page of the first-run chain is still old; later pages are live.
     if (result.continuationToken === null) this.#squareHistoryChain = false;
+    // The batch of the fetch that reaches the end of the queue is still a startup batch; the next fetch is not.
+    const startup = this.#squareStartup;
+    if (result.continuationToken === null) this.#squareStartup = false;
     for (const key of Object.keys(counts) as (keyof typeof counts)[]) this.#squareCounts[key] += counts[key];
     this.#squareContinuation = result.continuationToken;
     let delayMs = SQUARE_IDLE_MS;
@@ -1126,14 +1147,15 @@ export class LineWorkerLoop {
     const titles = await this.#squareTitles(envelopes, generation);
     if (generation !== this.#squareGeneration) return SQUARE_IDLE_MS;
     const event = LineWorkerEventSchema.parse({ type: 'squareBatch', ...this.#identity(), batchId: randomUUID(), tokenBefore, tokenAfter,
-      envelopes, ...(titles.length > 0 ? { titles } : {}) });
+      envelopes, ...(titles.length > 0 ? { titles } : {}), ...(startup ? { startup: true } : {}) });
     this.#squarePending = { batchId: (event as { batchId: string }).batchId, tokenAfter, nextDelayMs: delayMs, event };
     await this.#emit(event);
     return delayMs;
   }
   /** Chat names, at most one read per chat id in this worker session. A failed read gives no title; it does not stop the batch. */
-  async #squareTitles(envelopes: readonly Readonly<{ chatId: string }>[], generation: number): Promise<{ chatId: string; title: string }[]> {
-    const titles: { chatId: string; title: string }[] = [];
+  async #squareTitles(envelopes: readonly Readonly<{ chatId: string }>[], generation: number):
+    Promise<{ chatId: string; title?: string; squareMid?: string; ownMemberMid?: string }[]> {
+    const titles: { chatId: string; title?: string; squareMid?: string; ownMemberMid?: string }[] = [];
     const read = this.#transport.getSquareChatTitle?.bind(this.#transport);
     if (!read) return titles;
     let asked = 0;
@@ -1143,10 +1165,17 @@ export class LineWorkerLoop {
       this.#squareTitlesAsked.add(chatId);
       asked += 1;
       try {
-        const title = await read(chatId);
+        const info = await read(chatId);
         if (generation !== this.#squareGeneration) return [];
-        const clean = typeof title === 'string' ? title.replaceAll('\0', '�').trim().slice(0, 256) : '';
-        if (clean.length > 0) titles.push({ chatId, title: clean });
+        const clean = typeof info.title === 'string' ? info.title.replaceAll('\0', '�').trim().slice(0, 256) : '';
+        // The ids are checked by the batch schema. A value of another shape is dropped here, so it cannot fail the batch.
+        const squareMid = typeof info.squareMid === 'string' && /^s[0-9a-f]{32}$/.test(info.squareMid) ? info.squareMid : undefined;
+        const ownMemberMid = typeof info.ownMemberMid === 'string' && /^p[0-9a-f]{32}$/.test(info.ownMemberMid) ? info.ownMemberMid : undefined;
+        // A chat without a name still gives its community id and own member id.
+        if (clean.length > 0 || squareMid !== undefined || ownMemberMid !== undefined) {
+          titles.push({ chatId, ...(clean.length > 0 ? { title: clean } : {}), ...(squareMid === undefined ? {} : { squareMid }),
+            ...(ownMemberMid === undefined ? {} : { ownMemberMid }) });
+        }
       } catch { /* No title for this chat. */ }
     }
     return titles;
@@ -1255,6 +1284,8 @@ export class LineWorkerLoop {
     }
   }
   async #history(command: Extract<LineWorkerCommand, { type: 'history' }>): Promise<void> {
+    // A community has no history read: its messages arrive only through the Square event stream.
+    if (command.chatType === 'community') throw new EffectDeniedError('community history is not supported');
     const cursor = command.cursor === null ? null : decodeHistoryCursor(command.cursor);
     if (cursor && (cursor.accountId !== command.accountId || cursor.chatType !== command.chatType ||
       cursor.chatId !== command.chatId)) throw new Error('history cursor conversation mismatch');
@@ -1286,6 +1317,8 @@ export class LineWorkerLoop {
       await fail('WORKER_NOT_ACTIVE'); return;
     }
     if (!this.#ownMid) { await fail('NOT_LOGGED_IN'); return; }
+    // Notes and albums are Talk only: a community has neither.
+    if ((command.chatType as string) === 'community') { await fail('UNSUPPORTED'); return; }
     if (!this.#transport.readChatResource) { await fail('UNSUPPORTED'); return; }
     if (this.#activeChatResourceReads.size >= 4 || this.#activeChatResourceReads.has(command.requestId)) { await fail('QUEUE_FULL'); return; }
     const controller = new AbortController();
@@ -1341,6 +1374,8 @@ export class LineWorkerLoop {
     let acquired = false;
     let stage: 'PREPARE' | 'LINE_DOWNLOAD' | 'STORE' = 'PREPARE';
     try {
+      // C1: a community attachment has no download path yet (C5). Refuse it before any LINE request.
+      if (command.chatType === 'community') throw new SafeAttachmentError('ATTACHMENT_EFFECT_DENIED');
       if (this.#connectionSuspended) throw new SafeAttachmentError(SUSPENDED);
       await this.#acquireDownload(controller.signal);
       acquired = true;
@@ -1488,10 +1523,12 @@ export class LineWorkerLoop {
     } catch (error) {
       const denied = error instanceof EffectDeniedError;
       const rejected = isLineServerRejection(error);
+      const square = squareRejectionFailure(error);
       await this.#emit({ type: 'sendResult', ...identity, requestId: command.requestId,
         operationId: command.operationId, attemptId: command.attemptId,
-        status: denied || rejected ? 'failed' : 'unknown', messageId: null,
-        error: denied ? 'SIDE_EFFECT_DENIED' : rejected ? error.code : 'TRANSPORT_OUTCOME_UNKNOWN' });
+        status: denied || rejected || square ? 'failed' : 'unknown', messageId: null,
+        error: denied ? 'SIDE_EFFECT_DENIED' : rejected ? error.code : square ? square.code : 'TRANSPORT_OUTCOME_UNKNOWN',
+        ...(!denied && !rejected && square ? { detail: square.detail } : {}) });
     } finally {
       this.#sending = false;
     }
@@ -1539,6 +1576,11 @@ export class LineWorkerLoop {
       await result('failed', null, 'LOCAL_ROUTE_DENIED');
       return;
     }
+    // linejs has no community file send. Refuse it before the file is read and before any permit is used.
+    if (command.chatType === 'community' && command.kind !== 'image') {
+      await result('failed', null, 'COMMUNITY_SEND_UNSUPPORTED');
+      return;
+    }
     const sendMedia = this.#transport.sendMedia?.bind(this.#transport);
     const manual = command.manualSend === true;
     const permittedMode = this.#binding!.mode === 'ACTIVE_CONTROL' || (manual && this.#binding!.mode === 'MONITOR_ONLY');
@@ -1581,6 +1623,10 @@ export class LineWorkerLoop {
         else if (outcome.error instanceof EffectDeniedError) await result('failed', null, 'SIDE_EFFECT_DENIED', mediaFailureDetail(outcome.error));
         else if (outcome.error instanceof MediaUploadFailedError) await result('failed', null, 'UPLOAD_FAILED', outcome.error.detail);
         else if (isLineServerRejection(outcome.error)) await result('failed', null, outcome.error.code, mediaFailureDetail(outcome.error));
+        else if (squareRejectionFailure(outcome.error)) {
+          const square = squareRejectionFailure(outcome.error)!;
+          await result('failed', null, square.code, square.detail);
+        }
         else await result('unknown', null, 'TRANSPORT_OUTCOME_UNKNOWN');
       } finally {
         if (timer !== undefined) clearTimeout(timer);
@@ -1595,24 +1641,27 @@ export class LineWorkerLoop {
     const identity = this.#identity();
     if (this.#binding!.mode !== 'ACTIVE_CONTROL' || this.#revoked || this.#authInvalidated
       || !await this.#validateLease(identity)) return;
-    const prefix = { direct: 'u', group: 'c', room: 'r' }[command.chatType];
+    const prefix = { direct: 'u', group: 'c', room: 'r', community: 'm' }[command.chatType];
     if (!command.chatId.startsWith(prefix)) return;
+    // linejs has no community cancel-reaction method. UNDO is not sent to a community.
+    if (command.chatType === 'community' && command.reaction === 'UNDO') return;
     await this.#withTransportCall(() => this.#transport.react({ chatType: command.chatType, chatId: command.chatId },
       command.messageId, command.reaction, identity));
   }
 
   async #unsendMessage(command: Extract<LineWorkerCommand, { type: 'unsendMessage' }>): Promise<void> {
     const identity = this.#identity();
-    const failed = async (status: 'failed' | 'unknown', error: string) => this.#emit({
+    const failed = async (status: 'failed' | 'unknown', error: string, detail?: string) => this.#emit({
       type: 'unsendResult', ...identity, chatType: command.chatType, chatId: command.chatId,
       requestId: command.requestId, messageId: command.messageId, status, error,
+      ...(detail === undefined ? {} : { detail }),
     });
     const binding = this.#binding!;
     if (!this.#transport.unsend || !this.#ownMid || (binding.mode !== 'ACTIVE_CONTROL' && binding.mode !== 'MONITOR_ONLY')
       || this.#revoked || this.#authInvalidated || this.#credentialSwapPending || this.#transportQuarantined || this.#sending) {
       await failed('failed', 'SIDE_EFFECT_DENIED'); return;
     }
-    const prefix = { direct: 'u', group: 'c', room: 'r' }[command.chatType];
+    const prefix = { direct: 'u', group: 'c', room: 'r', community: 'm' }[command.chatType];
     if (!command.chatId.startsWith(prefix)) { await failed('failed', 'SIDE_EFFECT_DENIED'); return; }
     this.#sending = true;
     try {
@@ -1621,14 +1670,17 @@ export class LineWorkerLoop {
         || !leaseValid || this.#credentialSwapPending || this.#transportQuarantined) {
         await failed('failed', 'SIDE_EFFECT_DENIED'); return;
       }
-      await this.#withTransportCall(() => this.#transport.unsend!({ chatType: command.chatType, chatId: command.chatId }, command.messageId, identity));
+      await this.#withTransportCall(() => this.#transport.unsend!({ chatType: command.chatType, chatId: command.chatId }, command.messageId, identity,
+        command.senderMid));
       await this.#emit({ type: 'unsendResult', ...identity, chatType: command.chatType, chatId: command.chatId,
         requestId: command.requestId, messageId: command.messageId, status: 'unsent', error: null });
     } catch (error) {
       const denied = error instanceof EffectDeniedError;
       const rejected = isLineServerRejection(error);
-      await failed(denied || rejected ? 'failed' : 'unknown', denied ? 'SIDE_EFFECT_DENIED'
-        : rejected ? error.code : 'TRANSPORT_OUTCOME_UNKNOWN');
+      const square = squareRejectionFailure(error);
+      await failed(denied || rejected || square ? 'failed' : 'unknown', denied ? 'SIDE_EFFECT_DENIED'
+        : rejected ? error.code : square ? square.code : 'TRANSPORT_OUTCOME_UNKNOWN',
+        !denied && !rejected && square ? square.detail : undefined);
     } finally { this.#sending = false; }
   }
 

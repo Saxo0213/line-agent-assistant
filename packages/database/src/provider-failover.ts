@@ -5,7 +5,9 @@
  * State transitions return a new object. They never change their input.
  */
 
-export type FailoverProvider = 'claude' | 'codex';
+export type FailoverProvider = 'claude' | 'codex' | 'agy';
+/** The order in which a provider is tried after the preferred one: Claude, Codex, AGY. The preferred provider is skipped. */
+export const FAILOVER_PROVIDER_ORDER: readonly FailoverProvider[] = ['claude', 'codex', 'agy'];
 export type FailureKind = 'quota_exhausted' | 'transient_rate_limit' | 'non_quota' | 'unknown';
 export type FailureClass = 'quota_exhausted' | 'transient_rate_limit' | 'non_quota';
 
@@ -221,8 +223,8 @@ export function routeNext(input: RouteInput): RouteDecision {
   if (input.failover.loadError) return { kind: 'no_available_source' };
   const ordered: RouteCandidate[] = [];
   const seen = new Set<string>();
-  const other: FailoverProvider = input.preferredProvider === 'claude' ? 'codex' : 'claude';
-  for (const provider of [input.preferredProvider, other]) {
+  const others = FAILOVER_PROVIDER_ORDER.filter((provider) => provider !== input.preferredProvider);
+  for (const provider of [input.preferredProvider, ...others]) {
     const preferredDefault = input.candidates.find((candidate) => candidate.provider === provider && candidate.isDefault);
     if (preferredDefault) {
       seen.add(preferredDefault.sourceId);

@@ -2,6 +2,7 @@ import { safeErrorTextFor, desktopTextFor, callSummaryFor, generatedPreviewFor, 
 import { buildOutgoingMentions, filterMentionMembers, findMentionQuery, insertMention, mentionDisplayName, reconcileMentionRecords, type MentionMember, type MentionRecord } from '../mention-composer.js';
 import type { Locale } from '../../locale.js';
 import { AgentStatusMarker } from '../AgentStatusMarker.js';
+import { providerLabel } from '../providerLabel.js';
 import { MessageReactions } from './MessageReactions.js';
 import { MessageReactionPicker } from './MessageReactionPicker.js';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -1209,7 +1210,7 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
         <AvatarWithTypeBadge chatType={item.localOnly ? undefined : item.chatType}>{item.localOnly ? <AvatarPlaceholder kind="person" className="conversation-avatar" /> : <LineMediaImage api={api} enabled={item.avatarAvailable === true} target={{ type: 'conversation', accountId: item.accountId, chatType: item.chatType, chatId: item.chatId }} fallbackKind={item.chatType === 'direct' ? 'person' : 'group'} className="conversation-avatar" />}</AvatarWithTypeBadge>
         <span className="conversation-copy">
           <span className="conversation-title-line"><strong>{title}</strong><ConversationTime timestamp={item.latestMessageAt} /></span>
-          <span className="list-row-sub">{(() => { const preview = item.localOnly ? desktopText('chatWithArg0', { arg0: item.defaultProvider === 'codex' ? 'Codex' : 'Claude' }) : generatedPreviewFor(locale, item.latestMessageDisplay, item.latestMessagePreview).trim() || (item.latestAttachmentStatus ? desktopText('attachments') : desktopText('noMessagesYet')); return <ListPreview api={api} chat={item.localOnly ? null : item} preview={preview} />; })()}{item.unreadCount > 0 && <b className="unread" aria-label={desktopText('arg0Unread', { arg0: item.unreadCount })}>{unreadBadgeText(item.unreadCount)}</b>}</span>
+          <span className="list-row-sub">{(() => { const preview = item.localOnly ? desktopText('chatWithArg0', { arg0: providerLabel(item.defaultProvider) }) : generatedPreviewFor(locale, item.latestMessageDisplay, item.latestMessagePreview).trim() || (item.latestAttachmentStatus ? desktopText('attachments') : desktopText('noMessagesYet')); return <ListPreview api={api} chat={item.localOnly ? null : item} preview={preview} />; })()}{item.unreadCount > 0 && <b className="unread" aria-label={desktopText('arg0Unread', { arg0: item.unreadCount })}>{unreadBadgeText(item.unreadCount)}</b>}</span>
         </span>
       </button>; })}{!filtered.length && <p className="empty">{desktopText('noMessagesYetAfterLineLoginNewMessagesAre')}</p>}</div></div>}
     </section>

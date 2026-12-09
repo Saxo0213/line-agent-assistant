@@ -33,19 +33,26 @@ export const FREE_MODE_DEFAULT_MINUTES = 5;
 export const FREE_MODE_MIN_MINUTES = 1;
 export const FREE_MODE_MAX_MINUTES = 120;
 
-export type FreeCommand = { type: 'free'; action: 'on'; minutes: number } | { type: 'free'; action: 'off' } | { type: 'free_range' };
+/** `whitelist`: the free-mode batch takes admin and whitelisted senders. `all`: it takes every member. */
+export type FreeAudience = 'whitelist' | 'all';
 
-/** Parses `/free`, `/free N` and `/free off` (already trimmed, mention removed). Anything else is not a free command. */
+export type FreeCommand = { type: 'free'; action: 'on'; minutes: number; audience: FreeAudience } | { type: 'free'; action: 'off' } | { type: 'free_range' };
+
+/**
+ * Parses `/free`, `/free N`, `/free off`, `/freeAll` and `/freeAll N` (already trimmed, mention removed; case-insensitive).
+ * `/free` sets the audience `whitelist`; `/freeAll` sets `all`. Anything else is not a free command.
+ */
 export function parseFreeCommand(text: string): FreeCommand | null {
-  const match = /^\/free(?:\s+([\s\S]*))?$/i.exec(text.trim());
+  const match = /^\/free(all)?(?:\s+([\s\S]*))?$/i.exec(text.trim());
   if (!match) return null;
-  const argument = (match[1] ?? '').trim();
-  if (argument === '') return { type: 'free', action: 'on', minutes: FREE_MODE_DEFAULT_MINUTES };
+  const audience: FreeAudience = match[1] ? 'all' : 'whitelist';
+  const argument = (match[2] ?? '').trim();
+  if (argument === '') return { type: 'free', action: 'on', minutes: FREE_MODE_DEFAULT_MINUTES, audience };
   if (argument.toLowerCase() === 'off') return { type: 'free', action: 'off' };
   if (!/^\d{1,6}$/.test(argument)) return { type: 'free_range' };
   const minutes = Number(argument);
   return minutes >= FREE_MODE_MIN_MINUTES && minutes <= FREE_MODE_MAX_MINUTES
-    ? { type: 'free', action: 'on', minutes } : { type: 'free_range' };
+    ? { type: 'free', action: 'on', minutes, audience } : { type: 'free_range' };
 }
 
 /** Fixed prompt for a group message that is only the Agent mention. */
@@ -114,9 +121,9 @@ const HELP_COMMAND_PATTERN = /^(?:\/help|\/說明|\/指令)$/i;
  */
 export const KNOWN_SLASH_COMMANDS: ReadonlySet<string> = new Set([
   '/stop', '/new', '/status', '/help', '/說明', '/指令', '/quota', '/額度', '/ver', '/版本',
-  '/agent', '/model', '/free', '/folder', '/persona', '/rules', '/權限', '/permissions',
+  '/agent', '/model', '/free', '/freeall', '/folder', '/persona', '/rules', '/權限', '/permissions',
   '/update', '/更新', '/qr', '/adduser', '/新增使用者', '/待辦', '/todo', '/learn',
-  '/擴充', '/ex', '/ext', '/extension',
+  '/擴充', '/ex', '/ext', '/extension', '/bot',
 ]);
 
 /**
@@ -314,7 +321,7 @@ export type TriggerDecision =
 
 /** Bare `/agent claude|codex|default` (already trimmed, mention removed); anything with content is a prompt instead. */
 export function parseAgentSwitch(text: string): { provider: AgentProvider | 'default' } | null {
-  const match = /^\/agent\s+(codex|claude|default)\s*$/i.exec(text.trim());
+  const match = /^\/agent\s+(codex|claude|agy|default)\s*$/i.exec(text.trim());
   return match ? { provider: match[1]!.toLowerCase() as AgentProvider | 'default' } : null;
 }
 
@@ -435,7 +442,7 @@ function routeNormalTrigger(envelope: InboundEnvelope, context: TriggerContext):
  * `/agent codex <text>` or `/agent claude <text>` (the text may be empty): the provider and the text without the prefix.
  * Null when the text has no such prefix. The routing and the conversation Session use this one parser.
  */
-export function parseAgentPromptPrefix(text: string): { provider: 'codex' | 'claude'; prompt: string } | null {
-  const command = /^\/agent\s+(codex|claude)(?:\s+([\s\S]*))?$/i.exec(text.trim());
-  return command ? { provider: command[1]!.toLowerCase() as 'codex' | 'claude', prompt: (command[2] ?? '').trim() } : null;
+export function parseAgentPromptPrefix(text: string): { provider: AgentProvider; prompt: string } | null {
+  const command = /^\/agent\s+(codex|claude|agy)(?:\s+([\s\S]*))?$/i.exec(text.trim());
+  return command ? { provider: command[1]!.toLowerCase() as AgentProvider, prompt: (command[2] ?? '').trim() } : null;
 }

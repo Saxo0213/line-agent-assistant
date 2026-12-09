@@ -1,4 +1,4 @@
-import type { AgentProvider } from '@line-agent/contracts';
+import type { AgentCliProvider, AgentProvider } from '@line-agent/contracts';
 import { routeKeyFor, routeNext, type RouteCandidate, type RouteDecision, type SessionKey, type SessionRoute } from '@line-agent/database';
 import { resolveChatProvider } from './default-provider.js';
 
@@ -8,7 +8,7 @@ export type { RouteDecision };
 /** One CLI account source as the router needs it (AccountSourceService.list satisfies it). */
 export interface FailoverSourceRow {
   id: string;
-  provider: AgentProvider;
+  provider: AgentCliProvider;
   fallbackEnabled: boolean;
   isDefault: boolean;
   /** Position in the normalized fallback rotation; null outside the rotation. */
@@ -34,6 +34,11 @@ export interface ProviderFailoverDependencies {
     getConversationAgent(key: { accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string }): Promise<{ provider: AgentProvider | null } | null>;
   };
   sources: { list(): Promise<FailoverSourceRow[]> };
+  /**
+   * The status of AGY. AGY has no account source, so the router adds one candidate with the source id `agy`. Without this dependency the
+   * candidate list has no AGY. The status says whether AGY is installed and logged in; `limited` says that a limit failure keeps AGY out.
+   */
+  agy?: { status(): Promise<FailoverSourceRow['status']>; limited?(): boolean };
   quota: { list(): Promise<Array<{ sourceId: string; blocked: boolean }>> };
   agents: { getRoute(routeKey: string): Promise<Pick<SessionRoute, 'provider' | 'sourceId'> | null> };
 }
@@ -74,6 +79,12 @@ export class ProviderFailoverService {
         // CTA status.is_none_or: no cached status counts as available.
         available: row.status !== 'logged_out' && row.status !== 'not_installed' && row.status !== 'error' }))
       .filter((candidate) => !excluded.has(candidate.sourceId));
+    // AGY: one candidate without an account source. It is the last provider in the order Claude, Codex, AGY.
+    if (this.dependencies.agy && !excluded.has('agy')) {
+      const status = await this.dependencies.agy.status().catch(() => 'unknown' as const);
+      candidates.push({ provider: 'agy', sourceId: 'agy', isDefault: true,
+        available: status !== 'logged_out' && status !== 'not_installed' && status !== 'error' && this.dependencies.agy.limited?.() !== true });
+    }
     // CTA route_session_excluding: a retry that has no candidate left is exhausted, not "no source".
     if (candidates.length === 0 && excluded.size > 0) return { kind: 'all_sources_exhausted' };
     const order = rows.filter((row) => row.order !== null).sort((a, b) => a.order! - b.order!).map((row) => row.id);

@@ -1,5 +1,5 @@
 import type { DistillTarget } from '@line-agent/database';
-import { parseResidentKey, type ResidentIdentity } from '../agent-resident.js';
+import { parseResidentKey, type ResidentIdentity, type ResidentProvider } from '../agent-resident.js';
 
 /** The part of the reap event of a resident process that the handler reads. */
 export interface ReapedResident {
@@ -13,8 +13,8 @@ export interface ReapedResident {
 export interface ResidentReapDeps {
   /** The Auto-Slim reason of the reaped process (its Turn count or transcript size is over the limit), or undefined. */
   slimReason(reaped: ReapedResident): string | undefined;
-  /** Forgets the stored provider session id of the chat at this generation. True when it was cleared. */
-  clearExternalSession(identity: ResidentIdentity, generation: number, capturedSessionId: string): Promise<boolean>;
+  /** Forgets the stored provider session id of the chat at this generation (of the provider of the resident). True when it was cleared. */
+  clearExternalSession(identity: ResidentIdentity, generation: number, capturedSessionId: string, provider: ResidentProvider): Promise<boolean>;
   /** The checkpoint ran: the cooldown of the next checkpoint of the chat starts. */
   checkpointExecuted(identity: ResidentIdentity, nowMs: number): void;
   /** Distills the Turns that were not distilled yet. */
@@ -25,10 +25,10 @@ export interface ResidentReapDeps {
 }
 
 /** The distill target of a reaped resident: a direct chat, or the Agent room. A group chat has no Turns and no memory principal: null. */
-export function distillTargetOfResident(identity: ResidentIdentity, generation: number): DistillTarget | null {
-  if (identity[0] === 'ui') return { kind: 'room', provider: 'claude', generation };
+export function distillTargetOfResident(identity: ResidentIdentity, generation: number, provider: ResidentProvider = 'claude'): DistillTarget | null {
+  if (identity[0] === 'ui') return { kind: 'room', provider, generation };
   if (identity[1] !== 'direct') return null;
-  return { kind: 'chat', chatId: identity[2], provider: 'claude', generation };
+  return { kind: 'chat', chatId: identity[2], provider, generation };
 }
 
 /**
@@ -44,11 +44,11 @@ export async function handleResidentReaped(reaped: ReapedResident, deps: Residen
   const slim = deps.slimReason(reaped);
   const checkpointRequested = reaped.checkpointRequested !== undefined;
   if ((slim !== undefined || checkpointRequested) && reaped.capturedSessionId !== undefined) {
-    const cleared = await deps.clearExternalSession(parsed.identity, parsed.generation, reaped.capturedSessionId);
+    const cleared = await deps.clearExternalSession(parsed.identity, parsed.generation, reaped.capturedSessionId, parsed.provider);
     if (slim !== undefined) deps.audit(`auto_slim:${slim}:${cleared ? 'cleared' : 'kept'}`);
     if (checkpointRequested) deps.audit(`checkpoint:${cleared ? 'cleared' : 'kept'}`);
   }
   if (checkpointRequested) deps.checkpointExecuted(parsed.identity, deps.now());
-  const target = distillTargetOfResident(parsed.identity, parsed.generation);
+  const target = distillTargetOfResident(parsed.identity, parsed.generation, parsed.provider);
   if (target) await deps.distill(target);
 }

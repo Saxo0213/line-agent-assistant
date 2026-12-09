@@ -4,7 +4,9 @@ import { DELETE_FILE_RESULTS, DELETE_FILES_TOOL_NAME, type DeleteFileResult, typ
 import { isProtectedChatFolderPath } from './agent-member-permission.js';
 
 /** A folder that the job may write. `chatFolder` is true for the chat folder of the job: the protected paths of the write tools apply there. */
-export interface WritableFolder { path: string; chatFolder: boolean }
+export interface WritableFolder { path: string; chatFolder: boolean;
+  /** Paths inside the folder that are not writable (a free-mode job: `<chat folder>\附件`). A file equal to or inside one is refused. */
+  blockedPaths?: readonly string[] }
 
 /** Moves one file to the Recycle Bin (Electron `shell.trashItem`). A test gives a fake. It must never unlink. */
 export type TrashItem = (path: string) => Promise<void>;
@@ -33,9 +35,15 @@ export async function deleteFilesInFolders(input: { paths: readonly string[]; wr
   /** Checked before each file effect. When it returns true, no further file is deleted: each remaining file gets `failed`. */
   shouldStop?: () => boolean }): Promise<DeleteFilesOutput> {
   const roots: Array<{ real: string; chatFolder: boolean }> = [];
+  const blocked: string[] = [];
   for (const folder of input.writableFolders) {
-    try { roots.push({ real: await realpath(folder.path), chatFolder: folder.chatFolder }); } catch { /* A folder that cannot be resolved is not writable. */ }
+    try { roots.push({ real: await realpath(folder.path), chatFolder: folder.chatFolder }); } catch { continue; /* A folder that cannot be resolved is not writable. */ }
+    for (const path of folder.blockedPaths ?? []) {
+      // A blocked path that does not exist holds no file; its own spelling still blocks it.
+      try { blocked.push(await realpath(path)); } catch { blocked.push(path); }
+    }
   }
+  const isBlocked = (real: string): boolean => blocked.some((path) => comparable(path) === comparable(real) || isInsideFolder(path, real));
   // The protected list of the write tools (agent-member-permission.ts) applies to a file inside a chat folder.
   const isProtected = (real: string): boolean => roots.some((root) => root.chatFolder && isInsideFolder(root.real, real)
     && isProtectedChatFolderPath(relative(root.real, real).split(sep)));
@@ -48,7 +56,7 @@ export async function deleteFilesInFolders(input: { paths: readonly string[]; wr
     const earlier = decided.get(key);
     if (earlier !== undefined) return earlier;
     let result: DeleteFileResult;
-    if (!roots.some((root) => isInsideFolder(root.real, real))) result = 'outside_writable';
+    if (!roots.some((root) => isInsideFolder(root.real, real)) || isBlocked(real)) result = 'outside_writable';
     else if (isProtected(real)) result = 'protected';
     else {
       try {

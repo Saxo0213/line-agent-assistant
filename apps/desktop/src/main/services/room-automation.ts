@@ -25,7 +25,8 @@ export class RoomAutomationService implements RoomControlHandler {
 
   /** Answers a group/room mention of a sender that the Agent does not serve, by the auto-reply rules. */
   async respond(envelope: InboundEnvelope, body: string): Promise<void> {
-    if (envelope.chatType === 'direct') return;
+    // The community guard stays until a caller needs the auto-reply rules in a community: LineService does not call it for one.
+    if (envelope.chatType === 'direct' || envelope.chatType === 'community') return;
     if (!await this.transport.isAgentAccount(envelope.accountId)) return;
     const key: RoomActivationScope = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
     const settings: AutoResponderSettings = await this.autoresponders.get();

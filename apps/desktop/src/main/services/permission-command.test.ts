@@ -101,7 +101,7 @@ class FakeRepository {
       if ((rule?.version ?? 0) !== input.expectedVersion) throw new AgentPermissionError('PERMISSION_VERSION_CONFLICT', 'changed');
       const effect = input.effect as 'ALLOW' | 'DENY';
       if (rule) { rule.effect = effect; rule.version += 1; return rule.version; }
-      this.state.rules.push({ subject: { kind: 'USER', mid: input.subject.mid }, chatType: input.chatType, chatId: input.chatId,
+      this.state.rules.push({ subject: { kind: 'USER', mid: input.subject.mid }, chatType: input.chatType as 'direct' | 'group' | 'room', chatId: input.chatId,
         permission: input.permission, effect, version: 1 });
       return 1;
     });

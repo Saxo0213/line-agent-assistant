@@ -25,10 +25,15 @@ export const ENGLISH_ENVIRONMENT_COPY = {
   lineDesktopPurpose: 'For external monitoring',
   nodejsName: 'Node.js',
   nodejsPurpose: 'For installing Codex CLI',
+  gitName: 'Git for Windows',
+  gitPurpose: 'For the Bash tool of the Claude Agent',
+  installRunning: 'The install window is still open. Finish or close it first.',
   claudeName: 'Claude CLI',
   claudePurpose: 'For the Agent; install at least one of Claude and Codex',
   codexName: 'Codex CLI',
   codexPurpose: 'For the Agent; install at least one of Claude and Codex',
+  agyName: 'AGY (Antigravity CLI)',
+  agyPurpose: 'For the AGY Agent',
 } as const;
 export type EnvironmentCopyKey = keyof typeof ENGLISH_ENVIRONMENT_COPY;
 type EnvironmentCopy = Record<EnvironmentCopyKey, string>;
@@ -57,10 +62,15 @@ export const TRADITIONAL_CHINESE_ENVIRONMENT_COPY: EnvironmentCopy = {
   lineDesktopPurpose: '外部監控使用',
   nodejsName: 'Node.js',
   nodejsPurpose: '安裝 Codex CLI 使用',
+  gitName: 'Git for Windows',
+  gitPurpose: 'Claude Agent 的 Bash 指令工具使用',
+  installRunning: '安裝視窗仍開著，請先完成或關閉它。',
   claudeName: 'Claude CLI',
   claudePurpose: 'Agent 使用，Claude 與 Codex 至少裝一個',
   codexName: 'Codex CLI',
   codexPurpose: 'Agent 使用，Claude 與 Codex 至少裝一個',
+  agyName: 'AGY（Antigravity CLI）',
+  agyPurpose: 'AGY Agent 使用',
 };
 
 export const JAPANESE_ENVIRONMENT_COPY: EnvironmentCopy = {
@@ -87,10 +97,15 @@ export const JAPANESE_ENVIRONMENT_COPY: EnvironmentCopy = {
   lineDesktopPurpose: '外部モニタリングで使用',
   nodejsName: 'Node.js',
   nodejsPurpose: 'Codex CLI のインストールで使用',
+  gitName: 'Git for Windows',
+  gitPurpose: 'Claude Agent の Bash コマンドツールで使用',
+  installRunning: 'インストールのウィンドウがまだ開いています。先に完了するか閉じてください。',
   claudeName: 'Claude CLI',
   claudePurpose: 'Agent で使用。Claude と Codex のどちらか一方は必須',
   codexName: 'Codex CLI',
   codexPurpose: 'Agent で使用。Claude と Codex のどちらか一方は必須',
+  agyName: 'AGY（Antigravity CLI）',
+  agyPurpose: 'AGY Agent で使用',
 };
 
 export const KOREAN_ENVIRONMENT_COPY: EnvironmentCopy = {
@@ -117,10 +132,15 @@ export const KOREAN_ENVIRONMENT_COPY: EnvironmentCopy = {
   lineDesktopPurpose: '외부 모니터링에 사용',
   nodejsName: 'Node.js',
   nodejsPurpose: 'Codex CLI 설치에 사용',
+  gitName: 'Git for Windows',
+  gitPurpose: 'Claude Agent의 Bash 명령 도구에 사용',
+  installRunning: '설치 창이 아직 열려 있습니다. 먼저 완료하거나 닫으세요.',
   claudeName: 'Claude CLI',
   claudePurpose: 'Agent에 사용. Claude와 Codex 중 하나 이상 설치',
   codexName: 'Codex CLI',
   codexPurpose: 'Agent에 사용. Claude와 Codex 중 하나 이상 설치',
+  agyName: 'AGY (Antigravity CLI)',
+  agyPurpose: 'AGY Agent에 사용',
 };
 
 export function environmentTextFor(locale: Locale, key: EnvironmentCopyKey): string {

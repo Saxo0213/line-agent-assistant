@@ -330,7 +330,7 @@ describe('multi-account domain', () => {
       .toEqual({ accountId: 'account-1', chatType: 'thread', chatId: 'thread-1' });
     expect(ChatTypeSchema.parse('community')).toBe('community');
     expect(ChatTypeSchema.parse('thread')).toBe('thread');
-    expect(WritableChatTypeSchema.safeParse('community').success).toBe(false);
+    expect(WritableChatTypeSchema.safeParse('community').success).toBe(true);
     expect(ConversationKeySchema.parse({ accountId: 'account-1', chatType: 'thread', chatId: 'thread-1' }))
       .toEqual({ accountId: 'account-1', chatType: 'thread', chatId: 'thread-1' });
     expect(WritableChatTypeSchema.safeParse('thread').success).toBe(false);
@@ -339,7 +339,7 @@ describe('multi-account domain', () => {
     expect(NativeConversationMetadataSchema.safeParse({ midType: 7, parentChatId: 'x'.repeat(257), communityId: null }).success).toBe(false);
 
     expect(WorkerCommandSchema.safeParse({ type: 'sendText', requestId: 'send-1', accountId: 'account-1',
-      workerInstanceId: 'worker-1', controlEpoch: 1, chatType: 'community', chatId: 'community-1', text: 'blocked' }).success).toBe(false);
+      workerInstanceId: 'worker-1', controlEpoch: 1, chatType: 'community', chatId: 'community-1', text: 'allowed' }).success).toBe(true);
     expect(LineWorkerCommandSchema.safeParse({ type: 'sendText', requestId: 'send-2', accountId: 'account-1',
       workerInstanceId: 'worker-1', controlEpoch: 1, writeGrantVersion: 1, chatType: 'thread', chatId: 'thread-1',
       text: 'blocked', replyToMessageId: null }).success).toBe(false);

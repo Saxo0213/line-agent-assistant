@@ -61,7 +61,8 @@ export function isLineServerRejection(error: unknown): error is LineServerReject
   return error instanceof LineServerRejection;
 }
 
-const SQUARE_READ_METHODS = new Set(['fetchMyEvents', 'getSquareChat']);
+/** The only /SQ1 methods this worker calls: two reads and the community writes (send, unsend, react). Any other /SQ1 method is not decoded and is not called. */
+const SQUARE_METHODS = new Set(['fetchMyEvents', 'getSquareChat', 'sendMessage', 'unsendMessage', 'reactToMessage']);
 const SQUARE_ERROR_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
 
 /**
@@ -76,11 +77,11 @@ export class LineSquareRejection extends Error {
 }
 
 /**
- * Accepts only the pinned LINEJS RequestError shape on /SQ1 for the two community reads. It reads only the
+ * Accepts only the pinned LINEJS RequestError shape on /SQ1 for the methods in SQUARE_METHODS. It reads only the
  * `errorCode` field (a SquareErrorCode name or number), never the error text.
  */
 export function decodeSquareRejection(error: unknown, method: string): LineSquareRejection | null {
-  if (!SQUARE_READ_METHODS.has(method)) return null;
+  if (!SQUARE_METHODS.has(method)) return null;
   try {
     if (!(error instanceof InternalError) || error.name !== 'RequestError') return null;
     const data = (error as InternalError).data;

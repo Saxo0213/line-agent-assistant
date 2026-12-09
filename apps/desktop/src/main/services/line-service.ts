@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import type { AccountMode, ConversationKey, InboundEnvelope, WritableConversationKey, LineWorkerCommand, LineWorkerEvent, WorkerBinding } from '@line-agent/contracts';
-import { isWritableChatType, diagnosticFailure, InboundEnvelopeSchema, normalizeMentionRanges, type SafeDiagnostic } from '@line-agent/contracts';
-import type { AccountRepository, AdminRepository, AgentJobStatusProjection, FriendWhitelistRepository, MessageRepository, RoutingDecision, SettingsRepository } from '@line-agent/database';
+import type { AccountMode, AgentProvider, ConversationKey, InboundEnvelope, WritableConversationKey, LineWorkerCommand, LineWorkerEvent, WorkerBinding } from '@line-agent/contracts';
+import { isWritableChatType, diagnosticFailure, TalkInboundEnvelopeSchema, normalizeMentionRanges, type SafeDiagnostic } from '@line-agent/contracts';
+import type { AccountRepository, AdminRepository, AdmissionBatch, AgentJobStatusProjection, CommunityMemberGrantRepository, FriendWhitelistRepository, MessageRepository, RoutingDecision, SettingsRepository } from '@line-agent/database';
 import type { ExternalMonitorAgentReceipt, TaskTriggerProbe } from '@line-agent/database';
 import { bridgeNativeEnvelope, normalizedFallbackOrder, routeKeyFor, type AccountSource } from '@line-agent/database';
 import { hasOwnMention, isAgentSwitchText, isExtensionCommandText, isFolderCommandText, isFreeCommandText, isPermissionCommandText, isPersonaCommandText, isRulesCommandText, parseAgentPromptPrefix, routeTrigger, composeMentionOnlyPrompt, MENTION_CONTEXT_MAX_MESSAGES, type MentionContextMessage, type FolderCommand, type FreeCommand, type PersonaCommand, type RulesCommand, type TriggerDecision } from './trigger-router.js';
-import type { ExtensionCommand } from './extension-command.js';
+import { extensionTicketClaimed, type ExtensionCommand, type ExtensionCommandService, type ExtensionRoutingPass, type ExtensionTicket } from './extension-command.js';
 import { TODO_COMMAND_FAILED, type TodoCommand } from './todo-command.js';
 import { MEMORY_COMMAND_FAILED, type MemoryCommand } from './memory-command.js';
 import { executePersonaCommand } from './agent-persona.js';
@@ -22,6 +22,7 @@ import { resolveChatProvider, resolveDefaultProvider } from './default-provider.
 import { formatProviderQuota, ProviderQuotaService, type ProviderQuotaSnapshot } from './provider-quota-service.js';
 import type { SystemTextResult } from './agent-line-send-service.js';
 import { sessionTag, type ExternalSessionRouting } from './external-session-service.js';
+import type { AcpBotRoute, AcpBotRouting } from './acp-bot-service.js';
 import type { DirectTurnGateControl } from './direct-turn-gate.js';
 import type { TaskChatControl, TaskChatMatch } from './task-chat-link.js';
 import type { ConversationService } from './conversation/conversation-service.js';
@@ -69,8 +70,10 @@ export interface RoomControlHandler {
 /** Group free mode (docs/architecture/group-free-mode.md); implemented by FreeModeService. */
 export interface FreeModeControl {
   isActive(key: WritableConversationKey): boolean;
+  /** The audience of the open window of the chat (`whitelist` or `all`), or null when free mode is not on. */
+  audience(key: WritableConversationKey): 'whitelist' | 'all' | null;
   statusText(key: WritableConversationKey): string | null;
-  handleCommand(key: WritableConversationKey & { chatType: 'group' | 'room' }, enabledBy: string, command: FreeCommand, sourceMessageId?: string): Promise<void>;
+  handleCommand(key: WritableConversationKey & { chatType: 'group' | 'room' | 'community' }, enabledBy: string, command: FreeCommand, sourceMessageId?: string): Promise<void>;
   addMessage(envelope: Extract<LineWorkerEvent, { type: 'batch' }>['envelopes'][number]): void;
 }
 
@@ -87,6 +90,14 @@ export interface ProjectFolderControl {
 /** `/擴充` (docs/design/mcp-extension-chat-scope.md); implemented by ExtensionCommandService. */
 export interface ExtensionCommandControl {
   handleCommand(key: WritableConversationKey, actor: string, command: ExtensionCommand): Promise<void>;
+  /** The `/擴充` dialogue ticket of a message (classified while the batch is routed). */
+  classify: ExtensionCommandService['classify'];
+  /** Queues the dialogue effect of an admitted message, in batch order. */
+  enqueue: ExtensionCommandService['enqueue'];
+  /** The `clear` ticket for a message that the `/權限` dialogue claimed, when a `/擴充` dialogue of the chat exists. */
+  clearTicket: ExtensionCommandService['clearTicket'];
+  /** True when the sender check of a group message must run because a dialogue of the chat is open. */
+  hasDialogue: ExtensionCommandService['hasDialogue'];
 }
 
 /**
@@ -97,6 +108,7 @@ export type ConversationControl = Pick<ConversationService, 'receive' | 'respond
 
 type FreeDispatch = { command: FreeCommand } | { message: true };
 type AgentDispatch = Extract<TriggerDecision, { type: 'agent_provider' | 'agent_usage' | 'agent_model' }>;
+const providerLabel = (provider: AgentProvider): string => provider === 'codex' ? 'Codex' : provider === 'agy' ? 'AGY' : 'Claude';
 
 export class LineService {
   private readonly bindings = new Map<string, BoundWorker>();
@@ -114,6 +126,8 @@ export class LineService {
   private readonly startupSync = new Map<string, { binding: BoundWorker; active: boolean }>();
   private readonly accountBindingReady = new Map<string, Promise<void>>();
   private readonly roomEffects = new Set<Promise<void>>();
+  /** The tail of the serial bot route chain of each account. */
+  private readonly acpBotChains = new Map<string, Promise<void>>();
   private readonly ingressLanes = new Map<string, { tail: Promise<unknown>; count: number }>();
   private ingressClosed = false;
   private readonly quotaService: ProviderQuotaService;
@@ -153,7 +167,7 @@ export class LineService {
     /** The CLI account sources for /quota. Without it /quota shows one block per provider. */
     private readonly listQuotaSources?: () => Promise<AccountSource[]>,
     /** The route row of one session key for /quota. It gives null when the automatic failover switch is off. */
-    private readonly loadQuotaRoute?: (routeKey: string) => Promise<{ provider: 'claude' | 'codex'; sourceId: string | null } | null>,
+    private readonly loadQuotaRoute?: (routeKey: string) => Promise<{ provider: AgentProvider; sourceId: string | null } | null>,
     /** Sessions of external MCP clients: a quoted reply of the Primary Admin goes to its session. Without it no message is quote-routed. */
     private readonly externalSessions?: ExternalSessionRouting,
     /** `/rules` of the Primary Administrator in a group/room. Without it the command is an ordinary message. */
@@ -176,6 +190,13 @@ export class LineService {
     private readonly conversation?: ConversationControl,
     /** `/擴充` of the Primary Administrator. Without it the command is an ordinary message. */
     private readonly extensionCommands?: ExtensionCommandControl,
+    /** ACP external bots (docs/architecture/acp-bots.md): the Primary Admin in the direct chat reaches a bot by a quote, `@名稱` or `/bot`. Without it no message goes to a bot. */
+    private readonly acpBots?: AcpBotRouting,
+    /**
+     * Community (Square) member grants and the own member ids (docs/architecture/agent-community-receive.md, C2): the only authority source
+     * of a community message. Without it a community message is stored and never routed.
+     */
+    private readonly communityGrants?: Pick<CommunityMemberGrantRepository, 'resolveCommunityActor' | 'resolveOwnMember'>,
   ) { this.quotaService = quotaService ?? new ProviderQuotaService((provider, account) => this.agents.queryQuota!(provider, account)); }
 
   private reportFailure(stage: SafeDiagnostic['stage'], error?: unknown): void {
@@ -369,6 +390,8 @@ export class LineService {
   }
 
   async reactToMessage(key: WritableConversationKey, messageId: string, reaction: AgentReaction): Promise<void> {
+    // A community gets no Agent status reaction: linejs has no Square cancel-reaction method.
+    if (key.chatType === 'community') return;
     if ((await this.accounts.resolveCapabilities?.(key.accountId))?.connectionMode === 'EXTERNAL_MONITOR') return;
     const binding = this.binding(key.accountId);
     if (!binding || binding.mode !== 'ACTIVE_CONTROL') return;
@@ -380,6 +403,7 @@ export class LineService {
     if (signal?.aborted || binding.mode !== 'ACTIVE_CONTROL') return;
     for (const route of await this.messages.listPendingRouteActions(binding.accountId, binding.workerInstanceId)) {
       if (signal?.aborted || this.bindings.get(binding.workerInstanceId) !== binding) return;
+      // A community route holds a command that its admission already authorized (a member grant), like a group route. A thread has none.
       if (!isWritableChatType(route.key.chatType)) continue;
       await this.applyPendingAction(binding, { ...route.key, chatType: route.key.chatType }, route.messageId, signal);
     }
@@ -393,7 +417,7 @@ export class LineService {
    * row: one retry of the chat (`reconcile`) runs after 3 to 5 s, and the next start heals it too.
    */
   private async feedConversation(conversation: ConversationControl, envelope: InboundEnvelope,
-    input: { session: { providerOverride?: 'codex' | 'claude' } | null; respondNow: boolean }): Promise<void> {
+    input: { session: { providerOverride?: AgentProvider } | null; respondNow: boolean }): Promise<void> {
     const key = { accountId: envelope.accountId, chatId: envelope.chatId };
     try {
       if (input.session) {
@@ -429,6 +453,19 @@ export class LineService {
     this.conversationRetries.set(id, timer);
   }
 
+  /** Whether AGY is installed. Set by the facade (the executable resolver); absent: the `/status` AGY line is left out. */
+  agyInstalled?: () => Promise<boolean>;
+
+  /** The `/status` line of this chat's Agent and AGY: the chat Agent, and whether AGY is installed. A failure leaves the line out. */
+  private async agyStatusLine(key: WritableConversationKey): Promise<string | null> {
+    if (!this.agyInstalled) return null;
+    try {
+      const current = await resolveChatProvider(this.settings, (await this.settings.getConversationAgent(key))?.provider);
+      const installed = await this.agyInstalled();
+      return `目前聊天室 Agent：${providerLabel(current)}；AGY：${installed ? '已安裝' : '未安裝'}`;
+    } catch { return null; }
+  }
+
   private async applyPendingAction(binding: BoundWorker, key: WritableConversationKey, messageId: string, signal?: AbortSignal): Promise<void> {
     if (signal?.aborted || binding.mode !== 'ACTIVE_CONTROL' || this.bindings.get(binding.workerInstanceId) !== binding) return;
     await this.messages.applyPendingRouteAction(key, messageId, binding.workerInstanceId, async (action) => {
@@ -449,7 +486,8 @@ export class LineService {
         const base = status?.runningJobId ? linePrompt(this.locale, 'agentRunning', { code: status.runningJobId })
           : linePrompt(this.locale, 'agentIdle');
         const freeLine = this.freeMode?.statusText(key) ?? null;
-        const text = freeLine ? `${base}\n${freeLine}` : base;
+        const agyLine = await this.agyStatusLine(key);
+        const text = [base, agyLine, freeLine].filter((line): line is string => !!line).join('\n');
         await this.sendChatText(binding, key, text, messageId);
       }
     });
@@ -493,6 +531,7 @@ export class LineService {
     if (!repository.listPendingCommandRoutes) return 0;
     let applied = 0;
     for (const route of await repository.listPendingCommandRoutes()) {
+      // As in drainPendingActions: a community command is applied, a thread has none.
       if (!isWritableChatType(route.key.chatType)) continue;
       await this.applyCommandEffect({ ...route.key, chatType: route.key.chatType }, route.messageId, route.action);
       applied += 1;
@@ -537,6 +576,26 @@ export class LineService {
   }
 
   /**
+   * The effect of an ACP bot route (docs/architecture/acp-bots.md): the answer to a tool question, a turn for a bot, or a `/bot` command.
+   * It runs after the message is stored, so the attachments of the message exist. A failure never reaches the ingest path.
+   */
+  private async applyAcpBotRoute(envelope: InboundEnvelope, route: AcpBotRoute): Promise<void> {
+    const bots = this.acpBots;
+    if (!bots) return;
+    try {
+      const key: WritableConversationKey = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
+      const attachmentIds: string[] = [];
+      if (route.kind === 'bot') {
+        for (const descriptor of envelope.attachments) {
+          const attachment = await this.messages.getAttachmentBySource(key, envelope.messageId, descriptor.id);
+          if (attachment) attachmentIds.push(attachment.attachmentId);
+        }
+      }
+      await bots.apply(route, { inboundMessageId: envelope.messageId, attachmentIds, text: envelope.text ?? '' });
+    } catch (error) { this.reportFailure('persist', error); }
+  }
+
+  /**
    * Live message of a contact in a direct chat with an open watch of an external session
    * (docs/design/external-session-contact-reply.md). It becomes a `contact` reply of the session. The contact gets nothing back.
    * A failure never reaches the ingest path.
@@ -562,7 +621,7 @@ export class LineService {
       await this.applyModelCommand(binding, key, messageId, dispatch.command);
       return;
     }
-    const name = (provider: 'claude' | 'codex') => provider === 'codex' ? 'Codex' : 'Claude';
+    const name = providerLabel;
     if (dispatch.type === 'agent_usage') {
       await this.sendChatText(binding, key, linePrompt(this.locale, 'agentSwitchUsage', { name: dispatch.provider }), messageId);
       return;
@@ -581,6 +640,11 @@ export class LineService {
   private async applyModelCommand(binding: BoundWorker, key: WritableConversationKey, messageId: string, command: ModelCommand): Promise<void> {
     try {
       const provider = await resolveChatProvider(this.settings, (await this.settings.getConversationAgent(key))?.provider);
+      // AGY has no model setting: the command is refused with a fixed code, and nothing is stored.
+      if (provider === 'agy') {
+        await this.sendChatText(binding, key, '⚠️ AGY 不支援 /model，沒有任何設定被變更。（AGY_MODEL_UNSUPPORTED）', messageId);
+        return;
+      }
       const read = () => provider === 'codex' ? this.settings.getConversationCodexModel(key) : this.settings.getConversationClaudeModel(key);
       const write = (model: string | null) => provider === 'codex' ? this.settings.setConversationCodexModel(key, model)
         : this.settings.setConversationClaudeModel(key, model as 'haiku' | 'sonnet' | 'opus' | null);
@@ -606,7 +670,10 @@ export class LineService {
       const [conversation, queried] = await Promise.all([this.settings.getConversationAgent(key),
         sources ? Promise.all(sources.map(async (row) => ({ row, snapshot: await this.quotaService.get(row.provider, { id: row.sourceId, kind: row.kind }) })))
           : this.quotaService.getAll().then((all) => all.map((snapshot) => ({ row: null, snapshot })))]);
-      const quotas = await Promise.all(queried.map(async ({ row, snapshot }) => {
+      // AGY has no account source: one more block, read from `agy usage --json`. It is not stored (the quota state table keys account sources).
+      const withAgy: Array<{ row: AccountSource | null; snapshot: ProviderQuotaSnapshot }> = [...queried, { row: null, snapshot: await this.quotaService.get('agy', { id: 'agy', kind: 'system' }) }];
+      const quotas = await Promise.all(withAgy.map(async ({ row, snapshot }) => {
+        if (snapshot.provider === 'agy') return { quota: { ...snapshot, blocked: false, recoveryAt: null, evidence: null }, label: undefined };
         await this.persistQuotaSnapshot?.(snapshot).catch((error)=>this.reportFailure('persist',error));
         const state=await this.loadQuotaState?.(row?.sourceId ?? snapshot.provider).catch(()=>null);
         let result=snapshot;
@@ -621,10 +688,11 @@ export class LineService {
       const current = await resolveChatProvider(this.settings, conversation?.provider);
       const route = await this.loadQuotaRoute?.(routeKeyFor(key)).catch(() => null) ?? null;
       const routeRow = route?.sourceId ? rows?.find((row) => row.sourceId === route.sourceId) : undefined;
-      const text = [[`目前聊天室 Agent：${current === 'codex' ? 'Codex' : 'Claude'}`,
-        ...(route && routeRow ? [`目前使用來源：${routeRow.label}（${route.provider === 'codex' ? 'Codex' : 'Claude'}）`] : [])].join('\n'),
+      const text = [[`目前聊天室 Agent：${providerLabel(current)}`,
+        ...(route && routeRow ? [`目前使用來源：${routeRow.label}（${providerLabel(route.provider)}）`] : [])].join('\n'),
         ...quotas.map(({ quota, label }) => formatProviderQuota(quota, label))].join('\n\n');
-      if (this.sendSystemText) {
+      // The system send path (agent-line-send-service) refuses a community target until C2b, so a community gets the worker reply path.
+      if (this.sendSystemText && key.chatType !== 'community') {
         const result = await this.sendSystemText({ runId: randomUUID(), target: key, text: systemPrefixed(this.locale, text), principalId: 'system:provider_quota' });
         if (result.status !== 'sent') this.reportFailure('execute', new Error(`Quota status LINE send ${result.status}`));
       } else await this.sendChatText(binding, key, text, messageId);
@@ -804,7 +872,8 @@ export class LineService {
   }
 
   /**
-   * Community (Square) batch: archive only. It runs no routing, Agent job, room control, command, LINE ACK or read receipt.
+   * Community (Square) batch: it stores the batch, routes the live messages (routeCommunityBatch), then sends the ack. It sends no Talk
+   * ack or read receipt and does not change the Talk cursor.
    * It does not use the account ingress lane, so it cannot take a slot from Talk batches. The repository holds its own lock.
    * It returns the message IDs of a stored batch with new rows, so the caller can refresh the renderer.
    */
@@ -844,6 +913,13 @@ export class LineService {
       } catch (error) { this.reportSquareOnce(binding, event.batchId, { ...diagnosticFailure('ackSquareBatch', 'persist', error), detail: 'square_batch:attachment_mark_failed' }); }
     }
     if (!this.isCurrentWorkerEvent(binding.workerInstanceId, event)) return;
+    // The routing runs BEFORE the ack: the worker fetches the next batch only after the ack, so the batches of one account route one at a time
+    // and in order (a later /stop cannot apply before an earlier prompt is admitted). The Talk ingress lane is not used.
+    // If the routing throws, the failure is reported and the batch is still acked, so the community sync does not stall. The messages of
+    // that batch then keep no route row; nothing routes them later (an acked batch is not sent again).
+    try { await this.routeCommunityBatch(binding, event); }
+    catch (error) { this.reportSquareOnce(binding, event.batchId, { ...diagnosticFailure('ackSquareBatch', 'admission', error), detail: 'square_batch:route_failed' }); }
+    if (!this.isCurrentWorkerEvent(binding.workerInstanceId, event)) return;
     try {
       await this.worker.send({ type: 'ackSquareBatch', accountId: binding.accountId, workerInstanceId: binding.workerInstanceId,
         controlEpoch: binding.controlEpoch, batchId: event.batchId, tokenAfter: event.tokenAfter });
@@ -851,6 +927,106 @@ export class LineService {
       this.reportSquareOnce(binding, event.batchId, { ...diagnosticFailure('ackSquareBatch', 'dispatch', error), detail: 'square_batch:ack_failed' });
     }
     return result.status === 'stored' && result.inserted > 0 ? event.envelopes.map((envelope) => envelope.messageId) : undefined;
+  }
+
+  /**
+   * C2: the live community messages of one stored square batch take the route of a group message: routeContext (the member grant is the
+   * authority), routeTrigger, admission (a job, or a stored command route), the pending command, free mode, auto-reply.
+   * The own mention matches the own member id of the community (community_own_members), never the Talk own MID.
+   * A history row never routes. A row of a startup batch (`event.startup`: events queued before this worker instance started, the closed
+   * period) gets an `ignore` route and no job, as the Talk startup suppression does. The commands that C2b opens (/folder, /擴充, /persona, /rules, /待辦, /記憶) are refused.
+   */
+  private async routeCommunityBatch(binding: BoundWorker, event: Extract<LineWorkerEvent, { type: 'squareBatch' }>): Promise<void> {
+    if (!this.communityGrants || binding.mode !== 'ACTIVE_CONTROL') return;
+    const live = event.envelopes.filter((envelope) => envelope.accountId === binding.accountId && envelope.ingestion.source === 'live');
+    if (!live.length) return;
+    const batch: AdmissionBatch = { accountId: binding.accountId, workerInstanceId: binding.workerInstanceId, controlEpoch: binding.controlEpoch, envelopes: live };
+    const existingRoutes = await this.messages.existingLiveRoutes(batch);
+    const workspace = await this.workspaceAuthority.inspect();
+    const decisions: RoutingDecision[] = [];
+    const routes: Array<{ envelope: InboundEnvelope; key: WritableConversationKey; ownMid: string | null; routed: TriggerDecision; open: boolean }> = [];
+    for (const [index, envelope] of live.entries()) {
+      const key: WritableConversationKey = { accountId: envelope.accountId, chatType: 'community', chatId: envelope.chatId };
+      const own = typeof envelope.raw === 'object' && envelope.raw !== null && !Array.isArray(envelope.raw)
+        && typeof envelope.raw.square === 'object' && envelope.raw.square !== null && !Array.isArray(envelope.raw.square) && envelope.raw.square.own === true;
+      // A startup batch holds events that were queued before this worker instance started (the closed period): no message of it routes.
+      const closed = existingRoutes.has(envelope.messageId) || own || event.startup === true;
+      if (closed) {
+        decisions.push({ eligible: false, action: 'ignore' });
+        routes.push({ envelope, key, ownMid: null, routed: { type: 'ignore' }, open: false });
+        continue;
+      }
+      // A failed lookup stores no route (`unrouted`) and the message gets no effect; nothing routes it later.
+      let ownMid: string | null = null;
+      let ctx: Awaited<ReturnType<LineService['routeContext']>>;
+      try {
+        ownMid = (await this.communityGrants.resolveOwnMember(envelope.accountId, envelope.chatId))?.ownMemberMid ?? null;
+        ctx = await this.routeContext(envelope, ownMid, key, await this.settings.getConversationAgent(key), false,
+          ownMid === null || envelope.senderId !== ownMid);
+      } catch (error) {
+        this.reportFailure('admission', error);
+        decisions.push({ eligible: false, action: 'unrouted' });
+        routes.push({ envelope, key, ownMid, routed: { type: 'ignore' }, open: false });
+        continue;
+      }
+      if (ctx.lookupFailed) {
+        decisions.push({ eligible: false, action: 'unrouted' });
+        routes.push({ envelope, key, ownMid, routed: { type: 'ignore' }, open: false });
+        continue;
+      }
+      let routed = routeTrigger(envelope, await ctx.triggerContext());
+      // Free mode: with the audience `whitelist`, only a sender with an ACTIVE grant joins the batch of a community. The audience `all` takes every member.
+      // A plain message needs no mention, so the grant is read here.
+      if (routed.type === 'free_message' && this.freeMode?.audience(key) === 'whitelist') {
+        let granted = false;
+        try { granted = await this.communityGrants.resolveCommunityActor(envelope.accountId, envelope.chatId, envelope.senderId) !== null; }
+        catch (error) { this.reportFailure('admission', error); }
+        if (!granted) routed = { type: 'ignore' };
+      }
+      const authorization = grantAuthorization(ctx.primaryAdmin, ctx.friendAuthorization);
+      // A lone mention calls the Agent with the recent messages of the community chat.
+      const decided: TriggerDecision = routed.type === 'prompt' && routed.mentionOnly
+        ? { ...routed, prompt: await composeMentionOnlyPrompt(() => this.loadMentionContext(envelope, live.slice(0, index).map((item) => ({ envelope: item })))) }
+        : routed;
+      if (decided.type === 'prompt') {
+        decisions.push(promptDecision(workspace, { provider: decided.provider, prompt: decided.prompt, authorization,
+          ...(ctx.primaryAdmin ? { primaryAdminSenderId: envelope.senderId } : {}) }));
+      } else if (decided.type === 'stop' || decided.type === 'new' || decided.type === 'status') {
+        decisions.push({ eligible: false, action: decided.type, ...(ctx.primaryAdmin ? { primaryAdminSenderId: envelope.senderId } : {}) });
+      } else decisions.push({ eligible: false, action: 'ignore' });
+      routes.push({ envelope, key, ownMid, routed: decided, open: true });
+    }
+    const admitted = await this.messages.admitLiveBatch(batch, decisions);
+    await this.messages.recordBatchRoutes(batch, admitted.routeDecisions, new Set(admitted.jobStatuses.map((status) => status.sourceMessageId)));
+    this.publishCommittedJobStatuses?.(admitted.jobStatuses);
+    const queued = new Set(admitted.jobMessageIds);
+    for (const [index, { envelope, key, routed, open }] of routes.entries()) {
+      if (!open || !this.isCurrentWorkerEvent(binding.workerInstanceId, event)) continue;
+      const messageId = envelope.messageId;
+      const finalRoute = admitted.routeDecisions[index];
+      const finalAction = finalRoute !== undefined && 'action' in finalRoute ? finalRoute.action : undefined;
+      if (queued.has(messageId)) this.agents.kick(key);
+      if (routed.type === 'stop' || routed.type === 'new' || routed.type === 'status') {
+        if (finalAction === routed.type) await this.applyPendingAction(binding, key, messageId);
+        continue;
+      }
+      // The effects below run only for a message whose requested decision is stored as `ignore` (nothing else owns it).
+      if (routed.type === 'prompt' || finalAction !== 'ignore') continue;
+      if (routed.type === 'free' || routed.type === 'free_range') {
+        const freeKey = key as WritableConversationKey & { chatType: 'community' };
+        if (this.freeMode) this.scheduleRoomEffect(() => this.freeMode?.handleCommand(freeKey, envelope.senderId, routed, messageId));
+      } else if (routed.type === 'free_message') this.freeMode?.addMessage(envelope);
+      else if (routed.type === 'agent_provider' || routed.type === 'agent_usage' || routed.type === 'agent_model') {
+        this.scheduleRoomEffect(() => this.applyAgentCommand(binding, key, messageId, envelope.senderId, routed));
+      } else if (routed.type === 'agent_quota') this.scheduleRoomEffect(() => this.applyQuotaCommand(binding, key, messageId));
+      else if (routed.type === 'app_version') {
+        const version = this.appVersion;
+        if (version) this.scheduleRoomEffect(() => this.sendChatText(binding, key, linePrompt(this.locale, 'appVersion', { version }), messageId));
+      } else if (routed.type === 'permission_hint') {
+        this.scheduleRoomEffect(() => this.sendChatText(binding, key, linePrompt(this.locale, 'permissionGroupHint'), messageId));
+      }
+      // A member without an ACTIVE grant gets no response to a mention (product decision), so the auto-reply rules do not run here.
+    }
   }
 
   async handleWorkerEvent(processInstanceId: string, event: LineWorkerEvent): Promise<readonly string[] | undefined> {
@@ -870,7 +1046,7 @@ export class LineService {
       const native = bridgeNativeEnvelope(observation.nativePayload);
       const contact = native?.content?.type === 'contact' && native.content.mid && native.content.displayName
         ? { mid:native.content.mid,displayName:native.content.displayName } : undefined;
-      const envelope = InboundEnvelopeSchema.parse({ eventId: `monitor:${receipt.sourceId}:${receipt.observationId}`,
+      const envelope = TalkInboundEnvelopeSchema.parse({ eventId: `monitor:${receipt.sourceId}:${receipt.observationId}`,
         accountId: receipt.agentAccountId, chatType: receipt.chatType, chatId: receipt.targetChatId,
         senderId: receipt.senderId, messageId: receipt.messageId, kind: observation.kind === 'contact' && !contact ? 'rich' : observation.kind,
         ...(contact ? {contact} : {}),
@@ -1182,6 +1358,9 @@ export class LineService {
     const actions: Array<{ key: WritableConversationKey; decision: TriggerDecision }> = [];
     const decisions: RoutingDecision[] = [];
     const permissionTickets = new Map<object, PermissionTicket>();
+    const extensionTickets = new Map<object, ExtensionTicket>();
+    // The `/擴充` dialogues that this routing pass already ended; local to the pass, so a message that is not admitted changes no stored state.
+    const extensionPass: ExtensionRoutingPass = new Set<string>();
     const freeDispatches = new Map<string, FreeDispatch>();
     const agentDispatches = new Map<string, AgentDispatch>();
       const quotaDispatches = new Set<string>();
@@ -1197,7 +1376,7 @@ export class LineService {
     const chatTaskById = new Map<string, TaskChatMatch[]>();
     const turnHeldById = new Map<string, TaskChatMatch[]>();
     // Messages that enter the conversation Session (with the provider of `/agent <provider> <text>`), and the commands that end the collecting of a Session.
-    const sessionMessages = new Map<string, { providerOverride?: 'codex' | 'claude' }>();
+    const sessionMessages = new Map<string, { providerOverride?: AgentProvider }>();
     const respondNowIds = new Set<string>();
     const folderDispatches = new Map<string, FolderCommand>();
     const extensionDispatches = new Map<string, ExtensionCommand>();
@@ -1209,6 +1388,7 @@ export class LineService {
     const memoryDispatches = new Map<string, MemoryCommand>();
     const primaryAdminLookupFailedIds = new Set<string>();
     const quoteDispatches = new Map<string, { sessionKey: string; seq: number; label: string; closed: boolean }>();
+    const acpBotDispatches = new Map<string, AcpBotRoute>();
     const contactSessionDispatches = new Map<string, { sessionKey: string }>();
     let monitorLiveFallback = false;
     for (const [preparedIndex, { envelope, ownMid, control, sensitive }] of prepared.entries()) {
@@ -1219,14 +1399,23 @@ export class LineService {
         : false;
       const permissionTicket = this.permissionCommands?.classify(envelope, directAdmin === true) ?? null;
       if (permissionTicket) permissionTickets.set(envelope, permissionTicket);
-      const permissionClaimed = permissionTicketClaimed(permissionTicket);
       const routeCtx = await this.routeContext(envelope, ownMid, key, conversation, directAdmin,
         control.type === 'none' && envelope.ingestion.source === 'live' && envelope.senderId !== ownMid && !administrative.has(envelope.messageId));
       const { primaryAdmin, friendAuthorization, groupAdmin } = routeCtx;
       const primaryAdminLookupFailed = routeCtx.lookupFailed;
       if (primaryAdminLookupFailed) primaryAdminLookupFailedIds.add(envelope.messageId);
-      const routedBase = permissionClaimed || primaryAdminLookupFailed ? { type: 'ignore' as const }
+      // The `/擴充` dialogue considers only the Primary Admin (the strict `/folder` decision) in any chat type.
+      // A message that `/權限` claims stays claimed by `/權限` and ends an open `/擴充` dialogue of the chat: the newest dialogue owns the numbers.
+      const extensionTicket = permissionTicketClaimed(permissionTicket) ? this.extensionCommands?.clearTicket(envelope, routeCtx.dialogueAdmin, extensionPass) ?? null
+        : primaryAdminLookupFailed || control.type !== 'none' || sensitive || administrative.has(envelope.messageId) ? null
+        : this.extensionCommands?.classify(envelope, routeCtx.dialogueAdmin, extensionPass) ?? null;
+      if (extensionTicket) extensionTickets.set(envelope, extensionTicket);
+      // A message that the `/權限` or the `/擴充` dialogue claims gets no route, no Agent job and no auto-reply.
+      const permissionClaimed = permissionTicketClaimed(permissionTicket) || extensionTicketClaimed(extensionTicket);
+      const routedTrigger = permissionClaimed || primaryAdminLookupFailed ? { type: 'ignore' as const }
         : routeTrigger(envelope, await routeCtx.triggerContext());
+      // Free mode with the audience `whitelist`: a sender outside the whitelist is not added to the batch; the route is `ignore`, as with free mode off.
+      const routedBase = routedTrigger.type === 'free_message' && !await routeCtx.freeSenderAllowed() ? { type: 'ignore' as const } : routedTrigger;
       // Conversation Session (design 12-b). A live message of a direct chat enters the Session when the Agent serves the sender: a prompt
       // (`routedBase` is `prompt`: the Primary Admin or a sender with a friend grant), or any message that is not text from such a sender
       // (`senderIsPrimaryAdmin` of the trigger context has the same meaning for both). The checks that need later results (task owner, external
@@ -1296,7 +1485,8 @@ export class LineService {
       if (primaryAdmin === true || groupAdmin) primaryAdminMessageIds.add(envelope.messageId);
       if (groupAdmin && routed.type === 'help') groupAdminHelpIds.add(envelope.messageId);
       // The auto-reply answers only a sender that the Agent does not serve in any other way.
-      if (taskOwned || turnHeldById.has(envelope.messageId) || primaryAdmin === true || friendAuthorization !== null || routed.type !== 'ignore') noAutoReplyIds.add(envelope.messageId);
+      if (taskOwned || turnHeldById.has(envelope.messageId) || primaryAdmin === true || friendAuthorization !== null || routed.type !== 'ignore'
+        || permissionClaimed) noAutoReplyIds.add(envelope.messageId);
       const agentDispatch = routed.type === 'agent_provider' || routed.type === 'agent_usage' || routed.type === 'agent_model' ? routed : null;
       if (routed.type === 'agent_quota') quotaDispatches.add(envelope.messageId);
       if (routed.type === 'app_version' && !permissionClaimed && control.type === 'none' && !sensitive) versionDispatches.add(envelope.messageId);
@@ -1332,6 +1522,22 @@ export class LineService {
         if (quotedSession?.closed && routed.type !== 'prompt') quotedSession = null;
       }
       if (quotedSession) quoteDispatches.set(envelope.messageId, quotedSession);
+      // A live message of the Primary Admin in the direct chat that an ACP bot takes (docs/architecture/acp-bots.md): the answer to a tool
+      // question, a quote of a bot message, `@名稱` or `/bot`. It comes after the external session quote and before the Agent job. The same
+      // conditions as the session quote apply; a message that an open session owns is not a candidate. The bot gets the message and the Agent no job.
+      // A failed lookup fails closed like the ownership lookup of the session.
+      let acpBotRoute: AcpBotRoute | null = null;
+      if (this.acpBots && envelope.chatType === 'direct' && directAdmin === true && !routeIsClosed
+        && envelope.ingestion.source === 'live' && envelope.senderId !== ownMid
+        && control.type === 'none' && !sensitive && !permissionClaimed && !administrative.has(envelope.messageId)
+        && !(quotedSession && !quotedSession.closed)
+        && (routed.type === 'prompt' || (routed.type === 'ignore' && envelope.kind !== 'text' && envelope.replyToMessageId !== null))) {
+        try {
+          acpBotRoute = await this.acpBots.route({ accountId: envelope.accountId, text: envelope.kind === 'text' ? envelope.text : null,
+            replyToMessageId: envelope.replyToMessageId, hasAttachments: envelope.attachments.length > 0 });
+        } catch (error) { this.reportFailure('persist', error); ownerLookupFailed = true; primaryAdminLookupFailedIds.add(envelope.messageId); }
+      }
+      if (acpBotRoute) { acpBotDispatches.set(envelope.messageId, acpBotRoute); noAutoReplyIds.add(envelope.messageId); }
       // A live message of a contact (not the Primary Admin, not the account itself) in a direct chat that has an open watch of an
       // external session (docs/design/external-session-contact-reply.md). Commands win. The session gets the message; no Agent job,
       // no auto-reply. A chat without an open watch keeps its route.
@@ -1346,9 +1552,9 @@ export class LineService {
         } catch (error) { this.reportFailure('persist', error); ownerLookupFailed = true; primaryAdminLookupFailedIds.add(envelope.messageId); }
       }
       if (contactSession) { contactSessionDispatches.set(envelope.messageId, contactSession); noAutoReplyIds.add(envelope.messageId); }
-      const decision: typeof routedDecision = (quotedSession && !quotedSession.closed) || contactSession ? { type: 'ignore' } : routedDecision;
-      // The Session takes the message when no other owner has it: not an open external session, not a contact session, not a task target.
-      const enteringSession = sessionCandidate && !taskOwned && !routeIsClosed && !ownerLookupFailed && !(quotedSession && !quotedSession.closed) && !contactSession;
+      const decision: typeof routedDecision = (quotedSession && !quotedSession.closed) || contactSession || acpBotRoute ? { type: 'ignore' } : routedDecision;
+      // The Session takes the message when no other owner has it: not an open external session, not a contact session, not an ACP bot, not a task target.
+      const enteringSession = sessionCandidate && !taskOwned && !routeIsClosed && !ownerLookupFailed && !(quotedSession && !quotedSession.closed) && !contactSession && !acpBotRoute;
       if (enteringSession) {
         const providerOverride = envelope.kind === 'text' ? parseAgentPromptPrefix(envelope.text ?? '')?.provider : undefined;
         sessionMessages.set(envelope.messageId, providerOverride ? { providerOverride } : {});
@@ -1396,7 +1602,7 @@ export class LineService {
     }
     // Configuration/dialogue effects retain their existing live receiver. Do not close their canonical route.
     if (recovered?.monitorReceipt && ((!existingRoutes.size && decisions.every((decision)=>!decision.eligible && !('workspaceFailure' in decision) && decision.action==='ignore'))
-      || monitorLiveFallback || primaryAdminLookupFailedIds.size || permissionTickets.size || freeDispatches.size || folderDispatches.size || extensionDispatches.size
+      || monitorLiveFallback || primaryAdminLookupFailedIds.size || permissionTickets.size || extensionTickets.size || freeDispatches.size || folderDispatches.size || extensionDispatches.size
       || personaDispatches.size || rulesDispatches.size || agentDispatches.size || quotaDispatches.size || versionDispatches.size || todoDispatches.size || memoryDispatches.size || administrative.size
       || prepared.some(({ control, sensitive }) => control.type !== 'none' || sensitive))) return [];
     const admissionPromise = useIndependentIngest
@@ -1573,7 +1779,10 @@ export class LineService {
       const folderKey: WritableConversationKey = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
       this.scheduleRoomEffect(() => this.projectFolders?.handleCommand(folderKey, envelope.senderId, folder));
     }
+    // `/擴充` commands and dialogue tickets of admitted messages enter one per-chat queue in batch order.
     for (const { envelope } of admitted) {
+      const ticket = extensionTickets.get(envelope);
+      if (ticket && this.bindings.get(binding.workerInstanceId) === binding) this.extensionCommands?.enqueue(envelope, ticket);
       const extension = extensionDispatches.get(envelope.messageId);
       if (!extension || !this.extensionCommands || primaryAdminLookupFailedIds.has(envelope.messageId)
         || this.bindings.get(binding.workerInstanceId) !== binding) continue;
@@ -1651,6 +1860,11 @@ export class LineService {
       this.scheduleRoomEffect(() => this.applyExternalSessionQuote(envelope, quote));
     }
     for (const { envelope } of admitted) {
+      const botRoute = acpBotDispatches.get(envelope.messageId);
+      if (!botRoute || this.bindings.get(binding.workerInstanceId) !== binding) continue;
+      this.enqueueAcpBotRoute(envelope.accountId, () => this.applyAcpBotRoute(envelope, botRoute));
+    }
+    for (const { envelope } of admitted) {
       const contactSession = contactSessionDispatches.get(envelope.messageId);
       if (!contactSession || this.bindings.get(binding.workerInstanceId) !== binding) continue;
       this.scheduleRoomEffect(() => this.applyExternalSessionContactReply(envelope, contactSession));
@@ -1713,27 +1927,41 @@ export class LineService {
    */
   private async routeContext(envelope: InboundEnvelope, ownMid: string | null, key: WritableConversationKey,
     conversation: Awaited<ReturnType<SettingsRepository['getConversationAgent']>>, directAdmin: boolean, groupCheckBase: boolean): Promise<{
-    lookupFailed: boolean; primaryAdmin: boolean; friendAuthorization: Awaited<ReturnType<NonNullable<LineService['friendWhitelist']>['getActiveAuthorization']>> | null;
-    groupAdmin: boolean; triggerContext: () => Promise<Parameters<typeof routeTrigger>[1]>;
+    lookupFailed: boolean; primaryAdmin: boolean; friendAuthorization: { grantId: string; version: number } | null;
+    groupAdmin: boolean; dialogueAdmin: boolean; triggerContext: () => Promise<Parameters<typeof routeTrigger>[1]>;
+    /** Talk group or room: true when the sender may feed the free-mode batch of this chat (the audience check). */
+    freeSenderAllowed: () => Promise<boolean>;
   }> {
-    const shouldCheckGroupAuthorization = envelope.chatType !== 'direct' && groupCheckBase && envelope.kind === 'text'
+    // A community sender is a Square member (p...). Its authority comes only from community_member_grants (resolveCommunityActor),
+    // never from the Talk whitelist or the Primary User check. A member without an ACTIVE grant is not served.
+    const community = envelope.chatType === 'community';
+    const groupChatType = envelope.chatType === 'group' || envelope.chatType === 'room' ? envelope.chatType : null;
+    const shouldCheckGroupAuthorization = (groupChatType !== null || community) && groupCheckBase && envelope.kind === 'text'
       && (hasOwnMention(envelope, ownMid) || isFreeCommandText(envelope, ownMid) || isFolderCommandText(envelope, ownMid) || isExtensionCommandText(envelope, ownMid) || isPersonaCommandText(envelope, ownMid) || isRulesCommandText(envelope, ownMid)
         || isPermissionCommandText(envelope, ownMid) || (this.freeMode?.isActive(key) === true && isAgentSwitchText(envelope, ownMid)));
     let lookupFailed = false;
+    let communityActor: Awaited<ReturnType<NonNullable<LineService['communityGrants']>['resolveCommunityActor']>> = null;
+    if (community && shouldCheckGroupAuthorization) {
+      try { communityActor = await this.communityGrants?.resolveCommunityActor(envelope.accountId, envelope.chatId, envelope.senderId) ?? null; }
+      catch { lookupFailed = true; }
+    }
     const primaryAdmin = envelope.chatType === 'direct'
       ? directAdmin
-      : shouldCheckGroupAuthorization
+      : community
+        ? communityActor?.role === 'PRIMARY_ADMIN'
+        : shouldCheckGroupAuthorization
         ? await this.admins?.isPrimaryUser(envelope.accountId, envelope.senderId).catch(() => {
           lookupFailed = true;
           return false;
         }) === true : false;
-    const friendAuthorization = primaryAdmin || lookupFailed ? null
+    const friendAuthorization: { grantId: string; version: number } | null = primaryAdmin || lookupFailed ? null
+      : community ? (communityActor ? { grantId: communityActor.grantId, version: communityActor.version } : null)
       : envelope.chatType === 'direct' || shouldCheckGroupAuthorization
         ? await this.friendWhitelist?.getActiveAuthorization(envelope.accountId, envelope.senderId,
-          envelope.chatType === 'direct' ? { kind: 'ACCOUNT' } : { kind: 'CHAT', chatType: envelope.chatType, chatId: envelope.chatId }) ?? null : null;
+          envelope.chatType === 'direct' || groupChatType === null ? { kind: 'ACCOUNT' } : { kind: 'CHAT', chatType: groupChatType, chatId: envelope.chatId }) ?? null : null;
     // A group admin is a member with a friend authorization for this chat plus an active group-admin row. It gets the Primary Admin
-    // routing in its own group or room only; `/folder` stays with the Primary Admin.
-    const groupAdmin = envelope.chatType !== 'direct' && shouldCheckGroupAuthorization && !primaryAdmin && friendAuthorization !== null
+    // routing in its own group or room only; `/folder` stays with the Primary Admin. A community has no group admin: its PRIMARY_ADMIN member is primaryAdmin.
+    const groupAdmin = envelope.chatType !== 'direct' && !community && shouldCheckGroupAuthorization && !primaryAdmin && friendAuthorization !== null
       && await this.isGroupAdmin?.(key, envelope.senderId).catch(() => false) === true;
     const roomAgentEnabled = envelope.chatType === 'direct'
       ? conversation?.enabled ?? false
@@ -1741,7 +1969,26 @@ export class LineService {
     const senderIsPrimaryAdmin = envelope.chatType === 'direct'
       ? primaryAdmin || friendAuthorization !== null
       : primaryAdmin || groupAdmin;
-    return { lookupFailed, primaryAdmin, friendAuthorization, groupAdmin, triggerContext: async () => ({ ownMid,
+    // The sender of the `/擴充` dialogue: the same strict decision as `/folder`. In a group with an open dialogue the Primary User check
+    // also runs for a message that needs no other check; its result is used for the dialogue only, so the routing context stays unchanged.
+    // A failed lookup there counts as not the Primary Admin.
+    const dialogueAdmin = envelope.chatType === 'direct' || shouldCheckGroupAuthorization ? primaryAdmin
+      : groupCheckBase && !community && envelope.kind === 'text' && this.extensionCommands?.hasDialogue(envelope) === true
+        ? await this.admins?.isPrimaryUser(envelope.accountId, envelope.senderId).catch(() => false) === true : false;
+    // Free-mode audience check for a Talk group or room. Only audience `whitelist` needs it, so no other message pays for the lookup.
+    // A plain message did not run the group check above, so the Primary User and the whitelist are read here, with the same calls as above.
+    // A group admin always holds a whitelist authorization (see `groupAdmin`), so the authorization check covers it. A lookup failure: not allowed.
+    const freeSenderAllowed = async (): Promise<boolean> => {
+      if (groupChatType === null || this.freeMode?.audience(key) !== 'whitelist') return true;
+      if (primaryAdmin || friendAuthorization !== null || groupAdmin) return true;
+      if (shouldCheckGroupAuthorization) return false; // the values above are final
+      try {
+        if (await this.admins?.isPrimaryUser(envelope.accountId, envelope.senderId) === true) return true;
+        return await this.friendWhitelist?.getActiveAuthorization(envelope.accountId, envelope.senderId,
+          { kind: 'CHAT', chatType: groupChatType, chatId: envelope.chatId }) != null;
+      } catch { return false; }
+    };
+    return { lookupFailed, primaryAdmin, friendAuthorization, groupAdmin, dialogueAdmin, freeSenderAllowed, triggerContext: async () => ({ ownMid,
       agentEnabled: roomAgentEnabled, defaultProvider: await resolveChatProvider(this.settings, conversation?.provider),
       senderIsPrimaryAdmin, primaryAdmin: primaryAdmin === true || groupAdmin, senderIsFolderAdmin: primaryAdmin, groupAdmin,
       workspaceConfigured: true, freeModeActive: this.freeMode?.isActive(key) ?? false }) };
@@ -1798,7 +2045,18 @@ export class LineService {
   }
 
   async idleRoomEffects(): Promise<void> {
-    while (this.roomEffects.size) await Promise.allSettled([...this.roomEffects]);
+    while (this.roomEffects.size || this.acpBotChains.size) await Promise.allSettled([...this.roomEffects, ...this.acpBotChains.values()]);
+  }
+
+  /**
+   * The bot routes of one account run one after the other in arrival order. There is no limit and nothing is dropped
+   * (scheduleRoomEffect drops at 64 and runs effects at the same time). A failed route does not stop the next one.
+   */
+  private enqueueAcpBotRoute(accountId: string, work: () => Promise<void>): void {
+    const previous = this.acpBotChains.get(accountId) ?? Promise.resolve();
+    const next: Promise<void> = previous.then(work).catch((error: unknown) => this.reportFailure('execute', error));
+    this.acpBotChains.set(accountId, next);
+    void next.then(() => { if (this.acpBotChains.get(accountId) === next) this.acpBotChains.delete(accountId); });
   }
 
   private scheduleRoomEffect(work: (() => Promise<void> | undefined) | undefined): void {

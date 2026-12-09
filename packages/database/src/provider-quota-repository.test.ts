@@ -1,4 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import { AccountRepository } from './account-repository.js';
+import { CommunityMemberGrantRepository } from './community-member-grant-repository.js';
+import { MessageRepository } from './message-repository.js';
 import { ProviderQuotaRepository } from './provider-quota-repository.js';
 import { createTestDatabase } from './test-database.js';
 
@@ -63,6 +67,42 @@ database('provider quota repository (failover state)', () => {
       expect((await repo.get('claude'))?.lastProbeAt).toBe(due.toISOString());
       expect(await repo.claimProbe('claude', new Date('2026-11-19T10:14:59Z'))).toBe(false);
       expect(await repo.claimProbe('claude', new Date('2026-11-19T10:15:00Z'))).toBe(true);
+    } finally { await close(); }
+  });
+
+  it('validates the notice authority of a community job by its member grant', async () => {
+    const { pool, close } = await createTestDatabase();
+    try {
+      const accountId = 'quota-community-account';
+      const chatId = `m${'1'.repeat(32)}`;
+      const squareMid = `s${'2'.repeat(32)}`;
+      const memberMid = `p${'3'.repeat(32)}`;
+      const accounts = new AccountRepository(pool);
+      await accounts.ensureAccount(accountId);
+      await pool.query("UPDATE line_accounts SET product_role = 'AGENT' WHERE account_id = $1", [accountId]);
+      await accounts.activateControl(accountId, 1);
+      await accounts.bindWorker({ accountId, workerInstanceId: 'quota-worker', controlEpoch: 1 });
+      await accounts.applyWorkerLogin({ accountId, workerInstanceId: 'quota-worker', controlEpoch: 1 }, 'quota-own-mid', 'Quota account');
+      await new MessageRepository(pool).ingestSquareBatch({ accountId, batchId: 'q-1', tokenBefore: null, tokenAfter: 'token-1',
+        envelopes: [{ eventId: 'q-event', accountId, chatType: 'community', chatId, senderId: memberMid, senderName: 'Quota Member', messageId: 'q-9001', kind: 'text', text: 'work',
+          mentionIds: [], mentionRanges: [], replyToMessageId: null, ingestion: { source: 'live', cursor: null },
+          occurredAt: '2026-10-15T00:00:00.000Z', attachments: [], raw: { square: { eventType: 'RECEIVE_MESSAGE', own: false } } }],
+        titles: [{ chatId, title: 'Community', squareMid }] });
+      const grant = await new CommunityMemberGrantRepository(pool).setGrant({ accountId, chatId, memberMid, role: 'MEMBER', level: 'AGENT_USE', status: 'ACTIVE' });
+      const jobId = randomUUID();
+      await pool.query(`INSERT INTO agent_jobs(job_id, account_id, chat_type, chat_id, provider, source_type, source_message_id, source_sender_id, prompt,
+        workspace_path, generation, status, creation_epoch, direct_friend_grant_id, direct_friend_grant_version)
+        VALUES($1, $2, 'community', $3, 'claude', 'line', 'q-9001', $4, 'work', 'C:\\work', 0, 'failed', 1, $5, $6)`,
+      [jobId, accountId, chatId, memberMid, grant.grantId, grant.version]);
+      const repo = new ProviderQuotaRepository(pool);
+      const authority = { jobId, accountId, workerInstanceId: 'quota-worker', controlEpoch: 1 };
+      expect(await repo.validateJobNoticeAuthority(authority)).toBe(true);
+      await pool.query("UPDATE community_member_grants SET status = 'REVOKED' WHERE account_id = $1 AND member_mid = $2", [accountId, memberMid]);
+      expect(await repo.validateJobNoticeAuthority(authority)).toBe(false);
+      await pool.query("UPDATE community_member_grants SET status = 'ACTIVE' WHERE account_id = $1 AND member_mid = $2", [accountId, memberMid]);
+      expect(await repo.validateJobNoticeAuthority(authority)).toBe(true);
+      await pool.query('UPDATE community_member_grants SET version = version + 1 WHERE account_id = $1 AND member_mid = $2', [accountId, memberMid]);
+      expect(await repo.validateJobNoticeAuthority(authority)).toBe(false);
     } finally { await close(); }
   });
 });

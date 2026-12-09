@@ -10,7 +10,11 @@ export const ATTACHMENT_STORAGE_FOLDER_LIMIT = 10;
 export const ATTACHMENT_STORAGE_DESCRIPTION_MAX = 200;
 /** `classified`: a folder that the Agent classifier can choose. `default`: the one folder for what no classification folder gets (path only). */
 export type AttachmentStorageFolderKind = 'classified' | 'default';
-export type AttachmentStorageFolder = AttachmentStorageKey & { folderId: string; root: string; description: string; kind: AttachmentStorageFolderKind };
+/** `chat_attachments`: a folder inside the "附件" folder of the chat (`root` is empty, `relativeRoot` names it). `legacy`: an absolute path of the old design (retired, never listed). */
+export type AttachmentStorageFolderPlacement = 'legacy' | 'chat_attachments';
+/** `relativeRoot` is '' for "附件" itself and 'a/b' for a subfolder (separator '/'). Null for a legacy folder. */
+export type AttachmentStorageFolder = AttachmentStorageKey & { folderId: string; root: string; description: string; kind: AttachmentStorageFolderKind;
+  placement: AttachmentStorageFolderPlacement; relativeRoot: string | null };
 /**
  * The folder that receives every ready attachment and the history without a classifier, or null when the classifier works.
  * Default folder and no classification folder: the default folder. No default folder and one classification folder: that folder.
@@ -40,7 +44,24 @@ export type ClassificationContext = {
   occurredAt: string; ownText: string; nearby: { senderDisplayName: string; text: string; occurredAt: string }[];
 };
 export type RecentClassification = { attachmentName: string; folderName: string | null; decidedBy: ClassificationDecidedBy; reason: string; decidedAt: string };
-export type FolderErrorCode = 'LIMIT_REACHED' | 'DUPLICATE_FOLDER' | 'NOT_FOUND';
+export type FolderErrorCode = 'LIMIT_REACHED' | 'DUPLICATE_FOLDER' | 'NOT_FOUND' | 'INVALID_FOLDER';
+/** The most characters of one subfolder name inside "附件". */
+export const ATTACHMENT_STORAGE_SEGMENT_MAX = 100;
+/**
+ * The canonical relative path of a classification folder inside "附件": segments joined with '/'.
+ * Returns null for an empty path, a '.' or '..' segment, a reserved Windows character, a trailing dot or space, a reserved device name,
+ * a long segment or a path of more than 4 segments.
+ */
+export function normalizeRelativeFolder(value: string): string | null {
+  const segments = value.trim().split(/[\\/]+/).map((segment) => segment.trim());
+  if (segments.length === 0 || segments.length > 4) return null;
+  for (const segment of segments) {
+    if (!segment || segment === '.' || segment === '..' || segment.length > ATTACHMENT_STORAGE_SEGMENT_MAX) return null;
+    if (/[<>:"|?*\u0000-\u001f]/.test(segment) || /[. ]$/.test(segment)) return null;
+    if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(segment)) return null;
+  }
+  return segments.join('/');
+}
 /** A folder change that the rules refuse. The code is stable. */
 export class AttachmentStorageFolderError extends Error {
   constructor(readonly code: FolderErrorCode) { super(`Attachment folder change refused: ${code}`); }
@@ -69,18 +90,22 @@ function decodeCursor(value: string | null): Cursor | null {
 function encodeCursor(cursor: Cursor): string { return Buffer.from(JSON.stringify(cursor)).toString('base64url'); }
 const lockName = (key: AttachmentStorageKey) => JSON.stringify(['attachment-storage', key.accountId, key.chatType, key.chatId]);
 /** The folder rows hold an account reference (role:AGENT for the Agent). `accountId` of a folder is the live account of the lookup. */
-type FolderRow = { folder_id: string; chat_type: AttachmentStorageKey['chatType']; chat_id: string; root: string; description: string; kind: AttachmentStorageFolderKind };
+type FolderRow = { folder_id: string; chat_type: AttachmentStorageKey['chatType']; chat_id: string; root: string; description: string; kind: AttachmentStorageFolderKind;
+  placement: AttachmentStorageFolderPlacement; relative_root: string | null };
+const FOLDER_COLUMNS = 'folder_id,chat_type,chat_id,root,description,kind,placement,relative_root';
 const toFolder = (row: FolderRow, accountId: string): AttachmentStorageFolder => ({ folderId: row.folder_id, accountId, chatType: row.chat_type, chatId: row.chat_id,
-  root: row.root, description: row.description, kind: row.kind });
-const samePathText = (a: string, b: string) => a.replace(/[\\/]+$/, '').toLowerCase() === b.replace(/[\\/]+$/, '').toLowerCase();
+  root: row.root, description: row.description, kind: row.kind, placement: row.placement, relativeRoot: row.relative_root });
 /** The base name of a folder path (Windows or POSIX separators). */
 export const folderBaseName = (root: string): string => root.split(/[\\/]+/).filter(Boolean).pop() ?? root;
+/** The name that the classifier and the decision list show: the last relative segment, "附件" for the default folder, else the base name of the path. */
+export const folderDisplayName = (folder: Pick<AttachmentStorageFolder, 'root' | 'relativeRoot'>): string =>
+  folder.relativeRoot === null ? folderBaseName(folder.root) : folder.relativeRoot === '' ? '附件' : folderBaseName(folder.relativeRoot);
 
 /** Durable extra folders of each chat, bounded and restartable copy/reclassification claims, and the classifier queue. */
 export class AttachmentStorageRepository {
   constructor(private readonly pool: Pool) {}
 
-  /** The extra folders of one chat, oldest first. */
+  /** The active folders of one chat, oldest first. Retired folders are not listed. */
   async listFolders(key: AttachmentStorageKey): Promise<AttachmentStorageFolder[]> {
     return this.listFoldersOn(this.pool, key);
   }
@@ -90,8 +115,8 @@ export class AttachmentStorageRepository {
     const ref = await activeAccountRef(client, key.accountId);
     if (ref === null) return [];
     const result = await client.query<FolderRow>(
-      `SELECT folder_id,chat_type,chat_id,root,description,kind FROM attachment_storage_folders
-       WHERE account_ref=$1 AND chat_type=$2 AND chat_id=$3 ORDER BY created_at,folder_id`, [ref, key.chatType, key.chatId]);
+      `SELECT ${FOLDER_COLUMNS} FROM attachment_storage_folders
+       WHERE account_ref=$1 AND chat_type=$2 AND chat_id=$3 AND retired_at IS NULL ORDER BY created_at,folder_id`, [ref, key.chatType, key.chatId]);
     return result.rows.map((row) => toFolder(row, key.accountId));
   }
 
@@ -108,46 +133,42 @@ export class AttachmentStorageRepository {
   }
 
   /**
-   * Add a classification folder (at most 10). Refuses the same path as any folder of the chat, the default folder included.
-   * Returns the folders of the chat after the change.
+   * The default folder of a chat: "附件" itself (placement chat_attachments, empty relative root). It is created once and then returned.
+   * Returns null when the account has no right to its reference.
    */
-  async addFolder(key: AttachmentStorageKey, root: string, description = ''): Promise<{ folder: AttachmentStorageFolder; folders: AttachmentStorageFolder[] }> {
+  async ensureChatAttachmentsFolder(key: AttachmentStorageKey): Promise<AttachmentStorageFolder | null> {
     return this.locked(key, async (client) => {
-      const existing = await this.listFoldersOn(client, key);
-      if (existing.filter((folder) => folder.kind === 'classified').length >= ATTACHMENT_STORAGE_FOLDER_LIMIT) throw new AttachmentStorageFolderError('LIMIT_REACHED');
-      if (existing.some((folder) => samePathText(folder.root, root))) throw new AttachmentStorageFolderError('DUPLICATE_FOLDER');
+      const existing = (await this.listFoldersOn(client, key)).find((folder) => folder.kind === 'default');
+      if (existing) return existing;
       const ref = await activeAccountRef(client, key.accountId);
-      if (ref === null) throw new AttachmentStorageFolderError('NOT_FOUND');
+      if (ref === null) return null;
       const result = await client.query<FolderRow>(
-        `INSERT INTO attachment_storage_folders (account_ref,chat_type,chat_id,root,description,kind) VALUES ($1,$2,$3,$4,$5,'classified')
-         RETURNING folder_id,chat_type,chat_id,root,description,kind`,
-        [ref, key.chatType, key.chatId, root, description.slice(0, ATTACHMENT_STORAGE_DESCRIPTION_MAX)]);
-      const folder = toFolder(result.rows[0]!, key.accountId);
-      return { folder, folders: [...existing, folder] };
+        `INSERT INTO attachment_storage_folders (account_ref,chat_type,chat_id,root,description,kind,placement,relative_root)
+         VALUES ($1,$2,$3,'','','default','chat_attachments','') RETURNING ${FOLDER_COLUMNS}`, [ref, key.chatType, key.chatId]);
+      return toFolder(result.rows[0]!, key.accountId);
     });
   }
 
   /**
-   * Set (or replace) the default folder. The same path as the current default folder changes nothing.
-   * Refuses the path of a classification folder. A replaced default folder is removed like any folder (its waiting copies stop).
+   * Add a classification folder inside "附件" (at most 10). `relativeRoot` is a path of 1 to 4 segments below "附件"; it is
+   * normalized (separator '/'). Refuses an invalid path, a duplicate (case-insensitive) and an eleventh folder.
+   * Returns the active folders of the chat after the change.
    */
-  async setDefaultRoot(key: AttachmentStorageKey, root: string): Promise<{ folder: AttachmentStorageFolder; folders: AttachmentStorageFolder[] }> {
+  async addFolder(key: AttachmentStorageKey, relativeRoot: string, description = ''): Promise<{ folder: AttachmentStorageFolder; folders: AttachmentStorageFolder[] }> {
+    const normalized = normalizeRelativeFolder(relativeRoot);
+    if (normalized === null) throw new AttachmentStorageFolderError('INVALID_FOLDER');
     return this.locked(key, async (client) => {
       const existing = await this.listFoldersOn(client, key);
-      const current = existing.find((folder) => folder.kind === 'default');
-      if (current && samePathText(current.root, root)) return { folder: current, folders: existing };
-      if (existing.some((folder) => folder.kind === 'classified' && samePathText(folder.root, root))) throw new AttachmentStorageFolderError('DUPLICATE_FOLDER');
-      if (current) {
-        await this.supersedeJobsOf(client, current.folderId);
-        await client.query('DELETE FROM attachment_storage_folders WHERE folder_id=$1', [current.folderId]);
-      }
+      if (existing.filter((folder) => folder.kind === 'classified').length >= ATTACHMENT_STORAGE_FOLDER_LIMIT) throw new AttachmentStorageFolderError('LIMIT_REACHED');
+      if (existing.some((folder) => folder.relativeRoot?.toLowerCase() === normalized.toLowerCase())) throw new AttachmentStorageFolderError('DUPLICATE_FOLDER');
       const ref = await activeAccountRef(client, key.accountId);
       if (ref === null) throw new AttachmentStorageFolderError('NOT_FOUND');
       const result = await client.query<FolderRow>(
-        `INSERT INTO attachment_storage_folders (account_ref,chat_type,chat_id,root,description,kind) VALUES ($1,$2,$3,$4,'','default')
-         RETURNING folder_id,chat_type,chat_id,root,description,kind`, [ref, key.chatType, key.chatId, root]);
+        `INSERT INTO attachment_storage_folders (account_ref,chat_type,chat_id,root,description,kind,placement,relative_root)
+         VALUES ($1,$2,$3,'',$4,'classified','chat_attachments',$5) RETURNING ${FOLDER_COLUMNS}`,
+        [ref, key.chatType, key.chatId, description.slice(0, ATTACHMENT_STORAGE_DESCRIPTION_MAX), normalized]);
       const folder = toFolder(result.rows[0]!, key.accountId);
-      return { folder, folders: [...existing.filter((entry) => entry.folderId !== current?.folderId), folder] };
+      return { folder, folders: [...existing, folder] };
     });
   }
 
@@ -156,11 +177,11 @@ export class AttachmentStorageRepository {
       WHERE folder_id=$1 AND target_kind='secondary' AND status IN ('queued','claimed','failed')`, [folderId]);
   }
 
-  /** Remove a folder of either kind. Its waiting copy jobs become superseded. The files on disk stay. */
+  /** Remove a classification folder inside "附件". The default folder "附件" and retired folders cannot be removed (NOT_FOUND). Its waiting copy jobs become superseded. The files on disk stay. */
   async removeFolder(key: AttachmentStorageKey, folderId: string): Promise<{ remaining: AttachmentStorageFolder[] }> {
     return this.locked(key, async (client) => {
       const existing = await this.listFoldersOn(client, key);
-      if (!existing.some((folder) => folder.folderId === folderId)) throw new AttachmentStorageFolderError('NOT_FOUND');
+      if (!existing.some((folder) => folder.folderId === folderId && folder.kind === 'classified' && folder.placement === 'chat_attachments')) throw new AttachmentStorageFolderError('NOT_FOUND');
       await this.supersedeJobsOf(client, folderId);
       await client.query('DELETE FROM attachment_storage_folders WHERE folder_id=$1', [folderId]);
       return { remaining: existing.filter((folder) => folder.folderId !== folderId) };
@@ -185,7 +206,7 @@ export class AttachmentStorageRepository {
       `INSERT INTO attachment_storage_jobs (account_id,chat_type,chat_id,attachment_id,target_kind,generation,status,folder_id)
        SELECT a.account_id,a.chat_type,a.chat_id,a.attachment_id,'secondary',0,'queued',f.folder_id
        FROM attachments a JOIN messages m ON m.account_id=a.account_id AND m.message_id=a.message_id
-       JOIN attachment_storage_folders f ON f.folder_id=$5::uuid AND f.account_ref=$6 AND f.chat_type=a.chat_type AND f.chat_id=m.chat_id
+       JOIN attachment_storage_folders f ON f.folder_id=$5::uuid AND f.account_ref=$6 AND f.chat_type=a.chat_type AND f.chat_id=m.chat_id AND f.retired_at IS NULL
          WHERE a.attachment_id=$4 AND a.status='ready' AND a.relative_path IS NOT NULL
          AND a.account_id=$1 AND m.chat_type=$2 AND m.chat_id=$3
        ON CONFLICT (attachment_id,target_kind) DO UPDATE SET folder_id=EXCLUDED.folder_id,status='queued',available_at=clock_timestamp(),
@@ -205,7 +226,7 @@ export class AttachmentStorageRepository {
          WHERE a.account_id=$1 AND m.chat_type=$2 AND m.chat_id=$3 AND a.status='ready' AND a.relative_path IS NOT NULL
            AND ($5::uuid IS NULL OR a.attachment_id>$5::uuid)
            AND (($4='secondary' AND EXISTS (SELECT 1 FROM attachment_storage_folders f WHERE f.folder_id=$6::uuid
-               AND f.account_ref=$8::text AND f.chat_type=a.chat_type AND f.chat_id=m.chat_id))
+               AND f.account_ref=$8::text AND f.chat_type=a.chat_type AND f.chat_id=m.chat_id AND f.retired_at IS NULL))
              OR ($4='reclassify' AND a.chat_type IN ('group','room') AND a.relative_path ~ '/(19|20)[0-9]{2}/[0-9]{2}/'))
          ORDER BY a.attachment_id LIMIT $7
        ), inserted AS (
@@ -227,9 +248,68 @@ export class AttachmentStorageRepository {
   async retryFailed(key: AttachmentStorageKey, targetKind: 'secondary' | 'reclassify' = 'secondary'): Promise<number> {
     const result = await this.pool.query(`UPDATE attachment_storage_jobs SET status='queued',available_at=clock_timestamp(),safe_error_code=NULL,updated_at=clock_timestamp()
       WHERE account_id=$1 AND chat_type=$2 AND chat_id=$3 AND target_kind=$4 AND status='failed'
-        AND ($4<>'secondary' OR EXISTS (SELECT 1 FROM attachment_storage_folders f WHERE f.folder_id=attachment_storage_jobs.folder_id))`,
+        AND ($4<>'secondary' OR EXISTS (SELECT 1 FROM attachment_storage_folders f WHERE f.folder_id=attachment_storage_jobs.folder_id AND f.retired_at IS NULL))`,
       [key.accountId,key.chatType,key.chatId,targetKind]);
     return result.rowCount ?? 0;
+  }
+
+  /**
+   * One keyset page of chats (direct, group, room) that still need the history back-fill, ordered by
+   * (account_id, chat_type, chat_id) (the primary key of `conversations`). `after` is the last chat of the
+   * previous page, or null for the first page. A page may hold fewer chats than `limit`; use `listBackfillChatPage` to get the cursor.
+   */
+  async listBackfillChats(after: AttachmentStorageKey | null, limit = 50): Promise<AttachmentStorageKey[]> {
+    return (await this.listBackfillChatPage(after, limit)).chats;
+  }
+
+  /**
+   * Same as `listBackfillChats`, with the cursor. The page of `limit` conversations is cut first (index order, bounded work).
+   * A chat needs the back-fill when its active default folder has no `backfilled_at` mark (or does not exist yet) and it has
+   * at least one ready attachment (the EXISTS stops at the first row). Copy jobs are not checked here; `markBackfilled` ends the need.
+   * `next` is the last scanned chat (pass it as `after`), or null at the end.
+   */
+  async listBackfillChatPage(after: AttachmentStorageKey | null, limit = 50): Promise<{ chats: AttachmentStorageKey[]; next: AttachmentStorageKey | null }> {
+    const bounded = Math.max(1, Math.min(200, Math.trunc(limit)));
+    // Two fixed texts (not `$1 IS NULL OR ...`) so that the planner walks the primary key of `conversations` in both cases.
+    const result = await this.pool.query<{ account_id: string; chat_type: AttachmentStorageKey['chatType']; chat_id: string; needs: boolean }>(
+      `WITH page AS (
+         SELECT c.account_id,c.chat_type,c.chat_id FROM conversations c
+         WHERE c.chat_type IN ('direct','group','room')${after ? ' AND (c.account_id,c.chat_type,c.chat_id)>($2::text,$3::text,$4::text)' : ''}
+         ORDER BY c.account_id,c.chat_type,c.chat_id LIMIT $1
+       )
+       SELECT p.account_id,p.chat_type,p.chat_id,(
+         NOT EXISTS (SELECT 1 FROM attachment_storage_folders f
+           WHERE f.account_ref IN (p.account_id,(SELECT 'role:'||la.product_role FROM line_accounts la WHERE la.account_id=p.account_id))
+             AND f.chat_type=p.chat_type AND f.chat_id=p.chat_id AND f.kind='default' AND f.retired_at IS NULL AND f.backfilled_at IS NOT NULL)
+         AND EXISTS (SELECT 1 FROM attachments a
+           WHERE a.account_id=p.account_id AND a.chat_type=p.chat_type AND a.chat_id=p.chat_id AND a.status='ready' AND a.relative_path IS NOT NULL)) AS needs
+       FROM page p ORDER BY p.account_id,p.chat_type,p.chat_id`,
+      after ? [bounded, after.accountId, after.chatType, after.chatId] : [bounded]);
+    const toKey = (row: { account_id: string; chat_type: AttachmentStorageKey['chatType']; chat_id: string }): AttachmentStorageKey =>
+      ({ accountId: row.account_id, chatType: row.chat_type, chatId: row.chat_id });
+    const last = result.rows.at(-1);
+    return { chats: result.rows.filter((row) => row.needs).map(toKey), next: last && result.rows.length === bounded ? toKey(last) : null };
+  }
+
+  /** Mark the history back-fill of a chat as done on its active default folder. False when the folder is not the active default folder of the chat. */
+  async markBackfilled(key: AttachmentStorageKey, folderId: string): Promise<boolean> {
+    const ref = await activeAccountRef(this.pool, key.accountId);
+    if (ref === null) return false;
+    const result = await this.pool.query(`UPDATE attachment_storage_folders SET backfilled_at=clock_timestamp(),updated_at=clock_timestamp()
+      WHERE folder_id=$4::uuid AND account_ref=$1 AND chat_type=$2 AND chat_id=$3 AND kind='default' AND retired_at IS NULL`,
+      [ref, key.chatType, key.chatId, folderId]);
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  /** The completed copy of an attachment in an active folder, or null. The newest copy when there are several. */
+  async findCompletedCopy(attachmentId: string): Promise<{ folder: AttachmentStorageFolder; targetRelativePath: string } | null> {
+    const result = await this.pool.query<FolderRow & { account_id: string; target_relative_path: string }>(
+      `SELECT f.folder_id,f.chat_type,f.chat_id,f.root,f.description,f.kind,f.placement,f.relative_root,j.account_id,j.target_relative_path
+       FROM attachment_storage_jobs j JOIN attachment_storage_folders f ON f.folder_id=j.folder_id AND f.retired_at IS NULL
+       WHERE j.attachment_id=$1 AND j.target_kind='secondary' AND j.status='completed' AND j.target_relative_path IS NOT NULL
+       ORDER BY j.updated_at DESC,j.job_id DESC LIMIT 1`, [attachmentId]);
+    const row = result.rows[0];
+    return row ? { folder: toFolder(row, row.account_id), targetRelativePath: row.target_relative_path } : null;
   }
 
   /** The copy progress of each extra folder of one chat. */
@@ -245,13 +325,10 @@ export class AttachmentStorageRepository {
     return progress;
   }
 
+  /** The group and room chats that still have a ready attachment with an old year/month path (reclassification recovery). Independent of the backfill marker. */
   async listRecoveryChats(): Promise<AttachmentStorageKey[]> {
     const result = await this.pool.query<{ account_id: string; chat_type: AttachmentStorageKey['chatType']; chat_id: string }>(
-      // A folder row names an account reference. It gives the chat of the account that holds the reference now (a role reference
-      // resolves to the holder of the role; a raw id gives itself).
-      `SELECT DISTINCT la.account_id,f.chat_type,f.chat_id FROM attachment_storage_folders f
-       JOIN line_accounts la ON la.account_id=f.account_ref OR f.account_ref='role:'||la.product_role
-       UNION SELECT DISTINCT a.account_id,m.chat_type,m.chat_id FROM attachments a JOIN messages m ON m.account_id=a.account_id AND m.message_id=a.message_id
+      `SELECT DISTINCT a.account_id,m.chat_type,m.chat_id FROM attachments a JOIN messages m ON m.account_id=a.account_id AND m.message_id=a.message_id
        WHERE a.status='ready' AND a.relative_path ~ '/(19|20)[0-9]{2}/[0-9]{2}/' AND m.chat_type IN ('group','room')`);
     return result.rows.map((row)=>({accountId:row.account_id,chatType:row.chat_type,chatId:row.chat_id}));
   }
@@ -300,7 +377,7 @@ export class AttachmentStorageRepository {
         : await client.query(
         `SELECT 1 FROM attachments a WHERE a.attachment_id=$1 AND a.account_id=$2 AND a.status='ready' AND a.relative_path=$3
            AND EXISTS (SELECT 1 FROM messages m WHERE m.account_id=a.account_id AND m.message_id=a.message_id AND m.chat_type=$4 AND m.chat_id=$5)
-           AND EXISTS (SELECT 1 FROM attachment_storage_folders f WHERE f.folder_id=$6::uuid AND f.account_ref=$7::text AND f.chat_type=$4 AND f.chat_id=$5)`,
+           AND EXISTS (SELECT 1 FROM attachment_storage_folders f WHERE f.folder_id=$6::uuid AND f.account_ref=$7::text AND f.chat_type=$4 AND f.chat_id=$5 AND f.retired_at IS NULL)`,
         [job.attachmentId,job.accountId,expectedRelativePath,job.chatType,job.chatId,job.folderId,await activeAccountRef(client,job.accountId)]);
       if (update.rowCount !== 1) { await client.query('ROLLBACK'); return false; }
       const done = await client.query(`UPDATE attachment_storage_jobs SET status='completed',target_relative_path=$3,claim_token=NULL,claimed_at=NULL,
@@ -318,6 +395,20 @@ export class AttachmentStorageRepository {
     await this.pool.query(`UPDATE attachment_storage_jobs SET status='failed',available_at=clock_timestamp()+LEAST(interval '1 hour',interval '5 seconds'*power(2,LEAST(attempts,9))),
       claim_token=NULL,claimed_at=NULL,safe_error_code=$3,updated_at=clock_timestamp() WHERE job_id=$1 AND claim_token=$2::uuid AND status='claimed'`,
       [job.jobId,job.claimToken,safeCode]);
+  }
+
+  /**
+   * True when a row still owns a copy path. Secondary (`folderId` set): a storage job of any status of this folder with this target path.
+   * Primary (`folderId` null): an attachments row, a thumbnail row or a reclassify job with this path.
+   * The caller reads this right before it deletes an orphan copy.
+   */
+  async isCopyPathOwned(folderId: string | null, targetRelativePath: string): Promise<boolean> {
+    const result = folderId
+      ? await this.pool.query('SELECT 1 FROM attachment_storage_jobs WHERE folder_id=$1::uuid AND target_relative_path=$2 LIMIT 1', [folderId, targetRelativePath])
+      : await this.pool.query(`SELECT 1 WHERE EXISTS (SELECT 1 FROM attachments WHERE relative_path=$1)
+          OR EXISTS (SELECT 1 FROM external_attachment_sources WHERE thumbnail_relative_path=$1)
+          OR EXISTS (SELECT 1 FROM attachment_storage_jobs WHERE target_kind='reclassify' AND target_relative_path=$1)`, [targetRelativePath]);
+    return (result.rowCount ?? 0) > 0;
   }
 
   async releaseClaim(job: AttachmentStorageJob): Promise<void> {
@@ -398,7 +489,7 @@ export class AttachmentStorageRepository {
       const code = outcome.errorCode && /^[A-Z0-9_]{2,48}$/.test(outcome.errorCode) ? outcome.errorCode : null;
       const update = await client.query(`UPDATE attachment_storage_classifications SET status='decided',claimed_at=NULL,folder_id=$2,folder_name=$3,decided_by=$4,reason=$5,
           safe_error_code=$6,decided_at=clock_timestamp(),updated_at=clock_timestamp() WHERE classification_id=$1 AND status='claimed'`,
-        [claim.classificationId, target?.folderId ?? null, target ? folderBaseName(target.root).slice(0, 260) : null, decidedBy, (outcome.reason ?? '').slice(0, 200), code]);
+        [claim.classificationId, target?.folderId ?? null, target ? folderDisplayName(target).slice(0, 260) : null, decidedBy, (outcome.reason ?? '').slice(0, 200), code]);
       if (update.rowCount !== 1) return dropped;
       if (target) await this.admitReadyAttachment(key, claim.attachmentId, target.folderId, client);
       return { status: 'decided' as const, folderId: target?.folderId ?? null, decidedBy };

@@ -80,3 +80,27 @@ describe('ProviderFailoverService', () => {
       .toEqual({ kind: 'switch_required', provider: 'claude', sourceId: 'claude' });
   });
 });
+
+describe('ProviderFailoverService with AGY', () => {
+  const agyOnly: FailoverSourceRow[] = [];
+  const agyJob: FailoverJobView = { ...lineJob, provider: 'agy' };
+  const agyKey = { ...sessionKey, provider: 'agy' as const };
+  function agyService(agy: { status(): Promise<FailoverSourceRow['status']>; limited?(): boolean }, rows: FailoverSourceRow[] = agyOnly) {
+    return new ProviderFailoverService({
+      settings: { getAgentAutoFailoverEnabled: async () => true, getAppSetting: async () => 'agy', getConversationAgent: async () => ({ provider: 'agy' }) },
+      sources: { list: async () => rows }, quota: { list: async () => [] }, agents: { getRoute: async () => null }, agy });
+  }
+  it('picks AGY when it is installed and not limited', async () => {
+    expect(await agyService({ status: async () => 'logged_in', limited: () => false }).routeFor({ job: agyJob, sessionKey: agyKey, sessionGeneration: 1, excluded: [] }))
+      .toEqual({ kind: 'switch_required', provider: 'agy', sourceId: 'agy' });
+  });
+  it('does not pick AGY while a limit failure keeps it out, and does not pick a logged out AGY', async () => {
+    const limited = await agyService({ status: async () => 'logged_in', limited: () => true }).routeFor({ job: agyJob, sessionKey: agyKey, sessionGeneration: 1, excluded: [] });
+    expect(limited).toEqual({ kind: 'no_available_source' });
+    const out = await agyService({ status: async () => 'logged_out', limited: () => false }).routeFor({ job: agyJob, sessionKey: agyKey, sessionGeneration: 1, excluded: [] });
+    expect(out).toEqual({ kind: 'no_available_source' });
+    // With another provider available the router moves to it.
+    const other = await agyService({ status: async () => 'logged_in', limited: () => true }, base).routeFor({ job: agyJob, sessionKey: agyKey, sessionGeneration: 1, excluded: [] });
+    expect(other).toMatchObject({ kind: 'switch_required', provider: 'claude' });
+  });
+});

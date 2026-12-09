@@ -10,7 +10,7 @@ import { LineLogin } from './pages/LineLogin.js';
 import { accountComposerStatus, accountHeaderStatusFor, formatLatestMessageTime, formatVisibleMessageDate } from './pages/Conversations.js';
 import type { DesktopApi } from '../preload/api.js';
 import type { TimelineMessage } from '../main/service-facade.js';
-import { DEFAULT_AGENT_STATUS_ICONS, lineMediaUrl, type AppSnapshot, type ConversationSummary, type IpcEvent } from '@line-agent/contracts';
+import { DEFAULT_AGENT_STATUS_ICONS, DEFAULT_TODO_JUDGE_SETTINGS, lineMediaUrl, type AppSnapshot, type ConversationSummary, type IpcEvent, type TodoJudgeSettings } from '@line-agent/contracts';
 import { createCoalescedSnapshotPublisher } from '../main/domain-event-publisher.js';
 import { LINE_REACTION_GLYPHS } from './AgentStatusMarker.js';
 import { desktopTextFor, extraTextFor } from './desktop-i18n.js';
@@ -233,9 +233,8 @@ function fakeApi(): DesktopApi {
     openAttachment: vi.fn(async () => false),
     openStoredAttachmentsFolder: vi.fn(async () => false),
     listChatExtraFolders: vi.fn(async () => ({ defaultFolder: null, folders: [], waitingClassification: 0, decisions: [] })),
-    addChatExtraFolder: vi.fn(async () => null),
+    addChatExtraFolder: vi.fn(async () => ({ ok: true as const })),
     removeChatExtraFolder: vi.fn(async () => ({ ok: true as const })),
-    setDefaultChatExtraFolder: vi.fn(async () => null),
     setChatExtraFolderDescription: vi.fn(async () => ({ ok: true as const })),
     retryChatExtraFolders: vi.fn(async () => 0),
     openChatExtraFolder: vi.fn(async () => false),
@@ -264,10 +263,11 @@ function fakeApi(): DesktopApi {
     lineStart: vi.fn(async () => accepted),
     externalImportStart: vi.fn(async () => accepted),
     externalImportStop: vi.fn(async () => accepted),
+    externalImportCancel: vi.fn(async () => accepted),
     previewExternalAdminBinding: vi.fn(async () => ({ type: 'previewExternalAdminBinding', requestId: 'x', ok: true,
       identity: { mid: `u${'a'.repeat(32)}`, displayName: '王小明' }, otherCandidates: 0 } as const)),
     startExternalMonitorAsAdmin: vi.fn(async () => ({ type: 'startExternalMonitorAsAdmin', requestId: 'x', ok: true,
-      bound: true, started: true, message: null } as const)),
+      bound: true, started: true, importSkipped: false, message: null } as const)),
     officialLineApproveSigner: vi.fn(async () => accepted),
     agentLogin: vi.fn(async () => accepted),
     agentLogout: vi.fn(async () => accepted),
@@ -324,6 +324,8 @@ function fakeApi(): DesktopApi {
     getTodoOpenCount: vi.fn(async () => 0),
     getTodoAutoCapture: vi.fn(async () => true),
     setTodoAutoCapture: vi.fn(async (enabled: boolean) => enabled),
+    getTodoJudgeSettings: vi.fn(async () => DEFAULT_TODO_JUDGE_SETTINGS),
+    setTodoJudgeSettings: vi.fn(async (settings: TodoJudgeSettings) => settings),
     listProjectFolders: vi.fn(async () => ({ type: 'listProjectFolders' as const, requestId: 'r', ok: true as const, folders: [] })),
     chooseProjectFolder: vi.fn(async () => ({ type: 'chooseProjectFolder' as const, requestId: 'r', ok: true as const, path: null })),
     bindProjectFolder: vi.fn(async () => ({ type: 'accepted' as const, requestId: 'r', ok: true as const })),
@@ -2002,8 +2004,8 @@ describe('operator console', () => {
       renderAgentOnly(api, false);
       fireEvent.click(screen.getByRole('button', { name: BIND_BUTTON }));
       expect((await screen.findByText('將「王小明」設為主要管理者？')).textContent).toContain('王小明');
-      fireEvent.click(screen.getByRole('button', { name: '確定' }));
-      await waitFor(() => expect(api.startExternalMonitorAsAdmin).toHaveBeenCalledWith(`u${'a'.repeat(32)}`));
+      fireEvent.click(screen.getByRole('button', { name: '綁定並匯入' }));
+      await waitFor(() => expect(api.startExternalMonitorAsAdmin).toHaveBeenCalledWith(`u${'a'.repeat(32)}`, true));
       // The overlay stays open until the first import of the new Primary Admin account reaches monitoring.
       expect(await screen.findByText('檢查 LINE 來源…')).toBeTruthy();
     });
@@ -2040,11 +2042,11 @@ describe('operator console', () => {
       cleanup();
       const second = fakeApi();
       second.startExternalMonitorAsAdmin = vi.fn(async () => ({ type: 'startExternalMonitorAsAdmin', requestId: 'x', ok: true,
-        bound: true, started: false, message: 'reader_source_unsupported:official_account_not_active' } as const));
+        bound: true, started: false, importSkipped: false, message: 'reader_source_unsupported:official_account_not_active' } as const));
       renderAgentOnly(second, false);
       fireEvent.click(screen.getByRole('button', { name: BIND_BUTTON }));
       await screen.findByText(/設為主要管理者？/);
-      fireEvent.click(screen.getByRole('button', { name: '確定' }));
+      fireEvent.click(screen.getByRole('button', { name: '綁定並匯入' }));
       expect(await screen.findByText('已設定主要管理者，但外部監控未啟動：LINE 目前登入的不是主要管理者帳號，請在 LINE 切換到管理者帳號後再啟動外部監控。')).toBeTruthy();
     });
 

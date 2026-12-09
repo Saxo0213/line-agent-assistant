@@ -76,7 +76,7 @@ export async function runExternalTool(
   const resources = handler.prepare(deps);
   const ctx: ExternalToolContext = { ...input, requestId: randomUUID() };
   const staged = await deps.options.tokens.executeLocalClientRead({
-    toolName: ctx.toolName, principalId: `local-client:${ctx.requestId}`, signal: ctx.signal, ...handler.stageOptions(ctx, resources),
+    toolName: ctx.toolName, principalId: `local-client:${ctx.requestId}`, ...(ctx.caller ? { caller: ctx.caller } : {}), signal: ctx.signal, ...handler.stageOptions(ctx, resources),
     rateLimiter: deps.rateLimiter,
     execute: ({ client, authorizedAccountIds }) => handler.stage(deps, ctx, resources, { client, authorizedAccountIds }),
   }).catch(async (error: unknown) => {

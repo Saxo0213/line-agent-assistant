@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
-import type { AgentSchedule, AgentScheduleSendTarget, AgentScheduleTarget, AgentScheduleTargetOption, ProviderStatus } from '@line-agent/contracts';
+import type { AgentProvider, AgentSchedule, AgentScheduleSendTarget, AgentScheduleTarget, AgentScheduleTargetOption, ProviderStatus } from '@line-agent/contracts';
 import type { DesktopApi } from '../../preload/api.js';
 import { useDesktopLocale } from '../desktop-i18n.js';
 import { scheduleTextFor, type ScheduleCopyKey } from '../../desktop-schedule-copy.js';
@@ -15,16 +15,17 @@ import { KIND_TASKS, kindOfTask, type ScheduleKind } from '../scheduleRules.js';
 import { ScheduleRulesEditor } from './ScheduleRulesEditor.js';
 import { NewMessagesPreview } from './ScheduleNewMessagesPreview.js';
 import { ScheduleForwardSender } from './ScheduleForwardSender.js';
+import { PROVIDER_OPTIONS, providerLabel } from '../providerLabel.js';
 import { ScheduleMentionMembers } from './ScheduleMentionMembers.js';
 
 /** Providers the Agent room can run a job with (signed in, or status not yet known); all of them while the status list is empty. */
-export function availableProviders(providers: readonly ProviderStatus[] | undefined): Array<'codex' | 'claude'> {
-  if (!providers || providers.length === 0) return ['claude', 'codex'];
-  return (['claude', 'codex'] as const).filter((provider) => { const status = providers.find((item) => item.provider === provider)?.status; return status === 'logged_in' || status === 'unknown'; });
+export function availableProviders(providers: readonly ProviderStatus[] | undefined): AgentProvider[] {
+  if (!providers || providers.length === 0) return [...PROVIDER_OPTIONS];
+  return PROVIDER_OPTIONS.filter((provider) => { const status = providers.find((item) => item.provider === provider)?.status; return status === 'logged_in' || status === 'unknown'; });
 }
 
 /** The provider a new schedule starts with: the one the Agent room remembers (when still available), else the app default. Read-only: never writes the room's memory. */
-export function roomProvider(defaultProvider: 'codex' | 'claude', providers: readonly ProviderStatus[] | undefined): 'codex' | 'claude' {
+export function roomProvider(defaultProvider: AgentProvider, providers: readonly ProviderStatus[] | undefined): AgentProvider {
   return readAgentProvider({ accountId: AGENT_ROOM_ID, chatType: 'direct', chatId: AGENT_ROOM_ID }, availableProviders(providers)) ?? defaultProvider;
 }
 
@@ -43,7 +44,7 @@ export type ScheduleFormResult = { ok: true } | { ok: false; message: string };
 
 /** Create/edit dialog. `onSubmit` resolves with the localized server error, if any. */
 export function ScheduleForm({ api, schedule, defaultProvider, providers, accounts, onSubmit, onClose, onDelete, history }: {
-  api: DesktopApi; schedule: AgentSchedule | null; defaultProvider: 'codex' | 'claude'; providers?: readonly ProviderStatus[];
+  api: DesktopApi; schedule: AgentSchedule | null; defaultProvider: AgentProvider; providers?: readonly ProviderStatus[];
   /** The accounts with their roles; stored account references become live account ids in the form. */
   accounts?: ScheduleAccountRoles;
   onSubmit: (input: AgentScheduleCreateInput) => Promise<ScheduleFormResult>; onClose: () => void;
@@ -96,7 +97,7 @@ export function ScheduleForm({ api, schedule, defaultProvider, providers, accoun
   const ruleErrors = attempted || previewTried ? current.ruleErrors?.fields ?? {} : {};
   const scheduleKind = kindOfTask(form.taskType);
   // Only the providers the Agent room offers: signed in (or not yet known). A saved schedule keeps its own provider in the list.
-  const providerOptions = (['claude', 'codex'] as const).filter((provider) => provider === form.provider || availableProviders(providers).includes(provider));
+  const providerOptions = PROVIDER_OPTIONS.filter((provider) => provider === form.provider || availableProviders(providers).includes(provider));
   const isMessage = form.taskType === 'message';
   const isForward=form.taskType==='message_forward';
   const isImageText=isForward&&form.forwardMode==='image_text';
@@ -316,7 +317,7 @@ export function ScheduleForm({ api, schedule, defaultProvider, providers, accoun
 
         <div className="schedule-settings">
           {(usesLlm || (isForward && (isImageText ? form.imageVerify : form.actAgent))) && <><label htmlFor={ids.provider} className="schedule-label">{text('fieldProvider')}</label>
-            <select name="provider" id={ids.provider} value={form.provider} onChange={(event) => set({ provider: event.target.value as 'codex' | 'claude' })}>{providerOptions.map((provider) => <option key={provider} value={provider}>{provider === 'claude' ? 'Claude' : 'Codex'}</option>)}</select></>}
+            <select name="provider" id={ids.provider} value={form.provider} onChange={(event) => set({ provider: event.target.value as AgentProvider })}>{providerOptions.map((provider) => <option key={provider} value={provider}>{providerLabel(provider)}</option>)}</select></>}
           <span className="schedule-label" id={ids.enabled}>{text('fieldEnabled')}</span>
           <button type="button" role="switch" aria-checked={form.enabled} aria-labelledby={ids.enabled} className="schedule-switch" onClick={() => set({ enabled: !form.enabled })}><span className="schedule-switch-thumb" /></button>
         </div>

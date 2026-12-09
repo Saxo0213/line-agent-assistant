@@ -5,6 +5,10 @@ import type { SafeDiagnostic, DiagnosticIdentity } from '@line-agent/contracts';
 export const ATTACHMENT_FILE_MISSING = 'ATTACHMENT_FILE_MISSING';
 export const ATTACHMENT_INTEGRITY_MISMATCH = 'ATTACHMENT_INTEGRITY_MISMATCH';
 export const ATTACHMENT_SIZE_RECORD_CORRECTED = 'ATTACHMENT_SIZE_RECORD_CORRECTED';
+export const ATTACHMENT_RESTORED_FROM_COPY = 'ATTACHMENT_RESTORED_FROM_COPY';
+
+/** `restored`: the system file is good again. Any other value is `not_restored`. */
+export type RestoreOutcome = 'restored' | 'not_restored';
 
 /** The row of a ready attachment, as the reader read it. */
 export type IntegrityRecord = { attachmentId: string; accountId?: string | undefined; relativePath: string; sizeBytes: number; sha256: string };
@@ -37,6 +41,8 @@ export type IntegritySettlement =
   | { action: 'serve' }
   | { action: 'size_corrected'; sizeBytes: number }
   | { action: 'repair_started' | 'repair_exhausted'; code: string }
+  /** The system file was written again from a copy in the 附件 folder. The reader reads it one more time. */
+  | { action: 'restored' }
   | { action: 'unchanged' };
 
 export interface AttachmentIntegrityRepository {
@@ -50,6 +56,11 @@ export interface AttachmentIntegrityOptions {
   requeue(attachmentId: string, accountId: string | undefined): Promise<unknown>;
   /** The automatic attempt limit now in force. */
   attemptLimit(): number;
+  /**
+   * Restores a bad or missing system file from a matching copy in the 附件 folder. It is called before the row moves out of ready.
+   * When it is absent, or it does not return `restored`, the row moves out and a new download starts.
+   */
+  restoreFromCopy?(record: IntegrityRecord): Promise<RestoreOutcome>;
   onDiagnostic?: (diagnostic: SafeDiagnostic, identity?: DiagnosticIdentity) => void;
   /** Tells the renderer that the row changed. */
   notifyChanged?: (attachmentId: string) => void;
@@ -82,6 +93,12 @@ export function createAttachmentIntegrity(options: AttachmentIntegrityOptions): 
           report(record, ATTACHMENT_SIZE_RECORD_CORRECTED, 'recovered');
           options.notifyChanged?.(record.attachmentId);
           return { action: 'size_corrected', sizeBytes: verdict.actualSize };
+        }
+        // A matching copy in the 附件 folder repairs the file without a download. An error here is "not restored".
+        if (options.restoreFromCopy) {
+          let restored: RestoreOutcome = 'not_restored';
+          try { restored = await options.restoreFromCopy(record); } catch { restored = 'not_restored'; }
+          if (restored === 'restored') return { action: 'restored' };
         }
         const code = verdict.kind === 'missing' ? ATTACHMENT_FILE_MISSING : ATTACHMENT_INTEGRITY_MISMATCH;
         const moved = await options.repository.moveReadyAttachmentOutOfReady(record.attachmentId, record.sha256, code, options.attemptLimit());

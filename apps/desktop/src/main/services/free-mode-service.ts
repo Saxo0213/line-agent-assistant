@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentPersona, AgentProvider, InboundEnvelope } from '@line-agent/contracts';
 import { buildFreeModeJudgePrompt, personaFingerprint } from './agent-persona.js';
-import type { FreeModeKey, FreeModeRow, RoomFreeModeRepository } from '@line-agent/database';
+import type { FreeModeAudience, FreeModeKey, FreeModeRow, RoomFreeModeRepository } from '@line-agent/database';
 import type { SystemTextInput, SystemTextResult } from './agent-line-send-service.js';
 import { systemPrefixed } from './line-prompts.js';
 import { FREE_MODE_MAX_MINUTES, FREE_MODE_MIN_MINUTES, type FreeCommand } from './trigger-router.js';
@@ -35,12 +35,12 @@ export const FREE_MODE_REPLY_COOLDOWN_MESSAGES = 2;
 export const FREE_MODE_RECENT_MESSAGES = 10;
 
 export const FREE_MODE_TEXT = {
-  on: (minutes: number) => `AGENT自動回覆${minutes}分鐘`,
+  on: (minutes: number, audience: FreeModeAudience = 'whitelist') => `AGENT自動回覆${minutes}分鐘${audience === 'all' ? '（所有成員）' : ''}`,
   off: '自由模式已關閉',
   notOn: '自由模式目前關閉',
   ended: '自由模式已結束',
   range: `自由模式分鐘數須為 ${FREE_MODE_MIN_MINUTES} 到 ${FREE_MODE_MAX_MINUTES} 的整數`,
-  remaining: (minutes: number) => `自由模式剩餘 ${minutes} 分鐘`,
+  remaining: (minutes: number, audience: FreeModeAudience = 'whitelist') => `自由模式剩餘 ${minutes} 分鐘${audience === 'all' ? '（所有成員）' : ''}`,
   replyFailed: (reason: string) => `自由模式回覆失敗：${reason}`,
 } as const;
 
@@ -133,6 +133,8 @@ interface PendingMessage { messageId: string; senderId: string; text: string; oc
 interface ChatState {
   key: FreeModeKey;
   expiresAt: Date | null;
+  /** Which senders feed the batch in this window; set by every open or reset. */
+  audience: FreeModeAudience;
   expiryTimer: ReturnType<typeof setTimeout> | undefined;
   /** Messages the judge has not seen yet. */
   pending: PendingMessage[];
@@ -270,12 +272,17 @@ export class FreeModeService {
     return !!state?.expiresAt && state.expiresAt.getTime() > this.now().getTime();
   }
 
+  /** The audience of the chat's open window, or null when free mode is not on. */
+  audience(key: FreeModeKey): FreeModeAudience | null {
+    return this.isActive(key) ? this.chats.get(keyOf(key))!.audience : null;
+  }
+
   /** The `/status` line while free mode is on, else null. */
   statusText(key: FreeModeKey): string | null {
-    const expiresAt = this.chats.get(keyOf(key))?.expiresAt;
-    if (!expiresAt) return null;
-    const remaining = expiresAt.getTime() - this.now().getTime();
-    return remaining > 0 ? FREE_MODE_TEXT.remaining(Math.ceil(remaining / 60_000)) : null;
+    const state = this.chats.get(keyOf(key));
+    if (!state?.expiresAt) return null;
+    const remaining = state.expiresAt.getTime() - this.now().getTime();
+    return remaining > 0 ? FREE_MODE_TEXT.remaining(Math.ceil(remaining / 60_000), state.audience) : null;
   }
 
   /** Runs a Primary Administrator `/free` command. Commands of one chat run in order. */
@@ -291,9 +298,9 @@ export class FreeModeService {
       }
       // Free mode turns on only for the Agent account and for a conversation that exists.
       if (!await this.options.roomAvailable(key)) return;
-      const row = await this.options.store.activate(key, enabledBy, new Date(this.now().getTime() + command.minutes * 60_000));
+      const row = await this.options.store.activate(key, enabledBy, new Date(this.now().getTime() + command.minutes * 60_000), command.audience);
       this.arm(row);
-      await this.notify(key, FREE_MODE_TEXT.on(command.minutes));
+      await this.notify(key, FREE_MODE_TEXT.on(command.minutes, command.audience));
     });
   }
 
@@ -324,7 +331,7 @@ export class FreeModeService {
     const id = keyOf(key);
     let state = this.chats.get(id);
     if (!state) {
-      state = { key: { accountId: key.accountId, chatType: key.chatType, chatId: key.chatId }, expiresAt: null, expiryTimer: undefined,
+      state = { key: { accountId: key.accountId, chatType: key.chatType, chatId: key.chatId }, expiresAt: null, audience: 'whitelist', expiryTimer: undefined,
         pending: [], firstAt: 0, lastAt: 0, flushTimer: undefined, unanswered: [], deferredReply: false, inflight: undefined,
         interrupts: 0, judgeSession: undefined, windowEpoch: 0, lastReplyAt: 0, membersSinceReply: 0, recentJobs: [], interruptedJobs: new Set(), failureNotified: false, busy: false, lane: Promise.resolve() };
       this.chats.set(id, state);
@@ -339,10 +346,11 @@ export class FreeModeService {
   }
 
   /** Marks the chat on until the row's expiry and (re)starts its expiry timer. */
-  private arm(row: Pick<FreeModeRow, 'accountId' | 'chatType' | 'chatId' | 'expiresAt'>): void {
+  private arm(row: Pick<FreeModeRow, 'accountId' | 'chatType' | 'chatId' | 'expiresAt' | 'audience'>): void {
     const state = this.state(row);
     clearTimeout(state.expiryTimer);
     state.expiresAt = row.expiresAt;
+    state.audience = row.audience;
     const expiresAt = row.expiresAt;
     const delay = Math.max(0, expiresAt.getTime() - this.now().getTime());
     state.expiryTimer = setTimeout(() => { void this.expire(state, expiresAt); }, delay);
@@ -540,6 +548,8 @@ export class FreeModeService {
   }
 
   private async notify(key: FreeModeKey, text: string): Promise<void> {
+    // The system text path refuses a community target until C2b, so a community gets no free-mode notice.
+    if (key.chatType === 'community') return;
     try {
       await this.options.sendSystemText({ runId: randomUUID(), principalId: FREE_MODE_AUDIT_PRINCIPAL,
         target: { accountId: key.accountId, chatType: key.chatType, chatId: key.chatId }, text: systemPrefixed(this.options.locale ?? 'en', text) });

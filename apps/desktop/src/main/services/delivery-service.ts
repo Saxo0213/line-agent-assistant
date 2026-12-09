@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { LineWorkerCommand, LineWorkerEvent, OutgoingMention, WorkerBinding } from '@line-agent/contracts';
 import { diagnosticFailure, OUTGOING_MENTIONS_MAX, type SafeDiagnostic } from '@line-agent/contracts';
-import type { AgentJob, ChatMentionCandidates, ClaimedLineDelivery, DeliverySegment } from '@line-agent/database';
+import type { AgentJob, ChatMentionCandidates, ClaimedLineDelivery, DeliverySegment, ChatTailMessage } from '@line-agent/database';
 import { resolveAgentMentions } from './agent-mentions.js';
 import { ChatSendQueue } from './chat-send-queue.js';
 
@@ -17,6 +17,8 @@ const MAX_QUEUED_RECOVERY_SCOPES = 64;
 const MAX_SEND_SCOPES = 4;
 const SHUTDOWN_DRAIN_MS = 5000;
 const MAX_TEXT_UNITS = 5000;
+/** The number of newest chat messages that the mention continuity check reads. */
+const CHAT_TAIL_LIMIT = 50;
 const USER_MID = /^u[0-9a-fA-F]{32}$/;
 
 /** The first line of each part that begins at a length cut. The label and its line break count in the limit. */
@@ -78,6 +80,8 @@ interface DeliveryRepository {
   markJobSendTried?(jobId: string): Promise<void>;
   /** Group members the Agent may mention (names as shown in the chat history) and the Agent's own MID. */
   listMentionCandidates?(accountId: string, chatType: string, chatId: string): Promise<ChatMentionCandidates>;
+  /** The newest messages of the chat, newest first. The mention continuity check reads them. */
+  listChatTail?(accountId: string, chatType: string, chatId: string, limit: number): Promise<ChatTailMessage[]>;
   /** The MID of the person who sent the message that started the job. */
   getJobSender?(jobId: string): Promise<string | null>;
   /** The inbound messages that the job answers, oldest first (its Turn, or its source message). The first is the default subject. */
@@ -287,6 +291,7 @@ export class DeliveryService {
         text = planned.text;
         const mentions = planned.mentions;
         try {
+          const sendStartedAt = Date.now();
           const result = await this.worker.send({ type: 'sendText', accountId: claimed.accountId,
             chatType: claimed.chatType, chatId: claimed.chatId, workerInstanceId: fresh.workerInstanceId,
             controlEpoch: fresh.controlEpoch, requestId, text, replyToMessageId: replyTo,
@@ -295,6 +300,7 @@ export class DeliveryService {
             && result.workerInstanceId === fresh.workerInstanceId && result.controlEpoch === fresh.controlEpoch
             && result.status === 'sent' && result.messageId) {
             confirmedSend = true;
+            this.rememberAddressed(claimed.accountId, claimed.chatType, claimed.chatId, planned.addressee, sendStartedAt);
             await this.repository.markDeliverySent(jobId, segment.partIndex, result.messageId);
           } else {
             this.reportFailure('response', undefined, 'unknown', { jobId, accountId: claimed.accountId, requestId, workerInstanceId: fresh.workerInstanceId });
@@ -378,11 +384,15 @@ export class DeliveryService {
       // The marker is committed before the send. A marker that cannot be stored means no send (a send without a marker could repeat after a restart).
       try { await this.repository.markJobSendTried?.(jobId); } catch (error) { this.reportFailure('persist', error, 'failed', { jobId }); return 'failed'; }
       try {
+        const sendStartedAt = Date.now();
         const result = await this.worker.send({ type: 'sendText', accountId: job.accountId, chatType: job.chatType, chatId: job.chatId,
           workerInstanceId: binding.workerInstanceId, controlEpoch: binding.controlEpoch, requestId, text: planned.text, replyToMessageId: replyTo,
           ...(planned.mentions.length > 0 ? { mentions: planned.mentions } : {}) }, this.controller.signal);
         if (result.requestId === requestId && result.accountId === job.accountId && result.workerInstanceId === binding.workerInstanceId
-          && result.controlEpoch === binding.controlEpoch && result.status === 'sent' && result.messageId) return 'sent';
+          && result.controlEpoch === binding.controlEpoch && result.status === 'sent' && result.messageId) {
+          this.rememberAddressed(job.accountId, job.chatType, job.chatId, planned.addressee, sendStartedAt);
+          return 'sent';
+        }
         this.reportFailure('response', undefined, 'unknown', { jobId, accountId: job.accountId, requestId, workerInstanceId: binding.workerInstanceId });
       } catch (error) {
         this.reportFailure('execute', error, 'unknown', { jobId, accountId: job.accountId, requestId, workerInstanceId: binding.workerInstanceId });
@@ -398,29 +408,86 @@ export class DeliveryService {
    * it never blocks or fails the delivery. One-to-one chats never mention. The mentions are derived from the segment text at
    * send time, so a segment is claimed and sent at most once and needs no stored copy.
    */
-  private async mentionsFor(accountId: string, chatType: string, chatId: string, text: string, replyJobId: string | null): Promise<{ text: string; mentions: OutgoingMention[] }> {
-    const plain = { text, mentions: [] as OutgoingMention[] };
+  private async mentionsFor(accountId: string, chatType: string, chatId: string, text: string, replyJobId: string | null): Promise<{ text: string; mentions: OutgoingMention[]; addressee: string | null }> {
+    const plain = { text, mentions: [] as OutgoingMention[], addressee: null as string | null };
     if ((chatType !== 'group' && chatType !== 'room') || !this.repository.listMentionCandidates) return plain;
     const wantsSender = replyJobId !== null && !!this.repository.getJobSender;
     if (!wantsSender && !text.includes('@')) return plain;
     try {
       const { members, selfMid } = await this.repository.listMentionCandidates(accountId, chatType, chatId);
       const resolved = resolveAgentMentions(text, members, selfMid);
-      if (!wantsSender) return { text, mentions: resolved };
+      // The addressee is the person of the mention that the Agent wrote at the start of the segment.
+      const lead = resolved.find((mention) => mention.start === 0);
+      if (lead) {
+        if (!await this.isContinuous(accountId, chatType, chatId, selfMid, lead.userId)) return { text, mentions: resolved, addressee: lead.userId };
+        // The Agent addressed the same person in the previous message: remove the leading mention and the space after it.
+        const removed = lead.end + (/^\s*/.exec(text.slice(lead.end))?.[0].length ?? 0);
+        const rest = text.slice(removed);
+        if (!rest.trim()) return { text, mentions: resolved, addressee: lead.userId };
+        const others = resolved.filter((mention) => mention !== lead && mention.start >= removed)
+          .map((mention) => ({ ...mention, start: mention.start - removed, end: mention.end - removed }));
+        // A mention that now starts the text is the addressee of the segment (no second continuity check).
+        return { text: rest, mentions: others, addressee: others.find((mention) => mention.start === 0)?.userId ?? lead.userId };
+      }
+      if (!wantsSender) return { text, mentions: resolved, addressee: null };
       // The first part of a reply starts with a real mention of the person who sent the trigger message.
       let senderMid: string | null = null;
       try { senderMid = await this.repository.getJobSender!(replyJobId!); } catch (error) { this.reportFailure('execute', error, 'failed', { accountId }); }
       const name = members.find((member) => member.mid === senderMid)?.name.trim();
       if (!senderMid || !name || senderMid === selfMid || !USER_MID.test(senderMid) || resolved.some((mention) => mention.userId === senderMid)) {
-        return { text, mentions: resolved };
+        return { text, mentions: resolved, addressee: null };
       }
       const prefix = `@${name} `;
-      if (prefix.length + text.length > MAX_TEXT_UNITS) return { text, mentions: resolved };
+      if (prefix.length + text.length > MAX_TEXT_UNITS) return { text, mentions: resolved, addressee: null };
+      // The same person was addressed in the previous message and nobody else spoke since: no prefix.
+      if (await this.isContinuous(accountId, chatType, chatId, selfMid, senderMid)) return { text, mentions: resolved, addressee: senderMid };
       const shifted = resolved.map((mention) => ({ ...mention, start: mention.start + prefix.length, end: mention.end + prefix.length }));
-      return { text: prefix + text, mentions: [{ start: 0, end: 1 + name.length, userId: senderMid }, ...shifted].slice(0, OUTGOING_MENTIONS_MAX) };
+      return { text: prefix + text, mentions: [{ start: 0, end: 1 + name.length, userId: senderMid }, ...shifted].slice(0, OUTGOING_MENTIONS_MAX), addressee: senderMid };
     } catch (error) {
       this.reportFailure('execute', error, 'failed', { accountId });
       return plain;
+    }
+  }
+
+  /** The last addressed message of the Agent per chat that LINE confirmed (memory only). It covers the gap before the DB stores the message. */
+  private readonly lastAddressed = new Map<string, { userId: string; at: number }>();
+
+  private rememberAddressed(accountId: string, chatType: string, chatId: string, addressee: string | null, sendStartedAt: number): void {
+    if (!addressee) return;
+    const key = chatSendKey(accountId, chatType, chatId);
+    this.lastAddressed.delete(key);
+    this.lastAddressed.set(key, { userId: addressee, at: sendStartedAt });
+    if (this.lastAddressed.size > 512) this.lastAddressed.delete(this.lastAddressed.keys().next().value!);
+  }
+
+  /**
+   * True when the newest addressed message of the Agent in the chat went to `addressee` and no other member spoke after it.
+   * Any error or missing data gives false (the mention stays). It never throws.
+   */
+  private async isContinuous(accountId: string, chatType: string, chatId: string, selfMid: string | null, addressee: string): Promise<boolean> {
+    try {
+      if (!selfMid || !this.repository.listChatTail) return false;
+      const recent = await this.repository.listChatTail(accountId, chatType, chatId, CHAT_TAIL_LIMIT);
+      const foreign = (senderId: string | null): boolean => senderId !== null && senderId !== selfMid && senderId !== addressee;
+      // Walk from the newest message to the oldest.
+      let broken = false;
+      let addressed: { userId: string; at: number } | null = null;
+      for (const message of recent) {
+        if (foreign(message.senderId)) { broken = true; break; }
+        if (message.senderId !== selfMid) continue;
+        const lead = message.mentionRanges.find((range) => range.start === 0);
+        if (lead) { addressed = { userId: lead.userId, at: message.occurredAtMs }; break; }
+      }
+      const memory = this.lastAddressed.get(chatSendKey(accountId, chatType, chatId));
+      if (memory && (!addressed || memory.at > addressed.at)) {
+        // The tail must cover memory.at: the whole history was read, or its oldest message is not newer than the record.
+        const covered = recent.length < CHAT_TAIL_LIMIT || (recent.at(-1)?.occurredAtMs ?? Infinity) <= memory.at;
+        return covered && memory.userId === addressee && !recent.some((message) => foreign(message.senderId) && message.occurredAtMs > memory.at);
+      }
+      return !broken && addressed !== null && addressed.userId === addressee;
+    } catch (error) {
+      this.reportFailure('execute', error, 'failed', { accountId });
+      return false;
     }
   }
 

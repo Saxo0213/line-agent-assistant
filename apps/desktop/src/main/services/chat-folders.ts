@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import type { ChatFolderRow } from '@line-agent/database';
 
 export const GROUPS_DIRECTORY = 'groups';
@@ -22,6 +22,27 @@ export interface ChatFolderStore {
 export function isStrictlyInside(parent: string, child: string): boolean {
   const rel = relative(parent, child);
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** The fixed download folder inside every chat folder. */
+export const CHAT_ATTACHMENTS_DIRECTORY = '附件';
+
+/**
+ * The canonical path of `expected` (`<chat folder>\附件`), which must equal `expected` and be a directory.
+ * A missing directory rethrows ENOENT; any other failure or escape is a ChatFolderError.
+ */
+async function verifiedAttachmentsPath(expected: string): Promise<string> {
+  try {
+    const real = await realpath(expected);
+    // Equality (not just containment): 附件 can never be a junction to another folder.
+    if (!isStrictlyInside(dirname(expected), real) || real !== expected || !(await lstat(real)).isDirectory()) {
+      throw new ChatFolderError('The attachments folder escapes its chat folder.');
+    }
+    return real;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw error;
+    throw error instanceof ChatFolderError ? error : new ChatFolderError('The attachments folder could not be resolved.');
+  }
 }
 
 /** The layer directory a chat folder lives in under the configured workspace. */
@@ -66,6 +87,29 @@ export class ChatFolderService {
     }
     await this.writeMetadata(folderReal, folder).catch(() => undefined);
     return { folder, path: folderReal };
+  }
+
+  /**
+   * Resolves the chat folder (see `resolve`) and creates its fixed download folder `附件` inside it. The canonical path of `附件`
+   * must equal `<chat folder>\附件` and be a directory; a junction or symlink there throws.
+   */
+  async resolveAttachments(accountId: string, chatType: string, chatId: string, createdBy: string): Promise<{ folder: ChatFolderRow; path: string; attachmentsPath: string }> {
+    const resolved = await this.resolve(accountId, chatType, chatId, createdBy);
+    const expected = join(resolved.path, CHAT_ATTACHMENTS_DIRECTORY);
+    try { await mkdir(expected, { recursive: true }); } catch { throw new ChatFolderError('The attachments folder could not be prepared.'); }
+    return { ...resolved, attachmentsPath: await verifiedAttachmentsPath(expected) };
+  }
+
+  /** Resolves the existing `附件` folder without creating a row or a directory. Null when the chat folder or `附件` does not exist. */
+  async resolveAttachmentsExisting(accountId: string, chatType: string, chatId: string): Promise<{ folder: ChatFolderRow; path: string; attachmentsPath: string } | null> {
+    const resolved = await this.resolveExisting(accountId, chatType, chatId);
+    if (!resolved) return null;
+    try {
+      return { ...resolved, attachmentsPath: await verifiedAttachmentsPath(join(resolved.path, CHAT_ATTACHMENTS_DIRECTORY)) };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
   }
 
   /** Resolves an existing folder without creating a database row, directory, or metadata file. */

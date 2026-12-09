@@ -15,12 +15,12 @@ import type { WorkspaceAuthority } from './workspace-authority.js';
 import { splitDeliveryText } from './delivery-service.js';
 import { personaPromptSection } from './agent-persona.js';
 import type { ReplyContext, ReplyContextResolver } from './agent-reply-context.js';
-import { effectiveRunAccess, type ResidentReaped, type ResidentSteerResult, type ResidentSubagentEvent, type ResidentTurnOptions } from '@line-agent/agent-bridge';
+import { NO_LOCAL_FILE_MEMORY_RULE, effectiveRunAccess, extensionServerNames, type ResidentReaped, type ResidentSteerResult, type ResidentSubagentEvent, type ResidentTurnOptions } from '@line-agent/agent-bridge';
 import { decideSelfHeal, emptyReplyFailure, isBlankCompletion, markAfterSelfHeal, needsLineSendCheck, type FailedAgentEvent, type SelfHealContext } from './agent-self-heal.js';
-import { formatIdentityBlock, withAgentRoomHistoryHint, withIdentityBlock, withMcpSkill, withOutputChannel, type JobIdentityView } from './mcp-skill.js';
+import { formatAskerLine, formatIdentityBlock, withAgentRoomHistoryHint, withIdentityBlock, withMcpSkill, withOutputChannel, type JobIdentityView } from './mcp-skill.js';
 import { buildTranscript, withTranscriptPreamble } from './agent-transcript.js';
 import { agentUpgradeNoticeText, type AgentUpgradeNotice } from './agent-upgrade-notice.js';
-import { buildResidentPrompt, parseResidentKey, residentIdentity, residentKey, type ResidentIdentity } from './agent-resident.js';
+import { buildResidentPrompt, parseResidentKey, residentIdentity, residentKey, type ResidentIdentity, type ResidentProvider } from './agent-resident.js';
 import { isScheduledRunRequestId } from './agent-schedule-service.js';
 import { REQUESTER_LINES, type AgentJobEnvironment, type AgentJobPlan } from './agent-job-environment.js';
 import { formatSpeakerBlock } from './speaker-block.js';
@@ -110,8 +110,12 @@ export interface AgentFailover {
 }
 
 export interface AgentRunner {
-  /** `options.timeoutMs` is a per-run time limit that only a Codex one-shot run uses (a partial reply is kept at the limit). */
-  run(request: AgentRunRequest, options?: { timeoutMs?: number }): AsyncIterable<AgentEvent>;
+  /**
+   * `options.timeoutMs` is a per-run time limit that only a Codex or AGY one-shot run uses (a partial reply is kept at the limit).
+   * `options.systemPrompt` is the text that an AGY run appends to the AGY system prompt.
+   * `options.judge` makes an AGY run a judge-type run: no MCP, every permission request refused, no partial text at a timeout.
+   */
+  run(request: AgentRunRequest, options?: { timeoutMs?: number; systemPrompt?: string; judge?: boolean }): AsyncIterable<AgentEvent>;
   queryQuota?(provider: AgentProvider, account?: AgentAccountRef): Promise<unknown>;
   /** Resolves only after the owned process tree has exited. */
   cancel(jobId: string): Promise<void>;
@@ -1454,8 +1458,8 @@ export class AgentService {
   }
 
   /**
-   * Writes a message into the running turn of a Turn job. Only a Claude resident run takes it ('accepted'); a run that is not resident (Codex)
-   * is 'unsupported'; a job that does not run a turn now is 'too_late' (the bridge also answers 'too_late' when the result is taken already).
+   * Writes a message into the running turn of a Turn job. Only a resident run (Claude, or AGY) takes it ('accepted'); a run that is not resident (Codex)
+   * is 'unsupported'. An AGY run has no input during a turn: the bridge holds the messages (no cancel) and sends them, in order, as one next prompt after the running prompt ends with end_turn; a job that does not run a turn now is 'too_late' (the bridge also answers 'too_late' when the result is taken already).
    * The text gets the line STEER_LINE first. The uuid of the write maps to the message ids in memory until the echo (or the failure) comes.
    */
   async steerTurn(jobId: string, text: string, messageIds: readonly string[]): Promise<'accepted' | 'too_late' | 'unsupported'> {
@@ -1588,12 +1592,12 @@ export class AgentService {
    * time limit of the whole job (maxExecutionMs from the start of the job). When that limit is over before a segment starts, the job
    * ends on the normal TIMEOUT path.
    */
-  private segmentDeps(job: ClaimedAgentJob, execution: ActiveExecution, codexTimeoutMs: number, jobStartedAt: number): SegmentRunnerDeps {
+  private segmentDeps(job: ClaimedAgentJob, execution: ActiveExecution, codexTimeoutMs: number, jobStartedAt: number, systemPrompt?: string): SegmentRunnerDeps {
     const replyPlan = this.residentOptions.replyPlan as unknown as SegmentPlanPort;
     const sourceText = this.residentOptions.itemSourceText;
     return {
       jobId: job.jobId,
-      run: (request) => this.bridge.run(request, { timeoutMs: codexTimeoutMs }),
+      run: (request) => this.bridge.run(request, { timeoutMs: codexTimeoutMs, ...(systemPrompt !== undefined ? { systemPrompt } : {}) }),
       plan: replyPlan,
       items: this.residentOptions.segmentItems!,
       // The full text of a supplement message (with its attachment paths) is in memory; any other point reads the stored message.
@@ -2046,11 +2050,12 @@ export class AgentService {
               if (decision.kind === 'all_sources_exhausted') routingFailure = { code: 'ALL_SOURCES_EXHAUSTED', text: ALL_SOURCES_EXHAUSTED_TEXT };
               else if (decision.kind === 'no_available_source') routingFailure = { code: 'NO_AVAILABLE_SOURCE', text: NO_AVAILABLE_SOURCE_TEXT };
               else {
-                const row = await accountSources.get(decision.sourceId);
-                if (!row) throw new Error('The account source of the job does not exist.');
+                // AGY has no account source: its route has no source id, and its account reference is the system one named `agy`.
+                const row = decision.provider === 'agy' ? null : await accountSources.get(decision.sourceId);
+                if (decision.provider !== 'agy' && !row) throw new Error('The account source of the job does not exist.');
                 const applied = await this.agents.applyRoute({ jobId: job.jobId, ...(initialSessionKey ? { sessionKey: initialSessionKey } : {}),
-                  sessionGeneration: initialGeneration, provider: decision.provider, sourceId: decision.sourceId });
-                account = { id: row.sourceId, kind: row.kind };
+                  sessionGeneration: initialGeneration, provider: decision.provider, sourceId: decision.provider === 'agy' ? null : decision.sourceId });
+                account = row ? { id: row.sourceId, kind: row.kind } : { id: 'agy', kind: 'system' };
                 // The run goes on with the applied provider, session and generation.
                 job.provider = decision.provider;
                 if (applied.sessionKey) {
@@ -2064,10 +2069,13 @@ export class AgentService {
                   switchedFrom = applied.previous;
                   // CliTalkAgent chat.rs 950-970: the notice goes out only when the provider changes.
                   if (applied.previous.provider !== decision.provider && job.sourceType === 'line') {
-                    this.sendFailoverNotice(job, `已切換至 ${decision.provider === 'codex' ? 'Codex' : 'Claude'}`);
+                    this.sendFailoverNotice(job, `已切換至 ${decision.provider === 'codex' ? 'Codex' : decision.provider === 'agy' ? 'AGY' : 'Claude'}`);
                   }
                 }
               }
+            } else if (job.provider === 'agy') {
+              // Routing is off: an AGY job keeps AGY. AGY has no account source, so the job stores none.
+              account = { id: 'agy', kind: 'system' };
             } else {
               const row = initialSessionKey
                 ? await accountSources.get(await this.agents.bindSessionAccountSource(initialSessionKey, initialGeneration))
@@ -2162,8 +2170,9 @@ export class AgentService {
           if (current?.status === 'running') { const projection = await this.agents.cancelJobForKey(key, job.jobId); if (projection) this.publishLifecycle(projection); }
           continue;
         }
-        // Claude LINE and room jobs run on a resident process; schedule runs and Codex keep the one-shot path.
-        const resident = job.provider === 'claude' && !isolatedRun && sessionKey !== undefined
+        // Claude and AGY LINE and room jobs run on a resident process; schedule runs and Codex keep the one-shot path.
+        // A resident AGY process is one `agy acp` process with an open ACP session (bridge: agy-resident.ts).
+        const resident = (job.provider === 'claude' || job.provider === 'agy') && !isolatedRun && sessionKey !== undefined
           && typeof this.bridge.runResident === 'function';
         let runRequest = request;
         // The 發問者 line of a LINE job : run request only.
@@ -2173,11 +2182,18 @@ export class AgentService {
         const speakerBlockOf = (identity: JobIdentityView | null, mcp: boolean): string | null => {
           if (job.sourceType !== 'line' || (job.chatType !== 'group' && job.chatType !== 'room') || !plan.requester || !plan.speaker) return null;
           const access = effectiveRunAccess(job.provider, request, { mcp, codexPermissionHook: this.bridge.hasCodexPermissionHook?.() ?? false });
-          return formatSpeakerBlock({ name: identity?.current?.askerName ?? null, requester: plan.requester, abilities: { ...plan.speaker, ...access } });
+          // The extra MCP servers that the final provider configuration of this run contains (the same plan as --mcp-config or -c overrides).
+          const extensionServers = extensionServerNames(job.provider, request.extensions);
+          return formatSpeakerBlock({ name: identity?.current?.askerName ?? null, requester: plan.requester, abilities: { ...plan.speaker, ...access, send: plan.speaker.send && mcp,
+            sendFiles: plan.speaker.sendFiles && mcp, saveAttachment: plan.speaker.saveAttachment && mcp }, extensionServers });
         };
         // A Codex one-shot job of a chat or the room (not a schedule): the resident turn timeout, the chat's model, and a retry without resume.
         const codexOneShot = job.provider === 'codex' && !isolatedRun;
-        const codexTimeoutMs = codexOneShot ? this.residentOptions.residentTurnTimeoutMs ?? RESIDENT_TURN_TIMEOUT_MS : undefined;
+        // An AGY job of a chat or the room that has no resident process has the same turn timeout as a Codex one-shot job.
+        const agyOneShot = job.provider === 'agy' && !isolatedRun && !resident;
+        const codexTimeoutMs = codexOneShot || agyOneShot ? this.residentOptions.residentTurnTimeoutMs ?? RESIDENT_TURN_TIMEOUT_MS : undefined;
+        // The AGY system prompt (MCP skill, output channel, identity block, no-local-file-memory rule). Set in the MCP block below.
+        let agySystemPrompt: string | undefined;
         let residentTurn: ResidentTurnOptions | undefined;
         const residentParts: { skill: string | null; mcp: boolean; historyEligible: boolean; identity: JobIdentityView | null; visiblePrompt: string } =
           { skill: null, mcp: false, historyEligible: false, identity: null, visiblePrompt: request.prompt };
@@ -2204,7 +2220,7 @@ export class AgentService {
           residentParts.visiblePrompt = scheduleContext ? `${request.prompt}
 
 ${scheduleContext}` : request.prompt;
-          const turnKey = residentKey(residentIdentity(sessionKey), sessionGeneration, account.id);
+          const turnKey = residentKey(residentIdentity(sessionKey), sessionGeneration, account.id, job.provider as ResidentProvider);
           const bindMcp = (fresh: boolean): { token: string } | 'rebound' | null => {
             if (!launcher || !mcpEndpoint) return fresh ? null : 'rebound';
             try {
@@ -2261,6 +2277,15 @@ ${scheduleContext}` : request.prompt;
               const identityLines = [identityBlock, requesterLine, speakerBlockOf(identityView, true)].filter((line): line is string => !!line).join('\n') || null;
               // The wrapping of the job text (skill, output channel, identity). A REPLAN generation wraps its own text the same way.
               wrapVisible = (text) => withMcpSkill(skill, withOutputChannel(withIdentityBlock(historyEligible ? withAgentRoomHistoryHint(text) : text, identityLines), job.sourceType));
+              if (job.provider === 'agy' && (job.sourceType === 'line' || job.sourceType === 'ui')) {
+                // AGY gets the parts that a resident Claude job puts in its system prompt through the AGY system prompt; the prompt keeps the turn lines.
+                const split = buildResidentPrompt({ sourceType: job.sourceType, skill, mcp: true, historyEligible, identity: identityView, visiblePrompt: '',
+                  projectFolderSection: '', personaSection: '', replySection: '', attachmentSection: '' });
+                agySystemPrompt = `${split.systemPrompt}\n\n${NO_LOCAL_FILE_MEMORY_RULE}`.trim();
+                const askerLine = identityView ? formatAskerLine(identityView) : null;
+                const turnLines = [requesterLine, askerLine, speakerBlockOf(identityView, true)].filter((line): line is string => !!line).join('\n') || null;
+                wrapVisible = (text) => withIdentityBlock(text, turnLines);
+              }
               runRequest = { ...request, prompt: wrapVisible(visible), mcp: launch };
             }
           } catch (error) { this.reportFailure('prepare', error, job.jobId); launch = null; }
@@ -2281,6 +2306,8 @@ ${scheduleContext}` : request.prompt;
         let residentPersonaSection = '';
         let residentReplySection = '';
         let residentAttachmentSection = '';
+        // The image files of a resident AGY turn go to the agent as image blocks (a resident Claude turn reads them with the Read tool: none).
+        let residentImagePaths: string[] = [];
         if (job.sourceType === 'line' && job.accountId && job.chatType && job.chatId && this.resolvePersonaDescription) {
           const personaSection = await this.resolvePersonaDescription({ accountId: job.accountId, chatType: job.chatType, chatId: job.chatId })
             .then(personaPromptSection).catch(() => '');
@@ -2323,8 +2350,8 @@ ${scheduleContext}` : request.prompt;
         }
         if (attachmentFiles.length > 0) {
           // Added last and to the run request only: the stored job prompt never carries the section or any path.
-          const imagePaths = job.provider === 'codex' ? attachmentFiles.filter((item) => item.kind === 'image').map((item) => item.absolutePath) : [];
-          if (residentTurn) residentAttachmentSection = attachmentPromptSection(job.provider, attachmentFiles);
+          const imagePaths = job.provider === 'codex' || job.provider === 'agy' ? attachmentFiles.filter((item) => item.kind === 'image').map((item) => item.absolutePath) : [];
+          if (residentTurn) { residentAttachmentSection = attachmentPromptSection(job.provider, attachmentFiles); residentImagePaths = imagePaths; }
           else runRequest = { ...runRequest, prompt: `${runRequest.prompt}${attachmentPromptSection(job.provider, attachmentFiles)}`,
             ...(imagePaths.length > 0 ? { imagePaths } : {}) };
         }
@@ -2388,14 +2415,15 @@ ${scheduleContext}` : request.prompt;
             message = `${agentUpgradeNoticeText(this.residentOptions.upgradeNotice.version)}\n\n${message}`;
           }
           let model: 'haiku' | 'sonnet' | 'opus' | undefined;
-          if (this.residentOptions.resolveClaudeModel) {
+          // AGY has no model choice (`/model` answers AGY_MODEL_UNSUPPORTED).
+          if (this.residentOptions.resolveClaudeModel && job.provider === 'claude') {
             try { model = await this.residentOptions.resolveClaudeModel(job) ?? undefined; }
             catch (error) { this.reportFailure('prepare', error, job.jobId); }
           }
           residentTurn = { ...residentTurn, ...(built.systemPrompt ? { systemPrompt: built.systemPrompt } : {}), ...(model ? { model } : {}) };
-          runRequest = { ...request, prompt: message };
+          runRequest = { ...request, prompt: message, ...(residentImagePaths.length > 0 ? { imagePaths: residentImagePaths } : {}) };
         }
-        if (codexOneShot && switchedFrom && !runRequest.resumeSessionId && !job.turnId) {
+        if ((codexOneShot || agyOneShot) && switchedFrom && !runRequest.resumeSessionId && !job.turnId) {
           try {
             runRequest = { ...runRequest, prompt: withTranscriptPreamble(runRequest.prompt,
               buildTranscript(await this.agents.listTranscriptEvents({ jobId: job.jobId, generation: sessionGeneration, from: switchedFrom }))) };
@@ -2487,7 +2515,7 @@ ${scheduleContext}` : request.prompt;
             if (reply && reply.files.length > 0) replyFilesWorkspace = plan.workspacePath;
             if (reply?.pendingAttachmentIds && reply.pendingAttachmentIds.length > 0) await this.registerAttachmentWaits(job.jobId, reply.pendingAttachmentIds);
           }
-          const images = job.provider === 'codex' ? [...ownAttachmentFiles, ...(reply?.files ?? [])].filter((item) => item.kind === 'image').map((item) => item.absolutePath) : [];
+          const images = job.provider === 'codex' || job.provider === 'agy' ? [...ownAttachmentFiles, ...(reply?.files ?? [])].filter((item) => item.kind === 'image').map((item) => item.absolutePath) : [];
           attemptRequest = { ...attemptRequest, prompt: rebuild(reply, freshMemory), ...(images.length > 0 ? { imagePaths: images } : {}) };
         };
         // The REPLAN generation (same job, same execution). The Session port starts the next generation and gives the Turn text; the open points of the
@@ -2556,13 +2584,18 @@ ${scheduleContext}` : request.prompt;
         // job then ends as cancelled (the end of the job reads the database status).
         if (this.isJobCancelled(job.jobId)) break;
         const segmentState = live?.segment ?? null;
-        const events = segmentState ? runSegments(this.segmentDeps(job, execution, codexTimeoutMs ?? RESIDENT_TURN_TIMEOUT_MS, jobStartedAt), segmentState, attemptRequest)
+        const events = segmentState ? runSegments(this.segmentDeps(job, execution, codexTimeoutMs ?? RESIDENT_TURN_TIMEOUT_MS, jobStartedAt, agySystemPrompt), segmentState, attemptRequest)
           : residentTurn && this.bridge.runResident ? this.bridge.runResident(attemptRequest, residentTurn)
-          : this.bridge.run(attemptRequest, ...(codexTimeoutMs !== undefined ? [{ timeoutMs: codexTimeoutMs }] : []));
+          // A memory distill run of AGY has the judge semantics: no MCP, every permission request refused (also think), no partial text.
+          : this.bridge.run(attemptRequest, ...(codexTimeoutMs !== undefined || agySystemPrompt !== undefined || (distillRun && job.provider === 'agy')
+            ? [{ ...(codexTimeoutMs !== undefined ? { timeoutMs: codexTimeoutMs } : {}), ...(agySystemPrompt !== undefined ? { systemPrompt: agySystemPrompt } : {}),
+              ...(distillRun && job.provider === 'agy' ? { judge: true } : {}) }] : []));
         if (live) live.running = true;
         try {
         for await (let event of events) {
           if (execution.deadlineExceeded) break;
+          // An interrupted AGY turn gives back the steers that it held without an echo (the same rule as for a failure).
+          if (live && event.type === 'interrupted' && event.unechoedSteers?.length) await this.queueUnechoedSteers(job, live, event.unechoedSteers);
           if (live && event.type === 'failed') {
             // Steers without an echo return to the queue (verdict `queue`, state pending): they become the next Turn, also when the run heals.
             if (event.unechoedSteers?.length) await this.queueUnechoedSteers(job, live, event.unechoedSteers);

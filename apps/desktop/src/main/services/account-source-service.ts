@@ -1,5 +1,5 @@
 import { createAccountDirectory, removeAccountDirectory } from '@line-agent/agent-bridge';
-import type { AccountSourceErrorCode, AgentAccountSource, AgentAccountSourceUsage, AgentProvider } from '@line-agent/contracts';
+import type { AccountSourceErrorCode, AgentAccountSource, AgentAccountSourceUsage, AgentCliProvider } from '@line-agent/contracts';
 import { AccountSourceError, effectiveDefaultId, normalizedFallbackOrder, type AccountSource, type RemoveAccountSourceResult } from '@line-agent/database';
 import { parseResidentKey } from './agent-resident.js';
 
@@ -15,10 +15,10 @@ export class AccountSourceServiceError extends Error {
 export interface AccountSourceStore {
   list(): Promise<AccountSource[]>;
   get(sourceId: string): Promise<AccountSource | null>;
-  effectiveDefault(provider: AgentProvider): Promise<AccountSource>;
-  add(input: { provider: AgentProvider; label: string }): Promise<AccountSource>;
+  effectiveDefault(provider: AgentCliProvider): Promise<AccountSource>;
+  add(input: { provider: AgentCliProvider; label: string }): Promise<AccountSource>;
   rename(sourceId: string, label: string): Promise<AccountSource>;
-  setDefault(provider: AgentProvider, sourceId: string): Promise<void>;
+  setDefault(provider: AgentCliProvider, sourceId: string): Promise<void>;
   move(sourceId: string, direction: 'up' | 'down'): Promise<void>;
   setFallbackEnabled(sourceId: string, enabled: boolean): Promise<AccountSource>;
   remove(sourceId: string): Promise<RemoveAccountSourceResult>;
@@ -28,15 +28,15 @@ export type AccountSourceAuthStatus = { status: 'authenticated' | 'logged_out' |
 
 /** The calls of the CLI bridge that the service uses. The account argument is `{ id, kind }`. */
 export interface AccountSourceBridge {
-  getAuthStatus(provider: AgentProvider, account?: { id: string; kind: 'system' | 'managed' }): Promise<AccountSourceAuthStatus>;
-  openLogin(provider: AgentProvider, account?: { id: string; kind: 'system' | 'managed' }): Promise<{ ok: boolean; detail?: string }>;
-  logout(provider: AgentProvider, account?: { id: string; kind: 'system' | 'managed' }): Promise<{ ok: boolean; detail?: string }>;
+  getAuthStatus(provider: AgentCliProvider, account?: { id: string; kind: 'system' | 'managed' }): Promise<AccountSourceAuthStatus>;
+  openLogin(provider: AgentCliProvider, account?: { id: string; kind: 'system' | 'managed' }): Promise<{ ok: boolean; detail?: string }>;
+  logout(provider: AgentCliProvider, account?: { id: string; kind: 'system' | 'managed' }): Promise<{ ok: boolean; detail?: string }>;
   resetResidents?(predicate: (key: string) => boolean): number;
 }
 
 export interface AccountSourceQuota {
-  get(provider: AgentProvider, account?: { id: string; kind: 'system' | 'managed' }): Promise<QuotaView>;
-  refreshNow(provider: AgentProvider, account?: { id: string; kind: 'system' | 'managed' }): Promise<QuotaView>;
+  get(provider: AgentCliProvider, account?: { id: string; kind: 'system' | 'managed' }): Promise<QuotaView>;
+  refreshNow(provider: AgentCliProvider, account?: { id: string; kind: 'system' | 'managed' }): Promise<QuotaView>;
 }
 type QuotaView = {
   fetchedAt: string | null; stale: boolean; error: string | null;
@@ -115,11 +115,11 @@ export class AccountSourceService {
   }
 
   /** The effective default source of a provider, as `{ id, kind }` for the bridge. */
-  async defaultAccount(provider: AgentProvider): Promise<{ id: string; kind: 'system' | 'managed' }> {
+  async defaultAccount(provider: AgentCliProvider): Promise<{ id: string; kind: 'system' | 'managed' }> {
     return ref(await this.options.repository.effectiveDefault(provider));
   }
 
-  async add(input: { provider: AgentProvider; label: string }): Promise<AgentAccountSource[]> {
+  async add(input: { provider: AgentCliProvider; label: string }): Promise<AgentAccountSource[]> {
     let row: AccountSource;
     try { row = await this.options.repository.add(input); } catch (error) { this.rethrow(error); }
     try {
@@ -137,7 +137,7 @@ export class AccountSourceService {
     return this.list();
   }
 
-  async setDefault(provider: AgentProvider, id: string): Promise<AgentAccountSource[]> {
+  async setDefault(provider: AgentCliProvider, id: string): Promise<AgentAccountSource[]> {
     try { await this.options.repository.setDefault(provider, id); } catch (error) { this.rethrow(error); }
     return this.list();
   }

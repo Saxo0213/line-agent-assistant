@@ -29,6 +29,8 @@ export class AuthController {
   logout(provider: AgentProvider, account?: AccountRef) { return this.authAction(provider, false, account); }
 
   private async authAction(provider: AgentProvider, login: boolean, account?: AccountRef): Promise<{ok: boolean; detail?: string}> {
+    // AGY uses the Google login of Windows. The app neither signs in nor signs out for it.
+    if (provider === 'agy') return {ok:false, detail:'AGY sign-in is not managed by this app.'};
     try {
       const executable = await this.options.resolver.resolve(provider);
       if (!executable) return {ok:false, detail:'Install the official CLI first.'};
@@ -65,6 +67,8 @@ export class AuthController {
 
   private async inspectStatus(provider:AgentProvider,executable:ResolvedExecutable,env:NodeJS.ProcessEnv,isolatedOverrideNames:string[],accountEnv:AccountEnv,account?:AccountRef):Promise<AuthStatus> {
     const base={provider,installed:true,isolatedOverrideNames};
+    // AGY: no process starts here. The login state shows only in an ACP run (ACP_AUTH_REQUIRED); the health check is part of G2.
+    if(provider==='agy') return {...base,status:'error',detail:'AGY login status is not checked before an ACP run.'};
     // Codex: the login file is the source (as in CliTalkAgent), so no process starts.
     if(provider==='codex') return {...base,...await codexAuthFileStatus(accountEnv.CODEX_HOME as string)};
     // Managed Claude without its login file is logged out, and no process starts (CliTalkAgent check_source).

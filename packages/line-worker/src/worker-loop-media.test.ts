@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LineWorkerEventSchema } from '@line-agent/contracts';
 import { FakeLineTransport } from './fake-transport.js';
-import { LineServerRejection } from './line-server-error.js';
+import { LineServerRejection, LineSquareRejection } from './line-server-error.js';
 import { EffectDeniedError } from './mutation-gate.js';
 import { LineWorkerLoop, MediaUploadFailedError, tagMediaStage } from './worker-loop.js';
 
@@ -55,6 +55,31 @@ describe('worker sendMedia', () => {
     await worker.handle({ ...command, requestId: 'm3', effectPermit: 'permit-3', sizeBytes: command.sizeBytes - 1 });
     expect(events.at(-1)).toMatchObject({ status: 'failed', error: 'FILE_CHANGED' });
     expect(transport.sendMediaCalls).toHaveLength(0);
+  });
+
+  it('sends an image to a community and refuses a community file with COMMUNITY_SEND_UNSUPPORTED before the permit is used', async () => {
+    const { worker, transport, events, command } = await setup();
+    const community = { ...command, chatType: 'community' as const, chatId: `m${'1'.repeat(32)}` };
+    await worker.handle({ ...community, kind: 'file', fileName: 'a.txt' });
+    expect(events.at(-1)).toMatchObject({ type: 'sendResult', status: 'failed', error: 'COMMUNITY_SEND_UNSUPPORTED', messageId: null });
+    expect(transport.sendMediaCalls).toHaveLength(0);
+    // The refused file did not use the permit, so the image can use it.
+    await worker.handle(community);
+    expect(transport.sendMediaCalls).toHaveLength(1);
+    expect(transport.sendMediaCalls[0]).toMatchObject({ chatType: 'community', kind: 'image' });
+    expect(events.at(-1)).toMatchObject({ status: 'sent', error: null });
+  });
+
+  it('maps a Square rejection of a community send to failed LINE_SQUARE_REJECTED with the upstream name and number in the detail', async () => {
+    const { worker, transport, events, command } = await setup();
+    const community = { ...command, chatType: 'community' as const, chatId: `m${'1'.repeat(32)}` };
+    transport.sendMediaError = new LineSquareRejection('NOT_FOUND', 3);
+    await worker.handle(community);
+    expect(events.at(-1)).toMatchObject({ type: 'sendResult', status: 'failed', error: 'LINE_SQUARE_REJECTED', detail: 'square:NOT_FOUND:3', messageId: null });
+    transport.sendError = new LineSquareRejection(undefined, undefined);
+    await worker.handle({ type: 'sendText', ...owner, chatType: 'community', chatId: community.chatId, requestId: 'text-1', text: 'x',
+      replyToMessageId: null, operationId: 'op-2', attemptId: 'attempt-2', effectPermit: 'permit-2' });
+    expect(events.at(-1)).toMatchObject({ type: 'sendResult', status: 'failed', error: 'LINE_SQUARE_REJECTED', detail: 'square:UNKNOWN' });
   });
 
   it('reports an unreadable or non-regular file as FILE_UNREADABLE', async () => {

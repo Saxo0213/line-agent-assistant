@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { AgentTaskRepository, ChatNotesRepository, ConversationReplyItemsRepository, ConversationRepository, ScheduleForwardRepository, TodoRepository } from '@line-agent/database';
 import { isScheduleRequest, handleScheduleRequest } from './facade/ipc-dispatch/schedules.js';
+import { isAcpBotRequest, handleAcpBotRequest } from './facade/ipc-dispatch/acp-bots.js';
+import { isCommunityGrantRequest, handleCommunityGrantRequest } from './facade/ipc-dispatch/community-grants.js';
+import { AcpBotService } from './services/acp-bot-service.js';
 import { isTasksTodosFoldersRequest, handleTasksTodosFoldersRequest } from './facade/ipc-dispatch/tasks-todos-folders.js';
 import { isMcpPermissionsRequest, handleMcpPermissionsRequest } from './facade/ipc-dispatch/mcp-permissions.js';
 import { isAgentConfigRequest, handleAgentConfigRequest } from './facade/ipc-dispatch/agent-config.js';
@@ -18,7 +21,7 @@ import { resolveManagedAttachment } from './security.js';
 import type { ForwardNotify } from './services/forward-notifier.js';
 import type { Pool } from 'pg';
 import type {
-  AgentEvent, AgentProvider, AgentRunRequest, ResumeSessionValidationResult, ConversationKey, DiagnosticIdentity, IpcEvent, IpcRequest, IpcResult, LineWorkerCommand,
+  AgentCliProvider, AgentEvent, AgentProvider, AgentRunRequest, ResumeSessionValidationResult, ConversationKey, DiagnosticIdentity, IpcEvent, IpcRequest, IpcResult, LineWorkerCommand,
   LineWorkerEvent, WorkerBinding, ComponentHealth, LineServerErrorCode, LineTransportKind, ChromeLtsmUnavailableStatus,
 } from '@line-agent/contracts';
 import { CHROME_LTSM_UNAVAILABLE_CODE, resolveLineTransport, type ContactRelation } from '@line-agent/contracts';
@@ -30,7 +33,7 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_AGENT_RESIDENT_LIMITS, AGENT_SCHEDULE_QUEUE_KEY, DEFAULT_AGENT_STATUS_ICONS, DEFAULT_DOWNLOAD_BRIDGE_INTERVALS, isWritableChatType } from '@line-agent/contracts';
 import {
-  AccountRepository, AdminRepository, AgentExtensionsRepository, AgentPermissionRepository, AGENT_RUNTIME_DEFAULTS, AgentRepository, AgentWorkerRepository, AgentScheduleRepository, resolveAccountRef, resolveSendTarget, resolveJobPolicy, isGroupAdmin, resolveUserPermissions, deriveToolPolicy, FREE_MODE_MEMBER_ID, AlbumNotificationTaskRepository, ChatAlbumCatalogRepository, type AlbumNotificationTaskChat, type AlbumNotificationTaskErrorCode, walkAlbumTaskMessagePages, AutoResponderRepository, ExternalMonitorRepository, FriendWhitelistRepository, McpTokenRepository, MessageRepository, AttachmentStorageRepository, ProjectFolderRepository, RoomFreeModeRepository, ExternalSessionRepository, SettingsRepository, ProviderQuotaRepository, AccountSourceRepository, PendingTurnRepository, effectiveDefaultId, normalizedFallbackOrder, migrate,
+  AccountRepository, AdminRepository, CommunityMemberGrantRepository, AgentExtensionsRepository, AgentPermissionRepository, AGENT_RUNTIME_DEFAULTS, AgentRepository, AgentWorkerRepository, AgentScheduleRepository, resolveAccountRef, resolveSendTarget, resolveJobPolicy, isGroupAdmin, resolveUserPermissions, deriveToolPolicy, FREE_MODE_MEMBER_ID, AlbumNotificationTaskRepository, ChatAlbumCatalogRepository, type AlbumNotificationTaskChat, type AlbumNotificationTaskErrorCode, walkAlbumTaskMessagePages, AutoResponderRepository, ExternalMonitorRepository, FriendWhitelistRepository, McpTokenRepository, MessageRepository, AttachmentStorageRepository, ProjectFolderRepository, RoomFreeModeRepository, ExternalSessionRepository, SettingsRepository, ProviderQuotaRepository, AccountSourceRepository, PendingTurnRepository, effectiveDefaultId, normalizedFallbackOrder, migrate,
 } from '@line-agent/database';
 import type { Attachment, FailoverScope } from '@line-agent/database';
 import type { DesktopServiceFacade } from './service-facade.js';
@@ -93,10 +96,11 @@ import { type TrackedOperationContext } from './tracked-operation.js';
 import { WorkspaceAuthority } from './services/workspace-authority.js';
 import { AttachmentService } from './services/attachment-service.js';
 import { AttachmentStorageService } from './services/attachment-storage-service.js';
+import { createAttachmentCopyRestore } from './services/attachment-copy-restore.js';
 import { buildClassifierPrompt, classifierFailure, CLASSIFIER_SYSTEM_PROMPT, CLASSIFIER_TIMEOUT_MS } from './services/attachment-classifier.js';
 import { createWindowsAttachmentBroker, resolveWindowsAttachmentBrokerPath } from '@line-agent/line-worker/attachment-storage';
 import { DeliveryService } from './services/delivery-service.js';
-import { AgentLineSendService } from './services/agent-line-send-service.js';
+import { AgentLineSendService, type SystemTextResult } from './services/agent-line-send-service.js';
 import { ExternalSessionService } from './services/external-session-service.js';
 import { redactAppPaths } from './services/line-reply-path-redaction.js';
 import { PermissionCommandService, type PermissionCommandOptions, type PermissionCommandTransport } from './services/permission-command.js';
@@ -134,6 +138,8 @@ import { LineMediaService } from './line-media.js';
 import { createCoalescedSnapshotPublisher } from './domain-event-publisher.js';
 import type { OfficialBuildTrustService } from './services/official-build-trust.js';
 import {probeInitialProviderAuth} from './provider-auth.js';
+import {applyAgyInstallStatus} from './agy-status.js';
+import {AgyAvailability} from './agy-availability.js';
 import { type OperationalAudit } from './services/operational-audit.js';
 import { resolveChatProvider, resolveDefaultProvider } from './services/default-provider.js';
 import { AccountSourceService } from './services/account-source-service.js';
@@ -152,7 +158,9 @@ import { createPeriodicWork, createTodoPurge } from './facade/periodic-work/inde
 import { runCleanupInOrder, StartupCleanup } from './startup-cleanup.js';
 import type { DirectMonitorPage, ImportCatalogPage, ImportCursor, ImportDirectoryPage, ImportProgress, ImportRow } from './services/js-external-reader/protocol.js';
 import { classifyExternalMonitorFailure, ExternalMonitorDiagnosticFailure, externalMonitorBootstrapReason, externalMonitorFailureDetail, recordExternalMonitorDiagnostic as persistExternalMonitorDiagnostic, type ExternalMonitorDiagnosticProducer, type ExternalMonitorFailureDetail, type ExternalMonitorFailurePhase } from './services/external-monitor-diagnostics.js';
-import { systemPrefixed } from './services/line-prompts.js';
+import { linePrompt, systemPrefixed } from './services/line-prompts.js';
+import { createLineWatchdog } from './services/line-watchdog.js';
+import { createReconnectSequence, type ReconnectSequence } from './services/reconnect-sequence.js';
 import { createOwnAvatarRefreshScheduler, runOwnAvatarRefreshes } from './services/own-avatar-refresh-scheduler.js';
 import { cleanupStaleManualMedia } from './services/manual-media-staging.js';
 import { createManualMediaAdmission } from './services/manual-media-admission.js';
@@ -165,6 +173,7 @@ import { sameJsonValue, toExternalObservation } from './facade/external-monitor/
 import { createExternalAttachments } from './facade/external-monitor/attachments.js';
 import { createExternalAdminBinding } from './facade/external-monitor/admin-binding.js';
 import { createExternalMonitorRun } from './facade/external-monitor/index.js';
+import { createExternalImportPurge } from './facade/external-monitor/import-purge.js';
 import { auditSecretClear as auditSecretClearOf, auditWorkerStop as auditWorkerStopOf, recordAttachmentServerResult, recordKnownServerResult, recordWorkerDiagnostic } from './facade/worker-diagnostics/index.js';
 
 type Bound = WorkerBinding & { mode: 'ACTIVE_CONTROL' | 'MONITOR_ONLY' | 'PAUSED' };
@@ -203,6 +212,12 @@ export interface IntegratedWorkerGateway {
   onRestartBinding?(listener: (binding: Bound, signal: AbortSignal) => Promise<void> | void): (() => void) | void;
   onModeChange?(listener: (binding: Bound, signal: AbortSignal) => Promise<void> | void): (() => void) | void;
   onWorkerExit?(listener: (binding: WorkerBinding) => void): (() => void) | void;
+  /** Observer of manual and Agent send outcomes: 'unknown' (timeout or unknown result) or 'definite' (sent or failed). */
+  onSendOutcome?(listener: (report: { accountId: string; workerInstanceId: string; outcome: 'unknown' | 'definite' }) => void): (() => void) | void;
+  /** All tries of the reconnect sequence failed: the gateway refused an automatic restart of this account. */
+  onRestartExhausted?(listener: (accountId: string) => void): (() => void) | void;
+  /** Kill the worker of this binding so the automatic restart replaces it. False when the binding is not the current child. */
+  requestRestart?(binding: WorkerBinding): boolean;
   health?(): Promise<ComponentHealth> | ComponentHealth;
   inventory?(): { activeWorkers: number; launchingWorkers: number; restartTimers: number; pendingTasks: number; ownedTimers: number; ownedListeners: number };
   start(accountId: string, binding: Bound): Promise<Bound>;
@@ -239,6 +254,8 @@ export interface IntegratedAgent extends AgentRunner {
   /** `sourceId` names the account source that the status belongs to. It is absent for a status without an account. */
   onAuthStatus?(listener: (status: { provider: AgentProvider; status: 'not_installed' | 'logged_out' | 'authenticated' | 'error';
     sourceId?: string; detail?: string }) => void): (() => void) | void;
+  /** Install state of AGY from the executable resolver. It starts no AGY process. */
+  health?(provider: AgentProvider): Promise<{ provider: AgentProvider; installed: boolean; version?: string }>;
   /** Changes the resident limits after the bridge exists: the most live processes and the idle time of the reaper. Takes effect at once. */
   setResidentLimits?(limits: { maxResidents?: number; idleMs?: number }): void;
   openLogin(provider: AgentProvider, account?: { id: string; kind: 'system' | 'managed' }): Promise<{ ok: boolean; detail?: string }>;
@@ -294,8 +311,6 @@ export interface ConnectedFacadeOptions {
   openFolderPath?: (folder: string) => Promise<string>;
   /** Opens the OS folder picker for Settings → 資料夾; resolves to the chosen path, or null when cancelled. */
   chooseProjectFolder?: () => Promise<string | null>;
-  /** Opens the OS folder picker for the extra attachment folder of one chat; resolves to the chosen path, or null when cancelled. */
-  chooseChatExtraFolder?: () => Promise<string | null>;
   secretStore?: SecretStore;
   /** Updates PATH of the Main process from the registry, so a CLI installed after the app started is found by the status checks. */
   refreshProcessEnvironment?: () => Promise<void>;
@@ -306,6 +321,8 @@ export interface ConnectedFacadeOptions {
   publish?: (event: IpcEvent) => void;
   /** Shows one desktop notification of a message rule; resolves false when it cannot be shown. Absent = no notification is shown. */
   forwardNotify?: ForwardNotify;
+  /** The reconnect sequence the gateway restart policy uses. Created by the facade when absent. */
+  reconnectSequence?: ReconnectSequence;
   migrationDirectory?: string;
   closePoolOnShutdown?: boolean;
   runMigrations?: boolean;
@@ -432,16 +449,20 @@ export { recordWorkerDiagnostic, recordKnownServerResult, recordAttachmentServer
 
 /** Production composition root. Every external process and OS effect is supplied explicitly. */
 export function createPermissionCommandService(
-  repository: Pick<AgentPermissionRepository, 'getExecutionPolicy' | 'setExecutionPolicy' | 'getState' | 'setPermission' | 'setGroupAdmin'>,
+  repository: Pick<AgentPermissionRepository, 'getExecutionPolicy' | 'setExecutionPolicy' | 'getState' | 'setPermission' | 'setGroupAdmin'>
+    & Partial<Pick<AgentPermissionRepository, 'getCommunityRules'>>,
   transport: PermissionCommandTransport,
   onPolicyChanged: () => void,
   locale: Locale | string = 'en',
   onDiagnostic?: (diagnostic: import('@line-agent/contracts').SafeDiagnostic) => void,
   onPermissionsChanged?: () => void,
   groupMembers?: PermissionCommandOptions['groupMembers'],
+  acpBots?: PermissionCommandOptions['acpBots'],
+  communityChats?: PermissionCommandOptions['communityChats'],
 ): PermissionCommandService {
   return new PermissionCommandService(repository, transport, { onPolicyChanged, locale, ...(onDiagnostic ? { onDiagnostic } : {}),
-    ...(onPermissionsChanged ? { onPermissionsChanged } : {}), ...(groupMembers ? { groupMembers } : {}) });
+    ...(onPermissionsChanged ? { onPermissionsChanged } : {}), ...(groupMembers ? { groupMembers } : {}), ...(acpBots ? { acpBots } : {}),
+    ...(communityChats ? { communityChats } : {}) });
 }
 
 export async function createConnectedFacade(options: ConnectedFacadeOptions): Promise<DesktopServiceFacade> {
@@ -561,6 +582,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   let mcpLocalClients!: McpLocalClients;
   let stopMcpService: () => Promise<void> = async () => undefined;
   let stopMcpHttpServer: () => Promise<void> = async () => undefined;
+  let stopAcpBots: () => Promise<void> = async () => undefined;
   let agentService!: AgentService;
   // The app workers of the Codex main Agent (late bound: the MCP service and the Agent service are built before it).
   const agentWorkerRepository = new AgentWorkerRepository(options.pool);
@@ -633,7 +655,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       () => unsubscribeBinding?.(), () => unsubscribeRestartBinding?.(), () => unsubscribeModeChange?.(),
     ]);
     const earlyOwners = await Promise.allSettled([
-      stopMcpHttpServer, stopMcpService, stopLineSend, stopAgentService, stopDelivery, stopDownloadBridge,
+      stopAcpBots, stopMcpHttpServer, stopMcpService, stopLineSend, stopAgentService, stopDelivery, stopDownloadBridge,
       stopAttachmentService, stopAttachmentStorageService, stopLineMedia, stopPreview, stopAttachmentOpen, stopPublishSnapshot, stopContentReprojection,
     ].map((cleanup) => Promise.resolve().then(cleanup)));
     earlyErrors.push(...earlyOwners.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map((result) => result.reason));
@@ -698,12 +720,17 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   const memoryVectorMinMargin = async (): Promise<number | undefined> => (await readMemoryThresholds()).vectorMinMargin;
   const agents = new AgentRepository(options.pool, { ...(memoryEmbedder ? { memoryEmbedder } : {}), memoryVectorMinMargin });
   const providerQuota = new ProviderQuotaRepository(options.pool);
+  // AGY has no quota row (no account source): its login and limit state for the failover router stays in memory.
+  const agyAvailability = new AgyAvailability();
   const accountSources = new AccountSourceRepository(options.pool);
   /** The source of a job (its recorded source when it has one), else the effective default source of the provider. */
-  const quotaAccount = async (provider: AgentProvider, sourceId?: string | null): Promise<{ id: string; kind: 'system' | 'managed' }> => {
+  const quotaAccount = async (provider: AgentCliProvider, sourceId?: string | null): Promise<{ id: string; kind: 'system' | 'managed' }> => {
     const row = (sourceId ? await accountSources.get(sourceId) : null) ?? await accountSources.effectiveDefault(provider);
     return { id: row.sourceId, kind: row.kind };
   };
+  /** The account of a judge call. AGY has no account source: its judge call has no account. */
+  const judgeAccount = async (provider: AgentProvider): Promise<{ id: string; kind: 'system' | 'managed' } | undefined> =>
+    provider === 'agy' ? undefined : quotaAccount(provider);
   const settings = new SettingsRepository(options.pool);
   const jevUsage = new JevUsageTracker(settings);
   const jevSettings = options.secretStore ? new JevSettings(settings, options.secretStore, jevUsage) : undefined;
@@ -760,6 +787,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   const workspace = options.workspaceAuthority ?? await WorkspaceAuthority.load(settings);
   const admins = new AdminRepository(options.pool);
   const permissionRepository = new AgentPermissionRepository(options.pool);
+  const communityGrants = new CommunityMemberGrantRepository(options.pool);
   const chatFolders = new ChatFolderService(permissionRepository, workspace);
   // The summary rules: the packaged default, the editable global copy under userData, and the chat rule `rules/摘要.md` of a chat.
   const summaryGuideChatRule = async (chat: { accountId: string; chatType: string; chatId: string }): Promise<string | null> => {
@@ -792,6 +820,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   const attachmentBroker = createWindowsAttachmentBroker({ helperPath: options.attachmentBrokerHelperPath ?? resolveWindowsAttachmentBrokerPath() });
   const attachmentStorageService = new AttachmentStorageService({ repository: attachmentStorage, messages, attachmentRoot: options.attachmentRoot,
     windowsSafetyBroker: attachmentBroker,
+    chatAttachmentsRoot: async (key) => (await chatFolders.resolveAttachments(key.accountId, key.chatType, key.chatId, 'system:attachment-copy')).attachmentsPath,
     protectedPaths: options.projectFolderProtectedPaths ?? [],
     workspaceRoot: async () => { const inspection = await workspace.inspect(); return inspection.status === 'available' ? inspection.path : inspection.configuredPath; },
     ownChatWorkspaceFolder: async (key) => (await chatFolders.resolveExisting(key.accountId,key.chatType,key.chatId))?.path ?? null,
@@ -806,13 +835,14 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         if (!agent.judge || !directory) throw classifierFailure(new Error('Agent support is disabled'));
         let image: Awaited<ReturnType<typeof attachmentStorageService.prepareClassifierImage>> = null;
         try {
+          // An AGY chat runs its own AGY judge call (no MCP, every tool refused); there is no fallback to another provider.
           const provider = await resolveChatProvider(settings, (await settings.getConversationAgent(request.key))?.provider);
-          const account = await quotaAccount(provider);
+          const account = await judgeAccount(provider);
           await mkdir(directory, { recursive: true });
-          // Only Codex reads an image in the tool-less judge turn. Claude gets the file name and the text only.
+          // Only Codex reads an image in the tool-less judge turn. Claude and AGY get the file name and the text only.
           if (provider === 'codex' && request.imageRelativePath) image = await attachmentStorageService.prepareClassifierImage(request.imageRelativePath).catch(() => null);
           const result = await agent.judge({ provider, prompt: buildClassifierPrompt(request.input, image !== null), systemPrompt: CLASSIFIER_SYSTEM_PROMPT,
-            workspacePath: directory, timeoutMs: CLASSIFIER_TIMEOUT_MS, account, ...(image ? { imagePaths: [image.path] } : {}) });
+            workspacePath: directory, timeoutMs: CLASSIFIER_TIMEOUT_MS, ...(account ? { account } : {}), ...(image ? { imagePaths: [image.path] } : {}) });
           return result.text;
         } catch (error) { throw classifierFailure(error); }
         finally { await image?.cleanup(); }
@@ -1014,10 +1044,11 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     ...(jevSettings ? { jev: new JevTodoJudge({ settings: jevSettings, usage: jevUsage,
       onUnavailable: (code) => { options.audit?.failure({ operation: 'agent', stage: 'response', category: code === 'jev_timeout' ? 'timeout' : 'unavailable', recovery: 'retry', detail: code }); } }) } : {}),
     ...(options.agent.judge && options.freeModeJudgeDirectory ? { judge: async ({ prompt, systemPrompt, timeoutMs }) => {
+      // An AGY default runs the AGY judge call; there is no fallback to another provider.
       const provider = await resolveDefaultProvider(settings);
-      const account = await quotaAccount(provider);
+      const account = await judgeAccount(provider);
       await mkdir(options.freeModeJudgeDirectory!, { recursive: true });
-      return (await options.agent.judge!({ provider, prompt, systemPrompt, workspacePath: options.freeModeJudgeDirectory!, timeoutMs, account })).text;
+      return (await options.agent.judge!({ provider, prompt, systemPrompt, workspacePath: options.freeModeJudgeDirectory!, timeoutMs, ...(account ? { account } : {}) })).text;
     } } : {}),
     onSettled: () => { if (!runtime.isClosing())options.publish?.({ type: 'todosChanged' }); },
     onError: (error) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); } });
@@ -1038,6 +1069,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     getExecutionLevel: async () => (await permissionRepository.getExecutionPolicy()).level,
     resolveProjectFolders: async (key) => await projectFolders?.resolveMounts(key) ?? [],
     mapNetworkDrives: mapNetworkDrivePaths,
+    attachmentRoot: async () => options.attachmentRoot,
     folders: chatFolders, workspace });
   const mcpTokens = new McpTokenRepository(options.pool);
   const getMcpLiveLoginBinding = async (accountId: string): Promise<Bound | null> => {
@@ -1132,12 +1164,22 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     agentMemory: { checkpoint: (jobId) => checkpoint.request(jobId), duplicateThreshold: memoryDuplicateThreshold, vectorMinMargin: memoryVectorMinMargin, ...(memoryEmbedder ? { embedder: memoryEmbedder } : {}) }, schedules: agentSchedules, tasks: new AgentTaskRepository(options.pool), chatFolders: attachmentStorageService,
     ...(codexAssist ? { codexAssist } : {}),
     ...(options.trashItem ? { deleteFiles: { writableFolders: (jobId: string) => agentJobEnvironment.writableFolders(jobId), trash: options.trashItem } } : {}),
+    // save_message_attachment uses the same writable folders as delete_files. attachmentService is created below and is read only when a job calls the tool.
+    saveAttachments: { writableFolders: (jobId: string) => agentJobEnvironment.writableFolders(jobId),
+      resolveReadyPath: (attachmentId: string) => attachmentService.resolveReadyPath(attachmentId) },
     externalSessions: externalSessionService, externalAttachmentWorkspace: async () => workspace.current().catch(() => null),
     // attachmentService is created below; read_message_attachment reads it only when an Agent job calls the tool.
     jobFileAccess: (jobId) => agentService.runFileAccess(jobId),
     attachments: { recoverFromLocalDownloads: (attachmentId) => attachmentService.recoverFromLocalDownloads(attachmentId), resolveReadyPath: (attachmentId) => attachmentService.resolveReadyPath(attachmentId),
       downloadById: (attachmentId, signal) => attachmentService.downloadById(attachmentId, signal),
-      registerDownloadWait: (jobId, attachmentId) => agentService.registerAttachmentWaits(jobId, [attachmentId]) },
+      registerDownloadWait: (jobId, attachmentId) => agentService.registerAttachmentWaits(jobId, [attachmentId]),
+      // The same integrity object as open and preview. attachmentIntegrity is created below and is read only when a job calls the tool.
+      settleMissingReady: async (attachmentId) => {
+        const row = await messages.getAttachment(attachmentId);
+        if (!row || row.status !== 'ready' || !row.relativePath || !row.sha256 || row.sizeBytes === null) return 'other';
+        const settled = await attachmentIntegrity.settle({ attachmentId, accountId: row.accountId, relativePath: row.relativePath, sizeBytes: row.sizeBytes, sha256: row.sha256 }, { kind: 'missing' });
+        return settled.action === 'restored' ? 'restored' : settled.action === 'repair_started' ? 'repair_started' : 'other';
+      } },
     ...(summaryGuide ? { summaryGuide: { read: summaryGuide.read, write: summaryGuide.write, reset: summaryGuide.reset } } : {}),
     chatRules: { read: (key) => chatRules.read(key), change: (key, change) => chatRules.change(key, change) },
     chatNotes,
@@ -1206,6 +1248,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   startupCleanup.add(() => bridgeVerification.clearTimers());
   publishSnapshot = createCoalescedSnapshotPublisher(createSnapshotBuilder({ health, options, accounts, settings, externalAdminAuthorized, transportOf,
     externalImportProgress, phoneRegisteredByAccount, bridgeVerificationSummary, runtimeSettings,
+    initialImportComplete: (accountId, sourceId, generation) => externalMonitor.readInitialImportComplete({ accountId, sourceId, generation }),
     officialImporter: () => officialImporter,
     externalImportOwner: () => externalImportOwner,
     lineService: () => lineService,
@@ -1255,16 +1298,26 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   }
   unsubscribeAuth = options.agent.onAuthStatus?.((auth) => {
     if (runtime.isClosing())return;
-    if (auth.sourceId !== undefined) accountSourceService?.record(auth.sourceId, auth);
+    // AGY has no account source: its status (a run that needed a login, or a finished run) goes to the provider status only.
+    if (auth.provider === 'agy') {
+      agyAvailability.noteAuth(auth.status);
+      applyProviderAuthStatus(health, auth);
+      void Promise.resolve(publishSnapshot()).catch(() => undefined);
+      return;
+    }
+    const cliProvider = auth.provider;
+    const cliAuth = { ...auth, provider: cliProvider };
+    if (auth.sourceId !== undefined) accountSourceService?.record(auth.sourceId, cliAuth);
     void (async () => {
       // A status of a source that is not the default of its provider must not replace the provider status.
-      if (auth.sourceId !== undefined && auth.sourceId !== (await quotaAccount(auth.provider)).id) return;
-      if (auth.status === 'error') options.audit?.failure({ ...diagnosticFailure('provider_auth', 'authenticate'), provider: auth.provider });
-      applyProviderAuthStatus(health, auth);
+      if (auth.sourceId !== undefined && auth.sourceId !== (await quotaAccount(cliProvider)).id) return;
+      if (auth.status === 'error') options.audit?.failure({ ...diagnosticFailure('provider_auth', 'authenticate'), provider: cliProvider });
+      applyProviderAuthStatus(health, cliAuth);
     })().catch(() => undefined).then(() => publishSnapshot()).catch(() => undefined);
   });
   if (unsubscribeAuth) startupCleanup.add(unsubscribeAuth);
   unsubscribeWorkerExit = options.workers.onWorkerExit?.((binding) => {
+    lineWatchdog.noteExit(binding);
     chatResourceAdmission.close(binding.accountId, 'The account worker exited.');
     options.audit?.observed('worker_exited', {
       initiator: 'worker', accountId: binding.accountId, workerInstanceId: binding.workerInstanceId,
@@ -1305,6 +1358,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     const failedJob=await agents.getJob(jobId);
     if(!failedJob) return;
     const resetAt=event.quotaRecoveryAt??providerFailureResetAt(event.message,Date.parse(observedAt));
+    // AGY has no account source, and the quota state table keys account sources: an AGY limit failure is kept in memory only.
+    if(failedJob.provider==='agy') { agyAvailability.noteLimit(resetAt?Date.parse(resetAt):null); return; }
     // The failure belongs to the account source the job ran on (agent_jobs.account_source_id).
     const failedAccount=await quotaAccount(failedJob.provider,await agents.jobAccountSource(jobId));
     await providerQuota.recordQuotaFailure({sourceId:failedAccount.id,kind:'quota_exhausted',observedAt,recoveryAt:resetAt??null,
@@ -1323,6 +1378,13 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         status: 'unknown' as const }));
     } },
     quota: providerQuota,
+    // AGY is a failover target when its CLI is installed, a run has not reported a login failure, and no limit failure is active.
+    agy: { status: async () => {
+      const health = await options.agent.health?.('agy');
+      if (health !== undefined && !health.installed) return 'not_installed';
+      if (agyAvailability.isLoggedOut()) return 'logged_out';
+      return health === undefined ? 'unknown' : 'logged_in';
+    }, limited: () => agyAvailability.isLimited() },
     agents });
   // The notice goes only to the chat of the job, and only while the original LINE authority and the worker binding still hold.
   const validateJobNotice = async (jobId: string, expected?: WorkerBinding): Promise<Bound | null> => {
@@ -1347,6 +1409,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     } },
     sendNotice: async (job, text) => {
       if (job.sourceType !== 'line') return;
+      // C2: a notice to a community is not sent until C2 opens community send targets.
+      if (job.chatType === 'community') return;
       const noticeBinding = await validateJobNotice(job.jobId);
       if (!noticeBinding) return;
       await agentLineSend.sendSystemText({ runId: randomUUID(), target: { accountId: job.accountId, chatType: job.chatType, chatId: job.chatId }, text: systemPrefixed(options.locale ?? 'en', text),
@@ -1372,7 +1436,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     steerNotEchoed: async (job, messageIds) => { await boundTurnsPort().steerNotEchoed?.(job, messageIds); } };
   // The distill of the memory (port of CliTalkAgent distill_turns): a background read-only run on the schedule queue, saved by the app.
   // It starts at the idle reap of a resident process and before `/new`; the end of the run is handled in the agent event callback below.
-  const sessionDistill = new SessionDistillService({ pool: options.pool, provider: () => resolveDefaultProvider(settings), workspace,
+  const sessionDistill = new SessionDistillService({ pool: options.pool, provider: async () => resolveDefaultProvider(settings), workspace,
     ...(memoryEmbedder ? { embedder: memoryEmbedder } : {}),
     duplicateThreshold: memoryDuplicateThreshold, vectorMinMargin: memoryVectorMinMargin,
     kick: () => agentService.kick(AGENT_SCHEDULE_QUEUE_KEY),
@@ -1384,10 +1448,11 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   // default account, in the empty judge folder (the same wiring as the todo judge). A failure leaves the state unchanged and is audited.
   const turnReview = new TurnReviewService({ pool: options.pool,
     ...(options.agent.judge && options.freeModeJudgeDirectory ? { judge: async ({ prompt, systemPrompt, timeoutMs }) => {
+      // An AGY default runs the AGY judge call; there is no fallback to another provider.
       const provider = await resolveDefaultProvider(settings);
-      const account = await quotaAccount(provider);
+      const account = await judgeAccount(provider);
       await mkdir(options.freeModeJudgeDirectory!, { recursive: true });
-      return (await options.agent.judge!({ provider, prompt, systemPrompt, workspacePath: options.freeModeJudgeDirectory!, timeoutMs, account })).text;
+      return (await options.agent.judge!({ provider, prompt, systemPrompt, workspacePath: options.freeModeJudgeDirectory!, timeoutMs, ...(account ? { account } : {}) })).text;
     } } : {}),
     onError: (error, jobId) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error), { jobId }); },
     log: (line) => console.info(line) });
@@ -1480,7 +1545,12 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   // The start gate stays closed (no job is claimed) until the restart gate of the conversation runtime opens (see `restartGate`).
   agentService.closeStartGate();
   if (options.segmentResume) options.segmentResume.check = (request) => agentService.validateResumeSegment(request);
-  providerQuotaService = new ProviderQuotaService((provider, account) => agentService.queryQuota(provider, account));
+  providerQuotaService = new ProviderQuotaService(async (provider, account) => {
+    const raw = await agentService.queryQuota(provider, account);
+    // A successful AGY quota read ends the in-memory cooldown of AGY.
+    if (provider === 'agy') agyAvailability.noteSuccess();
+    return raw;
+  });
   if (options.accountsDirectory) {
     accountSourceService = new AccountSourceService({ repository: accountSources, bridge: options.agent, accountsDirectory: options.accountsDirectory,
       quota: providerQuotaService, quotaState: (sourceId) => providerQuota.get(sourceId),
@@ -1514,7 +1584,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     void handleResidentReaped(reaped, {
       slimReason: (event) => slimReason(event.turnsCompleted, transcriptBytes(event.capturedSessionId, reaped.cwd, homeDirectoryFrom(process.env), undefined, reaped.claudeConfigDir),
         { enabled: agentRuntime.autoSlimEnabled, maxTurns: agentRuntime.autoSlimMaxTurns, maxBytes: agentRuntime.autoSlimMaxTranscriptBytes }),
-      clearExternalSession: (identity, generation, capturedSessionId) => agents.clearExternalSession(residentSessionKey(identity), generation, capturedSessionId),
+      clearExternalSession: (identity, generation, capturedSessionId, provider) => agents.clearExternalSession(residentSessionKey(identity, provider), generation, capturedSessionId),
       checkpointExecuted: (identity, nowMs) => checkpoint.executed(identity, nowMs),
       distill: (target) => sessionDistill.distill(target),
       audit: (detail) => options.audit?.failure({ ...diagnosticFailure('agent', 'persist', undefined, 'recovered'), detail }),
@@ -1621,7 +1691,11 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     if (unsubscribeThumbProbe) startupCleanup.add(unsubscribeThumbProbe);
   }
   // One repair for every reader of a ready attachment file: a bad file moves its row out of ready and starts a new download.
+  const attachmentCopyRestore = createAttachmentCopyRestore({ attachmentRoot: options.attachmentRoot, repository: attachmentStorage,
+    chatFolders, getAttachment: (attachmentId) => messages.getAttachment(attachmentId), windowsSafetyBroker: attachmentBroker,
+    onDiagnostic: (diagnostic, identity) => options.audit?.failure(diagnostic, identity) });
   const attachmentIntegrity = createAttachmentIntegrity({ repository: messages,
+    restoreFromCopy: (record) => attachmentCopyRestore.restoreFromCopy(record),
     attemptLimit: () => runtimeSettings.get('conversationSettings').attachmentAutoAttemptLimit,
     onDiagnostic: (diagnostic, identity) => options.audit?.failure(diagnostic, identity),
     notifyChanged: (attachmentId) => { options.publish?.({ type: 'attachmentChanged', attachmentId }); void publishSnapshot().catch(() => undefined); },
@@ -1775,10 +1849,17 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     send: (command, signal) => sendLineCommand(command, signal),
   };
   const roomAutomation = new RoomAutomationService(autoresponders, lineReplyTransport);
+  // The ACP bot service is built later in this function; the /權限 dialogue reads it through this getter.
+  let acpBotsForPermission: AcpBotService | undefined;
   const permissionCommands = createPermissionCommandService(permissionRepository, lineReplyTransport,
     publishExecutionPolicyChanged, options.locale ?? 'en', (diagnostic) => options.audit?.failure(diagnostic),
     () => options.publish?.({ type: 'agentPermissionsChanged' }),
-    async (key) => new Set((await messages.listConversationMembers(key)).map((member) => member.mid)));
+    async (key) => new Set((await messages.listConversationMembers(key)).map((member) => member.mid)),
+    () => acpBotsForPermission,
+    async (accountId) => (await communityGrants.listPermissionChats(accountId)).map((chat) => ({ chatId: chat.chatId, title: chat.title,
+      members: chat.members.map((member) => ({ memberMid: member.memberMid, name: member.name })) })));
+  const extensionCommands = new ExtensionCommandService({ store: agentExtensions, sendSystemText: (input) => agentLineSend.sendSystemText(input),
+    locale: options.locale ?? 'en', onError: (error) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); } });
   // Group free mode: durable window per chat, debounced member messages, one room-member Agent job per batch.
   freeMode = new FreeModeService({ store: freeModeStore,
     roomAvailable: async (key) => (await accounts.getAccount(key.accountId))?.productRole === 'AGENT'
@@ -1790,6 +1871,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     persona: (key) => resolveEffectivePersona(settings, key),
     ...(options.agent.judge && options.freeModeJudgeDirectory ? { judge: async (input) => {
       await mkdir(options.freeModeJudgeDirectory!, { recursive: true });
+      // The free-mode judge of an AGY chat is an AGY judge call; there is no fallback to another provider.
       return options.agent.judge!({ provider: input.provider, prompt: input.prompt, systemPrompt: input.systemPrompt,
         workspacePath: options.freeModeJudgeDirectory!, timeoutMs: input.timeoutMs, ...(input.resumeSessionId ? { resumeSessionId: input.resumeSessionId } : {}) });
     } } : {}),
@@ -1913,7 +1995,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     // `/new`: the close (Session closed, generation + 1), the reset (old jobs cancelled, resident stopped), then the distill of the OLD generation
     // (the command handler of LineService calls it in this order). A job that completed during the reset is in the old generation and is read.
     distillRetired: async (key, retired) => {
-      for (const provider of ['claude', 'codex'] as const) {
+      for (const provider of ['claude', 'codex', 'agy'] as const) {
         const generation = retired[provider];
         if (generation !== undefined) await sessionDistill.distill({ kind: 'chat', chatId: key.chatId, provider, generation });
       }
@@ -2010,6 +2092,28 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       recoveryTimers.add(timer);
     },
     log: (line) => console.warn(line) });
+  // ACP external bots (docs/architecture/acp-bots.md). The bot reply, the tool question and the notices use the system send path of the Agent account.
+  const acpBots = new AcpBotService({
+    pool: options.pool,
+    sendText: (input) => agentLineSend.sendSystemText(input),
+    primaryAdminChat: async () => {
+      const chat = await agentSchedules.primaryAdminChat();
+      return chat ? { accountId: chat.accountId, chatId: chat.chatId } : null;
+    },
+    mcpEndpoint: () => { const transport = mcpHttpServer.status(); return transport.running ? transport.endpoint : null; },
+    readAttachment: async (attachmentId) => {
+      const item = await messages.getAttachment(attachmentId);
+      if (!item) return null;
+      return { name: item.name, kind: item.kind, mimeType: item.mimeType, sizeBytes: item.sizeBytes, path: await attachmentService.resolveReadyPath(attachmentId).catch(() => null) };
+    },
+    downloadAttachment: (attachmentId, signal) => attachmentService.downloadById(attachmentId, signal),
+    audit: options.audit,
+    locale: options.locale ?? 'en',
+    onError: (error) => options.audit?.failure(diagnosticFailure('agent', 'execute', error)),
+  });
+  acpBotsForPermission = acpBots;
+  stopAcpBots = onceCleanup(() => acpBots.shutdown());
+  startupCleanup.add(stopAcpBots);
   lineService = new LineService(accounts, messages, settings,
     { send: async (command) => { await sendLineCommand(command); } }, agentService, options.secretStore, attachmentService,
     async (envelope, secretCandidate, ownMid, capturedBinding) => {
@@ -2062,7 +2166,10 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         todoJudge.kick();
       }, { operation: 'line_ingest', identity: { ...(changes[0] ? { accountId: changes[0].key.accountId } : {}), background: true } }).catch(() => undefined);
     }, options.locale ?? 'en', (diagnostic) => options.audit?.failure(diagnostic), freeMode, projectFolders,
-    (input) => agentLineSend.sendSystemText(input),
+    // C2: a system text to a community is refused until C2 opens community send targets.
+    (input) => input.target.chatType === 'community'
+      ? Promise.resolve<SystemTextResult>({ status: 'failed', code: 'send_target_invalid' })
+      : agentLineSend.sendSystemText({ ...input, target: { ...input.target, chatType: input.target.chatType } }),
     async (snapshot) => providerQuota.saveSnapshot({ sourceId: snapshot.sourceId ?? snapshot.provider, requestedAt: snapshot.requestedAt,
       fetchedAt: snapshot.fetchedAt, stale: snapshot.stale, snapshot }), providerQuotaService,
     (sourceId) => providerQuota.get(sourceId), () => accountSources.list(),
@@ -2107,9 +2214,9 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       }
     }, options.appVersion,
     new TodoCommandService({ store: todoRepository, onChanged: () => { if (!runtime.isClosing())options.publish?.({ type: 'todosChanged' }); } }),
-    directTurnGate, taskChatLink, conversation,
-    new ExtensionCommandService({ store: agentExtensions, sendSystemText: (input) => agentLineSend.sendSystemText(input), locale: options.locale ?? 'en',
-      onError: (error) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); } }));
+    directTurnGate, taskChatLink, conversation, extensionCommands, acpBots, communityGrants);
+  // The `/status` line shows whether AGY is installed (the executable resolver; no AGY process starts).
+  if (options.agent.health) lineService.agyInstalled = async () => (await options.agent.health!('agy')).installed;
   lineServiceReady = true;
   delivery = new DeliveryService(agents, {
     binding: (accountId) => options.workers.binding(accountId),
@@ -2160,14 +2267,20 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   }, workerBoundMs, (phase, target) => health.setSwitchPhase(phase, target), (jobId) => options.agent.cancel(jobId),
     (projection) => agentService.publishCommittedStatus(projection), workerBoundMs);
 
-  const { releaseAccountSession, recoverPendingAfterReady, startStoredAccount, attemptStartupAutoLogin, scheduleStartupAutoLoginRetry,
+  // One reconnect sequence per account for all automatic reconnects and restarts (gateway restart policy, restart restore, watchdog).
+  // Startup and user logins are not counted. main.ts passes the same object to the gateway restart policy.
+  const reconnectSequence = options.reconnectSequence ?? createReconnectSequence();
+  const { releaseAccountSession, recoverPendingAfterReady, restoreRestartedBinding, startStoredAccount, attemptStartupAutoLogin, scheduleStartupAutoLoginRetry,
     reloginAccountWithQr, replaceAgentAccountWithQr } = createAccountLifecycle({
     options, accounts, admins, supervisor, chatResourceAdmission, conversation, albumDispatcher, runtime, recoveryTimers,
     loginAttempts, completedLoginAttempts,
     lineService: () => lineService, delivery: () => delivery, publishSnapshot: () => publishSnapshot, bindsOnStart: () => bindsOnStart,
     track, transportOf, transportFields, auditWorkerStop, auditSecretClear, stopAndClearWorkerBinding, stopExternalImportForAccount,
     chromeLtsmBlock, chromeLtsmUnavailable, ChromeLtsmUnavailableError, assertLineWriteAllowed, sendLineCommand,
-    waitModeAckReportingTimeout, supervisedWorker, asChatResourceBinding, accepted, failure, ADMIN_MONITOR_ONLY });
+    waitModeAckReportingTimeout, supervisedWorker, asChatResourceBinding, accepted, failure, ADMIN_MONITOR_ONLY,
+    reconnectSequence, onAutoReconnect: (binding) => lineWatchdog.noteReconnect(binding),
+    onReconnectLimit: (accountId) => lineWatchdog.noteLimit(accountId),
+    requestRestart: (binding) => options.workers.requestRestart?.(binding) ?? false });
 
   function schedulePendingDeliveryRecovery(accountId: string): void {
     if (runtime.isClosing())return;
@@ -2194,17 +2307,71 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     }
   }
 
+  // LINE account self-check (docs/architecture/line-account-session-lifecycle.md). Actions run in the lifecycle lane.
+  const lineWatchdog = createLineWatchdog<Bound>({
+    now: () => Date.now(), setTimer: (fn, ms) => setTimeout(fn, ms), clearTimer: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+    isClosing: () => runtime.isClosing(),
+    currentBinding: (accountId) => options.workers.binding(accountId),
+    isAuthenticatedReady: (binding) => lineService.isAuthenticatedReady(binding),
+    connectionStatus: (accountId) => accounts.getConnectionStatus(accountId),
+    qrLoginInProgress: (accountId) => {
+      const attemptId = loginAttempts.get(accountId);
+      const bound = lineService.binding(accountId);
+      return !!attemptId && !!bound && completedLoginAttempts.get(accountId) !== attemptId
+        && lineService.loginAttemptKind(accountId, bound.workerInstanceId, attemptId) === 'qr';
+    },
+    serialize: (work) => supervisor.runLifecycle(work),
+    sequence: reconnectSequence,
+    // Every watchdog reconnect try is a worker restart. The new worker gets the saved token in restoreRestartedBinding
+    // (one login attempt per worker). The watchdog never sends a login command to a running worker.
+    restart: (binding) => options.workers.requestRestart?.(binding) ?? false,
+    record: ({ accountId, workerInstanceId, kind, trigger }) => {
+      options.audit?.observed('line_watchdog', { initiator: 'system', accountId, workerInstanceId,
+        reasonCode: kind === 'restart' ? 'watchdog_restart' : kind === 'suspended' ? 'watchdog_suspended' : 'watchdog_limit',
+        diagnostic: { operation: 'unknown', stage: 'execute', category: 'unknown', recovery: 'retry', outcome: 'failed', detail: `trigger:${trigger}` } });
+    },
+    onLimit: async (accountId) => {
+      await accounts.setConnectionStatus(accountId, 'degraded').catch((error: unknown) => {
+        options.audit?.failure(diagnosticFailure('database', 'persist', error), { accountId, initiator: 'system' }, 'DATABASE_WRITE_FAILED');
+      });
+      await publishSnapshot().catch(() => undefined);
+      const role = (await accounts.getAccount(accountId).catch(() => null))?.productRole;
+      const text = linePrompt(options.locale ?? 'en', role === 'PRIMARY_ADMIN' ? 'reconnectStoppedAdmin' : 'reconnectStoppedAgent');
+      const primary = await admins.getPrimaryAdministrator(accountId).catch(() => null);
+      // One try for each notice; neither is retried. The LINE send can fail while the connection is down.
+      // The desktop notice shows without a Primary Admin too: the empty chat id only focuses the window (no chat is opened).
+      try { await options.forwardNotify?.({ title: text, body: linePrompt(options.locale ?? 'en', 'reconnectStoppedBody'), accountId, chatType: 'direct', chatId: primary?.chatId ?? '' }); }
+      catch { /* A missing notification never changes the degraded state. */ }
+      if (primary) {
+        try {
+          const current = await options.workers.binding(accountId);
+          if (current && current.mode === 'ACTIVE_CONTROL' && !runtime.isClosing()
+            && await admins.isPrimaryAdministrator(accountId, primary.chatId, primary.userId)) {
+            await assertLineWriteAllowed(accountId);
+            await sendLineCommand({ type: 'sendText', ...current, accountId, requestId: randomUUID(), chatType: 'direct', chatId: primary.chatId,
+              text: systemPrefixed(options.locale ?? 'en', text), replyToMessageId: null });
+          }
+        } catch { console.warn('[line-watchdog] admin notice send failed'); }
+      }
+    },
+  });
+  startupCleanup.add(() => lineWatchdog.dispose());
+  const unsubscribeSendOutcome = options.workers.onSendOutcome?.((report) => lineWatchdog.noteSendOutcome(report));
+  if (unsubscribeSendOutcome) startupCleanup.add(unsubscribeSendOutcome);
+  const unsubscribeRestartExhausted = options.workers.onRestartExhausted?.((accountId) => lineWatchdog.noteLimit(accountId));
+  if (unsubscribeRestartExhausted) startupCleanup.add(unsubscribeRestartExhausted);
+
   const workerEventRouter = createWorkerEventRouter({
     options, accounts, supervisor, chatResourceAdmission, health, todoJudge,
     phoneRegisteredByAccount, loginAttempts, completedLoginAttempts,
     lineService: () => lineService, publishSnapshot: () => publishSnapshot, attachmentService: () => attachmentService,
     transportOf, auditWorkerStop, auditSecretClear, releaseAccountSession, updateChatResourceReadiness,
     noteOwnAvatarAccountConnected, recordWorkerDiagnostic, recordKnownServerResult });
-  unsubscribeEvent = options.workers.onEvent((instance, event) => runtime.isClosing() ? Promise.resolve() : track(
+  unsubscribeEvent = options.workers.onEvent((instance, event) => runtime.isClosing() ? Promise.resolve() : (lineWatchdog.noteWorkerEvent(instance, event), track(
     () => workerEventRouter.handleWorkerEvent(instance, event), { operation: 'line_ingest', identity: { accountId: event.accountId, workerInstanceId: instance,
     ...('requestId' in event && typeof event.requestId === 'string' ? { requestId: event.requestId } : {}),
     ...('loginAttemptId' in event && typeof event.loginAttemptId === 'string' ? { loginAttemptId: event.loginAttemptId } : {}),
-    background: true } }));
+    background: true } })));
   if (unsubscribeEvent) startupCleanup.add(unsubscribeEvent);
   const bindsOnStart = options.workers.onBinding !== undefined;
   unsubscribeBinding = options.workers.onBinding?.((binding, signal) => {
@@ -2214,6 +2381,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       if (signal.aborted) throw new Error('Worker binding cancelled');
       await lineService.bind(binding, signal);
       if (signal.aborted) throw new Error('Worker binding cancelled');
+      // Start the self-check of this binding (start and automatic restart both pass here).
+      lineWatchdog.noteBound(binding);
     }, { operation: 'line_ingest', identity: { accountId: binding.accountId, workerInstanceId: binding.workerInstanceId, background: true } });
   });
   if (unsubscribeBinding) startupCleanup.add(unsubscribeBinding);
@@ -2226,15 +2395,21 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       // facade sends to treat it as current. Keeping this separate from a normal
       // start avoids recursively queueing adoption inside switchTo's spawn.
       if (signal.aborted) return;
-      await supervisor.runLifecycle(async () => {
-        if (signal.aborted) return;
+      // Same order as startStoredAccount, serialized in the lifecycle:
+      // bind (onBinding) -> saved-token login -> adopt -> pending recovery.
+      // A failed restore starts the clean-up of the binding; the replacement must not adopt control without a login.
+      const adopted = await supervisor.runLifecycle(async () => {
+        if (signal.aborted) return false;
         const current = await options.workers.binding(binding.accountId);
         if (signal.aborted || !current || current.accountId !== binding.accountId
-          || current.workerInstanceId !== binding.workerInstanceId || current.controlEpoch !== binding.controlEpoch) return;
+          || current.workerInstanceId !== binding.workerInstanceId || current.controlEpoch !== binding.controlEpoch) return false;
+        if (!await restoreRestartedBinding(binding, signal)) return false;
+        if (signal.aborted) return false;
         if (binding.mode === 'ACTIVE_CONTROL'
-          && !await supervisor.adoptWithinLifecycle(current, supervisedWorker(current), true)) return;
+          && !await supervisor.adoptWithinLifecycle(current, supervisedWorker(current), true)) return false;
+        return true;
       }, signal);
-      if (signal.aborted) return;
+      if (!adopted || signal.aborted) return;
       if (binding.mode === 'ACTIVE_CONTROL') schedulePendingDeliveryRecovery(binding.accountId);
     }, { operation: 'line_ingest', identity: { accountId: binding.accountId, workerInstanceId: binding.workerInstanceId, background: true } });
   });
@@ -2279,6 +2454,12 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     publishSnapshot: () => publishSnapshot(),
     externalImportOwner: () => externalImportOwner,
     setExternalImportOwner: (owner) => { externalImportOwner = owner; },
+  });
+
+  const externalImportPurge = createExternalImportPurge({
+    options: { pool: options.pool, attachmentRoot: options.attachmentRoot, ...(options.audit ? { audit: options.audit } : {}),
+      ...(options.externalImportProgressPath ? { externalImportProgressPath: options.externalImportProgressPath } : {}) },
+    runtime, externalMonitor, chatFolders, externalImportProgress, track, publishSnapshot: () => publishSnapshot(),
   });
 
   /**
@@ -2326,7 +2507,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       if (isLineAccountRequest(request)) return await handleLineAccountRequest(request, {
         supervisor, accounts, settings, runtimeSettings, externalMonitor, externalImportProgress, adminPairings, loginAttempts,
         completedLoginAttempts, catalogRefreshAt, options, stopExternalImportForAccount, chromeLtsmBlock, chromeLtsmUnavailable,
-        transportOf, startStoredAccount, beginExternalImport, previewExternalAdminBinding,
+        transportOf, startStoredAccount, beginExternalImport, previewExternalAdminBinding, externalImportPurge,
         startExternalMonitorAsAdmin, releaseAccountSession, auditSecretClear, ADMIN_MONITOR_ONLY, accepted, failure,
         publishSnapshot: () => publishSnapshot,
         lineService: () => lineService,
@@ -2416,6 +2597,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         agentService: () => agentService,
       });
       if (isScheduleRequest(request)) return await handleScheduleRequest(request, { agentSchedules, failure });
+      if (isAcpBotRequest(request)) return await handleAcpBotRequest(request, { acpBots, failure });
+      if (isCommunityGrantRequest(request)) return await handleCommunityGrantRequest(request, { communityGrants, failure });
       return failure(requestId, 'UNSUPPORTED_REQUEST', '此操作尚未支援。');
     } catch (error) { return mapDispatchError(error, { requestId, requestType: request.type, signal, audit: options.audit, failure }); }
   }
@@ -2518,8 +2701,9 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         // ended or after WORKER_STOP_GRACE_MS, whichever comes first. The worker shutdown releases the commands that do not resolve.
         // Invoke every owner before awaiting any of them so admission remains closed.
         const owners = Promise.allSettled([
-          () => lineService.shutdownIngress(), () => permissionCommands.close(), () => options.agent.shutdown(),
+          () => lineService.shutdownIngress(), () => permissionCommands.close(), () => extensionCommands.close(), () => options.agent.shutdown(),
           stopAgentService,
+          stopAcpBots,
           stopDelivery, stopLineSend, stopAttachmentService, stopAttachmentStorageService, stopMcpHttpServer, stopMcpService, stopDownloadBridge,
         ].map((cleanup) => Promise.resolve().then(cleanup)));
         // Grace phase: errors are not collected here. The owner errors are collected after the worker shutdown. The final cleanup reports the room effect errors.
@@ -2554,6 +2738,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   };
   await probeInitialProviderAuth({getAuthStatus: async provider => options.agent.getAuthStatus(provider, await quotaAccount(provider)),
     report: status => health.setProviderAuthStatus(status.provider,{status:status.status,detail:status.detail})});
+  // AGY: install state only (the executable resolver). Its login shows in a run, so an installed AGY stays `unknown`.
+  await applyAgyInstallStatus(health, options.agent);
   // The other account sources are checked in the background, one at a time. The start is late, so the check does not compete with the startup
   // work, and its snapshot publish does not use the first publish slot of the coalescing publisher.
   if (accountSourceService) {
@@ -2564,6 +2750,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   }
   await options.beforeMcpListen?.();
   await mcpHttpServer.start();
+  // ACP bots: the MCP listener is bound, so a bot process can get its MCP URL. A failure here never stops the start-up.
+  await acpBots.start().catch((error: unknown) => options.audit?.failure(diagnosticFailure('agent', 'execute', error)));
   // The restart gate: pending-turn recovery, the restart settle, the Session recovery. After the last step succeeded it opens the job claims
   // and the judges and reclaims the queued jobs. A failed step is retried in the background (the start-up goes on; no job runs meanwhile).
   await restartGate.run();
@@ -2590,6 +2778,9 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   await agentTasks.start().catch((error: unknown) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); });
   await scheduleForward.start().catch((error:unknown)=>options.audit?.failure(diagnosticFailure('agent','execute',error)));
   photoText.start();
+  // A purge of a cancelled first import that did not finish continues first. Its source is PURGING and no account selects it,
+  // so the resume below cannot pick it up. The run does not block the start.
+  void externalImportPurge.resumePending().catch((error: unknown) => options.audit?.failure(diagnosticFailure('external_monitor', 'recover', error)));
   void resumeExternalMonitor('startup_resume');
   ownAvatarRefreshScheduler = createOwnAvatarRefreshScheduler(async (accounts) => {
     try { await runPeriodicOwnAvatarRefreshes(accounts); }

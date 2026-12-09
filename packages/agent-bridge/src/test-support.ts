@@ -26,7 +26,7 @@ export async function installFixture(directory:string, kind:'native'|'shim') {
   await writeFile(entry,"if(process.argv[2]==='--version')console.log('codex-cli 0.144.5'); else process.exitCode=3;");
   return file;
 }
-export const request = (provider:'codex'|'claude', workspacePath:string, extra:Partial<AgentRunRequest>={}):AgentRunRequest => ({
+export const request = (provider:'codex'|'claude'|'agy', workspacePath:string, extra:Partial<AgentRunRequest>={}):AgentRunRequest => ({
   jobId:'job-1',provider,prompt:'Hello',workspacePath,tools:{localTools:true,fileRead:true,fileWrite:true,linkedReadDirs:[],projectDirs:[],workspaceRootDir:null,level:'workspace_write',webTools:false,interactiveApproval:false},source:{type:'ui',requestId:'req-1'},...extra,
 });
 export async function readPids(file:string, expected:number):Promise<number[]> {

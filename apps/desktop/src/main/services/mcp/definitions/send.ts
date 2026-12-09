@@ -55,6 +55,35 @@ export const SEND_TO_TARGET_TOOL_DEFINITION = {
 export const SEND_TOOLS =[LIST_SEND_TARGETS_TOOL_DEFINITION, SEND_TO_TARGET_TOOL_DEFINITION] as const;
 
 /**
+ * send_to_target of a whitelisted member. The member sends files of a project folder (bound to this chat) to this chat only.
+ * list_send_targets is not offered to a member.
+ */
+export const MEMBER_SEND_TO_TARGET_TOOL_DEFINITION = {
+  name: SEND_TO_TARGET_TOOL_NAME,
+  description:
+    'Sends files of a project folder to this chat. `chatType` and `chatId` must name this chat. Each item is `{type:"file", path}`: `path` is the full path of a file inside a project folder that is bound to this chat. ' +
+    '`jpg`, `jpeg`, `png` and `gif` files go as images. Other files go as files. Images: 20 MiB at most. Files: 100 MiB at most. Files go to direct and group chats only. A call has 10 items at most. A job has 30 items at most. ' +
+    'The result has a status for each item: `sent`, `failed`, `unknown` or `skipped`. The first `failed` or `unknown` item stops the call. The later items are `skipped`. ' +
+    'When an item has status `unknown`: tell the user. Send that item once only, because the item may be delivered.',
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      chatType: { type: 'string', enum: ['direct', 'group', 'room'], description: 'The type of this chat.' },
+      chatId: { type: 'string', minLength: 1, description: 'The id of this chat.' },
+      items: {
+        type: 'array', minItems: 1, maxItems: 10,
+        items: {
+          type: 'object', additionalProperties: false, required: ['type', 'path'],
+          properties: { type: { const: 'file' }, path: { type: 'string', minLength: 1, maxLength: 1024, description: 'Full path of a file inside a project folder bound to this chat.' } },
+        },
+      },
+    },
+    required: ['chatType', 'chatId', 'items'],
+  },
+} as const;
+
+/**
  * External endpoint only (docs/design/external-session-reply.md). send_to_target there has the optional `session`; the built-in
  * Agent never sees it.
  */

@@ -30,13 +30,15 @@ export const sendHandler: InternalStagedToolHandler<SendResources, SendStaged> =
     return { ok: true, resources: { handler, kept: {} } };
   },
   stageInput: ({ name }) => ({ toolName: name as McpInternalToolName }),
-  stage: async (_deps, { name, rawArgs, capability }, { handler, kept }, { client, principalId, accountScope }) => {
+  stage: async (_deps, { name, rawArgs, capability }, { handler, kept }, { client, principalId, accountScope, ownChat, memberSendScope }) => {
     if (name === LIST_SEND_TARGETS_TOOL_NAME) {
       const output = await handler.listTargets(client, rawArgs, accountScope);
       return { data: { listed: output }, resultCount: output.targets.length };
     }
     const authorized = await handler.authorize(client, { jobId: capability.jobId, principalId, rawInput: rawArgs,
-      ...(accountScope !== undefined ? { accountScope } : {}) });
+      ...(accountScope !== undefined ? { accountScope } : {}),
+      // The chat and the member scope come from the job row (the repository), never from the tool arguments.
+      ...(memberSendScope ? { memberSendScope, ...(ownChat ? { ownChat } : {}) } : {}) });
     kept.outcome = authorized;
     const count = authorized.kind === 'plan' ? authorized.plan.items.length : authorized.output.results.length;
     return { data: { outcome: authorized }, resultCount: count };

@@ -157,7 +157,7 @@ export class AccountRepository {
              worker_instance_id=NULL,worker_binding_epoch=NULL,auto_login_on_startup=false,connection_mode='OFFLINE',
              selected_source_id=NULL,selected_source_generation=NULL,updated_at=now() WHERE account_id=$1`, [oldAdmin.account_id]);
         await client.query(
-          `UPDATE line_account_sources SET state='RETIRED',retired_at=now() WHERE account_id=$1 AND state<>'RETIRED'`, [oldAdmin.account_id]);
+          `UPDATE line_account_sources SET state='RETIRED',retired_at=now() WHERE account_id=$1 AND state NOT IN ('RETIRED','PURGING')`, [oldAdmin.account_id]);
       }
       const version = await replacePrimaryAdministratorRow(client, agentAccountId, newUserId, newUserId, input.expectedAdminVersion);
       if (version === null) { await client.query('ROLLBACK'); return { ok: false, code: 'ADMIN_VERSION_CHANGED' }; }
@@ -249,7 +249,7 @@ export class AccountRepository {
       await retireAgentLineage(client, accountId);
       await client.query(
         `UPDATE line_account_sources SET state='RETIRED',retired_at=now()
-         WHERE account_id=$1 AND state<>'RETIRED'`, [accountId]);
+         WHERE account_id=$1 AND state NOT IN ('RETIRED','PURGING')`, [accountId]);
       const epoch = await client.query<{ control_epoch: string }>(
         'UPDATE account_control SET control_epoch=control_epoch+1,updated_at=now() WHERE singleton=true RETURNING control_epoch');
       const nextId = `account-${randomUUID()}`;
@@ -684,6 +684,12 @@ export class AccountRepository {
     const result = await this.pool.query<{ account_id: string; mode: AccountMode; own_mid: string | null; product_role: AccountState['productRole'] }>('SELECT account_id, mode, own_mid, product_role FROM line_accounts WHERE account_id = $1', [accountId]);
     const row = result.rows[0];
     return row ? { accountId: row.account_id, mode: row.mode, ownMid: row.own_mid, productRole: row.product_role } : null;
+  }
+
+  /** The stored connection status of one account (`line_accounts.status`), or null for an unknown account. */
+  async getConnectionStatus(accountId: string): Promise<string | null> {
+    const result = await this.pool.query<{ status: string }>('SELECT status FROM line_accounts WHERE account_id = $1', [accountId]);
+    return result.rows[0]?.status ?? null;
   }
 
   async listAuthenticatedAccounts(): Promise<AccountState[]> {

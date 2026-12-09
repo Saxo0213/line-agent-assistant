@@ -2,7 +2,7 @@ import {afterEach, beforeEach, describe, expect, it} from 'vitest';
 import {join} from 'node:path';
 import type {AgentEvent,AgentRunRequest} from '@line-agent/contracts';
 import {AgentCliBridge} from './index.js';
-import {claudeArguments,claudeBuiltInTools,claudePermissionPath,claudeProjectDenyRules} from './claude.js';
+import {claudeArguments,claudeBuiltInTools,claudePermissionPath,claudeToolArguments,claudeProjectDenyRules} from './claude.js';
 import {claudeMcpConfig,claudeMcpToolNames,claudePermissionPromptToolName} from './mcp.js';
 import {codexArguments} from './codex.js';
 import {NO_LOCAL_FILE_MEMORY_RULE} from './project-instructions.js';
@@ -41,7 +41,7 @@ describe('Claude built-in tools come from the Main-resolved policy',()=>{
     const args=claudeArguments({...request('claude',root,{tools:none}),mcp});
     expect(value(args,'--tools')).toBe('');
     expect(args).not.toContain('--add-dir');
-    expect(value(args,'--allowedTools')).toBe('mcp__linejs__list_targets,mcp__linejs__query_target_messages,mcp__linejs__query_target_messages_by_time,mcp__linejs__list_active_chats,mcp__linejs__list_chat_albums,mcp__linejs__get_chat_album,mcp__linejs__read_message_attachment,mcp__linejs__query_agent_room_history,mcp__linejs__list_send_targets,mcp__linejs__send_to_target,mcp__linejs__list_schedules,mcp__linejs__create_schedule,mcp__linejs__update_schedule,mcp__linejs__delete_schedule,mcp__linejs__list_chat_download_folders,mcp__linejs__add_chat_download_folder,mcp__linejs__set_chat_download_folder_description,mcp__linejs__set_chat_default_download_folder,mcp__linejs__remove_chat_download_folder,mcp__linejs__forward_to_session,mcp__linejs__get_summary_guide,mcp__linejs__set_summary_guide,mcp__linejs__get_chat_rules,mcp__linejs__set_chat_rules,mcp__linejs__get_chat_notes,mcp__linejs__update_chat_notes,mcp__linejs__todo_list,mcp__linejs__todo_add,mcp__linejs__todo_update,mcp__linejs__codex_assist,mcp__linejs__delete_files,mcp__linejs__reply_plan,mcp__linejs__reply_item,mcp__linejs__reply_item_skip,mcp__linejs__save_memory,mcp__linejs__search_memory,mcp__linejs__rate_memory,mcp__linejs__manage_skill,mcp__linejs__search_skills,mcp__linejs__set_session_state,mcp__linejs__checkpoint_session,mcp__linejs__task_create,mcp__linejs__task_answer,mcp__linejs__task_list,mcp__linejs__task_get,mcp__linejs__task_cancel,mcp__linejs__task_events,mcp__linejs__task_update,mcp__linejs__task_stage,mcp__linejs__task_trigger_set,mcp__linejs__task_trigger_remove,mcp__linejs__task_ask,mcp__linejs__task_close,mcp__linejs__task_note_set,mcp__linejs__task_note_remove,mcp__linejs__start_worker,mcp__linejs__list_workers,mcp__linejs__stop_worker');
+    expect(value(args,'--allowedTools')).toBe('mcp__linejs__list_targets,mcp__linejs__query_target_messages,mcp__linejs__query_target_messages_by_time,mcp__linejs__list_active_chats,mcp__linejs__list_chat_albums,mcp__linejs__get_chat_album,mcp__linejs__read_message_attachment,mcp__linejs__query_agent_room_history,mcp__linejs__list_send_targets,mcp__linejs__send_to_target,mcp__linejs__list_schedules,mcp__linejs__create_schedule,mcp__linejs__update_schedule,mcp__linejs__delete_schedule,mcp__linejs__list_chat_download_folders,mcp__linejs__add_chat_download_folder,mcp__linejs__set_chat_download_folder_description,mcp__linejs__set_chat_default_download_folder,mcp__linejs__remove_chat_download_folder,mcp__linejs__forward_to_session,mcp__linejs__get_summary_guide,mcp__linejs__set_summary_guide,mcp__linejs__get_chat_rules,mcp__linejs__set_chat_rules,mcp__linejs__get_chat_notes,mcp__linejs__update_chat_notes,mcp__linejs__todo_list,mcp__linejs__todo_add,mcp__linejs__todo_update,mcp__linejs__codex_assist,mcp__linejs__delete_files,mcp__linejs__save_message_attachment,mcp__linejs__reply_plan,mcp__linejs__reply_item,mcp__linejs__reply_item_skip,mcp__linejs__save_memory,mcp__linejs__search_memory,mcp__linejs__rate_memory,mcp__linejs__manage_skill,mcp__linejs__search_skills,mcp__linejs__set_session_state,mcp__linejs__checkpoint_session,mcp__linejs__task_create,mcp__linejs__task_answer,mcp__linejs__task_list,mcp__linejs__task_get,mcp__linejs__task_cancel,mcp__linejs__task_events,mcp__linejs__task_update,mcp__linejs__task_stage,mcp__linejs__task_trigger_set,mcp__linejs__task_trigger_remove,mcp__linejs__task_ask,mcp__linejs__task_close,mcp__linejs__task_note_set,mcp__linejs__task_note_remove,mcp__linejs__start_worker,mcp__linejs__list_workers,mcp__linejs__stop_worker');
   });
   it('grants read tools for chat_folder.read and adds Write/Edit (explicitly allowed) for chat_folder.write',()=>{
     const read=claudeArguments(request('claude',root,{tools:{...none,fileRead:true,level:'workspace_write'}}));
@@ -374,5 +374,23 @@ describe('web tools for resolved principals',()=>{
     expect(flag(codexArguments(request('codex',root,{tools:{...request('codex',root).tools,webTools:true}}),'C:\ws'))).toBe(1);
     const both=request('codex',root,{tools:{...request('codex',root).tools,webTools:true},extensions:{servers:[],tools:{webSearch:true,webFetch:false,bash:false,fileRead:false,fileWrite:false}}});
     expect(flag(codexArguments(both,'C:\ws'))).toBe(1);
+  });
+});
+
+describe('Claude PreToolUse hook command by shell',()=>{
+  const lineRequest=request('claude',root,{source:{type:'line',chatType:'direct'} as never});
+  const hooks=(gitBash:boolean|undefined)=>{
+    const args=claudeToolArguments(lineRequest,undefined,{runtime:"C:\\Program Files\\App's\\app.exe",script:'C:\\res\\claude-tool-hook.mjs',runtimeIsElectron:true,gitBash});
+    return JSON.parse(value(args,'--settings')!).hooks.PreToolUse[0].hooks[0] as {type:string;shell:string;command:string};
+  };
+  it('uses a PowerShell line and shell powershell when Git Bash is missing',()=>{
+    const hook=hooks(false);
+    expect(hook.shell).toBe('powershell');
+    expect(hook.command).toBe("$env:ELECTRON_RUN_AS_NODE='1'; try { $o = ($input | & 'C:\\Program Files\\App''s\\app.exe' 'C:\\res\\claude-tool-hook.mjs' line-direct | Out-String).Trim(); if ($LASTEXITCODE -ne 0) { exit 2 } } catch { exit 2 }; if ($o) { $o }");
+  });
+  it('keeps the Git Bash line with shell bash when Git Bash exists',()=>{
+    const hook=hooks(true);
+    expect(hook.shell).toBe('bash');
+    expect(hook.command).toBe('ELECTRON_RUN_AS_NODE=1 "C:/Program Files/App\'s/app.exe" "C:/res/claude-tool-hook.mjs" line-direct || exit 2');
   });
 });

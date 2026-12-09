@@ -11,7 +11,7 @@ import { renderTurnPrompt, type TurnPromptMessage } from './turn-prompt.js';
 import { parseAgentPromptPrefix } from '../trigger-router.js';
 
 /** The OLD generation of each provider session of a chat that a close retired. */
-export type RetiredGenerations = Partial<Record<'codex' | 'claude', number>>;
+export type RetiredGenerations = Partial<Record<'codex' | 'claude' | 'agy', number>>;
 
 /** What `close` returns: the chat and the old generations, for the distill after the reset. */
 export interface ClosedSession { key: ConversationKey; retired: RetiredGenerations }
@@ -129,7 +129,7 @@ export interface ReceiveInput {
   senderId: string;
   kind: string;
   occurredAt: Date;
-  providerOverride?: 'codex' | 'claude';
+  providerOverride?: AgentProvider;
 }
 
 export type RespondOutcome =

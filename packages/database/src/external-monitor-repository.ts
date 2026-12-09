@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { captureScheduleForward } from './schedule-forward-repository.js';
 import { captureTaskTriggersSafely } from './agent-task-repository.js';
 import { captureTodoSafely } from './todo-repository.js';
-import { ContactDescriptorSchema, InboundEnvelopeSchema, JsonValueSchema, normalizeNativePicturePath, type ContactDescriptor, type InboundEnvelope, type JsonValue } from '@line-agent/contracts';
+import { ContactDescriptorSchema, TalkInboundEnvelopeSchema, JsonValueSchema, normalizeNativePicturePath, type ContactDescriptor, type InboundEnvelope, type JsonValue } from '@line-agent/contracts';
 import { Buffer } from 'node:buffer';
 import type { Pool, PoolClient } from 'pg';
 import { upsertLineContacts } from './name-resolution.js';
@@ -63,6 +63,35 @@ export interface ExternalObservationBatch {
   /** Strict first-import pages fail and roll back if any row cannot be projected. */
   initialImport?: boolean;
   signal?: AbortSignal;
+}
+
+export type ExternalImportPurgeRootKind = 'primary_attachment' | 'primary_thumbnail' | 'secondary_chat_attachments';
+
+/** One file that a purge must delete. `rootRef` is '' for the primary kinds and a jsonb text for the secondary kinds (migration 168). */
+export interface ExternalImportPurgeFile {
+  rootKind: ExternalImportPurgeRootKind;
+  rootRef: string;
+  relativePath: string;
+}
+
+/** A purge batch rolled back because a reference to its rows committed meanwhile. The runner retries the batch. */
+export class ExternalImportPurgeBatchChangedError extends Error {
+  readonly code = 'PURGE_BATCH_CHANGED';
+  constructor() { super('PURGE_BATCH_CHANGED'); this.name = 'ExternalImportPurgeBatchChangedError'; }
+}
+
+export interface ExternalImportPurgeBegin {
+  alreadyPurging: boolean;
+  /** Messages that the purge will still delete (protected messages are not counted). */
+  remainingMessages: number;
+}
+
+export interface ExternalImportPurgeBatch {
+  /** True only after the PURGING source row is deleted. */
+  done: boolean;
+  removedRows: number;
+  /** Pending slice of the file queue (oldest first). */
+  files: ExternalImportPurgeFile[];
 }
 
 export interface ExternalBatchFence {
@@ -283,10 +312,11 @@ export async function projectMonitorAgentReceipt(client: PoolClient, receipt: Ex
     [receipt.agentAccountId,receipt.messageId]);
   if (prior.rowCount) return; // Never weaken authoritative live content or a previous mirror.
   const { conversationTitle: _sourceTitle, ...observation } = receipt.observation;
+  // The mirror belongs to the Agent account. A purge never deletes it, so it carries no created_by_source_id.
   await upsertCanonicalLineMessage(client, receipt.agentAccountId, receipt.sourceId, {
     ...observation, chatId: receipt.targetChatId,
     text: envelope.text, mentionIds: envelope.mentionIds, mentionRanges: envelope.mentionRanges,
-  });
+  }, 'history', true, false);
 }
 
 export interface ExternalTailCursor { createdTime: string; id: string }
@@ -397,7 +427,8 @@ function normalizeObservation(value: ExternalObservation): ExternalObservation {
         || !['ACTIVE_CONTROL', 'MONITOR_ONLY', 'PAUSED'].includes(candidate.receiptMode) || typeof candidate.sensitive !== 'boolean') {
         throw new Error('Invalid login recovery receipt');
       }
-      const envelope = InboundEnvelopeSchema.parse(candidate.envelope);
+      // External monitoring is Talk only: a community envelope is refused by this schema.
+      const envelope = TalkInboundEnvelopeSchema.parse(candidate.envelope);
       if (envelope.ingestion.source !== 'live' || envelope.messageId !== (nativeMessageId ?? legacyMessageId)
         || envelope.chatType !== value.chatType || envelope.chatId !== value.chatId || envelope.senderId !== value.senderId) {
         throw new Error('Mismatched login recovery envelope');
@@ -809,7 +840,7 @@ export class ExternalMonitorRepository {
         "SELECT COALESCE(max(generation),0)+1 AS generation FROM line_account_sources WHERE account_id=$1 AND source_type='EXTERNAL_MONITOR'", [input.accountId]);
       const generation = Number(next.rows[0]!.generation);
       const sourceId = randomUUID();
-      await client.query("UPDATE line_account_sources SET state='RETIRED', retired_at=now() WHERE account_id=$1 AND source_type='EXTERNAL_MONITOR' AND state<>'RETIRED'", [input.accountId]);
+      await client.query("UPDATE line_account_sources SET state='RETIRED', retired_at=now() WHERE account_id=$1 AND source_type='EXTERNAL_MONITOR' AND state NOT IN ('RETIRED','PURGING')", [input.accountId]);
       await client.query(`INSERT INTO line_account_sources(source_id,account_id,source_type,generation,identity_digest,verified_account_mid,
         state,read_capability,write_capability,admin_binding_account_id,admin_binding_mid,admin_binding_version)
         VALUES ($1,$2,'EXTERNAL_MONITOR',$3,$4,$5,'ACTIVE',true,false,$6,$7,$8)`,
@@ -891,6 +922,123 @@ export class ExternalMonitorRepository {
         WHERE source_id=$1 AND account_id=$2 AND generation=$3`, [input.sourceId, input.accountId, input.generation,
         input.highWater === null ? null : stableJson(input.highWater), input.eligibleCount, input.snapshotDigest, input.schemaVersion]);
     });
+  }
+
+  /**
+   * Stage 1 of a cancel: one transaction fences the unfinished first import. The source becomes PURGING without read capability,
+   * and the account stops selecting it with a new mode revision, so no writer and no startup resume can use it again.
+   * A source that is already PURGING returns without a change.
+   */
+  async beginInitialImportPurge(input: { accountId: string; sourceId: string; generation: number; expectedModeRevision?: number;
+    signal?: AbortSignal }): Promise<ExternalImportPurgeBegin> {
+    requiredText(input.accountId, 'account ID', 512);
+    input = { ...input, sourceId: assertPurgeSourceId(input.sourceId) };
+    if (!Number.isSafeInteger(input.generation) || input.generation < 1) throw new Error('Invalid external source generation');
+    if (input.expectedModeRevision !== undefined && (!Number.isSafeInteger(input.expectedModeRevision) || input.expectedModeRevision < 0)) {
+      throw new Error('Invalid external mode revision');
+    }
+    return this.withImportOperation(input.signal, true, async (client) => {
+      const source = await client.query<{ mode_revision: string; state: string; source_type: string;
+        connection_mode: string; transition_state: string; own_mid: string | null; verified_account_mid: string;
+        admin_binding_mid: string | null; current_admin_mid: string | null; admin_binding_version: string | null;
+        current_admin_version: string | null; product_role: string | null; agent_role: string | null; read_capability: boolean }>(
+        `SELECT a.mode_revision,s.state,s.source_type,a.connection_mode,a.source_transition_state AS transition_state,
+          a.own_mid,s.verified_account_mid,s.admin_binding_mid,admin.user_id AS current_admin_mid,
+          s.admin_binding_version,av.version AS current_admin_version,a.product_role,agent.product_role AS agent_role,s.read_capability
+         FROM line_accounts a JOIN line_account_sources s ON s.account_id=a.account_id AND s.source_id=a.selected_source_id
+          AND s.generation=a.selected_source_generation JOIN line_accounts agent ON agent.account_id=s.admin_binding_account_id
+         JOIN account_administrators admin ON admin.agent_role='AGENT' AND admin.role='PRIMARY_ADMIN'
+         JOIN account_administrator_versions av ON av.agent_role='AGENT'
+         WHERE a.account_id=$1 AND s.source_id=$2 AND s.generation=$3 FOR UPDATE OF a,s,agent,admin,av`,
+        [input.accountId, input.sourceId, input.generation]);
+      const row = source.rows[0] ?? await noAgentAuthority(client, input.accountId, input.sourceId, input.generation);
+      if (!row) {
+        // A fenced source is no longer selected, so the authority query finds no row. Only a PURGING source of this account may pass.
+        const purging = await client.query<{ state: string }>(
+          'SELECT state FROM line_account_sources WHERE account_id=$1 AND source_id=$2 AND generation=$3 AND source_type=\'EXTERNAL_MONITOR\' FOR UPDATE',
+          [input.accountId, input.sourceId, input.generation]);
+        if (purging.rows[0]?.state === 'PURGING') {
+          return { alreadyPurging: true, remainingMessages: await countPurgeableMessages(client, input.accountId, input.sourceId) };
+        }
+        throw new Error('External initial import purge authority is stale');
+      }
+      if ((input.expectedModeRevision !== undefined && Number(row.mode_revision) !== input.expectedModeRevision)
+        || row.state !== 'ACTIVE' || row.source_type !== 'EXTERNAL_MONITOR' || row.connection_mode !== 'EXTERNAL_MONITOR'
+        || row.transition_state !== 'STABLE' || row.own_mid !== row.verified_account_mid || row.own_mid !== row.admin_binding_mid
+        || row.admin_binding_mid !== row.current_admin_mid || Number(row.admin_binding_version) !== Number(row.current_admin_version)
+        || row.product_role !== 'PRIMARY_ADMIN' || row.agent_role !== 'AGENT' || !row.read_capability) {
+        throw new Error('External initial import purge authority is stale');
+      }
+      const checkpoint = await client.query<{ initial_import_complete: boolean }>(
+        'SELECT initial_import_complete FROM external_source_checkpoints WHERE source_id=$1 AND account_id=$2 AND generation=$3 FOR UPDATE',
+        [input.sourceId, input.accountId, input.generation]);
+      if (!checkpoint.rows[0] || checkpoint.rows[0].initial_import_complete) throw new Error('Completed imports cannot be cancelled');
+      await client.query("UPDATE line_account_sources SET state='PURGING',read_capability=false WHERE source_id=$1 AND account_id=$2 AND generation=$3 AND state='ACTIVE'",
+        [input.sourceId, input.accountId, input.generation]);
+      await client.query(`UPDATE line_accounts SET selected_source_id=NULL,selected_source_generation=NULL,
+        mode_revision=mode_revision+1,updated_at=now() WHERE account_id=$1`, [input.accountId]);
+      return { alreadyPurging: false, remainingMessages: await countPurgeableMessages(client, input.accountId, input.sourceId) };
+    });
+  }
+
+  /**
+   * Stage 2 of a cancel: one bounded transaction. It runs the first stage that still has rows:
+   * messages of the import, members, contacts, conversations, catalog records, observations, batches.
+   * When no row is left and the file queue of the source is empty, it deletes the PURGING source row (cascade: checkpoint, receipts).
+   * `files` is the pending slice of the file queue. The caller deletes those files, then calls deletePurgeFiles.
+   */
+  async purgeInitialImportBatch(input: { accountId: string; sourceId: string; limit?: number; signal?: AbortSignal }): Promise<ExternalImportPurgeBatch> {
+    requiredText(input.accountId, 'account ID', 512);
+    input = { ...input, sourceId: assertPurgeSourceId(input.sourceId) };
+    const limit = input.limit ?? 500;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 5000) throw new Error('Invalid external import purge batch limit');
+    return this.withImportOperation(input.signal, true, async (client) => {
+      const source = await client.query<{ generation: string; state: string }>(
+        'SELECT generation,state FROM line_account_sources WHERE account_id=$1 AND source_id=$2 FOR UPDATE', [input.accountId, input.sourceId]);
+      // A missing source row means that an earlier call finished the purge.
+      if (!source.rows[0]) return { done: true, removedRows: 0, files: [] };
+      if (source.rows[0].state !== 'PURGING') throw new Error('External import source is not being purged');
+      const generation = Number(source.rows[0].generation);
+      const removedRows = await purgeOneStage(client, input.accountId, input.sourceId, generation, limit);
+      const files = await readPurgeFiles(client, input.sourceId, limit);
+      if (removedRows > 0 || files.length > 0) return { done: false, removedRows, files };
+      const finished = await client.query(`DELETE FROM line_account_sources WHERE account_id=$1 AND source_id=$2 AND state='PURGING'
+        AND NOT EXISTS (SELECT 1 FROM external_import_purge_files WHERE source_id=$2)`, [input.accountId, input.sourceId]);
+      return { done: (finished.rowCount ?? 0) === 1, removedRows: 0, files: [] };
+    }, false);
+  }
+
+  /** Plain read of the first-import flag for the app snapshot. It does not take an import admission slot. Null when there is no checkpoint. */
+  async readInitialImportComplete(input: { accountId: string; sourceId: string; generation: number }): Promise<boolean | null> {
+    const result = await this.pool.query<{ initial_import_complete: boolean }>(
+      'SELECT initial_import_complete FROM external_source_checkpoints WHERE account_id=$1 AND source_id=$2 AND generation=$3',
+      [input.accountId, input.sourceId, input.generation]);
+    return result.rows[0]?.initial_import_complete ?? null;
+  }
+
+  /** Sources whose purge did not finish (for example after a crash). The startup runner continues them before any resume. */
+  async listPendingImportPurges(): Promise<Array<{ accountId: string; sourceId: string; generation: number }>> {
+    const result = await this.pool.query<{ account_id: string; source_id: string; generation: string }>(
+      "SELECT account_id,source_id,generation FROM line_account_sources WHERE state='PURGING' ORDER BY created_at,source_id");
+    return result.rows.map((row) => ({ accountId: row.account_id, sourceId: row.source_id, generation: Number(row.generation) }));
+  }
+
+  /** The pending files of one purge, oldest first. */
+  async listPurgeFiles(sourceId: string, limit = 500): Promise<ExternalImportPurgeFile[]> {
+    sourceId = assertPurgeSourceId(sourceId);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 5000) throw new Error('Invalid external import purge file limit');
+    return readPurgeFiles(this.pool, sourceId, limit);
+  }
+
+  /** Removes queue rows after the runner deleted their files (or found them gone). Returns the number of rows removed. */
+  async deletePurgeFiles(sourceId: string, entries: readonly ExternalImportPurgeFile[]): Promise<number> {
+    sourceId = assertPurgeSourceId(sourceId);
+    if (entries.length === 0) return 0;
+    if (entries.length > 5000) throw new Error('External import purge file list exceeds limit');
+    const result = await this.pool.query(`DELETE FROM external_import_purge_files f WHERE f.source_id=$1
+      AND (f.root_kind,f.root_ref,f.relative_path) IN (SELECT * FROM unnest($2::text[],$3::text[],$4::text[]))`,
+    [sourceId, entries.map((entry) => entry.rootKind), entries.map((entry) => entry.rootRef), entries.map((entry) => entry.relativePath)]);
+    return result.rowCount ?? 0;
   }
 
   async completeInitialImport(input: { accountId: string; sourceId: string; generation: number; expectedModeRevision: number;
@@ -1133,7 +1281,7 @@ export class ExternalMonitorRepository {
         projected++;
         newlyProjected++;
       }
-        const updatedNames = await upsertCommunityMemberNames(client, input.accountId, nameCandidates);
+        const updatedNames = await upsertCommunityMemberNames(client, input.accountId, nameCandidates, input.sourceId);
         addNameChangedMessages(changedMessages, nameCandidates, updatedNames);
         addUniqueChangedMessages(changedMessages, await updateExternalMentionRanges(client, input.accountId, nameCandidates));
       }
@@ -1262,7 +1410,7 @@ export class ExternalMonitorRepository {
     const conversationRows = [...conversations.values()];
     return this.withImportOperation(input.signal, true, async (client) => {
       await assertExternalSourceAuthority(client, input);
-      const contactsChanged = await upsertLineContacts(client, input.accountId, contacts);
+      const contactsChanged = await upsertLineContacts(client, input.accountId, contacts, input.sourceId);
       const directPeerIds = [...new Set(conversationRows.filter((row) => row.chat_type === 'direct').map((row) => row.chat_id))];
       const persistedPictures = new Map<string, string | null>();
       if (directPeerIds.length > 0) {
@@ -1277,10 +1425,10 @@ export class ExternalMonitorRepository {
       let conversationsChanged = 0;
       if (conversationRows.length > 0) {
         const payload = JSON.stringify(conversationRows);
-        const inserted = await client.query(`INSERT INTO conversations(account_id,chat_type,chat_id,title,native_metadata,picture_path)
-          SELECT $1,row.chat_type,row.chat_id,COALESCE(row.title,''),row.native_metadata,row.picture_path
+        const inserted = await client.query(`INSERT INTO conversations(account_id,chat_type,chat_id,title,native_metadata,picture_path,created_by_source_id)
+          SELECT $1,row.chat_type,row.chat_id,COALESCE(row.title,''),row.native_metadata,row.picture_path,$3::uuid
             FROM jsonb_to_recordset($2::jsonb) AS row(chat_type text,chat_id text,title text,picture_path text,native_metadata jsonb)
-          ON CONFLICT(account_id,chat_type,chat_id) DO NOTHING`, [input.accountId, payload]);
+          ON CONFLICT(account_id,chat_type,chat_id) DO NOTHING`, [input.accountId, payload, input.sourceId]);
         const updated = await client.query(`UPDATE conversations AS conversation SET
             title=COALESCE(supplied.title,conversation.title),native_metadata=supplied.native_metadata,
             picture_path=COALESCE(supplied.picture_path,conversation.picture_path),updated_at=now()
@@ -1557,7 +1705,7 @@ export class ExternalMonitorRepository {
         for (const row of marks) changed.set(stableJson([row.chatType, row.chatId, row.messageId]), row);
       }
 
-      const updatedNames = await upsertCommunityMemberNames(client, input.accountId, nameCandidates);
+      const updatedNames = await upsertCommunityMemberNames(client, input.accountId, nameCandidates, input.sourceId);
       const updatedMentions = await updateExternalMentionRanges(client, input.accountId, nameCandidates);
       if (updatedNames.size > 0 && !receiptWritten) await ensureBatchReceipt();
       if (updatedMentions.length > 0 && !receiptWritten) await ensureBatchReceipt();
@@ -1813,6 +1961,138 @@ async function noAgentAuthority(client: PoolClient, accountId: string, sourceId:
     admin_binding_version: '1', agent_role: 'AGENT', current_admin_mid: row.own_mid, current_admin_version: '1' };
 }
 
+const PURGE_SOURCE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Returns the lowercase source ID. event_id holds the lowercase form, and a UUID has no LIKE wildcard, so the prefix needs no escape. */
+function assertPurgeSourceId(sourceId: string): string {
+  if (typeof sourceId !== 'string' || !PURGE_SOURCE_ID_PATTERN.test(sourceId)) throw new Error('Invalid external source ID');
+  return sourceId.toLowerCase();
+}
+
+/**
+ * Messages that one import inserted: event_id starts with `external:<source_id>:` (an UPDATE never changes event_id).
+ * A message that an agent job, a work record or a todo refers to stays. $1 = account ID, $2 = event_id pattern.
+ * The first LIKE repeats the predicate of the partial index messages_external_event_idx.
+ */
+const PURGEABLE_IMPORT_MESSAGE_SQL = `m.account_id=$1 AND m.event_id LIKE 'external:%' AND m.event_id LIKE $2
+  AND NOT EXISTS (SELECT 1 FROM agent_jobs j WHERE j.account_id=m.account_id AND j.source_message_id=m.message_id)
+  AND NOT EXISTS (SELECT 1 FROM work_record_messages w WHERE w.account_id=m.account_id AND w.chat_type=m.chat_type
+    AND w.chat_id=m.chat_id AND w.message_id=m.message_id)
+  AND NOT EXISTS (SELECT 1 FROM todos t WHERE t.account_id=m.account_id AND t.chat_type=m.chat_type AND t.chat_id=m.chat_id
+    AND t.source_message_id=m.message_id)`;
+
+async function countPurgeableMessages(client: PoolClient, accountId: string, sourceId: string): Promise<number> {
+  const result = await client.query<{ count: string }>(`SELECT count(*)::text AS count FROM messages m WHERE ${PURGEABLE_IMPORT_MESSAGE_SQL}`,
+    [accountId, `external:${sourceId}:%`]);
+  return Number(result.rows[0]?.count ?? 0);
+}
+
+async function readPurgeFiles(client: Pick<Pool, 'query'> | Pick<PoolClient, 'query'>, sourceId: string, limit: number): Promise<ExternalImportPurgeFile[]> {
+  const result = await client.query(`SELECT root_kind,root_ref,relative_path FROM external_import_purge_files WHERE source_id=$1
+    ORDER BY created_at,root_kind,root_ref,relative_path LIMIT $2`, [sourceId, limit]);
+  return (result.rows as Array<{ root_kind: ExternalImportPurgeRootKind; root_ref: string; relative_path: string }>)
+    .map((row) => ({ rootKind: row.root_kind, rootRef: row.root_ref, relativePath: row.relative_path }));
+}
+
+/** Runs the first purge stage that still has rows and returns the number of rows it deleted (0 = every stage is empty). */
+async function purgeOneStage(client: PoolClient, accountId: string, sourceId: string, generation: number, limit: number): Promise<number> {
+  const pattern = `external:${sourceId}:%`;
+  // Protection rule (same as a foreign key): a creator of a reference to a message takes a KEY SHARE lock on the message row
+  // (work_record_messages: its foreign key; todos: TodoRepository.add; agent_jobs: see the report of migration 168).
+  // The SELECT ... FOR UPDATE below waits for such a creator. The DELETE is a new statement with a new snapshot (READ COMMITTED),
+  // so it sees every reference that committed meanwhile.
+  const batch = await client.query<{ message_id: string }>(
+    `SELECT m.message_id FROM messages m WHERE ${PURGEABLE_IMPORT_MESSAGE_SQL} ORDER BY m.message_id LIMIT $3 FOR UPDATE OF m`,
+    [accountId, pattern, limit]);
+  if (batch.rows.length > 0) {
+    const ids = batch.rows.map((row) => row.message_id);
+    // Row locks in a fixed order: messages (above), attachments, thumbnail sources, storage jobs. A copy worker or a collector
+    // that changes a path waits here, and then finds the row gone. The paths below are therefore final.
+    const attachments = await client.query<{ attachment_id: string }>(
+      'SELECT attachment_id FROM attachments WHERE account_id=$1 AND message_id=ANY($2::text[]) ORDER BY attachment_id FOR UPDATE', [accountId, ids]);
+    const attachmentIds = attachments.rows.map((row) => row.attachment_id);
+    await client.query('SELECT attachment_id FROM external_attachment_sources WHERE attachment_id=ANY($1::uuid[]) ORDER BY attachment_id FOR UPDATE', [attachmentIds]);
+    await client.query('SELECT job_id FROM attachment_storage_jobs WHERE attachment_id=ANY($1::uuid[]) ORDER BY job_id FOR UPDATE', [attachmentIds]);
+    // The paths enter the queue before the delete. The cascade of the delete removes the rows that hold them. Both run in this transaction.
+    await client.query(`INSERT INTO external_import_purge_files(source_id,root_kind,root_ref,relative_path)
+      SELECT DISTINCT $2::uuid,'primary_attachment','',a.relative_path FROM attachments a
+      WHERE a.account_id=$1 AND a.message_id=ANY($3::text[]) AND a.relative_path IS NOT NULL
+      ON CONFLICT DO NOTHING`, [accountId, sourceId, ids]);
+    await client.query(`INSERT INTO external_import_purge_files(source_id,root_kind,root_ref,relative_path)
+      SELECT DISTINCT $2::uuid,'primary_thumbnail','',s.thumbnail_relative_path FROM external_attachment_sources s
+        JOIN attachments a ON a.attachment_id=s.attachment_id
+      WHERE a.account_id=$1 AND a.message_id=ANY($3::text[]) AND s.thumbnail_relative_path IS NOT NULL
+      ON CONFLICT DO NOTHING`, [accountId, sourceId, ids]);
+    await client.query(`INSERT INTO external_import_purge_files(source_id,root_kind,root_ref,relative_path)
+      SELECT DISTINCT $2::uuid,'secondary_chat_attachments',
+        jsonb_build_object('accountId',j.account_id,'chatType',j.chat_type,'chatId',j.chat_id,'relativeRoot',f.relative_root)::text,
+        j.target_relative_path
+      FROM attachment_storage_jobs j JOIN attachments a ON a.attachment_id=j.attachment_id
+        JOIN attachment_storage_folders f ON f.folder_id=j.folder_id
+      WHERE a.account_id=$1 AND a.message_id=ANY($3::text[]) AND j.target_kind='secondary' AND j.status IN ('completed','claimed')
+        AND j.target_relative_path IS NOT NULL AND f.placement='chat_attachments'
+      ON CONFLICT DO NOTHING`, [accountId, sourceId, ids]);
+    const removed = await client.query(`DELETE FROM messages m WHERE ${PURGEABLE_IMPORT_MESSAGE_SQL} AND m.message_id=ANY($3::text[])`,
+      [accountId, pattern, ids]);
+    // A different count means that a reference committed while this batch waited for a row lock. The transaction rolls back
+    // (the queued paths too). The runner retries the batch.
+    if (removed.rowCount !== ids.length) throw new ExternalImportPurgeBatchChangedError();
+    return ids.length;
+  }
+  const conversationProtection = `NOT EXISTS (SELECT 1 FROM messages x WHERE x.account_id=c.account_id AND x.chat_type=c.chat_type AND x.chat_id=c.chat_id)
+    AND NOT EXISTS (SELECT 1 FROM agent_jobs j WHERE j.account_id=c.account_id AND j.chat_type=c.chat_type AND j.chat_id=c.chat_id)
+    AND NOT EXISTS (SELECT 1 FROM todos t WHERE t.account_id=c.account_id AND t.chat_type=c.chat_type AND t.chat_id=c.chat_id)
+    AND NOT EXISTS (SELECT 1 FROM conversation_members cm WHERE cm.account_id=c.account_id AND cm.chat_type=c.chat_type
+      AND cm.chat_id=c.chat_id AND cm.created_by_source_id IS DISTINCT FROM $2::uuid)`;
+  const runStage = async (stage: { sql: string; params: unknown[] }): Promise<number> => (await client.query(stage.sql, stage.params)).rowCount ?? 0;
+  const early: Array<{ sql: string; params: unknown[] }> = [
+    { sql: `DELETE FROM conversation_members WHERE ctid IN (SELECT ctid FROM conversation_members
+        WHERE account_id=$1 AND created_by_source_id=$2::uuid LIMIT $3)`, params: [accountId, sourceId, limit] },
+    { sql: `DELETE FROM line_contacts WHERE ctid IN (SELECT ctid FROM line_contacts
+        WHERE account_id=$1 AND created_by_source_id=$2::uuid LIMIT $3)`, params: [accountId, sourceId, limit] },
+  ];
+  for (const stage of early) {
+    const removed = await runStage(stage);
+    if (removed > 0) return removed;
+  }
+  // Conversation stage. The delete cascades (checked in pg_constraint of the migrated schema) to conversation_members, messages,
+  // agent_jobs, room_agent_policies, room_activation_requests and room_agent_grants. chat_folders (notes, links), agent_sessions,
+  // albums and schedules have no foreign key to conversations, so they stay. Chat settings (room_*) may go with the chat.
+  // Step 1: lock the marked chats that pass the checks (the lock blocks a member, message or job insert, which takes a KEY SHARE
+  // lock on the chat row through its foreign key). The filter also keeps a chat that must stay out of the LIMIT window.
+  // Step 2: a new statement deletes only the locked chats that still pass every check (it sees todos and jobs that committed meanwhile).
+  // The stage waits while the file queue of this source has a row: the file runner finds the chat 附件 folder through the
+  // conversation row, so the rows stay until every queued file is deleted. The later stages do not need the conversations.
+  const filesPending = (await client.query('SELECT 1 FROM external_import_purge_files WHERE source_id=$1 LIMIT 1', [sourceId])).rowCount ?? 0;
+  const locked = filesPending > 0 ? { rows: [] as Array<{ account_id: string; chat_type: string; chat_id: string }> }
+    : await client.query<{ account_id: string; chat_type: string; chat_id: string }>(
+      `SELECT c.account_id,c.chat_type,c.chat_id FROM conversations c
+        WHERE c.account_id=$1 AND c.created_by_source_id=$2::uuid AND ${conversationProtection}
+        ORDER BY c.chat_type,c.chat_id LIMIT $3 FOR UPDATE OF c`, [accountId, sourceId, limit]);
+  if (locked.rows.length > 0) {
+    const removed = await client.query(
+      `DELETE FROM conversations c USING (SELECT * FROM jsonb_to_recordset($3::jsonb) AS k(chat_type text,chat_id text)) k
+        WHERE c.account_id=$1 AND c.chat_type=k.chat_type AND c.chat_id=k.chat_id AND c.created_by_source_id=$2::uuid AND ${conversationProtection}`,
+      [accountId, sourceId, JSON.stringify(locked.rows.map((row) => ({ chat_type: row.chat_type, chat_id: row.chat_id })))]);
+    // A chat that gained a reference meanwhile stays. Progress is made when at least one chat went; otherwise the runner retries.
+    if ((removed.rowCount ?? 0) > 0) return removed.rowCount ?? 0;
+    throw new ExternalImportPurgeBatchChangedError();
+  }
+  const stages: Array<{ sql: string; params: unknown[] }> = [
+    { sql: `DELETE FROM native_source_catalog_records WHERE ctid IN (SELECT ctid FROM native_source_catalog_records
+        WHERE source_id=$1 AND generation=$2 LIMIT $3)`, params: [sourceId, generation, limit] },
+    { sql: `DELETE FROM external_source_observations WHERE ctid IN (SELECT ctid FROM external_source_observations
+        WHERE source_id=$1 AND generation=$2 LIMIT $3)`, params: [sourceId, generation, limit] },
+    { sql: `DELETE FROM external_source_batches WHERE ctid IN (SELECT ctid FROM external_source_batches
+        WHERE source_id=$1 AND generation=$2 LIMIT $3)`, params: [sourceId, generation, limit] },
+  ];
+  for (const stage of stages) {
+    const removed = await runStage(stage);
+    if (removed > 0) return removed;
+  }
+  return 0;
+}
+
 /** The same source-authority fence every external-monitor write takes (selected, ACTIVE, STABLE, verified MID, current revision). */
 async function assertExternalSourceAuthority(client: PoolClient,
   input: { accountId: string; sourceId: string; generation: number; expectedModeRevision: number }): Promise<void> {
@@ -1896,7 +2176,7 @@ async function projectInitialPageBulk(client: PoolClient, input: ExternalObserva
     projected++;
   }
   if (newObservations.length === 0) {
-    const updatedNames = await upsertCommunityMemberNames(client, input.accountId, observations);
+    const updatedNames = await upsertCommunityMemberNames(client, input.accountId, observations, input.sourceId);
     const changedMessages = await upsertExternalMessagePage(client, input.accountId, input.sourceId, observations);
     changedMessages.push(...observations
       .filter((row) => {
@@ -1928,12 +2208,12 @@ async function projectInitialPageBulk(client: PoolClient, input: ExternalObserva
     conversations.set(key, row);
   }
   const conversationRows = [...conversations.values()];
-  const insertedConversations = await client.query<{ chat_type: string; chat_id: string }>(`INSERT INTO conversations(account_id,chat_type,chat_id,title,native_metadata)
+  const insertedConversations = await client.query<{ chat_type: string; chat_id: string }>(`INSERT INTO conversations(account_id,chat_type,chat_id,title,native_metadata,created_by_source_id)
     SELECT $1,row.chat_type,row.chat_id,COALESCE(row.title,''),COALESCE(row.native_metadata,
-      '{"midType":null,"parentChatId":null,"communityId":null}'::jsonb)
+      '{"midType":null,"parentChatId":null,"communityId":null}'::jsonb),$3::uuid
       FROM jsonb_to_recordset($2::jsonb) AS row(chat_type text,chat_id text,title text,native_metadata jsonb)
     ON CONFLICT(account_id,chat_type,chat_id) DO NOTHING RETURNING chat_type,chat_id`,
-  [input.accountId, JSON.stringify(conversationRows)]);
+  [input.accountId, JSON.stringify(conversationRows), input.sourceId]);
   const changedConversationKeys = new Set(insertedConversations.rows.map((row) => stableJson([row.chat_type, row.chat_id])));
   const conversationUpdates = conversationRows.filter((row) => row.title !== null || row.native_metadata !== null);
   if (conversationUpdates.length > 0) {
@@ -1949,7 +2229,7 @@ async function projectInitialPageBulk(client: PoolClient, input: ExternalObserva
     for (const row of updatedConversations.rows) changedConversationKeys.add(stableJson([row.chat_type, row.chat_id]));
   }
 
-  const updatedNames = await upsertCommunityMemberNames(client, input.accountId, observations);
+  const updatedNames = await upsertCommunityMemberNames(client, input.accountId, observations, input.sourceId);
 
   const messageChanged = await upsertExternalMessagePage(client, input.accountId, input.sourceId, observations);
   const changedMentionMessages = await updateExternalMentionRanges(client, input.accountId, observations);
@@ -2049,8 +2329,9 @@ function communityMemberKey(observation: ExternalObservation): string | null {
   return stableJson([observation.chatType, observation.chatId, observation.senderId]);
 }
 
+/** `createdBySourceId` marks only the rows that this call inserts. A conflict update never changes it. */
 export async function upsertCommunityMemberNames(client: PoolClient, accountId: string,
-  observations: ExternalObservation[]): Promise<Set<string>> {
+  observations: ExternalObservation[], createdBySourceId: string | null = null): Promise<Set<string>> {
   const names = new Map<string, { chat_type: string; chat_id: string; member_id: string; display_name: string | null; picture_path: string | null }>();
   for (const observation of observations) {
     const key = communityMemberKey(observation);
@@ -2061,15 +2342,15 @@ export async function upsertCommunityMemberNames(client: PoolClient, accountId: 
   }
   if (names.size === 0) return new Set();
   const updated = await client.query<{ chat_type: string; chat_id: string; member_id: string }>(`INSERT INTO conversation_members(
-      account_id,chat_type,chat_id,member_id,display_name,picture_path)
-    SELECT $1,row.chat_type,row.chat_id,row.member_id,row.display_name,row.picture_path
+      account_id,chat_type,chat_id,member_id,display_name,picture_path,created_by_source_id)
+    SELECT $1,row.chat_type,row.chat_id,row.member_id,row.display_name,row.picture_path,$3::uuid
       FROM jsonb_to_recordset($2::jsonb) AS row(chat_type text,chat_id text,member_id text,display_name text,picture_path text)
     ON CONFLICT(account_id,chat_type,chat_id,member_id) DO UPDATE SET
       display_name=COALESCE(EXCLUDED.display_name,conversation_members.display_name),
       picture_path=COALESCE(EXCLUDED.picture_path,conversation_members.picture_path),updated_at=now()
       WHERE conversation_members.display_name IS DISTINCT FROM COALESCE(EXCLUDED.display_name,conversation_members.display_name)
         OR conversation_members.picture_path IS DISTINCT FROM COALESCE(EXCLUDED.picture_path,conversation_members.picture_path)
-    RETURNING chat_type,chat_id,member_id`, [accountId, JSON.stringify([...names.values()])]);
+    RETURNING chat_type,chat_id,member_id`, [accountId, JSON.stringify([...names.values()]), createdBySourceId]);
   return new Set(updated.rows.map((row) => stableJson([row.chat_type, row.chat_id, row.member_id])));
 }
 
@@ -2119,10 +2400,12 @@ function addUniqueChangedMessages(target: ExternalChangedMessage[], additions: E
 }
 
 async function upsertCanonicalLineMessage(client: PoolClient, accountId: string, sourceId: string,
-  observation: ExternalObservation, ingestionSource: 'live' | 'history' = 'history', externalSource = true): Promise<boolean> {
+  observation: ExternalObservation, ingestionSource: 'live' | 'history' = 'history', externalSource = true,
+  markCreatedBySource = externalSource): Promise<boolean> {
   if (!observation.canonicalMessageId) throw new Error('External observation has no canonical message ID');
-  const conversation = await client.query(`INSERT INTO conversations(account_id,chat_type,chat_id,title,native_metadata)
-    VALUES ($1,$2,$3,COALESCE($4,''),COALESCE($5::jsonb,'{"midType":null,"parentChatId":null,"communityId":null}'::jsonb))
+  // created_by_source_id is written only by this INSERT, and only for an external write on the monitored account.
+  const conversation = await client.query(`INSERT INTO conversations(account_id,chat_type,chat_id,title,native_metadata,created_by_source_id)
+    VALUES ($1,$2,$3,COALESCE($4,''),COALESCE($5::jsonb,'{"midType":null,"parentChatId":null,"communityId":null}'::jsonb),$6::uuid)
     ON CONFLICT(account_id,chat_type,chat_id) DO UPDATE SET
       title=CASE WHEN $4::text IS NULL THEN conversations.title ELSE $4 END,
       native_metadata=CASE WHEN $5::jsonb IS NULL THEN conversations.native_metadata ELSE $5::jsonb END,
@@ -2132,7 +2415,7 @@ async function upsertCanonicalLineMessage(client: PoolClient, accountId: string,
     WHERE ($4::text IS NOT NULL AND conversations.title IS DISTINCT FROM $4)
       OR ($5::jsonb IS NOT NULL AND conversations.native_metadata IS DISTINCT FROM $5::jsonb)
     RETURNING 1`, [accountId, observation.chatType, observation.chatId, observation.conversationTitle ?? null,
-    observation.nativeMetadata === undefined ? null : JSON.stringify(observation.nativeMetadata)]);
+    observation.nativeMetadata === undefined ? null : JSON.stringify(observation.nativeMetadata), markCreatedBySource ? sourceId : null]);
   const conversationChanged = (conversation.rowCount ?? 0) > 0;
   if (await canonicalLineMessageMatches(client, accountId, observation)) {
     await upsertExternalAttachments(client, accountId, [observation], externalSource);

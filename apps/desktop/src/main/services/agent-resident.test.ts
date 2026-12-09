@@ -8,7 +8,7 @@ import { fullToolsEnvironment } from './agent-service-test-support.js';
 import type { AgentEvent, AgentRunRequest, WritableConversationKey } from '@line-agent/contracts';
 import type { AgentRepository } from '@line-agent/database';
 import { NO_LOCAL_FILE_MEMORY_RULE } from '@line-agent/agent-bridge';
-import { buildResidentPrompt, parseResidentKey, residentIdentity, residentKey } from './agent-resident.js';
+import { buildResidentPrompt, parseResidentKey, residentIdentity, residentKey, residentSessionKey } from './agent-resident.js';
 import { newAgentService } from './agent-service-test-support.js';
 import type { AgentRunner, InternalMcpLauncher } from './agent-service.js';
 import { GROUP_MENTION_LINE, AGENT_ROOM_HISTORY_HINT, formatAskerLine, formatIdentityBlock, withIdentityBlock, withMcpSkill, withOutputChannel, type JobIdentityView } from './mcp-skill.js';
@@ -21,11 +21,16 @@ describe('resident key', () => {
     const line = residentKey(residentIdentity({ accountId: 'a', chatType: 'direct', chatId: 'c' }), 4, 'claude');
     // The identity of a LINE chat has no account.
     expect(line).toBe('["claude",["line","direct","c"],4,"claude"]');
-    expect(parseResidentKey(line)).toEqual({ identity: ['line', 'direct', 'c'], generation: 4, sourceId: 'claude' });
+    expect(parseResidentKey(line)).toEqual({ provider: 'claude', identity: ['line', 'direct', 'c'], generation: 4, sourceId: 'claude' });
     expect(residentKey(residentIdentity({ accountId: 'b', chatType: 'direct', chatId: 'c' }), 4, 'claude')).toBe(line);
     const room = residentKey(residentIdentity({ accountId: null, chatType: null, chatId: null }), 1, 'acct-0123456789');
     expect(room).toBe('["claude",["ui"],1,"acct-0123456789"]');
-    expect(parseResidentKey(room)).toEqual({ identity: ['ui'], generation: 1, sourceId: 'acct-0123456789' });
+    expect(parseResidentKey(room)).toEqual({ provider: 'claude', identity: ['ui'], generation: 1, sourceId: 'acct-0123456789' });
+    // An AGY resident has its own provider in the key, so it never shares a key with a Claude resident of the same chat.
+    const agy = residentKey(residentIdentity({ accountId: 'a', chatType: 'direct', chatId: 'c' }), 4, 'agy', 'agy');
+    expect(agy).toBe('["agy",["line","direct","c"],4,"agy"]');
+    expect(parseResidentKey(agy)).toEqual({ provider: 'agy', identity: ['line', 'direct', 'c'], generation: 4, sourceId: 'agy' });
+    expect(residentSessionKey(['line', 'direct', 'c'], 'agy')).toEqual({ chatType: 'direct', chatId: 'c', provider: 'agy', sourceType: 'line' });
     expect(parseResidentKey('not json')).toBeNull();
     expect(parseResidentKey('["codex",["ui"],1,"codex"]')).toBeNull();
     expect(parseResidentKey('["claude",["line","a"],1,"claude"]')).toBeNull();
@@ -71,7 +76,7 @@ describe('resident prompt builder', () => {
 
 const key: WritableConversationKey = { accountId: 'a', chatType: 'direct', chatId: 'c' };
 
-function serviceFixture(provider: 'claude' | 'codex', sourceType: 'line' | 'schedule', bridgeExtra: Partial<AgentRunner>,
+function serviceFixture(provider: 'claude' | 'codex' | 'agy', sourceType: 'line' | 'schedule', bridgeExtra: Partial<AgentRunner>,
   resumed?: { sessionId: string; notice: AgentUpgradeNotice }) {
   const job = { jobId: 'job-r', accountId: sourceType === 'line' ? 'a' : null, chatType: sourceType === 'line' ? 'direct' as const : null,
     chatId: sourceType === 'line' ? 'c' : null, provider, prompt: 'hi', workspacePath: 'C:\\trusted', generation: 3, status: 'running' as const,
@@ -139,6 +144,26 @@ describe('AgentService resident path', () => {
     expect(f.turns[0]!.request.prompt).toBe('hi');
     expect(f.bound).toEqual([{ token: 'tok' }, 'rebound']);
     expect(f.appended.find((event) => event.type === 'mcp_status')).toMatchObject({ status: 'configured' });
+  });
+
+  it('runs an AGY LINE job on runResident with an AGY resident key, the split system prompt and the bound token', async () => {
+    const f = serviceFixture('agy', 'line', {});
+    f.service.kick(key);
+    await f.service.idle();
+    expect(f.calls).toEqual(['runResident']);
+    expect(f.turns[0]!.request.provider).toBe('agy');
+    expect(f.turns[0]!.key).toBe(residentKey(residentIdentity(key), 3, 'agy', 'agy'));
+    expect(parseResidentKey(f.turns[0]!.key)).toMatchObject({ provider: 'agy', sourceId: 'agy' });
+    expect(f.turns[0]!.systemPrompt).toContain('SKILL');
+    expect(f.turns[0]!.request.prompt).toBe('hi');
+    expect(f.bound).toEqual([{ token: 'tok' }, 'rebound']);
+  });
+
+  it('keeps an AGY schedule run on the one-shot path', async () => {
+    const f = serviceFixture('agy', 'schedule', {});
+    f.service.kick({ accountId: null, chatType: 'schedule', chatId: null });
+    await f.service.idle();
+    expect(f.calls).toEqual(['run']);
   });
 
   it('adds the memory blocks of the job to the run message of Claude and Codex alike, never to the system prompt', async () => {

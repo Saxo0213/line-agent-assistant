@@ -105,7 +105,7 @@ export function sendFaultDbCode(fault: SendFault): string {
 }
 
 /** Worker codes that prove no LINE effect happened: grant or route refused, or the local file failed its read or check. */
-const WORKER_NOT_STARTED_CODES: ReadonlySet<string> = new Set(['SIDE_EFFECT_DENIED', 'LOCAL_ROUTE_DENIED', 'FILE_UNREADABLE', 'FILE_CHANGED']);
+const WORKER_NOT_STARTED_CODES: ReadonlySet<string> = new Set(['SIDE_EFFECT_DENIED', 'LOCAL_ROUTE_DENIED', 'FILE_UNREADABLE', 'FILE_CHANGED', 'COMMUNITY_SEND_UNSUPPORTED']);
 
 const SERVER_CODE =/^LINE_(?:TALK|RELATION_ADD)_[A-Z_]+$/;
 
@@ -142,7 +142,7 @@ function auditDiagnostic(fault: SendFault, operation: SendFaultOperation): SafeD
     if (fault.code === 'UPLOAD_FAILED') return 'transport_failed';
     if (fault.code === 'FILE_UNREADABLE') return 'unavailable';
     if (fault.code === 'FILE_CHANGED') return 'invalid_input';
-    if (fault.code !== null && (fault.code === 'SIDE_EFFECT_DENIED' || fault.code === 'LOCAL_ROUTE_DENIED' || SERVER_CODE.test(fault.code))) return 'denied';
+    if (fault.code !== null && (fault.code === 'SIDE_EFFECT_DENIED' || fault.code === 'LOCAL_ROUTE_DENIED' || fault.code === 'COMMUNITY_SEND_UNSUPPORTED' || fault.code === 'LINE_SQUARE_REJECTED' || SERVER_CODE.test(fault.code))) return 'denied';
     return 'unknown';
   })();
   // A failed worker result with one of these codes is refused before any LINE effect (the worker reads the file and checks the

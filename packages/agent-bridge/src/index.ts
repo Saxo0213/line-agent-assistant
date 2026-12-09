@@ -1,4 +1,4 @@
-import {createHash} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {statSync} from 'node:fs';
 import {readFile,realpath, stat} from 'node:fs/promises';
 import {basename,join} from 'node:path';
@@ -10,7 +10,7 @@ import {claudeArguments,ClaudeEvents,claudeResidentArguments,claudeResumeNotFoun
 import {codexArguments,codexResumeNotFound,CodexEvents,ELECTRON_RUN_AS_NODE_ENV,isValidCodexModel,type CodexPermissionHook} from './codex.js';
 import {extensionEnvironment} from './extensions.js';
 import {projectInstructionDigest} from './project-instructions.js';
-import {claudeJudgeArguments,codexJudgeArguments,judgeInput,JUDGE_DEFAULT_TIMEOUT_MS,JUDGE_MAX_IMAGES,type JudgeRequest,type JudgeResult} from './judge.js';
+import {AGY_JUDGE_TOOLS,claudeJudgeArguments,codexJudgeArguments,judgeInput,JUDGE_DEFAULT_TIMEOUT_MS,JUDGE_MAX_IMAGES,type JudgeRequest,type JudgeResult} from './judge.js';
 import {AssistError,codexAssistArguments,listGeneratedImages,type AssistRequest,type AssistResult} from './assist.js';
 import {isAuthenticationDiagnostic} from './failure.js';
 export {providerFailureResetAt} from './failure.js';
@@ -25,6 +25,10 @@ import {NodeProcessRunner,type ProcessRunner,type RunningProcess} from './proces
 import {ResidentHost,type ResidentAutonomousReply,type ResidentCapacityExceeded,type ResidentCloseReason,type ResidentInfo,type ResidentReaped,type ResidentSteerResult,type ResidentSubagentEvent,type ResidentTurnEvent} from './resident.js';
 import {redactSensitive} from './redact.js';
 import {spillClaudeArguments} from './spill.js';
+import {AgyRun,writeAgySettings,parseAgyUsageOutput,AGY_USAGE_ARGUMENTS,AGY_USAGE_TIMEOUT_MS,AGY_USAGE_MAX_BYTES,agyArguments,agyMcpServerName,type AgyAcpClient} from './agy.js';
+import {AgyResidents} from './agy-resident.js';
+import {LINEJS_MCP_TOOLS} from './mcp.js';
+import {NO_LOCAL_FILE_MEMORY_RULE} from './project-instructions.js';
 
 /** Default limit of resident Claude processes (the internal MCP slot count 8, less 3 slots kept for one-shot jobs). */
 export const DEFAULT_MAX_RESIDENTS=5;
@@ -56,6 +60,22 @@ export interface BridgeOptions {
    * ELECTRON_RUN_AS_NODE=1, so the Claude child and its tools keep their own environment. Without this option, a job runs without the hook.
    */
   claudeToolHook?:ClaudeToolHook;
+  /** The AGY data folder (`<userData>/agy`, the `--gemini-dir` of `agy acp`). Without it an AGY job fails with AGY_NOT_CONFIGURED. */
+  agyHomeDirectory?:string;
+  /** App-private folders (for example the secrets folder) that AGY file tools never reach. */
+  agyProtectedDirectories?:string[];
+  /** Makes the ACP client of an AGY run, judge call or resident process. Default: the real `AcpClient`. A test passes a fake. */
+  agyClientFactory?:()=>AgyAcpClient;
+}
+/** Options of one run. `timeoutMs` limits a Codex run and an AGY turn. The other fields are for an AGY job. */
+export interface AgyRunOptions {
+  timeoutMs?:number;
+  /** Names of the tools that the job MCP token can use. It selects the AGY MCP server name. Default: the full linejs catalog. */
+  toolScope?:readonly string[];
+  /** Text that is appended to the AGY system prompt. Default: the no-local-file-memory rule. */
+  systemPrompt?:string;
+  /** Judge semantics (see `AgyRunInput.judge`): no MCP, every permission request refused, no partial text at a timeout. The memory distill run uses it. */
+  judge?:boolean;
 }
 /** Options of one resident Claude turn. */
 export interface ResidentTurnOptions {
@@ -87,7 +107,7 @@ export function residentArgsHash(args:readonly string[],resumeSessionId:string|u
   // CLAUDE.md and AGENTS.md of the workspace are read once at process start: a changed file replaces the process.
   return createHash('sha256').update(JSON.stringify([finalArgs,workspace,gitBash,extensionDigest,accountEnv,projectInstructionDigest(workspace)])).digest('hex');
 }
-interface Job {residentKey?:string; cancelled:boolean; cancellationFailed?:boolean; child?:RunningProcess; launchSettled:Promise<void>; finishLaunch():void}
+interface Job {residentKey?:string; cancelled:boolean; cancellationFailed?:boolean; child?:RunningProcess; agy?:AgyRun; launchSettled:Promise<void>; finishLaunch():void}
 const failed=(code:string,message:string):AgentEvent=>({type:'failed',code,message,retryable:false});
 
 async function claudeOAuthToken(env:NodeJS.ProcessEnv,configDir?:string):Promise<string> {
@@ -115,6 +135,9 @@ export class AgentCliBridge {
   private shutdownPromise:Promise<void>|undefined;
   private readonly children=new Set<RunningProcess>();
   private readonly operations=new Set<Promise<unknown>>();
+  private readonly agyRuns=new Set<AgyRun>();
+  /** The resident AGY processes. The registry rules (idle reap, capacity, reset) are in `host`. */
+  private readonly agyResidents=new AgyResidents();
   private readonly authStatusListeners=new Set<(status:AuthStatus)=>void>();
   private readonly host:ResidentHost;
   constructor(private readonly options:BridgeOptions) {
@@ -153,6 +176,11 @@ export class AgentCliBridge {
     const cap=String(CLAUDE_BASH_FOREGROUND_MAX_MS);
     return {BASH_DEFAULT_TIMEOUT_MS:cap,BASH_MAX_TIMEOUT_MS:cap,...(path?{[CLAUDE_GIT_BASH_PATH_ENV]:path}:{})};
   }
+  /** The Claude hook option with the Git Bash result of this PC (the same result as `CLAUDE_CODE_GIT_BASH_PATH` of the child). */
+  private claudeToolHook():ClaudeToolHook|undefined {
+    const hook=this.options.claudeToolHook;
+    return hook?{...hook,gitBash:this.claudeChildExtraEnvironment()[CLAUDE_GIT_BASH_PATH_ENV]!==undefined}:undefined;
+  }
   onAuthStatus(listener:(status:AuthStatus)=>void):()=>void {
     this.authStatusListeners.add(listener);
     return ()=>this.authStatusListeners.delete(listener);
@@ -177,8 +205,43 @@ export class AgentCliBridge {
     this.reportAuthStatus(status);
     return status;
   });}
+  /**
+   * Runs `agy usage --json` and returns the parsed JSON value. The shape is not fixed, so the caller reads it defensively.
+   * An unreadable result is an error with a fixed message. The output is never logged.
+   */
+  private async queryAgyUsage():Promise<unknown> {
+    const executable=await this.resolver.resolve('agy');
+    if(!executable) throw new Error('AGY CLI is unavailable');
+    const {env}=buildChildEnvironment(this.options.environment ?? process.env);
+    const child=this.runner.start({file:executable.file,args:[...executable.prefixArgs,...AGY_USAGE_ARGUMENTS],env});
+    let timedOut=false;
+    const timer=setTimeout(()=>{timedOut=true;void child.cancel().catch(()=>undefined);},AGY_USAGE_TIMEOUT_MS);
+    const drain=(async()=>{for await(const _chunk of child.stderr) {/* Discard. */}})().catch(()=>undefined);
+    try {
+      let output='';
+      let bytes=0;
+      for await(const chunk of child.stdout) {
+        const text=Buffer.from(chunk).toString('utf8');
+        bytes+=Buffer.byteLength(text,'utf8');
+        if(bytes>AGY_USAGE_MAX_BYTES) throw new Error('AGY usage response exceeded the limit');
+        output+=text;
+      }
+      const exit=await child.exited;
+      await drain;
+      if(timedOut) throw new Error('AGY usage query timed out');
+      if(exit.code!==0) throw new Error('AGY usage query failed');
+      const value=parseAgyUsageOutput(output);
+      if(value===undefined) throw new Error('AGY usage response has no JSON');
+      return value;
+    } catch(error) {
+      if(timedOut) throw new Error('AGY usage query timed out');
+      if(error instanceof Error && /^AGY usage /.test(error.message)) throw error;
+      throw new Error('AGY usage query failed');
+    } finally {clearTimeout(timer);await child.cancel().catch(()=>undefined);}
+  }
   /** Read quota through the same executable resolver and isolated identity used by Agent runs. */
   queryQuota(provider:AgentProvider,account?:AccountRef) {return this.operation(async()=>{
+    if(provider==='agy') return this.queryAgyUsage();
     const {env}=buildChildEnvironment(this.options.environment ?? process.env);
     const {accountEnv}=await this.accountLaunch(provider,account);
     if(provider==='claude') {
@@ -248,6 +311,7 @@ export class AgentCliBridge {
     // A resident job owns its entry only after it took the key lock; the entry is removed, then the process exit is awaited.
     if(job.residentKey!==undefined) this.host.reset(job.residentKey);
     try {
+      await job.agy?.cancel();
       await job.child?.cancel();
       if(job.residentKey!==undefined) await job.child?.exited;
     }
@@ -260,10 +324,15 @@ export class AgentCliBridge {
     if(limits.idleMs!==undefined) this.host.setIdleMs(limits.idleMs);
   }
   hasResident(key:string):boolean {return this.host.has(key);}
-  /** Write a user line (with the uuid) into the running resident turn of this job. See ResidentHost.steer. */
-  steerResident(key:string,jobId:string,text:string,uuid:string):ResidentSteerResult {return this.host.steer(key,jobId,text,uuid);}
+  /**
+   * Write a user line (with the uuid) into the running resident turn of this job. See ResidentHost.steer.
+   * A resident AGY turn has no input during a turn (ACP) and is never cancelled for a steer: the message is held, and when the running prompt
+   * ends with `end_turn`, all held messages go in order as one next prompt of the same session (then `steer_echo`). A message that is still
+   * held when the process dies, or when the turn is interrupted, fails or times out, returns as `unechoedSteers`.
+   */
+  steerResident(key:string,jobId:string,text:string,uuid:string):ResidentSteerResult {return this.agyResidents.steer(key,jobId,text,uuid) ?? this.host.steer(key,jobId,text,uuid);}
   /** Write the interrupt request into the running resident turn of this job. The turn ends with an `interrupted` event; the process stays. */
-  interruptResident(key:string,jobId:string):boolean {return this.host.interrupt(key,jobId);}
+  interruptResident(key:string,jobId:string):boolean {return this.agyResidents.interrupt(key,jobId) ?? this.host.interrupt(key,jobId);}
   /** Kill and remove the resident process of one key. The job status is not changed. (Same as resetResidents with an exact-key predicate.) */
   resetResident(key:string):void {this.host.reset(key);}
   /** The snapshots of the live resident processes whose key the predicate accepts (checkpoint_session reads the Turn count here). */
@@ -294,6 +363,8 @@ export class AgentCliBridge {
   async judge(input:JudgeRequest):Promise<JudgeResult> {
     if(this.closing) throw new Error('Agent bridge is closing');
     if(this.options.enabled===false) throw new Error('Agent support is disabled');
+    // An AGY judge call is one ACP run (no MCP, every permission request refused). It never runs another provider in its place.
+    if(input.provider==='agy') return this.judgeAgy(input);
     if(input.resumeSessionId!==undefined && !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,199}$/.test(input.resumeSessionId)) throw new Error('Invalid judge session');
     const workspace=await realpath(input.workspacePath);
     if(!(await stat(workspace)).isDirectory()) throw new Error('Judge workspace is not a directory');
@@ -340,6 +411,57 @@ export class AgentCliBridge {
       clearTimeout(timer);
       await child.cancel().catch(()=>{});
       await child.exited.catch(()=>undefined);
+    }
+  }
+  /**
+   * One AGY judge call (G3): one `agy acp` run with the arguments and the gemini folder of an AGY job, no MCP server, the standing
+   * instructions in `_meta.antigravity.systemPrompt.append`, and `reject_once` for every permission request. The limit `timeoutMs` covers
+   * the whole call (start, session and turn). Every failure rejects with a fixed-format error; the ACP failure code stays in the message.
+   */
+  private async judgeAgy(input:JudgeRequest):Promise<JudgeResult> {
+    // AGY has no account sources: a managed source is refused, never mapped to another provider.
+    if(input.account?.kind==='managed') throw new Error('Judge failed: AGY_ACCOUNT_UNSUPPORTED');
+    const home=this.options.agyHomeDirectory;
+    if(home===undefined) throw new Error('Judge failed: AGY_NOT_CONFIGURED');
+    if(input.resumeSessionId!==undefined && !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,199}$/.test(input.resumeSessionId)) throw new Error('Invalid judge session');
+    const workspace=await realpath(input.workspacePath);
+    if(!(await stat(workspace)).isDirectory()) throw new Error('Judge workspace is not a directory');
+    const executable=await this.resolver.resolve('agy');
+    if(!executable) throw new Error('The official CLI is unavailable');
+    // Written before every AGY run, so an edit of the file by the user cannot loosen the permission mode.
+    await writeAgySettings(home).catch(()=>{throw new Error('Judge failed: AGY_NOT_CONFIGURED');});
+    const timeoutMs=input.timeoutMs ?? JUDGE_DEFAULT_TIMEOUT_MS;
+    const parentEnv=this.options.environment ?? process.env;
+    const request:AgentRunRequest={jobId:`judge-${randomUUID()}`,provider:'agy',source:{type:'ui',requestId:'judge'},prompt:input.prompt,
+      workspacePath:workspace,tools:AGY_JUDGE_TOOLS,account:{id:'agy',kind:'system'},
+      ...(input.resumeSessionId?{resumeSessionId:input.resumeSessionId}:{})};
+    const run=new AgyRun({request,workspace,executable,geminiDir:home,parentEnv,protectedDirectories:this.options.agyProtectedDirectories,
+      systemPrompt:input.systemPrompt,toolScope:[],timeoutMs,startTimeoutMs:timeoutMs,judge:true,
+      ...(this.options.agyClientFactory?{createClient:this.options.agyClientFactory}:{})});
+    this.agyRuns.add(run);
+    let timedOut=false;
+    const timer=setTimeout(()=>{timedOut=true;void run.cancel().catch(()=>undefined);},timeoutMs);
+    let sessionId:string|undefined,finalText:string|undefined,failure:string|undefined;
+    try {
+      for await(const event of run.events()) {
+        if(event.type==='started') sessionId=event.externalSessionId;
+        else if(event.type==='completed') finalText=event.finalText;
+        else if(event.type==='failed') {
+          failure=`${event.code}${event.detail?`:${event.detail}`:''}`;
+          if(event.code==='AUTH_REQUIRED') this.reportLoggedOut('agy');
+        }
+      }
+      if(timedOut) throw new Error('Judge timed out');
+      if(failure!==undefined) throw new Error(`Judge failed: ${failure}`);
+      if(finalText===undefined || sessionId===undefined) throw new Error('Judge produced no answer');
+      const {isolatedOverrideNames}=buildChildEnvironment(parentEnv);
+      this.reportAuthStatus({provider:'agy',installed:true,status:'authenticated',isolatedOverrideNames});
+      return {text:finalText,sessionId};
+    } finally {
+      clearTimeout(timer);
+      await run.cancel().catch(()=>undefined);
+      await run.exited;
+      this.agyRuns.delete(run);
     }
   }
   /**
@@ -398,8 +520,9 @@ export class AgentCliBridge {
       for(const job of this.jobs.values()) job.cancelled=true;
       const jobs=[...this.jobs.values()];
       const owned=[...this.children];
-      const cancellations=await Promise.allSettled(owned.map(child=>child.cancel()));
-      await Promise.all(owned.map(child=>child.exited));
+      const agyOwned=[...this.agyRuns];
+      const cancellations=await Promise.allSettled([...owned.map(child=>child.cancel()),...agyOwned.map(run=>run.cancel())]);
+      await Promise.all([...owned.map(child=>child.exited),...agyOwned.map(run=>run.exited)]);
       await Promise.allSettled([...this.operations]);
       // Consumers may pause an async iterator after started; process exit, not
       // consumer iteration, is the shutdown boundary. Pre-spawn awaits must drain.
@@ -425,6 +548,8 @@ export class AgentCliBridge {
     // A Codex job without the local tools permission runs chat-only: codexArguments turns off every local-execution feature and uses the read-only sandbox.
     // Same rule as CliTalkAgent: a Codex model ID that is not valid does not start a run. A Claude one-shot run ignores `model`.
     if(request.provider==='codex' && request.model!==undefined && !isValidCodexModel(request.model)) return {ok:false,event:{type:'failed',code:'INVALID_MODEL',message:'The Codex model ID is not valid.',retryable:false}};
+    // AGY has one Windows Google login and no account sources. A managed source is refused, never mapped to another provider.
+    if(request.provider==='agy' && request.account?.kind==='managed') return {ok:false,event:failed('AGY_ACCOUNT_UNSUPPORTED','AGY has no account sources.')};
     if(this.jobs.has(request.jobId)) return {ok:false,event:failed('DUPLICATE_JOB','This job is already active.')};
     let finish!:()=>void;
     const done=new Promise<void>(resolve=>{finish=resolve;});
@@ -441,7 +566,7 @@ export class AgentCliBridge {
     // Image files are validated like the workspace: inside the configured roots and an existing regular file.
     const imagePaths:string[]=[];
     try {
-      if(request.provider==='codex') for(const candidate of request.imagePaths ?? []) {
+      if(request.provider==='codex'||request.provider==='agy') for(const candidate of request.imagePaths ?? []) {
         const image=await realpath(candidate);
         if(!roots.some(root=>isWithin(root,image)) || !(await stat(image)).isFile()) throw new Error();
         imagePaths.push(image);
@@ -473,18 +598,64 @@ export class AgentCliBridge {
     slot.job.finishLaunch();
   }
 
-  async *run(input:AgentRunRequest,runOptions?:{timeoutMs?:number}):AsyncIterable<AgentEvent> {
+  /**
+   * One AGY run: one ACP run of `agy acp` (agy.ts). The bridge never releases the job MCP token: one job can make more than one run
+   * (replan, retry), so the owner of the job (AgentService) releases the token once, when the job ends.
+   * An AGY job never runs on the Claude or Codex path.
+   */
+  private async *runAgy(prepared:Extract<Prepared,{ok:true}>,runOptions:AgyRunOptions|undefined):AsyncIterable<AgentEvent> {
+    const {job,request,workspace,executionRequest,executable}=prepared;
+    const home=this.options.agyHomeDirectory;
+    if(home===undefined) {yield failed('AGY_NOT_CONFIGURED','The AGY data folder is not set.');return;}
+    try {
+      // Written before every AGY run, so an edit of the file by the user cannot loosen the permission mode.
+      await writeAgySettings(home);
+    } catch {
+      yield failed('AGY_NOT_CONFIGURED','The AGY data folder could not be prepared.');
+      return;
+    }
+    if(job.cancelled) {yield {type:'cancelled'};return;}
+    const parentEnv=this.options.environment ?? process.env;
+    // A judge-type run has no MCP server, whatever the request holds.
+    const {mcp:_mcp,...requestWithoutMcp}=executionRequest;
+    void _mcp;
+    const agy=new AgyRun({request:runOptions?.judge===true?requestWithoutMcp:executionRequest,workspace,executable,geminiDir:home,parentEnv,protectedDirectories:this.options.agyProtectedDirectories,
+      systemPrompt:runOptions?.systemPrompt ?? NO_LOCAL_FILE_MEMORY_RULE,toolScope:runOptions?.toolScope ?? LINEJS_MCP_TOOLS,
+      timeoutMs:runOptions?.timeoutMs,...(runOptions?.judge===true?{judge:true}:{}),...(this.options.agyClientFactory?{createClient:this.options.agyClientFactory}:{})});
+    job.agy=agy;
+    this.agyRuns.add(agy);
+    job.finishLaunch();
+    try {
+      for await(const event of agy.events()) {
+        if(event.type==='failed' && event.code==='AUTH_REQUIRED') this.reportLoggedOut('agy');
+        else if(event.type==='completed') {
+          const {isolatedOverrideNames}=buildChildEnvironment(parentEnv);
+          this.reportAuthStatus({provider:'agy',installed:true,status:'authenticated',isolatedOverrideNames});
+        }
+        yield job.cancellationFailed?failed('CANCELLATION_FAILED','Unable to confirm job termination.'):event;
+      }
+    } finally {
+      await agy.exited;
+      this.agyRuns.delete(agy);
+    }
+  }
+
+  async *run(input:AgentRunRequest,runOptions?:AgyRunOptions):AsyncIterable<AgentEvent> {
     const slot:JobSlot={};
     try {
       const prepared=await this.prepare(input,slot);
-      if(!prepared.ok) {yield prepared.event;return;}
+      if(!prepared.ok) {
+        yield prepared.event;
+        return;
+      }
+      if(prepared.request.provider==='agy') {yield* this.runAgy(prepared,runOptions);return;}
       const {job,request,workspace,executionRequest,executable,accountEnv}=prepared;
       const {env}=buildChildEnvironment(this.options.environment ?? process.env);
       const codexHook=this.options.codexPermissionHook;
       const hookOptions=codexHook?{permissionHook:{runtime:codexHook.runtime,script:codexHook.script}}:{};
       const child=this.runner.start({
         ...(Object.keys(accountEnv).length?{accountEnv}:{}),
-        file:executable.file, args:[...executable.prefixArgs,...(executionRequest.provider==='codex'?codexArguments(executionRequest,workspace,hookOptions):this.spillClaude(claudeArguments(executionRequest,{toolHook:this.options.claudeToolHook})))],
+        file:executable.file, args:[...executable.prefixArgs,...(executionRequest.provider==='codex'?codexArguments(executionRequest,workspace,hookOptions):this.spillClaude(claudeArguments(executionRequest,{toolHook:this.claudeToolHook()})))],
         cwd:workspace, input:request.prompt, env, ...(executionRequest.mcp?{mcpToken:executionRequest.mcp.token}:{}),
         ...(()=>{
           const extraEnv={...(executionRequest.extensions?extensionEnvironment(executionRequest):{}),...(executionRequest.provider==='claude'?this.claudeChildExtraEnvironment():{}),
@@ -576,11 +747,89 @@ export class AgentCliBridge {
   }
 
   /**
+   * One turn on a resident AGY process. The same steps as the Claude resident: prepare, key lock, process check by the arguments hash,
+   * token bind (a new process gets a token, a live process is rebound), turn, entry reset on every failure. The turn itself is in
+   * `AgyResidents.turn`. The resident token ends when the process closes (the host close listener), not at the end of the turn.
+   */
+  private async *runAgyResident(input:AgentRunRequest,turn:ResidentTurnOptions):AsyncIterable<AgentEvent> {
+    const slot:JobSlot={};
+    let release:(()=>void)|undefined;
+    // True from the moment this job may own the entry until its turn ends in a clean way.
+    let owns=false;
+    try {
+      const prepared=await this.prepare(input,slot,'agy');
+      if(!prepared.ok) {yield prepared.event;return;}
+      const {job,workspace,executionRequest,executable}=prepared;
+      const home=this.options.agyHomeDirectory;
+      if(home===undefined) {yield failed('AGY_NOT_CONFIGURED','The AGY data folder is not set.');return;}
+      try {
+        // Written before every AGY turn, so an edit of the file by the user cannot loosen the permission mode.
+        await writeAgySettings(home);
+      } catch {
+        yield failed('AGY_NOT_CONFIGURED','The AGY data folder could not be prepared.');
+        return;
+      }
+      const systemPrompt=`${turn.systemPrompt ?? ''}\n\n${NO_LOCAL_FILE_MEMORY_RULE}`.trim();
+      const parentEnv=this.options.environment ?? process.env;
+      // Fixed for the life of the process: the arguments, the gemini folder, the workspace, the system prompt and the MCP presence.
+      const argsHash=createHash('sha256').update(JSON.stringify([executable.file,executable.prefixArgs,agyArguments(home),workspace,systemPrompt,
+        turn.mcpEndpoint!==null,agyMcpServerName(LINEJS_MCP_TOOLS),this.options.agyProtectedDirectories ?? []])).digest('hex');
+      release=await this.host.lockKey(turn.key);
+      if(job.cancelled || this.closing) {yield {type:'cancelled'};return;}
+      owns=true;job.residentKey=turn.key;
+      // Reset before bindMcp(true): the close listener of a replaced entry releases the MCP slot of the key.
+      const existing=this.host.info(turn.key);
+      let live=existing!==undefined && existing.argsHash===argsHash && !existing.stale && this.agyResidents.has(turn.key);
+      if(existing && !live) this.host.reset(turn.key);
+      if(live && turn.bindMcp(false)===null) {this.host.reset(turn.key);live=false;}
+      let token:string|undefined;
+      if(!live) {
+        const bound=turn.bindMcp(true);
+        if(bound!==null && bound!=='rebound') token=bound.token;
+      }
+      job.finishLaunch();
+      const events=this.agyResidents.turn({host:this.host,key:turn.key,argsHash,request:executionRequest,workspace,executable,geminiDir:home,
+        protectedDirectories:this.options.agyProtectedDirectories,parentEnv,systemPrompt,
+        ...(token!==undefined&&turn.mcpEndpoint!==null?{mcp:{endpoint:turn.mcpEndpoint,token}}:{}),
+        toolScope:LINEJS_MCP_TOOLS,timeoutMs:turn.timeoutMs,stallMs:turn.stallMs,cancelled:()=>job.cancelled,
+        onReady:()=>{const child=this.host.child(turn.key);if(child) job.child=child;},
+        ...(this.options.agyClientFactory?{createClient:this.options.agyClientFactory}:{})});
+      for await(const event of events) {
+        if(event.type==='failed' && event.code==='AUTH_REQUIRED') this.reportLoggedOut('agy');
+        else if(event.type==='completed') {
+          const {isolatedOverrideNames}=buildChildEnvironment(parentEnv);
+          this.reportAuthStatus({provider:'agy',installed:true,status:'authenticated',isolatedOverrideNames});
+        }
+        if(job.cancellationFailed) {
+          // One CANCELLATION_FAILED event, and the entry is reset (the same as the Claude resident).
+          this.host.reset(turn.key);
+          yield failed('CANCELLATION_FAILED','Unable to confirm job termination.');
+          break;
+        }
+        yield event;
+      }
+      // The turn reset the entry on every failure before its terminal event; a clean end leaves the process and its session.
+      owns=false;
+    } catch {
+      if(owns) this.host.reset(turn.key);
+      owns=false;
+      yield slot.job?.cancelled?{type:'cancelled'}:failed('BRIDGE_ERROR','The optional agent could not start.');
+    } finally {
+      // A consumer that stops early leaves a turn that can still write; the entry must not serve another turn.
+      if(owns) this.host.reset(turn.key);
+      release?.();
+      this.releaseJob(slot);
+    }
+  }
+
+  /**
    * One turn on a resident Claude process (port of CliTalkAgent run_turn, stream_json_host.rs:454-680). One process serves many turns of one key.
    * The process starts on the first turn and stays after the turn. It is killed or replaced when the arguments change, the entry is stale,
    * the turn stalls or times out, the CLI asks for authentication, or the job is cancelled.
    */
   async *runResident(input:AgentRunRequest,turn:ResidentTurnOptions):AsyncIterable<AgentEvent> {
+    // An AGY resident is one `agy acp` process with an open ACP session (agy-resident.ts). It never runs on the Claude path.
+    if(input.provider==='agy') {yield* this.runAgyResident(input,turn);return;}
     const slot:JobSlot={};
     let release:(()=>void)|undefined;
     // True from the moment this job may own the entry until its turn ends in a clean way.
@@ -589,7 +838,7 @@ export class AgentCliBridge {
       const prepared=await this.prepare(input,slot,'claude');
       if(!prepared.ok) {yield prepared.event;return;}
       const {job,request,workspace,executionRequest,executable,accountEnv}=prepared;
-      const args=[...executable.prefixArgs,...this.spillClaude(claudeResidentArguments(executionRequest,{systemPrompt:turn.systemPrompt,model:turn.model,mcpEndpoint:turn.mcpEndpoint ?? undefined,toolHook:this.options.claudeToolHook}))];
+      const args=[...executable.prefixArgs,...this.spillClaude(claudeResidentArguments(executionRequest,{systemPrompt:turn.systemPrompt,model:turn.model,mcpEndpoint:turn.mcpEndpoint ?? undefined,toolHook:this.claudeToolHook()}))];
       const extensionEnv=executionRequest.extensions?extensionEnvironment(executionRequest):{};
       const gitBashEnv=this.claudeChildExtraEnvironment();
       const argsHash=residentArgsHash(args,executionRequest.resumeSessionId,workspace,gitBashEnv[CLAUDE_GIT_BASH_PATH_ENV] ?? '',extensionEnv,accountEnv);
@@ -718,7 +967,7 @@ export class AgentCliBridge {
 export {AuthController} from './auth.js';
 export type {ResidentSteerResult,ResidentCapacityExceeded,ResidentAutonomousReply,ResidentCloseReason,ResidentInfo,ResidentReaped,ResidentSubagentEvent} from './resident.js';
 export {classifyAutonomous,planRelay,shouldRelay} from './relay.js';
-export {EXTENSION_ENV_PREFIX,claudeExtensionPlan,codexExtensionPlan,extensionEnvironment} from './extensions.js';
+export {EXTENSION_ENV_PREFIX,claudeExtensionPlan,codexExtensionPlan,extensionEnvironment,extensionServerNames} from './extensions.js';
 export {claudeArguments,claudeIsTaskNotification,claudeIsTurnActivity,claudeResidentArguments,claudeResultOf,claudeToolArguments,claudeUserTurnLine,interruptRequestLine,isUserEcho} from './claude.js';
 export {gitBashPath} from './child-environment.js';
 export {projectInstructionDigest,NO_LOCAL_FILE_MEMORY_RULE,withNoLocalFileMemoryRule,ensureNoLocalFileMemoryRule} from './project-instructions.js';
@@ -738,3 +987,7 @@ export type {AssistRequest,AssistResult,AssistFailureCode} from './assist.js';
 export {ACCOUNT_MARKER,accountCredentialFile,accountDirectory,createAccountDirectory,removeAccountDirectory} from './account-directory.js';
 export {accountEnvironment} from './child-environment.js';
 export type {AccountEnv,AccountRef} from './child-environment.js';
+export {AgyRun,agyArguments,agyFailureEvent,agyMcpServerName,agyPermissionOption,agyPermissionVerdict,agySessionMeta,cleanupAgyConversations,writeAgySettings,agyResolvedPermissionVerdict,agyRealPath,agyPromptText,parseAgyUsageOutput,AGY_SETTINGS,AGY_DATA_DIRECTORY,AGY_CONVERSATION_MAX_AGE_MS,AGY_SETTINGS_FILE} from './agy.js';
+export type {AgyAcpClient,AgyPermissionVerdict,AgyRunInput} from './agy.js';
+export {AcpClient,AcpError,ACP_PROTOCOL_VERSION} from './acp/index.js';
+export type {AcpStartOptions,AcpOpenSessionOptions,AcpPromptOptions,AcpPromptResult,AcpAgentInfo,AcpAuthMethod,AcpContentBlock,AcpErrorCode,AcpHttpMcpServer,AcpPermissionDecision,AcpPermissionOption,AcpPermissionOptionKind,AcpPermissionRequest,AcpSessionUpdate,AcpStopReason,AcpToolKind} from './acp/index.js';

@@ -172,6 +172,8 @@ export class FriendEnrollmentService {
   }
 
   async classify(envelope: InboundEnvelope, candidate: SecretCandidate, ownMid: string | null = null): Promise<boolean> {
+    // Add friend is Talk only: a community member MID (p...) is not a LINE user MID.
+    if (envelope.chatType === 'community') return false;
     if (envelope.ingestion.source !== 'live' || envelope.senderId === ownMid) return false;
     if (candidate && CODE_PATTERN.test(candidate.code)) return true;
     const primary = envelope.chatType === 'direct'
@@ -187,6 +189,8 @@ export class FriendEnrollmentService {
 
   async handle(envelope: InboundEnvelope, candidate: SecretCandidate, ownMid: string | null = null,
     capturedBinding?: WorkerBinding & { mode: 'ACTIVE_CONTROL' | 'MONITOR_ONLY' | 'PAUSED' }): Promise<boolean> {
+    // Add friend is Talk only (see classify).
+    if (envelope.chatType === 'community') return false;
     if (envelope.ingestion.source === 'live' && !await this.canWriteLine(envelope.accountId)) return false;
     if (envelope.kind === 'contact') {
       if (envelope.ingestion.source === 'live' && envelope.chatType === 'direct' && envelope.contact

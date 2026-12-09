@@ -306,7 +306,7 @@ database('Session distill (real database)', () => {
       await turn(chatId, ['I prefer short answers'], 'Will do.', 0);
       expect(await generation(chatId)).toBe(0);
       const { closed } = await runNew(service, chatId);
-      expect(closed).toEqual({ key: { accountId: ACCOUNT, chatId }, retired: { claude: 0, codex: 0 } });
+      expect(closed).toEqual({ key: { accountId: ACCOUNT, chatId }, retired: { claude: 0, codex: 0, agy: 0 } });
       expect((await sessionRow(chatId)).closed_at).not.toBeNull();
       const runs = await runsOf(chatId);
       expect(runs).toHaveLength(1);

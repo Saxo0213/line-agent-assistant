@@ -1,5 +1,5 @@
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import type { AgentExecutionLevel, EffectivePermissions, WritePathEvidence } from '@line-agent/contracts';
+import { CHAT_ATTACHMENTS_FOLDER_NAME, type AgentExecutionLevel, type EffectivePermissions, type WritePathEvidence } from '@line-agent/contracts';
 
 /** The current permissions of a member job, read again for every permission request. */
 export interface MemberToolState {
@@ -10,6 +10,8 @@ export interface MemberToolState {
   folders: Array<{ path: string; writable: boolean }>;
   /** Names of the enabled extra MCP servers bound to the job's chat. A tool `mcp__<name>__...` of one of them is allowed. */
   extensionServers: string[];
+  /** Free-mode job: any real path equal to or inside `<chat folder>\附件` is refused for read and write. */
+  chatAttachmentsBlocked?: boolean;
 }
 
 export type MemberDecision = { allow: true } | { allow: false };
@@ -70,6 +72,9 @@ export async function decideMemberToolUse(state: MemberToolState, chatFolder: st
   }
   if (tool === 'WebFetch' || tool === 'WebSearch') return state.webTools ? allow : deny;
   if (tool === 'Bash') {
+    // A blocked chat attachment folder (free mode): command parsing cannot prove that a command stays out of 附件, so every Bash call is denied.
+    // Such a job reads files only with the Read, Glob and Grep tools (their deny rules cover 附件) and the MCP tools.
+    if (state.chatAttachmentsBlocked) return deny;
     if (state.permissions['agent.local_tools'] === 'ALLOW' && state.level !== 'read_only') return allow;
     return await simpleReadAllowed(state, chatFolder, input, resolveEvidence) ? allow : deny;
   }
@@ -103,6 +108,8 @@ async function pathAllowed(state: MemberToolState, chatFolder: string, requested
   if (!evidence) return false;
   const chatSegments = inside(evidence.resolvedTarget, evidence.resolvedWorkspaceRoot);
   if (chatSegments) {
+    // Same case rule as `inside` (`norm`): the first segment below the real chat folder.
+    if (state.chatAttachmentsBlocked && chatSegments[0] === norm(CHAT_ATTACHMENTS_FOLDER_NAME)) return false;
     if (kind === 'read') return state.permissions['chat_folder.read'] === 'ALLOW';
     if (state.permissions['chat_folder.write'] !== 'ALLOW') return false;
     return !isProtectedChatFolderPath(chatSegments);

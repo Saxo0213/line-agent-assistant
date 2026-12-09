@@ -7,12 +7,16 @@ import { lockAndCheckFreeMode } from './agent-authorization.js';
 import { FREE_MODE_MEMBER_ID } from './agent-permissions.js';
 import { ownMessageSql } from './name-resolution.js';
 
-export type FreeModeChatType = 'group' | 'room';
+export type FreeModeChatType = 'group' | 'room' | 'community';
 export interface FreeModeKey extends WritableConversationKey { chatType: FreeModeChatType }
+
+/** Which senders feed the free-mode batch: 'whitelist' (admins and whitelisted members) or 'all' (every member). */
+export type FreeModeAudience = 'whitelist' | 'all';
 
 export interface FreeModeRow extends FreeModeKey {
   enabledBy: string;
   expiresAt: Date;
+  audience: FreeModeAudience;
 }
 
 export interface FreeModeJobInput {
@@ -26,10 +30,10 @@ export interface FreeModeJobInput {
 
 export interface FreeModeRecentMessage { senderId: string; senderName: string | null; text: string; occurredAt: Date; fromAgent: boolean }
 
-interface FreeModeDbRow { account_id: string; chat_type: FreeModeChatType; chat_id: string; enabled_by: string; expires_at: Date }
+interface FreeModeDbRow { account_id: string; chat_type: FreeModeChatType; chat_id: string; enabled_by: string; expires_at: Date; audience: FreeModeAudience }
 
 const toRow = (row: FreeModeDbRow): FreeModeRow => ({ accountId: row.account_id, chatType: row.chat_type, chatId: row.chat_id,
-  enabledBy: row.enabled_by, expiresAt: row.expires_at });
+  enabledBy: row.enabled_by, expiresAt: row.expires_at, audience: row.audience });
 
 /**
  * Durable group free-mode state and the free-mode job insert (docs/architecture/group-free-mode.md).
@@ -41,15 +45,18 @@ const toRow = (row: FreeModeDbRow): FreeModeRow => ({ accountId: row.account_id,
 export class RoomFreeModeRepository {
   constructor(private readonly pool: Pool) {}
 
-  /** Turns free mode on (or resets the window) until `expiresAt`. Throws when the account does not hold the AGENT role now. */
-  async activate(key: FreeModeKey, enabledBy: string, expiresAt: Date): Promise<FreeModeRow> {
+  /**
+   * Turns free mode on (or resets the window) until `expiresAt`. Each call sets the audience of the row.
+   * Throws when the account does not hold the AGENT role now.
+   */
+  async activate(key: FreeModeKey, enabledBy: string, expiresAt: Date, audience: FreeModeAudience = 'whitelist'): Promise<FreeModeRow> {
     const result = await this.pool.query<Omit<FreeModeDbRow, 'account_id'>>(
-      `INSERT INTO room_free_mode(chat_type, chat_id, enabled_by, expires_at)
-       SELECT $2, $3, $4, $5::timestamptz WHERE ${currentRoleAccountSql('$1', 'AGENT')}
+      `INSERT INTO room_free_mode(chat_type, chat_id, enabled_by, expires_at, audience)
+       SELECT $2, $3, $4, $5::timestamptz, $6 WHERE ${currentRoleAccountSql('$1', 'AGENT')}
        ON CONFLICT (chat_type, chat_id)
-       DO UPDATE SET enabled_by = EXCLUDED.enabled_by, expires_at = EXCLUDED.expires_at, updated_at = now()
-       RETURNING chat_type, chat_id, enabled_by, expires_at`,
-      [key.accountId, key.chatType, key.chatId, enabledBy, expiresAt]);
+       DO UPDATE SET enabled_by = EXCLUDED.enabled_by, expires_at = EXCLUDED.expires_at, audience = EXCLUDED.audience, updated_at = now()
+       RETURNING chat_type, chat_id, enabled_by, expires_at, audience`,
+      [key.accountId, key.chatType, key.chatId, enabledBy, expiresAt, audience]);
     if (!result.rows[0]) throw new Error('Free mode belongs to the Agent account.');
     return toRow({ ...result.rows[0], account_id: key.accountId });
   }
@@ -64,7 +71,7 @@ export class RoomFreeModeRepository {
 
   async get(key: FreeModeKey): Promise<FreeModeRow | null> {
     const result = await this.pool.query<Omit<FreeModeDbRow, 'account_id'>>(
-      `SELECT chat_type, chat_id, enabled_by, expires_at FROM room_free_mode
+      `SELECT chat_type, chat_id, enabled_by, expires_at, audience FROM room_free_mode
        WHERE chat_type = $2 AND chat_id = $3 AND ${currentRoleAccountSql('$1', 'AGENT')}`, [key.accountId, key.chatType, key.chatId]);
     return result.rows[0] ? toRow({ ...result.rows[0], account_id: key.accountId }) : null;
   }
@@ -72,7 +79,7 @@ export class RoomFreeModeRepository {
   /** Every row, with the account id of the Agent account now. Without an Agent account the list is empty. */
   async list(): Promise<FreeModeRow[]> {
     const result = await this.pool.query<FreeModeDbRow>(
-      `SELECT a.account_id, r.chat_type, r.chat_id, r.enabled_by, r.expires_at
+      `SELECT a.account_id, r.chat_type, r.chat_id, r.enabled_by, r.expires_at, r.audience
        FROM room_free_mode r JOIN line_accounts a ON a.product_role = 'AGENT' ORDER BY r.expires_at`);
     return result.rows.map(toRow);
   }

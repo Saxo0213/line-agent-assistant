@@ -1,4 +1,4 @@
-import { TODO_LIST_MAX, TODO_RETENTION_DAYS, TODO_TEXT_MAX, type Todo, type TodoChat, type TodoChatType, type TodoListFilter, type TodoPage, type TodoSettableStatus, type TodoSource, type TodoStatus } from '@line-agent/contracts';
+import { TODO_LIST_MAX, TODO_RETENTION_DAYS, TODO_TEXT_MAX, TodoJudgeSettingsSchema, parseTodoJudgeSettings, type TodoJudgeSettings, type Todo, type TodoChat, type TodoChatType, type TodoListFilter, type TodoPage, type TodoSettableStatus, type TodoSource, type TodoStatus } from '@line-agent/contracts';
 import type { Pool, PoolClient } from 'pg';
 import { activeAccountRef } from './account-ref.js';
 import { CONVERSATION_TITLE_SQL, PEER_CONTACT_JOIN, SENDER_CONTACT_JOIN, SENDER_NAME_SQL } from './name-resolution.js';
@@ -55,7 +55,7 @@ interface GroupMessage { groupId: string; todoId: string; sourceMessageId: strin
 export interface TodoMergeContext { existingTodoId: string; existing: TodoJudgeMessage[]; candidate: TodoJudgeMessage }
 
 /** The sources that the merge step handles. */
-const MERGE_SOURCES = ['mention', 'reply'];
+const MERGE_SOURCES = ['mention', 'reply', 'keyword'];
 /** A candidate merges only into a todo that is not older than this. */
 const MERGE_WINDOW_HOURS = 24;
 
@@ -91,6 +91,14 @@ export async function readTodoAutoCapture(client: Queryable): Promise<boolean> {
   return !(typeof value === 'object' && value !== null && (value as { enabled?: unknown }).enabled === false);
 }
 
+/** App setting of the capture sources and the judge settings. Value: a TodoJudgeSettings object. A missing or malformed row means the defaults. */
+export const TODO_JUDGE_SETTINGS_KEY = 'todo_judge_settings';
+
+export async function readTodoJudgeSettings(client: Queryable): Promise<TodoJudgeSettings> {
+  const row = (await client.query<{ value: unknown }>('SELECT value FROM app_settings WHERE key = $1', [TODO_JUDGE_SETTINGS_KEY])).rows[0];
+  return parseTodoJudgeSettings(row?.value);
+}
+
 /** A `pending` todo that waits for the judge. */
 export interface PendingTodo { todoId: string; accountId: string; chatType: TodoChatType; chatId: string; sourceMessageId: string | null }
 export interface TodoJudgeMessage { senderId: string | null; senderName: string | null; text: string; occurredAt: Date }
@@ -119,12 +127,18 @@ export async function captureTodo(client: Queryable, source: TodoCaptureSource):
      JOIN LATERAL (SELECT ad.user_id FROM account_administrators ad
        WHERE ad.agent_role = 'AGENT' AND ad.role = 'PRIMARY_ADMIN' LIMIT 1) admin ON true
      WHERE m.account_id = $1 AND m.chat_type = $2 AND m.chat_id = $3 AND m.message_id = $4
-       AND COALESCE(m.content->>'type', '') <> 'unsent' AND NOT (m.raw ? 'sourceDeleted')`,
+       AND COALESCE(m.content->>'type', '') <> 'unsent' AND NOT (m.raw ? 'sourceDeleted')
+     FOR KEY SHARE OF m`,
     [source.accountId, source.chatType, source.chatId, source.messageId])).rows[0];
   if (!message || !message.sender) return 0;
   if (message.sender === message.admin_mid || message.sender === message.agent_mid || message.sender === message.own_mid) return 0;
   const mentionIds = Array.isArray(message.mention_ids) ? message.mention_ids.filter((id): id is string => typeof id === 'string') : [];
-  const kind: TodoSource | null = mentionIds.includes(message.admin_mid) ? 'mention' : message.replies_to_admin ? 'reply' : null;
+  // The first enabled condition that is true gives the source: mention, then reply, then keyword.
+  const settings = await readTodoJudgeSettings(client);
+  const folded = message.text.normalize('NFC').toLowerCase();
+  const kind: TodoSource | null = settings.captureMention && mentionIds.includes(message.admin_mid) ? 'mention'
+    : settings.captureReply && message.replies_to_admin ? 'reply'
+      : settings.keywords.some((keyword) => folded.includes(keyword.normalize('NFC').toLowerCase())) ? 'keyword' : null;
   if (!kind) return 0;
   const id = await insertTodo(client, { accountId: source.accountId, chatType: source.chatType, chatId: source.chatId, sourceMessageId: source.messageId,
     senderId: message.sender, source: kind, text: todoText(message.text, message.kind), status: 'pending' });
@@ -275,19 +289,32 @@ export class TodoRepository {
   async add(input: { chat: TodoChat; text: string; source: Extract<TodoSource, 'agent' | 'admin' | 'rule'>; sourceMessageId?: string | null;
     jobId?: string | null; scheduleId?: string | null }): Promise<{ created: boolean; todo: Todo }> {
     const { chat } = input;
-    const known = await this.pool.query('SELECT 1 FROM conversations WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3', [chat.accountId, chat.chatType, chat.chatId]);
-    if (known.rowCount === 0) throw new TodoError('NO_CHAT', 'The chat does not exist.');
     let senderId: string | null = null;
     const messageId = input.sourceMessageId ?? null;
-    if (messageId !== null) {
-      const message = (await this.pool.query<{ sender_id: string | null }>(
-        'SELECT sender_id FROM messages WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3 AND message_id = $4',
-        [chat.accountId, chat.chatType, chat.chatId, messageId])).rows[0];
-      if (!message) throw new TodoError('NO_MESSAGE', 'The message does not exist in this chat.');
-      senderId = message.sender_id;
-    }
-    const id = await insertTodo(this.pool, { accountId: chat.accountId, chatType: chat.chatType, chatId: chat.chatId, sourceMessageId: messageId, senderId,
-      source: input.source, text: todoText(input.text), jobId: input.jobId ?? null, scheduleId: input.scheduleId ?? null });
+    // The chat check, the message read and the todo INSERT are one transaction. FOR KEY SHARE is the lock that a foreign key check takes.
+    // An import purge locks the chat row (conversation stage) or the message row (message stage) with FOR UPDATE, so it waits for this
+    // transaction, and this transaction waits for a purge that holds the row. The lock order is chat, then message.
+    const client = await this.pool.connect();
+    let id: string | null;
+    try {
+      await client.query('BEGIN');
+      const known = await client.query('SELECT 1 FROM conversations WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3 FOR KEY SHARE',
+        [chat.accountId, chat.chatType, chat.chatId]);
+      if (known.rowCount === 0) throw new TodoError('NO_CHAT', 'The chat does not exist.');
+      if (messageId !== null) {
+        const message = (await client.query<{ sender_id: string | null }>(
+          'SELECT sender_id FROM messages WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3 AND message_id = $4 FOR KEY SHARE',
+          [chat.accountId, chat.chatType, chat.chatId, messageId])).rows[0];
+        if (!message) throw new TodoError('NO_MESSAGE', 'The message does not exist in this chat.');
+        senderId = message.sender_id;
+      }
+      id = await insertTodo(client, { accountId: chat.accountId, chatType: chat.chatType, chatId: chat.chatId, sourceMessageId: messageId, senderId,
+        source: input.source, text: todoText(input.text), jobId: input.jobId ?? null, scheduleId: input.scheduleId ?? null });
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally { client.release(); }
     if (id) return { created: true, todo: (await this.get(id))! };
     const existing = (await this.pool.query<{ todo_id: string }>(
       'SELECT COALESCE(merged_into, todo_id) AS todo_id FROM todos WHERE chat_type = $1 AND chat_id = $2 AND source_message_id = $3', [chat.chatType, chat.chatId, messageId])).rows[0];
@@ -432,6 +459,19 @@ export class TodoRepository {
 
   async getAutoCapture(): Promise<boolean> {
     return readTodoAutoCapture(this.pool);
+  }
+
+  async getJudgeSettings(): Promise<TodoJudgeSettings> {
+    return readTodoJudgeSettings(this.pool);
+  }
+
+  /** Validates the settings with the contract schema (the renderer text is never trusted), stores them and returns the stored value. */
+  async setJudgeSettings(settings: unknown): Promise<TodoJudgeSettings> {
+    const valid = TodoJudgeSettingsSchema.parse(settings);
+    await this.pool.query(
+      'INSERT INTO app_settings (key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()',
+      [TODO_JUDGE_SETTINGS_KEY, JSON.stringify(valid)]);
+    return valid;
   }
 
   async setAutoCapture(enabled: boolean): Promise<void> {

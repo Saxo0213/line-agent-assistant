@@ -6,8 +6,16 @@ import { AgentRunExtensionsSchema } from './agent-extensions.js';
 const IdSchema = z.string().min(1);
 const TimestampSchema = z.iso.datetime({ offset: true });
 
-export const AgentProviderSchema = z.enum(['codex', 'claude']);
+export const AgentProviderSchema = z.enum(['codex', 'claude', 'agy']);
 export type AgentProvider = z.infer<typeof AgentProviderSchema>;
+
+/**
+ * The providers that have app-managed account sources and login: Codex and Claude. AGY has one Windows Google login and no account sources.
+ * Inputs that need an account source, a login or a managed account use this schema, so an `agy` value is refused at the parse step.
+ * Chat settings, default provider, schedules, tasks and jobs accept AGY and use `AgentProviderSchema`.
+ */
+export const AgentCliProviderSchema = z.enum(['codex', 'claude']);
+export type AgentCliProvider = z.infer<typeof AgentCliProviderSchema>;
 
 export const AgentSourceSchema = z.discriminatedUnion('type', [
   WritableConversationKeySchema.extend({ type: z.literal('line'), messageId: IdSchema }),
@@ -116,7 +124,9 @@ export const AgentEventSchema = z.discriminatedUnion('type', [
     unechoedSteers: z.array(z.string().min(1)).optional() }),
   z.strictObject({ type: z.literal('cancelled') }),
   /** The turn was interrupted by the caller (CLI interrupt request). It is no failure; the resident process stays. */
-  z.strictObject({ type: z.literal('interrupted') }),
+  z.strictObject({ type: z.literal('interrupted'),
+    // Steer uuids that were held (AGY) and had no echo when the turn was interrupted. The caller returns these messages to pending.
+    unechoedSteers: z.array(z.string().min(1)).optional() }),
   /** A steered user line (uuid) was read into the running turn. */
   z.strictObject({ type: z.literal('steer_echo'), uuid: z.string().min(1) }),
   /** The final text of a result that ended no job: a steer had no echo yet, so the same job goes on with a second CLI turn. */

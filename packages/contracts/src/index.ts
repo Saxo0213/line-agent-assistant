@@ -40,3 +40,5 @@ export * from './chat-work-notes.js';
 export * from './todos.js';
 export * from './reply-plan.js';
 export * from './agent-memory.js';
+export * from './acp-bot.js';
+export * from './community-grants.js';

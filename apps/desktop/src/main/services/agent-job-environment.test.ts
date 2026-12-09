@@ -42,7 +42,7 @@ describe('job workspace and provider tools are selected from the job row', () =>
       .toEqual({ ok:false, code:'EXECUTION_POLICY_UNAVAILABLE', message:'The Agent execution policy could not be loaded.' });
   });
   it('row 1/4c: operator and primary-admin 1:1 run in the top layer with the default workspace-write policy', async () => {
-    const full = { localTools: true, fileRead: true, fileWrite: true, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level: 'workspace_write' as const, webTools: true, interactiveApproval:true, approvalMode: 'operator' as const };
+    const full = { localTools: true, fileRead: true, fileWrite: true, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, attachmentRootDir: null, chatAttachmentsBlocked: false, level: 'workspace_write' as const, webTools: true, interactiveApproval:true, approvalMode: 'operator' as const };
     const operator = await environment({ principal: { kind: 'operator' }, accountId: 'acc', chatType: 'direct', chatId: '__local_agent_room__',
       permissions: allPermissions('ALLOW'), linkedChats: [], groupAdmin: false }).prepare('j');
     expect(operator).toEqual({ ok: true, workspacePath: workspace, tools: full, requester: 'admin' });
@@ -136,7 +136,7 @@ describe('job workspace and provider tools are selected from the job row', () =>
     if (!plan.ok) throw new Error('expected plan');
     expect(plan.workspacePath.startsWith(join(workspace, 'groups'))).toBe(true);
     // A whitelisted user never gets the workspace root, and without links nothing is mounted.
-    expect(plan.tools).toEqual({ localTools: false, fileRead: true, fileWrite: false, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, level: 'workspace_write', webTools: true, interactiveApproval:false, approvalMode: 'policy', chatRulesProtected: true });
+    expect(plan.tools).toEqual({ localTools: false, fileRead: true, fileWrite: false, linkedReadDirs: [], projectDirs: [], workspaceRootDir: null, attachmentRootDir: null, chatAttachmentsBlocked: false, level: 'workspace_write', webTools: true, interactiveApproval:false, approvalMode: 'policy', chatRulesProtected: true });
     const writable = await environment(user('group', 'g-three', { permissions: userPermissions({ 'chat_folder.write': 'ALLOW' }) })).prepare('j');
     expect(writable).toMatchObject({ ok: true, workspacePath: plan.workspacePath, tools: { fileWrite: true, localTools: false } });
     const none = await environment(user('group', 'g-three', { permissions: userPermissions({ 'chat_folder.read': 'DENY' }) })).prepare('j');

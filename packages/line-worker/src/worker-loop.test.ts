@@ -11,7 +11,7 @@ import { isPrimaryAttachmentRelativePath } from './attachment-store.js';
 import { InternalError } from '@evex/linejs/base';
 import { ChatResourceFailure } from './chat-resource-error.js';
 import { LineWorkerEventSchema } from '@line-agent/contracts';
-import { LineServerRejection } from './line-server-error.js';
+import { LineServerRejection, LineSquareRejection } from './line-server-error.js';
 
 const binding = { accountId: 'account-A', workerInstanceId: 'worker-1', controlEpoch: 7 };
 const protocolVersion = 5 as const;
@@ -339,6 +339,20 @@ describe('one-account worker loop', () => {
     await state.worker.handle({ type: 'unsendMessage', ...binding, chatType: 'direct', chatId: 'u-peer', requestId: 'unsend-1', messageId: '9' });
     expect(state.transport.unsendCalls).toEqual([{ chatType: 'direct', chatId: 'u-peer', messageId: '9', lease: expect.objectContaining(binding) }]);
     expect(state.events).toContainEqual(expect.objectContaining({ type: 'unsendResult', requestId: 'unsend-1', messageId: '9', status: 'unsent' }));
+  });
+
+  it('passes the community sender to the transport and maps a Square rejection of unsend to failed with a detail', async () => {
+    const state = setup('ACTIVE_CONTROL');
+    await state.init;
+    await authenticate(state.worker);
+    const community = { chatType: 'community' as const, chatId: `m${'1'.repeat(32)}` };
+    const senderMid = `p${'2'.repeat(32)}`;
+    const calls: unknown[][] = [];
+    state.transport.unsend = async (...args: unknown[]) => { calls.push(args); throw new LineSquareRejection('NOT_FOUND', 3); };
+    await state.worker.handle({ type: 'unsendMessage', ...binding, ...community, requestId: 'unsend-sq', messageId: '9', senderMid });
+    expect(calls[0]![3]).toBe(senderMid);
+    expect(state.events).toContainEqual(expect.objectContaining({ type: 'unsendResult', requestId: 'unsend-sq', status: 'failed',
+      error: 'LINE_SQUARE_REJECTED', detail: 'square:NOT_FOUND:3' }));
   });
 
   it('reports a transport error as unknown and does not retry unsend', async () => {

@@ -134,7 +134,8 @@ export class AttachmentOpenService {
     return Promise.resolve();
   }
 
-  async #doOpen(id: string, requester: PreviewRequester, identity: import('@line-agent/contracts').DiagnosticIdentity): Promise<boolean> {
+  /** `retried`: the file was restored from a copy and is read one more time. A second restore never starts a third read. */
+  async #doOpen(id: string, requester: PreviewRequester, identity: import('@line-agent/contracts').DiagnosticIdentity, retried = false): Promise<boolean> {
     let source: HeldSource | null = null;
     try {
       const first = await this.#authority.lookup(id, requester);
@@ -147,7 +148,11 @@ export class AttachmentOpenService {
       }
       if (this.#closed) return false;
       // A ready row whose file is absent or cannot be held is an integrity failure. Shutdown stays silent.
-      if (!source) { await this.#integrity?.settle(ready, { kind: 'missing' }); return false; }
+      if (!source) {
+        const settled = await this.#integrity?.settle(ready, { kind: 'missing' });
+        if (settled?.action === 'restored' && !retried && !this.#closed) return await this.#doOpen(id, requester, identity, true);
+        return false;
+      }
       await this.#afterAcquire?.();
       if (this.#closed) return false;
       const initial = await source.handle.stat();
@@ -169,7 +174,14 @@ export class AttachmentOpenService {
       const observation: IntegrityObservation = { kind: 'read', byteLength: initial.size, sha256: hash.digest('hex') };
       const verdict = classifyReadyFile(ready, observation);
       if (verdict.kind !== 'ok') {
-        await this.#integrity?.settle(ready, observation);
+        const settled = await this.#integrity?.settle(ready, observation);
+        if (settled?.action === 'restored' && !retried && !this.#closed) {
+          // Release the old file before the second read.
+          this.#handles.delete(source.handle);
+          await closeQuietly(source.handle);
+          source = null;
+          return await this.#doOpen(id, requester, identity, true);
+        }
         if (verdict.kind !== 'size_record_wrong') return false;
         expectedSize = initial.size;
       }

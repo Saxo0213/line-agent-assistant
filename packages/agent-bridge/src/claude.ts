@@ -1,4 +1,4 @@
-import {toolApprovalMode,type AgentEvent,type AgentRunRequest} from '@line-agent/contracts';
+import {CHAT_ATTACHMENTS_FOLDER_NAME,toolApprovalMode,type AgentEvent,type AgentRunRequest} from '@line-agent/contracts';
 import {asIdentifier,asObject,asText,asUsage} from './jsonl.js';
 import {classifyProviderFailure,providerMessage} from './failure.js';
 import {claudeMcpConfig,claudeMcpToolNames,claudePermissionPromptToolName} from './mcp.js';
@@ -58,6 +58,24 @@ export function claudeReadOnlyDenyRules(paths:readonly string[]):string[] {
   return claudeProjectDenyRules(paths.map(path=>({path,writable:false})));
 }
 /**
+ * The system attachment root of an operator or admin job: one more `--add-dir`. It is writable, so no deny rule exists, unless the
+ * level is read_only: then `Edit` rules (covering every file-editing tool) keep it read-only.
+ */
+export function claudeAttachmentRoot(tools:AgentRunRequest['tools'],level:string):{directories:string[];deny:string[]} {
+  const root=tools.attachmentRootDir;
+  if(!root) return {directories:[],deny:[]};
+  return {directories:[root],deny:level==='read_only'?claudeReadOnlyDenyRules([root]):[]};
+}
+/**
+ * `Read` and `Edit` deny rules for `<chat folder>/附件/**` of a free-mode member job (`chatAttachmentsBlocked`). The `Read` rule covers
+ * Glob and Grep; the `Edit` rule covers Write and NotebookEdit. The same path is refused again by the app's permission answer.
+ */
+export function claudeChatAttachmentsDenyRules(tools:AgentRunRequest['tools'],workspacePath:string):string[] {
+  if(!tools.chatAttachmentsBlocked) return [];
+  const base=`${claudePermissionPath(workspacePath)}/${CHAT_ATTACHMENTS_FOLDER_NAME}/**`;
+  return [`Read(${base})`,`Edit(${base})`];
+}
+/**
  * The checkpoint tool line of the resident system prompt (CliTalkAgent stream_json_host CHECKPOINT_TOOL_INSTRUCTION, word for word, without its
  * leading blank lines): the Agent calls checkpoint_session when a task segment is done and nothing is pending.
  */
@@ -84,6 +102,8 @@ export interface ClaudeToolHook {
   script:string;
   /** The runtime is the Electron executable: the hook command sets ELECTRON_RUN_AS_NODE=1 for the hook process only. */
   runtimeIsElectron?:boolean|undefined;
+  /** False when this PC has no Git Bash: Claude Code then runs the hook command in PowerShell. Unset means Git Bash exists. */
+  gitBash?:boolean|undefined;
 }
 const CLAUDE_HOOK_TOOLS=['Bash','Glob','Grep','Read'];
 /** The built-in sub-agent tool. The CLI names the tool call `Agent` (checked in claude.exe 2.1.295). */
@@ -95,16 +115,26 @@ function isLineDirectJob(request:AgentRunRequest):boolean {
 /**
  * The `hooks` part of `--settings`: only for a LINE job that has a tool of the hook and only when the bridge has the hook script.
  * A LINE direct-chat job uses hook mode `line-direct` and also hooks `Agent`. Any other LINE job keeps mode `line`.
- * The command runs in Git Bash: forward slashes, double quotes, and the Electron mode as a prefix of this command only
- * (the Claude child and the tools of the job keep their own environment).
+ * With Git Bash, the command runs in Git Bash: forward slashes, double quotes, and the Electron mode as a prefix of this command only.
+ * Without Git Bash, the hook sets `shell:'powershell'` and the command is a PowerShell line (single quotes, `$env:` prefix).
+ * In both forms the Claude child and the tools of the job keep their own environment.
  */
 function claudeHookSettings(request:AgentRunRequest,tools:readonly string[],hook:ClaudeToolHook|undefined):Record<string,unknown>|undefined {
   const direct=isLineDirectJob(request);
   const hooked=direct?[...CLAUDE_HOOK_TOOLS,CLAUDE_AGENT_TOOL]:CLAUDE_HOOK_TOOLS;
   if(!hook||request.source?.type!=='line'||!tools.some(tool=>hooked.includes(tool))) return undefined;
+  const mode=direct?'line-direct':'line';
+  if(hook.gitBash===false) {
+    // A single quote inside a path is doubled. The script reads the hook JSON from stdin and writes its decision to stdout (exit code 0).
+    // `$input |` passes stdin on, and `Out-String` makes PowerShell wait for the Electron executable (a GUI program) and capture its output.
+    // Fail closed: a runtime that is missing (terminating error) or ends with a non-zero code exits 2, and exit code 2 blocks the tool call.
+    const quote=(value:string)=>`'${value.replaceAll('\'','\'\'')}'`;
+    const command=`${hook.runtimeIsElectron?'$env:ELECTRON_RUN_AS_NODE=\'1\'; ':''}try { $o = ($input | & ${quote(hook.runtime)} ${quote(hook.script)} ${mode} | Out-String).Trim(); if ($LASTEXITCODE -ne 0) { exit 2 } } catch { exit 2 }; if ($o) { $o }`;
+    return {PreToolUse:[{matcher:hooked.join('|'),hooks:[{type:'command',shell:'powershell',command}]}]};
+  }
   const path=(value:string)=>`"${value.replaceAll('\\','/')}"`;
-  const command=`${hook.runtimeIsElectron?'ELECTRON_RUN_AS_NODE=1 ':''}${path(hook.runtime)} ${path(hook.script)} ${direct?'line-direct':'line'}`;
-  return {PreToolUse:[{matcher:hooked.join('|'),hooks:[{type:'command',command}]}]};
+  const command=`${hook.runtimeIsElectron?'ELECTRON_RUN_AS_NODE=1 ':''}${path(hook.runtime)} ${path(hook.script)} ${mode} || exit 2`;
+  return {PreToolUse:[{matcher:hooked.join('|'),hooks:[{type:'command',shell:'bash',command}]}]};
 }
 /**
  * Resident arguments. Same order as CliTalkAgent `build_stream_json_claude_args` (adapters.rs): the stream-json head,
@@ -150,9 +180,10 @@ function claudePolicyToolArguments(request:AgentRunRequest,mcpEndpoint:string,le
     ...(isLineDirectJob(request)?[CLAUDE_AGENT_TOOL]:[]),
   ];
   const projectDirs=policy.projectDirs??[];
-  const directories=[...(policy.fileRead?policy.linkedReadDirs:[]),...projectDirs.map(dir=>dir.path)];
+  const attachment=claudeAttachmentRoot(policy,level);
+  const directories=[...(policy.fileRead?policy.linkedReadDirs:[]),...projectDirs.map(dir=>dir.path),...attachment.directories];
   const chatBase=claudePermissionPath(request.workspacePath);
-  const deny=[...claudeProjectDenyRules(projectDirs),...claudeReadOnlyDenyRules([...(policy.fileWrite?policy.linkedReadDirs:[]),...(policy.ownFolderReadOnly?[request.workspacePath]:[])]),
+  const deny=[...claudeProjectDenyRules(projectDirs),...attachment.deny,...claudeChatAttachmentsDenyRules(policy,request.workspacePath),...claudeReadOnlyDenyRules([...(policy.fileWrite?policy.linkedReadDirs:[]),...(policy.ownFolderReadOnly?[request.workspacePath]:[])]),
     `Edit(${chatBase}/.claude/**)`,...claudeChatRulesDenyRules(request.workspacePath),
     ...(policy.ownFolderUnreadable?[`Read(${chatBase}/**)`]:[])];
   const extension=claudeExtensionPlan(request.extensions);
@@ -197,13 +228,14 @@ export function claudeToolArguments(request:AgentRunRequest,mcpEndpoint:string|u
   allowed.push(...added,...(fullUnattended?['Bash']:[]),...webAllowed,...extension.allowedTools,...agentTool);
   const projectDirs=request.tools.projectDirs??[];
   // Linked folders are always read-only; a job whose writes exist only for project folders must not write its own chat folder either.
-  const deny=[...claudeProjectDenyRules(projectDirs),...claudeReadOnlyDenyRules([...(request.tools.fileWrite?request.tools.linkedReadDirs:[]),...(request.tools.ownFolderReadOnly?[request.workspacePath]:[])]),...(request.tools.chatRulesProtected?claudeChatRulesDenyRules(request.workspacePath):[])];
+  const attachment=claudeAttachmentRoot(request.tools,level);
+  const deny=[...claudeProjectDenyRules(projectDirs),...attachment.deny,...claudeChatAttachmentsDenyRules(request.tools,request.workspacePath),...claudeReadOnlyDenyRules([...(request.tools.fileWrite?request.tools.linkedReadDirs:[]),...(request.tools.ownFolderReadOnly?[request.workspacePath]:[])]),...(request.tools.chatRulesProtected?claudeChatRulesDenyRules(request.workspacePath):[])];
   // Full access lists no tools: every tool is there.
   const hooks=claudeHookSettings(request,fullAccess?CLAUDE_HOOK_TOOLS:tools,toolHook);
   const permissions=askBashEffective||deny.length?{permissions:{...(askBashEffective?{ask:['Bash']}:{}),...(deny.length?{deny}:{})}}:{};
   const settings=Object.keys(permissions).length||hooks?['--settings',JSON.stringify({...permissions,...(hooks?{hooks}:{})})]:[];
   const disallowed=[...(disallowBash?['Bash']:[]),...claudeMonitorDisallow(request)];
-  return [...(fullAccess?[]:['--restricted']),'--permission-mode',interactive?'default':'dontAsk',...(interactive?['--permission-prompt-tool',claudePermissionPromptToolName]:[]),'--strict-mcp-config',...[...(request.tools.workspaceRootDir?[request.tools.workspaceRootDir]:[]),...request.tools.linkedReadDirs,...projectDirs.map(dir=>dir.path)].flatMap(directory=>['--add-dir',directory]),...(fullAccess?[]:['--tools',tools.join(',')]),...settings,...(disallowed.length?['--disallowedTools',disallowed.join(',')]:[]),...(mcpEndpoint||Object.keys(extension.servers).length?['--mcp-config',claudeMcpConfig(mcpEndpoint?{endpoint:mcpEndpoint}:undefined,extension.servers)]:[]),...(allowed.length?['--allowedTools',[...new Set(allowed)].join(',')]:[])];
+  return [...(fullAccess?[]:['--restricted']),'--permission-mode',interactive?'default':'dontAsk',...(interactive?['--permission-prompt-tool',claudePermissionPromptToolName]:[]),'--strict-mcp-config',...[...(request.tools.workspaceRootDir?[request.tools.workspaceRootDir]:[]),...request.tools.linkedReadDirs,...projectDirs.map(dir=>dir.path),...attachment.directories].flatMap(directory=>['--add-dir',directory]),...(fullAccess?[]:['--tools',tools.join(',')]),...settings,...(disallowed.length?['--disallowedTools',disallowed.join(',')]:[]),...(mcpEndpoint||Object.keys(extension.servers).length?['--mcp-config',claudeMcpConfig(mcpEndpoint?{endpoint:mcpEndpoint}:undefined,extension.servers)]:[]),...(allowed.length?['--allowedTools',[...new Set(allowed)].join(',')]:[])];
 }
 /**
  * Claude `stream-json` reader. Port of CliTalkAgent adapters.rs and stream_json_host.rs.

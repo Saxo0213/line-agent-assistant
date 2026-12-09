@@ -1,4 +1,5 @@
 import { PRIMARY_ADMIN_LINE_LOGIN_ENABLED } from '../../primary-admin-line-login.js';
+import { desktopErrorText } from '../../desktop-error-copy.js';
 import { desktopTextFor, generatedMessageText, useDesktopLocale, useDesktopText, useDownloadBridgeErrorText, useExtraText, useSafeErrorText } from '../desktop-i18n.js';
 import React, { useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
@@ -69,6 +70,11 @@ const detailImportText = (locale: Parameters<typeof desktopTextFor>[0], code: st
   Object.hasOwn(importDetailKeys, code) ? desktopTextFor(locale, importDetailKeys[code as keyof typeof importDetailKeys]) : undefined;
 const stageText = (locale: Parameters<typeof desktopTextFor>[0], stage: 'checking_source' | 'closing_line_window' | 'copying_snapshot' | 'counting_rows') =>
   desktopTextFor(locale, ({ checking_source: 'checkingLineSource', closing_line_window: 'minimizingLineToTheSystemTray', copying_snapshot: 'preparingImport', counting_rows: 'countingMessages' } as const)[stage]);
+/** Stages in which a cancel of the first import is possible. */
+const IMPORT_CANCEL_STAGES: readonly string[] = ['checking_source', 'closing_line_window', 'copying_snapshot', 'counting_rows', 'importing_history'];
+/** Main sets this code after a restart when the first import did not finish. The cancel button and the start button stay available. */
+const INTERRUPTED_MESSAGE_CODE = 'EXTERNAL_IMPORT_INTERRUPTED';
+const PURGE_MESSAGE_CODES:ReadonlySet<string> = new Set(['EXTERNAL_IMPORT_PURGE_INCOMPLETE', 'PURGE_FILE_REFUSED']);
 const SAFE_ERROR_CODE =/^[a-z0-9_:.-]{1,120}$/;
 const MACHINE_CODE =/^[a-z][a-z0-9_]*(:[a-z][a-z0-9_]*)*$/;
 /**
@@ -77,6 +83,8 @@ const MACHINE_CODE =/^[a-z][a-z0-9_]*(:[a-z][a-z0-9_]*)*$/;
  */
 export function describeExternalImportMessage(message: string, locale: Parameters<typeof desktopTextFor>[0] = 'en'): { text: string; code: string | null } {
   const trimmed = message.trim();
+  // The purge runner and the startup check report these finite upper-case codes.
+  if (PURGE_MESSAGE_CODES.has(trimmed) || trimmed === INTERRUPTED_MESSAGE_CODE) return { text: desktopErrorText(locale, trimmed) ?? desktopTextFor(locale, 'externalMonitoringStoppedUnexpectedlyRestartExternalMonitoring'), code: trimmed };
   if (!MACHINE_CODE.test(trimmed) || !SAFE_ERROR_CODE.test(trimmed)) return { text: desktopTextFor(locale, 'externalMonitoringStoppedUnexpectedlyRestartExternalMonitoring'), code: null };
   const separator = trimmed.indexOf(':');
   const code = trimmed.slice(trimmed.lastIndexOf(':') + 1);
@@ -141,8 +149,17 @@ export function LineLogin({ api, accounts, headingRef, embedded = false, live = 
   const [progress, setProgress] = useState<{ title: string; step: string; error?: string; errorCode?: string | null; confirmation?: string; accountId?: string;
     confirmationAction?: string;
     /** Show the login method choice in the confirmation. */ methodChoice?: boolean;
-    /** After 確定: follow the Primary Admin account's first-import progress from the snapshot. */ following?: boolean; followWarning?: string | null } | null>(null);
+    /** After 確定: follow the Primary Admin account's first-import progress from the snapshot. */ following?: boolean; followWarning?: string | null;
+    /** Label of the decline button of a confirmation. The default is Cancel. */ declineLabel?: string;
+    /** The confirmation offers the choice to bind with or without the import. */ importChoice?: boolean;
+    /** After a cancel of the first import: follow the deletion of the imported data. The overlay closes when the progress entry is gone. */ purging?: boolean } | null>(null);
   const confirmationResolve = useRef<((confirmed: boolean) => void) | null>(null);
+  const importChoiceResolve = useRef<((choice: 'import' | 'bind_only' | 'cancel') => void) | null>(null);
+  const [cancellingImport, setCancellingImport] = useState<string | null>(null);
+  /** Runs when an accepted cancel shows no deletion within the limit. */
+  const purgeStartTimer = useRef<number | null>(null);
+  /** The newest followed stage. The timer reads it when it fires. */
+  const followStageRef = useRef<string | undefined>(undefined);
   // Administrator change codes live in memory only. They are never logged or stored.
   const [adminChange, setAdminChange] = useState<{ accountId: string; stage: 'confirm_current' | 'await_new'; token: string; expiresAt: string } | null>(null);
   const [beginningAdminChange, setBeginningAdminChange] = useState(false);
@@ -475,6 +492,34 @@ export function LineLogin({ api, accounts, headingRef, embedded = false, live = 
     } catch (cause) { setProgress({ get title() { return desktopText('startExternalMonitoring'); }, step: '', error: [autoLoginWarning, safeErrorText(cause, desktopText('unableToStartExternalMonitoring'))].filter(Boolean).join('\n') }); }
     finally { setStartingExternalImport(null); }
   }
+  /** Cancel of the first import. The blocking card asks first. Main deletes the imported data after the cancel. */
+  async function cancelFirstImport(accountId: string) {
+    if (cancellingImport) return;
+    const previous = progress;
+    setProgress({ get title() { return desktopText('cancelImport'); }, step: '', confirmation: desktopText('cancelImportConfirm'),
+      confirmationAction: desktopText('cancelImportDelete'), declineLabel: desktopText('cancelImportContinue') });
+    const confirmed = await new Promise<boolean>((resolve) => { confirmationResolve.current = resolve; });
+    confirmationResolve.current = null;
+    if (!confirmed) { setProgress(previous); return; }
+    setCancellingImport(accountId);
+    setProgress({ get title() { return desktopText('cancelImport'); }, get step() { return desktopText('purgingImportedData'); }, accountId, following: true, purging: true });
+    try {
+      const result = await api.externalImportCancel(accountId);
+      if (!result.ok) setProgress({ get title() { return desktopText('cancelImport'); }, step: '', error: safeErrorText(result), errorCode: result.type === 'error' ? result.code : null });
+      else {
+        // The deletion must show as `purging`, or the entry must go away. Otherwise the overlay shows an error with the Close button.
+        if (purgeStartTimer.current !== null) window.clearTimeout(purgeStartTimer.current);
+        purgeStartTimer.current = window.setTimeout(() => {
+          purgeStartTimer.current = null;
+          if (followStageRef.current === 'purging') return;
+          setProgress((current) => current?.purging ? { get title() { return desktopText('cancelImport'); }, step: '',
+            error: safeErrorText({ code: 'EXTERNAL_IMPORT_CANCEL_FAILED' }), errorCode: 'EXTERNAL_IMPORT_CANCEL_FAILED' } : current);
+        }, 10_000);
+      }
+    } catch (cause) {
+      setProgress({ get title() { return desktopText('cancelImport'); }, step: '', error: safeErrorText(cause) });
+    } finally { setCancellingImport(null); }
+  }
   async function approveOfficialSigner() {
     if (approvingSigner) return;
     setApprovingSigner(true);
@@ -561,11 +606,12 @@ export function LineLogin({ api, accounts, headingRef, embedded = false, live = 
       if (!preview.ok) { const failed = failureText(preview); setProgress({ get title() { return desktopText('startExternalMonitoring'); }, step: '', error: failed.text, errorCode: failed.code }); return; }
       if (preview.type !== 'previewExternalAdminBinding') { setProgress({ get title() { return desktopText('startExternalMonitoring'); }, step: '', error: desktopText('unableToReadTheCurrentLineAccount') }); return; }
       const name = preview.identity.displayName ?? maskMid(preview.identity.mid);
-      setProgress({ get title() { return desktopText('startExternalMonitoring'); }, step: '', confirmation: desktopText('setArg0AsPrimaryAdministrator', { arg0: name }) });
+      setProgress({ get title() { return desktopText('startExternalMonitoring'); }, step: '', importChoice: true, confirmation: desktopText('setArg0AsPrimaryAdministrator', { arg0: name }) });
       // The confirmation is rendered in the blocking card so the page cannot change beneath it.
-      const confirmed = await new Promise<boolean>((resolve) => { confirmationResolve.current = resolve; });
-      confirmationResolve.current = null;
-      if (!confirmed) { setProgress(null); return; }
+      const choice = await new Promise<'import' | 'bind_only' | 'cancel'>((resolve) => { importChoiceResolve.current = resolve; });
+      importChoiceResolve.current = null;
+      if (choice === 'cancel') { setProgress(null); return; }
+      const importHistory = choice === 'import';
       setProgress({ get title() { return desktopText('startExternalMonitoring'); }, step: desktopText('settingPrimaryAdministratorAndStartingExternalMonitoring') });
       const autoLoginWarnings: string[] = [];
       for (const account of accounts.filter((entry) => entry.autoLoginOnStartup === true)) {
@@ -574,7 +620,7 @@ export function LineLogin({ api, accounts, headingRef, embedded = false, live = 
       }
       autoLoginWarning = autoLoginWarnings.length ? autoLoginWarnings.join('\n') : null;
       if (autoLoginWarning) setProgress({ get title() { return desktopText('startExternalMonitoring'); }, get step() { return desktopText('settingPrimaryAdministratorAndStartingExternalMonitoring'); }, error: autoLoginWarning });
-      const result = await api.startExternalMonitorAsAdmin(preview.identity.mid);
+      const result = await api.startExternalMonitorAsAdmin(preview.identity.mid, importHistory);
       if (!result.ok) {
         const failed = failureText(result);
         setProgress({ get title() { return desktopText('startExternalMonitoring'); }, step: '', error: [autoLoginWarning, failed.text].filter(Boolean).join('\n'), errorCode: failed.code });
@@ -583,6 +629,11 @@ export function LineLogin({ api, accounts, headingRef, embedded = false, live = 
       if (result.type !== 'startExternalMonitorAsAdmin') {
         if (autoLoginWarning) setProgress({ get title() { return desktopText('startExternalMonitoring'); }, step: '', error: autoLoginWarning }); else setProgress(null);
         notify(desktopText('setupRequestSent')); return;
+      }
+      if (result.importSkipped) {
+        // The import did not start. The overlay does not follow any import progress.
+        if (autoLoginWarning) setProgress({ get title() { return desktopText('startExternalMonitoring'); }, step: '', error: autoLoginWarning }); else setProgress(null);
+        notify(desktopText('adminBoundWithoutImportNotice')); return;
       }
       if (!result.started) { setProgress({ get title() { return desktopText('startExternalMonitoring'); }, step: '', error: [autoLoginWarning,
         desktopText('primaryAdministratorConfiguredButExternalMonitoringDidNotStart', { arg0: externalImportMessageText(result.message ?? '', locale) })].filter(Boolean).join('\n') }); return; }
@@ -600,7 +651,8 @@ export function LineLogin({ api, accounts, headingRef, embedded = false, live = 
   const canBindAdminFromSettings = !admin && (!agent || agent.hasPrimaryAdmin !== true) && !externalMonitoringActive;
   const importStageLabel: Record<NonNullable<LineAccountSummary['externalImportProgress']>['stage'], string> = {
     get checking_source() { return desktopText('checkLineSource'); }, get closing_line_window() { return desktopText('closeLineWindows'); }, get copying_snapshot() { return desktopText('prepareInitialImportCopy'); }, get counting_rows() { return desktopText('countImportableMessages'); },
-    get importing_history() { return desktopText('importMessageHistory'); }, get syncing() { return desktopText('syncing'); }, get monitoring() { return desktopText('monitoring'); }, get complete() { return desktopText('historyImportComplete'); }, get failed() { return desktopText('importInterrupted'); },
+    get importing_history() { return desktopText('importMessageHistory'); },
+    get purging() { return desktopText('purgingImportedData'); }, get syncing() { return desktopText('syncing'); }, get monitoring() { return desktopText('monitoring'); }, get complete() { return desktopText('historyImportComplete'); }, get failed() { return desktopText('importInterrupted'); },
   };
   const officialBuildText: Record<NonNullable<LineAccountSummary['officialLineBuild']>['status'], string> = {
     get accepted() { return desktopText('compatible'); }, get candidate() { return desktopText('newVersionVerificationOnNextRead'); },
@@ -615,12 +667,17 @@ export function LineLogin({ api, accounts, headingRef, embedded = false, live = 
       return Math.min(100, Number(BigInt(done) * 10_000n / totalValue) / 100);
     } catch { return undefined; }
   };
+  /** Main reports `firstImportComplete` from the checkpoint of the selected source. The progress message is not used. A complete import is never cancelled. */
+  const canCancelFirstImport = (account: LineAccountSummary | undefined, stage: string | undefined): boolean =>
+    account?.productRole === 'PRIMARY_ADMIN' && account.firstImportComplete !== true
+      && (IMPORT_CANCEL_STAGES.includes(stage ?? '') || (account.firstImportComplete === false && stage !== 'purging'));
   const externalMonitorAction = (account: LineAccountSummary, compact = false) => {
     const stage = account.externalImportProgress?.stage;
     const monitoring = stage === 'monitoring' || stage === 'syncing';
     const stopping = stoppingExternalImport === account.accountId;
     const starting = startingExternalImport === account.accountId;
-    const inProgress = ['checking_source', 'closing_line_window', 'copying_snapshot', 'counting_rows', 'importing_history', 'syncing'].includes(stage ?? '');
+    const inProgress = ['checking_source', 'closing_line_window', 'copying_snapshot', 'counting_rows', 'importing_history', 'purging', 'syncing'].includes(stage ?? '');
+    const canCancelImport = canCancelFirstImport(account, stage);
     const disabled = monitoring ? stopping : starting || account.status === 'connected' || !account.canStartExternalImport;
     const title = monitoring ? undefined : account.status === 'connected' ? desktopText('logOutOfLineFirst')
       : account.canStartExternalImport ? undefined : account.externalImportProgress && stage !== 'failed' && stage !== 'complete'
@@ -629,6 +686,7 @@ export function LineLogin({ api, accounts, headingRef, embedded = false, live = 
       {stopping && <InlineBusy>{desktopText('stoppingExternalMonitoring')}</InlineBusy>}
       {!starting && !stopping && inProgress && <InlineBusy>{importStageLabel[stage as keyof typeof importStageLabel]}</InlineBusy>}
       {monitoring && <span className="external-monitor-indicator">{desktopText('monitoring')}</span>}
+      {canCancelImport && <button disabled={cancellingImport !== null} onClick={() => void cancelFirstImport(account.accountId)}>{desktopText('cancelImport')}</button>}
       <button className="primary" disabled={disabled} title={title}
         onClick={() => monitoring ? void stopExternalMonitoring(account) : void startExternalMonitoring(account)}>
         {monitoring ? desktopText('stopExternalMonitoring') : desktopText('startExternalMonitoring')}
@@ -670,6 +728,7 @@ export function LineLogin({ api, accounts, headingRef, embedded = false, live = 
             ? {} : { value: percent(account.externalImportProgress.committedRows, account.externalImportProgress.eligibleRows) })} />
           <p>{desktopText('committed')}{account.externalImportProgress.committedRows} / {account.externalImportProgress.eligibleRows ?? desktopText('totalUnknown445')} {desktopText('messages')}</p>
         </>}
+        {account.externalImportProgress.stage === 'purging' && <p>{desktopText('purgeRowsLeftArg0', { arg0: account.externalImportProgress.committedRows })}</p>}
         {account.externalImportProgress.message && (() => {
           const described = describeExternalImportMessage(account.externalImportProgress.message, locale);
           return <p role={account.externalImportProgress.stage === 'failed' ? 'alert' : 'status'}>{described.text}
@@ -789,13 +848,22 @@ export function LineLogin({ api, accounts, headingRef, embedded = false, live = 
   const followImport = progress?.following ? admin?.externalImportProgress : undefined;
   const followStage = followImport?.stage;
   const followStep = !progress?.following || progress.error ? undefined
+    : progress.purging
+      ? followStage === 'purging' ? `${desktopText('purgingImportedData')} ${desktopText('purgeRowsLeftArg0', { arg0: followImport!.committedRows })}` : desktopText('purgingImportedData')
     : followStage === 'importing_history'
       ? desktopText('importingIntoDatabaseArg0Arg1Messages', { arg0: followImport!.committedRows, arg1: followImport!.eligibleRows == null ? '' : ` / ${followImport!.eligibleRows}` })
       : followStage === 'checking_source' || followStage === 'closing_line_window' || followStage === 'copying_snapshot' || followStage === 'counting_rows'
         ? importStageText[followStage] : undefined;
   const followMessage = followImport?.message;
+  // Cancel button of the overlay that follows an import of the Primary Admin. Not shown in a confirmation, an error or the deletion.
+  const overlayImport = !progress || progress.error || progress.confirmation || progress.purging ? undefined
+    : progress.following ? followImport : progress.title === desktopText('startExternalMonitoring') ? progressImport : undefined;
+  const overlayCancelStage = overlayImport?.stage;
+  const overlayCancelAccountId = progress?.following ? admin?.accountId : progress?.accountId;
   useEffect(() => {
     if (!progress?.following || !followStage) return;
+    // While the deletion is followed, only a failure of the deletion itself counts. An older snapshot entry is ignored.
+    if (progress.purging && !(followStage === 'failed' && followMessage && PURGE_MESSAGE_CODES.has(followMessage.trim()))) return;
     if (followStage === 'monitoring' || followStage === 'syncing' || followStage === 'complete') {
       const warning = progress.followWarning ?? null;
       if (warning) setProgress({ get title() { return desktopText('startExternalMonitoring'); }, step: '', error: warning }); else setProgress(null);
@@ -804,9 +872,23 @@ export function LineLogin({ api, accounts, headingRef, embedded = false, live = 
       const described = followMessage ? describeExternalImportMessage(followMessage, locale)
         : { text: desktopText('externalMonitoringStoppedUnexpectedlyRestartExternalMonitoring'), code: null };
       if (described.code?.endsWith('line_window_ambiguous')) return; // handled by the window prompt above
-      setProgress({ get title() { return desktopText('startExternalMonitoring'); }, step: '', error: [progress.followWarning, described.text].filter(Boolean).join('\n'), errorCode: described.code });
+      // The overlay of a deletion keeps its own title for the failure state.
+      setProgress({ get title() { return desktopText(progress.purging ? 'cancelImport' : 'startExternalMonitoring'); }, step: '', error: [progress.followWarning, described.text].filter(Boolean).join('\n'), errorCode: described.code });
     }
   }, [progress?.following, followStage, followMessage]);
+  useEffect(() => {
+    // The deletion has ended when the progress entry is gone.
+    if (progress?.purging && !followImport && cancellingImport === null) setProgress(null);
+  }, [progress?.purging, followImport, cancellingImport]);
+  useEffect(() => { followStageRef.current = followStage; }, [followStage]);
+  useEffect(() => {
+    // The watch of the accepted cancel ends when the deletion starts, when the entry is gone or when the overlay changes.
+    if (purgeStartTimer.current !== null && (!progress?.purging || followStage === 'purging' || !followImport)) {
+      window.clearTimeout(purgeStartTimer.current);
+      purgeStartTimer.current = null;
+    }
+  }, [progress?.purging, followStage, followImport]);
+  useEffect(() => () => { if (purgeStartTimer.current !== null) window.clearTimeout(purgeStartTimer.current); }, []);
   useEffect(() => {
     if (progress?.title !== desktopText('startExternalMonitoring') || !progressImport) return;
     const stage = importStageLabel[progressImport.stage];
@@ -852,6 +934,7 @@ export function LineLogin({ api, accounts, headingRef, embedded = false, live = 
               <p className="external-monitor-count">{desktopText('committed')}{admin.externalImportProgress.committedRows} / {admin.externalImportProgress.eligibleRows ?? desktopText('totalUnknown445')} {desktopText('messages')}</p>
             </div>
           </>}
+          {admin.externalImportProgress.stage === 'purging' && <p>{desktopText('purgeRowsLeftArg0', { arg0: admin.externalImportProgress.committedRows })}</p>}
           {admin.externalImportProgress.message && (() => { const described = describeExternalImportMessage(admin.externalImportProgress.message, locale); return <p role={admin.externalImportProgress.stage === 'failed' ? 'alert' : 'status'}>{described.text}{described.code && <small className="error-code"> （{described.code}）</small>}</p>; })()}
         </section>}
       </> : <p>{desktopText('logInToThePrimaryAdminAccountToConfigure')}</p>}
@@ -859,7 +942,14 @@ export function LineLogin({ api, accounts, headingRef, embedded = false, live = 
     {!onNotice && status && <div role="status" className="system-toast">{generatedMessageText(status)}</div>}
     {progress && <ProgressOverlay title={generatedMessageText(progress.title)} step={followStep ?? progress.step} error={progress.error ?? null} errorCode={progress.errorCode ?? null}
       spinner={!progress.confirmation} onClose={() => setProgress(null)}>
-      {progress.confirmation && <><p className="progress-confirmation">{progress.confirmation}</p>{progress.methodChoice && methodChoice}<div className="progress-actions"><button onClick={() => confirmationResolve.current?.(false)}>{desktopText('cancel')}</button><button className="primary" onClick={() => confirmationResolve.current?.(true)}>{progress.confirmationAction ?? desktopText('confirm')}</button></div></>}
+      {progress.confirmation && progress.importChoice && <><p className="progress-confirmation">{progress.confirmation}</p><p><small className="muted">{desktopText('adminImportNote')}</small></p>
+        <div className="progress-actions"><button onClick={() => importChoiceResolve.current?.('cancel')}>{desktopText('cancel')}</button>
+          <button onClick={() => importChoiceResolve.current?.('bind_only')}>{desktopText('adminBindOnly')}</button>
+          <button className="primary" onClick={() => importChoiceResolve.current?.('import')}>{desktopText('adminBindAndImport')}</button></div></>}
+      {progress.confirmation && !progress.importChoice && <><p className="progress-confirmation">{progress.confirmation}</p>{progress.methodChoice && methodChoice}<div className="progress-actions"><button onClick={() => confirmationResolve.current?.(false)}>{progress.declineLabel ?? desktopText('cancel')}</button><button className="primary" onClick={() => confirmationResolve.current?.(true)}>{progress.confirmationAction ?? desktopText('confirm')}</button></div></>}
+      {overlayCancelAccountId !== undefined && overlayCancelStage !== undefined && startingExternalImport === null
+        && canCancelFirstImport(accounts.find((item) => item.accountId === overlayCancelAccountId), overlayCancelStage)
+        && <div className="progress-actions"><button disabled={cancellingImport !== null} onClick={() => void cancelFirstImport(overlayCancelAccountId)}>{desktopText('cancelImport')}</button></div>}
       {followImport?.stage === 'copying_snapshot' && <progress aria-label={desktopText('snapshotCopyProgress')} max={100} {...(percent(followImport.copiedBytes, followImport.totalBytes) === undefined
         ? {} : { value: percent(followImport.copiedBytes, followImport.totalBytes) })} />}
       {followImport?.stage === 'importing_history' && <progress aria-label={desktopText('messageHistoryImportProgress')} max={100} {...(percent(followImport.committedRows, followImport.eligibleRows) === undefined

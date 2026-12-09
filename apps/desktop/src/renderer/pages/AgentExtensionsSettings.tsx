@@ -414,6 +414,18 @@ function ChatsDialog({ api, server, text, onClose }: { api: DesktopApi; server: 
     return [...(bound ?? []), ...found.filter((chat) => !boundKeys.has(chatKey(chat)))].filter((chat) => matchesFilter(filter, chat.chatType));
   }, [bound, found, filter]);
 
+  const selectedListed = rows.filter((chat) => selected.has(chatKey(chat))).length;
+  const allListed = rows.length > 0 && selectedListed === rows.length;
+  const selectAllRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (selectAllRef.current) selectAllRef.current.indeterminate = selectedListed > 0 && !allListed;
+  }, [selectedListed, allListed]);
+  const toggleAll = (checked: boolean) => setSelected((current) => {
+    const next = new Map(current);
+    for (const chat of rows) { if (checked) next.set(chatKey(chat), chat); else next.delete(chatKey(chat)); }
+    return next;
+  });
+
   const toggle = (chat: AgentMcpServerChat, checked: boolean) => setSelected((current) => {
     const next = new Map(current); const key = chatKey(chat);
     if (checked) next.set(key, chat); else next.delete(key);
@@ -470,6 +482,10 @@ function ChatsDialog({ api, server, text, onClose }: { api: DesktopApi; server: 
         {failure && <p role="alert" className="schedule-error">{text(failure)}</p>}
       </div>
       <div className="modal-actions schedule-footer">
+        <label className="extension-select-all">
+          <input ref={selectAllRef} type="checkbox" checked={allListed} disabled={saving || bound === null || rows.length === 0} onChange={(event) => toggleAll(event.target.checked)} />
+          <span>{text('chatsSelectAll')}</span>
+        </label>
         <button type="button" disabled={saving} onClick={onClose}>{text('cancel')}</button>
         <button type="button" className="primary" disabled={saving || bound === null} onClick={() => void submit()}>{saving ? text('saving') : text('save')}</button>
       </div>

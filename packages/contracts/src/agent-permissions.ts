@@ -117,6 +117,16 @@ export const AgentToolPolicySchema = z.strictObject({
   chatRulesProtected: z.boolean().optional(),
   /** Canonical workspace root mounted (one `--add-dir`) for admin/operator jobs whose cwd is below it; null otherwise. */
   workspaceRootDir: z.string().min(1).nullable(),
+  /**
+   * Canonical system attachment root mounted (one `--add-dir`) for operator and admin jobs; null or absent otherwise.
+   * It is writable unless `level` is read_only. Never set for a member (user) job or a task job.
+   */
+  attachmentRootDir: z.string().min(1).nullable().optional(),
+  /**
+   * True for a free-mode member job: the `附件` folder inside the job's chat folder is neither readable nor writable
+   * (the provider deny rules and the app's permission answer both refuse it).
+   */
+  chatAttachmentsBlocked: z.boolean().optional(),
   /** Snapshotted global ceiling used by provider adapters. */
   level: AgentExecutionLevelSchema,
   /** WebSearch/WebFetch (Claude) and live web search (Codex); granted to every resolved principal, never to unresolved. */
@@ -136,6 +146,9 @@ export type AgentApprovalMode = 'operator' | 'policy' | 'none';
 export function toolApprovalMode(tools: Pick<AgentToolPolicy, 'interactiveApproval' | 'approvalMode'>): AgentApprovalMode {
   return tools.approvalMode ?? (tools.interactiveApproval ? 'operator' : 'none');
 }
+
+/** Name of the attachment folder inside a chat folder (the same value as CHAT_ATTACHMENTS_DIRECTORY of the desktop chat folders). */
+export const CHAT_ATTACHMENTS_FOLDER_NAME = '附件';
 
 export const PERMISSION_VERSION_CONFLICT = 'PERMISSION_VERSION_CONFLICT';
 /** WRITE links need path-scoped Claude permission rules that could not be verified offline, so they fail closed. */
@@ -257,7 +270,8 @@ export type AgentPermissionsView = z.infer<typeof AgentPermissionsViewSchema>;
 export const SetAgentPermissionInputSchema = z.strictObject({
   accountId: IdSchema,
   subject: z.strictObject({ kind: z.literal('USER'), mid: z.string().min(1).max(512) }),
-  chatType: ChatFolderChatTypeSchema,
+  /** A community chat takes a rule for one of its granted members (p...); see community_member_grants. */
+  chatType: z.enum(['direct', 'group', 'room', 'community']),
   chatId: IdSchema,
   permission: AgentPermissionIdSchema,
   effect: z.enum(['ALLOW', 'DENY', 'INHERIT']),

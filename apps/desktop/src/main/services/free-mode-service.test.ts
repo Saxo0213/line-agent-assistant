@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { InboundEnvelope } from '@line-agent/contracts';
-import type { FreeModeKey, FreeModeRow } from '@line-agent/database';
+import type { FreeModeAudience, FreeModeKey, FreeModeRow } from '@line-agent/database';
 import {
   FreeModeService, FREE_MODE_JUDGE_SYSTEM_PROMPT, composeFreeModePrompt, composeFreeModeJudgePrompt, parseFreeModeVerdict, formatTaipeiTime, FREE_MODE_TEXT,
   FREE_MODE_REPLY_COOLDOWN_MS,
@@ -24,8 +24,8 @@ function harness(over: { available?: boolean; rows?: FreeModeRow[]; names?: Reco
   const activeJobs = new Set<string>();
   let jobSeq = 0;
   const store = {
-    activate: vi.fn(async (key: FreeModeKey, enabledBy: string, expiresAt: Date) => {
-      const row = { ...key, enabledBy, expiresAt }; rows.set(key.chatId, row); return row;
+    activate: vi.fn(async (key: FreeModeKey, enabledBy: string, expiresAt: Date, audience: FreeModeAudience = 'whitelist') => {
+      const row = { ...key, enabledBy, expiresAt, audience }; rows.set(key.chatId, row); return row;
     }),
     deactivate: vi.fn(async (key: FreeModeKey) => rows.delete(key.chatId)),
     list: vi.fn(async () => [...rows.values()]),
@@ -70,8 +70,8 @@ describe('FreeModeService', () => {
 
   it('turns on with the default 5 minutes and confirms through the free-mode principal', async () => {
     const h = harness();
-    await h.service.handleCommand(KEY, 'admin', { type: 'free', action: 'on', minutes: 5 });
-    expect(h.store.activate).toHaveBeenCalledWith(KEY, 'admin', new Date(START.getTime() + 5 * 60_000));
+    await h.service.handleCommand(KEY, 'admin', { type: 'free', action: 'on', minutes: 5, audience: 'whitelist' });
+    expect(h.store.activate).toHaveBeenCalledWith(KEY, 'admin', new Date(START.getTime() + 5 * 60_000), 'whitelist');
     expect(h.sent).toEqual(['AGENT自動回覆5分鐘']);
     expect(h.sendSystemText.mock.calls[0]![0]).toMatchObject({ principalId: 'system:free_mode', target: KEY });
     expect(h.service.isActive(KEY)).toBe(true);
@@ -80,9 +80,9 @@ describe('FreeModeService', () => {
 
   it('resets the window with /free N while on, using the same confirmation', async () => {
     const h = harness();
-    await h.service.handleCommand(KEY, 'admin', { type: 'free', action: 'on', minutes: 5 });
+    await h.service.handleCommand(KEY, 'admin', { type: 'free', action: 'on', minutes: 5, audience: 'whitelist' });
     await vi.advanceTimersByTimeAsync(3 * 60_000);
-    await h.service.handleCommand(KEY, 'admin', { type: 'free', action: 'on', minutes: 30 });
+    await h.service.handleCommand(KEY, 'admin', { type: 'free', action: 'on', minutes: 30, audience: 'whitelist' });
     expect(h.sent).toEqual(['AGENT自動回覆5分鐘', 'AGENT自動回覆30分鐘']);
     expect(h.service.statusText(KEY)).toBe('自由模式剩餘 30 分鐘');
     await vi.advanceTimersByTimeAsync(3 * 60_000); // the first window would have ended by now
@@ -94,8 +94,8 @@ describe('FreeModeService', () => {
     const h = harness();
     await h.service.handleCommand(KEY, 'admin', { type: 'free', action: 'off' });
     expect(h.sent).toEqual([FREE_MODE_TEXT.notOn]);
-    await h.service.handleCommand(KEY, 'admin', { type: 'free', action: 'on', minutes: 5 });
-    await h.service.handleCommand(KEY, 'admin', { type: 'free', action: 'on', minutes: 5 }); // bare /free keeps it on
+    await h.service.handleCommand(KEY, 'admin', { type: 'free', action: 'on', minutes: 5, audience: 'whitelist' });
+    await h.service.handleCommand(KEY, 'admin', { type: 'free', action: 'on', minutes: 5, audience: 'whitelist' }); // bare /free keeps it on
     expect(h.service.isActive(KEY)).toBe(true);
     await h.service.handleCommand(KEY, 'admin', { type: 'free', action: 'off' });
     expect(h.sent.at(-1)).toBe('自由模式已關閉');
@@ -112,7 +112,7 @@ describe('FreeModeService', () => {
 
   it('does nothing when the account is not the Agent account or the conversation is missing', async () => {
     const h = harness({ available: false });
-    await h.service.handleCommand(KEY, 'admin', { type: 'free', action: 'on', minutes: 5 });
+    await h.service.handleCommand(KEY, 'admin', { type: 'free', action: 'on', minutes: 5, audience: 'whitelist' });
     expect(h.sent).toEqual([]);
     expect(h.store.activate).not.toHaveBeenCalled();
     expect(h.service.isActive(KEY)).toBe(false);
@@ -120,7 +120,7 @@ describe('FreeModeService', () => {
 
   it('announces expiry once and stops collecting messages', async () => {
     const h = harness();
-    await h.service.handleCommand(KEY, 'admin', { type: 'free', action: 'on', minutes: 1 });
+    await h.service.handleCommand(KEY, 'admin', { type: 'free', action: 'on', minutes: 1, audience: 'whitelist' });
     await vi.advanceTimersByTimeAsync(60_000);
     expect(h.sent).toEqual(['AGENT自動回覆1分鐘', '自由模式已結束']);
     expect(h.service.isActive(KEY)).toBe(false);
@@ -138,7 +138,7 @@ describe('FreeModeService', () => {
 
   describe('batching and judging', () => {
     async function on(h: ReturnType<typeof harness>) {
-      await h.service.handleCommand(KEY, 'admin', { type: 'free', action: 'on', minutes: 60 });
+      await h.service.handleCommand(KEY, 'admin', { type: 'free', action: 'on', minutes: 60, audience: 'whitelist' });
     }
     const jobPrompt = (h: ReturnType<typeof harness>, index: number) =>
       (h.store.enqueueJob.mock.calls[index]![0] as { prompt: string }).prompt;
@@ -496,19 +496,19 @@ describe('FreeModeService', () => {
 
   describe('startup', () => {
     it('clears an expired row silently when it expired 2 minutes ago or more', async () => {
-      const h = harness({ rows: [{ ...KEY, enabledBy: 'a', expiresAt: new Date(START.getTime() - 3 * 60_000) }] });
+      const h = harness({ rows: [{ ...KEY, enabledBy: 'a', audience: 'whitelist', expiresAt: new Date(START.getTime() - 3 * 60_000) }] });
       await h.service.start();
       expect(h.rows.size).toBe(0);
       expect(h.sent).toEqual([]);
     });
     it('clears with the ended notice when it expired less than 2 minutes ago', async () => {
-      const h = harness({ rows: [{ ...KEY, enabledBy: 'a', expiresAt: new Date(START.getTime() - 60_000) }] });
+      const h = harness({ rows: [{ ...KEY, enabledBy: 'a', audience: 'whitelist', expiresAt: new Date(START.getTime() - 60_000) }] });
       await h.service.start();
       expect(h.rows.size).toBe(0);
       expect(h.sent).toEqual(['自由模式已結束']);
     });
     it('restores an unexpired row with its expiry timer', async () => {
-      const h = harness({ rows: [{ ...KEY, enabledBy: 'a', expiresAt: new Date(START.getTime() + 2 * 60_000) }] });
+      const h = harness({ rows: [{ ...KEY, enabledBy: 'a', audience: 'whitelist', expiresAt: new Date(START.getTime() + 2 * 60_000) }] });
       await h.service.start();
       expect(h.service.isActive(KEY)).toBe(true);
       await vi.advanceTimersByTimeAsync(2 * 60_000);

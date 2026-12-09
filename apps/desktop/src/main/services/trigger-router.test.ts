@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { InboundEnvelope } from '@line-agent/contracts';
 import { modelReply, normalizeModelArgument, normalizeModelForProvider, parseModelCommand } from './model-command.js';
-import { composeMentionOnlyPrompt, hasOwnMention, isFolderCommandText, KNOWN_SLASH_COMMANDS, MENTION_ONLY_INSTRUCTION, parseAgentSwitch, parseFolderCommand,
+import { composeMentionOnlyPrompt, hasOwnMention, isFolderCommandText, isFreeCommandText, KNOWN_SLASH_COMMANDS, MENTION_ONLY_INSTRUCTION, parseAgentSwitch, parseFolderCommand,
   parseFreeCommand, parsePersonaCommand, parseRulesCommand, PERMISSION_COMMAND_PATTERN, routeTrigger, type TriggerContext } from './trigger-router.js';
 
 const envelope = (overrides: Partial<InboundEnvelope> = {}): InboundEnvelope => ({
@@ -96,16 +96,26 @@ describe('routeTrigger group free mode', () => {
   const plain = (text: string) => envelope({ text, mentionIds: [], mentionRanges: [] });
 
   it('parses /free, /free N and /free off, with or without an Agent mention', () => {
-    expect(routeTrigger(plain('/free'), admin)).toEqual({ type: 'free', action: 'on', minutes: 5 });
-    expect(routeTrigger(plain('/free 30'), admin)).toEqual({ type: 'free', action: 'on', minutes: 30 });
-    expect(routeTrigger(plain('/FREE   120'), admin)).toEqual({ type: 'free', action: 'on', minutes: 120 });
+    expect(routeTrigger(plain('/free'), admin)).toEqual({ type: 'free', action: 'on', minutes: 5, audience: 'whitelist' });
+    expect(routeTrigger(plain('/free 30'), admin)).toEqual({ type: 'free', action: 'on', minutes: 30, audience: 'whitelist' });
+    expect(routeTrigger(plain('/FREE   120'), admin)).toEqual({ type: 'free', action: 'on', minutes: 120, audience: 'whitelist' });
     expect(routeTrigger(plain('/free off'), admin)).toEqual({ type: 'free', action: 'off' });
-    expect(routeTrigger(envelope({ text: '@Agent /free 7' }), admin)).toEqual({ type: 'free', action: 'on', minutes: 7 });
+    expect(routeTrigger(envelope({ text: '@Agent /free 7' }), admin)).toEqual({ type: 'free', action: 'on', minutes: 7, audience: 'whitelist' });
     expect(routeTrigger(envelope({ text: '@Agent /free off' }), { ...admin, agentEnabled: false })).toEqual({ type: 'free', action: 'off' });
   });
+  it('parses /freeAll and /freeAll N with the audience all, with or without an Agent mention', () => {
+    expect(routeTrigger(plain('/freeAll'), admin)).toEqual({ type: 'free', action: 'on', minutes: 5, audience: 'all' });
+    expect(routeTrigger(plain('/freeall 10'), admin)).toEqual({ type: 'free', action: 'on', minutes: 10, audience: 'all' });
+    expect(routeTrigger(plain('/freeAll 10'), admin)).toEqual({ type: 'free', action: 'on', minutes: 10, audience: 'all' });
+    expect(routeTrigger(plain('/freeAll off'), admin)).toEqual({ type: 'free', action: 'off' });
+    expect(routeTrigger(envelope({ text: '@Agent /freeAll 7' }), admin)).toEqual({ type: 'free', action: 'on', minutes: 7, audience: 'all' });
+    expect(routeTrigger(plain('/freeAll 0'), admin)).toEqual({ type: 'free_range' });
+    expect(routeTrigger(plain('/freeAll 121'), admin)).toEqual({ type: 'free_range' });
+    expect(isFreeCommandText(plain('/freeAll'), 'U-agent')).toBe(true);
+  });
   it('a bare /free never turns free mode off, even while it is on', () => {
-    expect(routeTrigger(plain('/free'), { ...admin, freeModeActive: true })).toEqual({ type: 'free', action: 'on', minutes: 5 });
-    expect(routeTrigger(plain('/free 9'), { ...admin, freeModeActive: true })).toEqual({ type: 'free', action: 'on', minutes: 9 });
+    expect(routeTrigger(plain('/free'), { ...admin, freeModeActive: true })).toEqual({ type: 'free', action: 'on', minutes: 5, audience: 'whitelist' });
+    expect(routeTrigger(plain('/free 9'), { ...admin, freeModeActive: true })).toEqual({ type: 'free', action: 'on', minutes: 9, audience: 'whitelist' });
   });
   it('rejects out-of-range and malformed arguments with the range reply', () => {
     for (const text of ['/free 0', '/free 121', '/free -3', '/free 1.5', '/free abc', '/free 5 6', '/free 99999999']) {
@@ -416,5 +426,11 @@ describe('group admin routing', () => {
     expect(route('@Agent /權限').type).toBe('permission_hint');
     expect(route('@Agent /help', { ...context, senderIsPrimaryAdmin: false }).type).not.toBe('help');
     expect(route('/help').type).not.toBe('help');
+  });
+});
+
+describe('/agent agy', () => {
+  it('parses agy', () => {
+    expect(parseAgentSwitch('/agent agy')).toEqual({ provider: 'agy' });
   });
 });

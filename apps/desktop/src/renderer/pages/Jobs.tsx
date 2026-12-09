@@ -1,7 +1,8 @@
 import { generatedMessageText, useDesktopLocale, useDesktopText, useExtraText, useSafeErrorText } from '../desktop-i18n.js';
 import React, { useEffect, useRef, useState } from 'react';
 import { Search } from 'lucide-react';
-import type { AgentJobSearchQuery, AgentJobSummary, WritableConversationKey } from '@line-agent/contracts';
+import type { AgentJobSearchQuery, AgentJobSummary, AgentProvider, TalkConversationKey } from '@line-agent/contracts';
+import { PROVIDER_OPTIONS, providerLabel } from '../providerLabel.js';
 import type { DesktopApi } from '../../preload/api.js';
 import { toWritableConversationKey } from '../writableChatRoute.js';
 import { formatJobDuration } from '../jobTiming.js';
@@ -12,7 +13,7 @@ import { AGENT_SCHEDULE_PROMPT_PREFIX } from '@line-agent/contracts';
 const scheduleTitleOf = (prompt: string): string => (prompt.split('\n', 1)[0] ?? '').replace(AGENT_SCHEDULE_PROMPT_PREFIX, '').trim();
 
 /** null: a shared Agent room job (no account); a key: a LINE job; undefined: a route that cannot be operated on. */
-function jobWritableKey(job: AgentJobSummary): WritableConversationKey | null | undefined {
+function jobWritableKey(job: AgentJobSummary): TalkConversationKey | null | undefined {
   if (job.accountId === null || job.chatType === null || job.chatId === null) return null;
   return toWritableConversationKey({ accountId: job.accountId, chatType: job.chatType, chatId: job.chatId }) ?? undefined;
 }
@@ -118,7 +119,7 @@ export function Jobs({ api, jobs, headingRef, onNotice, embedded = false }: { ap
     const requestGeneration = ++generation.current;
     setSearchLoading(true);
     const criteria: AgentJobSearchQuery = { ...(cleanKeyword ? { keyword: cleanKeyword } : {}), searchPrompt, searchReply,
-      ...(provider ? { provider: provider as 'codex' | 'claude' } : {}), ...(jobStatus ? { status: jobStatus as AgentJobSearchQuery['status'] } : {}),
+      ...(provider ? { provider: provider as AgentProvider } : {}), ...(jobStatus ? { status: jobStatus as AgentJobSearchQuery['status'] } : {}),
       ...(startDate ? { createdFrom: localDayBoundary(startDate)! } : {}), ...(endDate ? { createdToExclusive: localDayBoundary(endDate, 1)! } : {}), limit: 50 };
     try {
       const page = await api.searchAgentJobs(criteria);
@@ -168,13 +169,13 @@ export function Jobs({ api, jobs, headingRef, onNotice, embedded = false }: { ap
 
   return <div className={embedded ? 'page jobs-page embedded' : 'page jobs-page'}>{!embedded && <header className="page-header compact"><div><span className="eyebrow">{extraText('agentQueue')}</span><div className="page-title-row"><h1 tabIndex={-1} ref={headingRef}>{desktopText('jobs')}</h1><p>{desktopText('viewStopOrRetryLocalAgentJobs')}</p></div></div></header>}{!onNotice && status && <p role="status" className="system-toast">{generatedMessageText(status)}</p>}
     <form className="panel filter-grid jobs-search-card" aria-label={desktopText('searchJobs')} onSubmit={(event) => void submitSearch(event)}>
-      <div className="search-row-main jobs-search-row-main"><label className="jobs-search-provider">{desktopText('assistant')}<select aria-label={desktopText('assistant')} value={provider} onChange={(event) => setProvider(event.target.value)}><option value="">{desktopText('all')}</option><option value="codex">Codex</option><option value="claude">Claude</option></select></label>
-        <label className="jobs-search-keyword">{desktopText('searchMessages')}<input aria-label={desktopText('searchMessages')} value={keyword} onChange={(event) => setKeyword(event.target.value)} placeholder={desktopText('searchJobMessagesOrCompletedReplies')} /></label>
+      <div className="search-row-main jobs-search-row-main"><label className="field jobs-search-provider">{desktopText('assistant')}<select aria-label={desktopText('assistant')} value={provider} onChange={(event) => setProvider(event.target.value)}><option value="">{desktopText('all')}</option>{PROVIDER_OPTIONS.map((item) => <option key={item} value={item}>{providerLabel(item)}</option>)}</select></label>
+        <label className="field jobs-search-keyword">{desktopText('searchMessages')}<input aria-label={desktopText('searchMessages')} value={keyword} onChange={(event) => setKeyword(event.target.value)} placeholder={desktopText('searchJobMessagesOrCompletedReplies')} /></label>
         <div className="button-row"><button type="submit" className="primary">{desktopText('search')}</button><button type="button" onClick={clearSearch}>{desktopText('clear')}</button></div></div>
       <div className="search-row-filters">
-        <label className="jobs-search-status">{desktopText('status')}<select aria-label={desktopText('jobStatus')} value={jobStatus} onChange={(event) => setJobStatus(event.target.value)}><option value="">{desktopText('all')}</option>{['queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted'].map((item) => <option key={item} value={item}>{jobStatusLabel(item)}</option>)}</select></label>
-        <label>{desktopText('startDate')}<input aria-label={desktopText('startDate')} type="date" value={startDate} onChange={(event) => setStartDate(event.target.value)} /></label>
-        <label>{desktopText('endDate')}<input aria-label={desktopText('endDate')} type="date" value={endDate} onChange={(event) => setEndDate(event.target.value)} /></label>
+        <label className="field jobs-search-status">{desktopText('status')}<select aria-label={desktopText('jobStatus')} value={jobStatus} onChange={(event) => setJobStatus(event.target.value)}><option value="">{desktopText('all')}</option>{['queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted'].map((item) => <option key={item} value={item}>{jobStatusLabel(item)}</option>)}</select></label>
+        <label className="field">{desktopText('startDate')}<input aria-label={desktopText('startDate')} type="date" value={startDate} onChange={(event) => setStartDate(event.target.value)} /></label>
+        <label className="field">{desktopText('endDate')}<input aria-label={desktopText('endDate')} type="date" value={endDate} onChange={(event) => setEndDate(event.target.value)} /></label>
         <label className="check jobs-search-scope"><input type="checkbox" aria-label={desktopText('searchJobMessages')} checked={searchPrompt} onChange={(event) => setSearchPrompt(event.target.checked)} />{desktopText('jobMessage')}</label>
         <label className="check"><input type="checkbox" aria-label={desktopText('searchCompletedReplies')} checked={searchReply} onChange={(event) => setSearchReply(event.target.checked)} />{desktopText('completedReply')}</label>
       </div>
@@ -184,7 +185,7 @@ export function Jobs({ api, jobs, headingRef, onNotice, embedded = false }: { ap
     </form>
     <div className="jobs-results-scroll">{visibleJobs.length ? <div className="job-table-scroll"><table className="job-table" aria-label={desktopText('agentJobs')}><thead><tr><th scope="col">{desktopText('who')}</th><th scope="col">{desktopText('message333')}</th><th scope="col">{desktopText('replyPreview')}</th></tr></thead><tbody>{visibleJobs.map((job) => {
       const writableKey = jobWritableKey(job);
-      const provider = job.provider === 'codex' ? 'Codex' : 'Claude';
+      const provider = providerLabel(job.provider);
       const createdAt = new Date(job.createdAt);
       const date = createdAt.toLocaleDateString(locale, { year: 'numeric', month: '2-digit', day: '2-digit' });
       const time = createdAt.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true });

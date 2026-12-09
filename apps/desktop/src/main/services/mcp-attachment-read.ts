@@ -30,6 +30,11 @@ export interface MessageAttachmentAccess {
   downloadById?(attachmentId: string, signal?: AbortSignal): Promise<boolean>;
   /** Registers the attachment for the download-complete continuation of the job (once per attachment and job). */
   registerDownloadWait?(jobId: string, attachmentId: string): Promise<void>;
+  /**
+   * The shared attachment integrity entry (the one that open and preview use) for a ready row whose file is missing.
+   * `restored`: the file was written again from a copy. `repair_started`: the row left ready and a new download started. Absent: no repair.
+   */
+  settleMissingReady?(attachmentId: string): Promise<'restored' | 'repair_started' | 'other'>;
 }
 
 const MAX_SCAN_ENTRIES = 200;
@@ -89,7 +94,22 @@ export async function readMessageAttachmentForJob(
     return unavailable(REASONS[known.status]);
   }
   if (known.sizeBytes !== null && known.sizeBytes > AGENT_ATTACHMENT_LIMITS.maxFileBytes) return unavailable(REASONS.tooLarge);
-  const source = await access.resolveReadyPath(input.attachmentId).catch(() => null);
+  let source = await access.resolveReadyPath(input.attachmentId).catch(() => null);
+  if (!source && access.settleMissingReady) {
+    // A ready row without its file: the same repair as the other readers. A restored file is resolved once more.
+    const settled = await access.settleMissingReady(input.attachmentId).catch(() => 'other' as const);
+    if (settled === 'restored') source = await access.resolveReadyPath(input.attachmentId).catch(() => null);
+    else if (settled === 'repair_started') {
+      // Only a reader with a continuation (an Agent job) is told that the system gives the file in a new turn.
+      if (access.registerDownloadWait) {
+        await access.registerDownloadWait(input.jobId, input.attachmentId).catch(() => undefined);
+        return unavailable(REASONS.downloadStarted);
+      }
+      // A reader without a continuation gets the reason of the row status after the repair.
+      const after = await access.getAttachment(input.attachmentId).catch(() => null);
+      return { ...unavailable(after && after.status !== 'ready' ? REASONS[after.status] : REASONS.missing), ...(after ? { status: after.status } : {}) };
+    }
+  }
   if (!source) return unavailable(REASONS.missing);
 
   let workspaceRoot: string;

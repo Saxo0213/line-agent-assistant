@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Smile } from 'lucide-react';
-import type { WritableConversationKey } from '@line-agent/contracts';
+import type { TalkConversationKey } from '@line-agent/contracts';
 import type { DesktopApi } from '../../preload/api.js';
 import type { TimelineMessage } from '../../main/service-facade.js';
 import { LINE_REACTION_GLYPHS } from '../AgentStatusMarker.js';
@@ -17,7 +17,7 @@ const CHOICES = [
  * A click on the reaction that the account already has sends UNDO. A failure shows its text next to the button.
  */
 export function MessageReactionPicker({ api, route, message }: {
-  api: DesktopApi; route: WritableConversationKey; message: Pick<TimelineMessage, 'messageId' | 'reactions'>;
+  api: DesktopApi; route: TalkConversationKey; message: Pick<TimelineMessage, 'messageId' | 'reactions'>;
 }) {
   const locale = useDesktopLocale();
   const extra = useExtraText();

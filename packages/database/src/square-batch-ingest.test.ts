@@ -82,4 +82,50 @@ database('community batch ingestion on PostgreSQL', () => {
       envelopes: [envelope('9005')] })).toEqual({ status: 'stored', inserted: 1 });
     expect(await repo.readSquareCursor(accountId)).toMatchObject({ syncToken: 'token-2', lastBatchId: 'sq-2' });
   });
+
+  it('writes the community id to native_metadata and the own member to community_own_members, and keeps them when a title has no ids', async () => {
+    const squareMid = `s${'4'.repeat(32)}`;
+    const member = `p${'5'.repeat(32)}`;
+    expect(await repo.ingestSquareBatch({ accountId, batchId: 'sq-3', tokenBefore: 'token-2', tokenAfter: 'token-3',
+      envelopes: [envelope('9006')], titles: [{ chatId, title: 'Synthetic Community', squareMid, ownMemberMid: member }] }))
+      .toEqual({ status: 'stored', inserted: 1 });
+    const metadata = () => pool.query('SELECT native_metadata FROM conversations WHERE account_id=$1 AND chat_type=$2 AND chat_id=$3', [accountId, 'community', chatId]);
+    expect((await metadata()).rows[0]?.native_metadata).toEqual({ midType: null, parentChatId: null, communityId: squareMid });
+    const own = () => pool.query('SELECT square_mid,own_member_mid FROM community_own_members WHERE account_id=$1', [accountId]);
+    expect((await own()).rows).toEqual([{ square_mid: squareMid, own_member_mid: member }]);
+    // A later title without ids changes neither the metadata nor the own member.
+    await repo.ingestSquareBatch({ accountId, batchId: 'sq-4', tokenBefore: 'token-3', tokenAfter: 'token-4',
+      envelopes: [envelope('9007')], titles: [{ chatId, title: 'Renamed Community' }] });
+    expect((await metadata()).rows[0]?.native_metadata).toEqual({ midType: null, parentChatId: null, communityId: squareMid });
+    expect((await own()).rows).toHaveLength(1);
+    // A title item without a title keeps the stored title and still writes the ids.
+    const other = `m${'7'.repeat(32)}`;
+    const otherSquare = `s${'8'.repeat(32)}`;
+    await repo.ingestSquareBatch({ accountId, batchId: 'sq-5a', tokenBefore: 'token-4', tokenAfter: 'token-4a',
+      envelopes: [envelope('9009')], titles: [{ chatId, squareMid, ownMemberMid: member }, { chatId: other, squareMid: otherSquare, ownMemberMid: member }] });
+    const titleOf = (id: string) => pool.query('SELECT title,native_metadata->>\'communityId\' AS community FROM conversations WHERE account_id=$1 AND chat_id=$2', [accountId, id]);
+    expect((await titleOf(chatId)).rows[0]).toEqual({ title: 'Renamed Community', community: squareMid });
+    expect((await titleOf(other)).rows[0]).toEqual({ title: '', community: otherSquare });
+    expect((await own()).rows).toHaveLength(2);
+    await pool.query('DELETE FROM conversations WHERE account_id=$1 AND chat_id=$2', [accountId, other]);
+    await pool.query('DELETE FROM community_own_members WHERE account_id=$1 AND square_mid=$2', [accountId, otherSquare]);
+    // Another member id for the same community replaces the row.
+    const replaced = `p${'6'.repeat(32)}`;
+    await repo.ingestSquareBatch({ accountId, batchId: 'sq-5', tokenBefore: 'token-4a', tokenAfter: 'token-5',
+      envelopes: [envelope('9008')], titles: [{ chatId, title: 'Renamed Community', squareMid, ownMemberMid: replaced }] });
+    expect((await own()).rows).toEqual([{ square_mid: squareMid, own_member_mid: replaced }]);
+  });
+
+  it('lets the seven agent tables hold a community chat type after migration 173', async () => {
+    const tables = ['agent_sessions', 'agent_jobs', 'agent_deliveries', 'line_mutation_intents', 'line_inbox_events', 'line_dispatch_outbox', 'agent_line_sends'];
+    const constraints = await pool.query<{ table_name: string; def: string }>(
+      `SELECT conrelid::regclass::text AS table_name, pg_get_constraintdef(oid) AS def FROM pg_constraint
+       WHERE contype='c' AND conname = conrelid::regclass::text || '_chat_type_check' AND conrelid::regclass::text = ANY($1)`, [tables]);
+    expect(constraints.rows.map((row) => row.table_name).sort()).toEqual([...tables].sort());
+    for (const row of constraints.rows) {
+      expect(row.def).toContain('community');
+      expect(row.def).not.toContain('thread');
+    }
+    await expect(pool.query("INSERT INTO community_own_members(account_id,square_mid,own_member_mid) VALUES($1,'bad','bad')", [accountId])).rejects.toThrow();
+  });
 });

@@ -318,7 +318,7 @@ database('AgentRepository routes and continuations (real database)', () => {
   describe('one provider lock order (round 10)', () => {
     it('the order helper is the AgentProviderSchema.options order and sorts providers in it', () => {
       expect([...PROVIDER_LOCK_ORDER]).toEqual([...AgentProviderSchema.options]);
-      expect((['claude', 'codex'] as const).slice().sort(compareProviderLockOrder)).toEqual([...AgentProviderSchema.options]);
+      expect((['agy', 'claude', 'codex'] as const).slice().sort(compareProviderLockOrder)).toEqual([...AgentProviderSchema.options]);
     });
 
     it('lockChatProviderSessions takes the first provider of the order first: while another transaction holds it, the stop holds no other row; no deadlock when that transaction then takes the second row', async () => {

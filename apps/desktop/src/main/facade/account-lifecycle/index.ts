@@ -14,6 +14,7 @@ import type { ChatResourceBinding } from '../../services/chat-resources.js';
 import type { ConversationService } from '../../services/conversation/conversation-service.js';
 import type { DeliveryService } from '../../services/delivery-service.js';
 import type { AccountSupervisor, LineService } from '../../services/line-service.js';
+import type { ReconnectSequence } from '../../services/reconnect-sequence.js';
 import { linePrompt, systemPrefixed } from '../../services/line-prompts.js';
 import type { AuditErrorCode, OperationalAudit } from '../../services/operational-audit.js';
 import type { RestartControl } from '../../services/restart-command-service.js';
@@ -81,12 +82,24 @@ export interface AccountLifecycleDeps {
   accepted: (requestId: string) => IpcResult;
   failure: (requestId: string, code: string, message: string, retryable?: boolean, serverErrorCode?: LineServerErrorCode) => IpcResult;
   ADMIN_MONITOR_ONLY: string;
+  /** The one reconnect sequence of the accounts, shared with the watchdog and the gateway restart policy. */
+  reconnectSequence: Pick<ReconnectSequence, 'markAutomaticAttempt' | 'exhausted' | 'stopped' | 'stop'>;
+  /** The restart restore cannot continue (no saved token, or all tries failed): stop the watchdog, set degraded, show the notice, send one admin message. */
+  onReconnectLimit: (accountId: string) => void;
+  /** Asks the gateway to replace the worker of this binding (the restart policy counts the try). False when it cannot. */
+  requestRestart: (binding: Bound) => boolean;
+  /** The reconnect of an automatic restart was requested: the watchdog waits for the login event of this try. */
+  onAutoReconnect: (binding: Bound) => void;
 }
 
 export interface AccountLifecycle {
   releaseAccountSession(accountId: string, binding: WorkerBinding | null | undefined, loginAttemptId: string | undefined,
     initiator: 'user' | 'system'): Promise<void>;
   recoverPendingAfterReady(binding: Bound, signal?: AbortSignal): Promise<void>;
+  /** Request the saved-token login for a bound worker. Does nothing when no token is saved. */
+  restoreTokenForBinding(binding: Bound, signal?: AbortSignal, automatic?: boolean): Promise<boolean>;
+  /** Restore the saved-token login of an automatically restarted worker. False: do not adopt the binding. */
+  restoreRestartedBinding(binding: Bound, signal: AbortSignal): Promise<boolean>;
   startStoredAccount(account: StoredAccount): Promise<Bound>;
   attemptStartupAutoLogin(account: StoredAccount): Promise<{ retryable: boolean } | undefined>;
   scheduleStartupAutoLoginRetry(account: StoredAccount): void;
@@ -98,7 +111,7 @@ export interface AccountLifecycle {
 class StartupStageError extends Error {
   readonly code?: unknown;
   constructor(readonly stage: 'admission' | 'spawn' | 'dispatch' | 'response', readonly retryable: boolean, cause: unknown) {
-    super(cause instanceof Error ? cause.message : 'Startup failed');
+    super(cause instanceof Error ? cause.message : 'Startup failed', { cause });
     this.name = cause instanceof Error && cause.name === 'TimeoutError' ? 'TimeoutError' : 'StartupStageError';
     this.code = cause && typeof cause === 'object' ? (cause as { code?: unknown }).code : undefined;
   }
@@ -113,6 +126,7 @@ export function createAccountLifecycle(deps: AccountLifecycleDeps): AccountLifec
     stopAndClearWorkerBinding, stopExternalImportForAccount, chromeLtsmBlock, chromeLtsmUnavailable, ChromeLtsmUnavailableError,
     assertLineWriteAllowed, sendLineCommand, waitModeAckReportingTimeout, supervisedWorker, asChatResourceBinding, accepted, failure,
     ADMIN_MONITOR_ONLY } = deps;
+  const { reconnectSequence, onAutoReconnect, onReconnectLimit, requestRestart } = deps;
   const getLineService = deps.lineService;
   const getDelivery = deps.delivery;
   const getPublishSnapshot = deps.publishSnapshot;
@@ -143,17 +157,131 @@ export function createAccountLifecycle(deps: AccountLifecycleDeps): AccountLifec
     }
   };
 
-  async function restoreTokenForBinding(binding: Bound, signal?: AbortSignal): Promise<void> {
-    if (runtime.isClosing() ||signal?.aborted || !(await options.secretStore?.load(binding.accountId, binding.lineTransport))?.token) return;
-    if (runtime.isClosing() ||signal?.aborted) return;
+  /**
+   * True when a token login was requested. False when nothing was requested (no saved token, closing, aborted or a changed binding).
+   * `automatic` marks a reconnect that the system starts by itself (worker restart, watchdog). Its login event is then a
+   * success of the shared reconnect sequence and not a user login. The tries are counted by the sequence owners
+   * (the watchdog and the gateway restart policy), not here. The startup login and user actions are never automatic.
+   */
+  async function restoreTokenForBinding(binding: Bound, signal?: AbortSignal, automatic = false): Promise<boolean> {
+    if (runtime.isClosing() ||signal?.aborted || !(await options.secretStore?.load(binding.accountId, binding.lineTransport))?.token) return false;
+    if (runtime.isClosing() ||signal?.aborted) return false;
     const current = await options.workers.binding(binding.accountId);
-    if (!current || current.workerInstanceId !== binding.workerInstanceId || current.controlEpoch !== binding.controlEpoch) return;
+    if (!current || current.workerInstanceId !== binding.workerInstanceId || current.controlEpoch !== binding.controlEpoch) return false;
+    // Check again: the binding read above is an await. Nothing may await between this check and the set below.
+    if (runtime.isClosing() || signal?.aborted) return false;
     const loginAttemptId = randomUUID();
+    if (automatic) reconnectSequence.markAutomaticAttempt(binding.accountId, loginAttemptId);
     loginAttempts.set(binding.accountId, loginAttemptId);
     try { await getLineService().requestTokenLogin(binding.accountId, binding.workerInstanceId, loginAttemptId); }
     catch (error) {
       if (loginAttempts.get(binding.accountId) === loginAttemptId) loginAttempts.delete(binding.accountId);
       throw error;
+    }
+    return true;
+  }
+
+  /**
+   * Clean-up after a failed restore of an automatically restarted worker. It runs as its own lifecycle step, after the
+   * restart callback returned, so the stop does not abort the callback that asked for it.
+   * It does what a failed startup does: stop the worker and retire its gateway intent, retire the old adopted binding in the
+   * supervisor, clear the durable worker binding, and set the connection status to `degraded` (`keepStatus`: leave it, for `reauth_required`).
+   * A newer binding of the account (a user action ran in between) is never touched.
+   */
+  async function abandonRestartedBinding(binding: Bound, keepStatus = false): Promise<void> {
+    const current = await options.workers.binding(binding.accountId).catch(() => null);
+    if (current && (current.workerInstanceId !== binding.workerInstanceId || current.controlEpoch !== binding.controlEpoch)) return;
+    await auditWorkerStop(binding, () => options.workers.stopBinding(binding)).catch(() => undefined);
+    getLineService().unbind(binding.workerInstanceId);
+    const adopted = supervisor.binding(binding.accountId);
+    if (adopted) supervisor.retireWithinLifecycle(adopted);
+    try {
+      const durable = await accounts.getWorkerBinding(binding.accountId);
+      if (durable && durable.workerInstanceId === binding.workerInstanceId) await accounts.clearStoppedWorkerBinding(durable);
+    } catch { /* The next bind replaces the durable row. */ }
+    if (keepStatus) return;
+    await accounts.setConnectionStatus(binding.accountId, 'degraded').catch((statusError: unknown) => {
+      options.audit?.failure(diagnosticFailure('database', 'persist', statusError), { accountId: binding.accountId, initiator: 'system' }, 'DATABASE_WRITE_FAILED');
+    });
+  }
+
+  /**
+   * Automatic worker restart: the gateway already spawned the replacement and called `lineService.bind` for it.
+   * Run it inside `supervisor.runLifecycle`, before the adopt step. It does the same restore as `startStoredAccount`
+   * (saved token login) and writes the `worker_start` audit pair with reason `auto_restart`.
+   * The restart itself was counted by the shared reconnect sequence (gateway restart policy), so this reconnect is the same try.
+   * `onAutoReconnect` tells the watchdog to wait for the login event of this try.
+   * The audit ends `succeeded` only when a login was requested. Without a saved token the restore failed: the audit ends
+   * `failed` with category `unavailable`, and the replacement is abandoned (degraded). When the status is `reauth_required`
+   * (read here, in the lifecycle lane) no token is sent: the replacement is abandoned and the status stays.
+   * Returns false when the caller must not adopt the binding. A failed restore starts `abandonRestartedBinding`.
+   */
+  async function restoreRestartedBinding(binding: Bound, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted || runtime.isClosing()) return false;
+    let correlationId: string | undefined;
+    try {
+      correlationId = options.audit?.request('worker_start', { initiator: 'system', accountId: binding.accountId,
+        workerInstanceId: binding.workerInstanceId, reasonCode: 'auto_restart' });
+    } catch { /* Audit is diagnostic only. */ }
+    const abandon = (keepStatus: boolean, limit = false) => {
+      void track(async () => {
+        await supervisor.runLifecycle(() => abandonRestartedBinding(binding, keepStatus));
+        if (limit) { try { onReconnectLimit(binding.accountId); } catch { /* The notice cannot change the abandoned state. */ } }
+      },
+        { operation: 'startup', identity: { accountId: binding.accountId, workerInstanceId: binding.workerInstanceId, background: true } })
+        .catch(() => undefined);
+    };
+    const completeFailed = (category: 'unavailable' | 'authentication_required') => {
+      try {
+        if (correlationId) {
+          options.audit?.complete(correlationId, 'failed', { errorCode: 'CREDENTIAL_RESTORE_FAILED',
+            diagnostic: { operation: 'startup', stage: 'dispatch', category, recovery: 'relogin', outcome: 'failed' } });
+        }
+      } catch { /* Audit is diagnostic only. */ }
+    };
+    try {
+      // A rejected credential is never sent again: no token restore, the replacement is abandoned and the status stays reauth_required.
+      if (await accounts.getConnectionStatus(binding.accountId) === 'reauth_required') {
+        if (signal.aborted || runtime.isClosing()) return false;
+        completeFailed('authentication_required');
+        abandon(true);
+        return false;
+      }
+      // No saved token: a retry cannot help. Abandon at once (no further restart) and stop the sequence of the account,
+      // with the same limit notice as five failed tries (degraded, desktop notice, one admin message).
+      if (!(await options.secretStore?.load(binding.accountId, binding.lineTransport))?.token) {
+        if (signal.aborted || runtime.isClosing()) return false;
+        completeFailed('unavailable');
+        reconnectSequence.stop(binding.accountId);
+        abandon(false, true);
+        return false;
+      }
+      const requested = await restoreTokenForBinding(binding, signal, true);
+      if (!requested) {
+        // Closing, aborted or a changed binding: nothing was sent. Abandon is a no-op for a newer binding.
+        if (!signal.aborted && !runtime.isClosing()) { completeFailed('unavailable'); abandon(false); }
+        return false;
+      }
+      if (!signal.aborted) { try { onAutoReconnect(binding); } catch { /* The watchdog is an observer. */ } }
+      try {
+        if (correlationId) options.audit?.complete(correlationId, 'succeeded', { workerInstanceId: binding.workerInstanceId });
+      } catch { /* Audit is diagnostic only. */ }
+      return !signal.aborted;
+    } catch (error) {
+      try {
+        if (correlationId) {
+          options.audit?.complete(correlationId, 'failed', { errorCode: 'CREDENTIAL_RESTORE_FAILED',
+            diagnostic: diagnosticFailure('startup', 'dispatch', error) });
+        }
+      } catch { /* Diagnostics cannot change the degraded outcome. */ }
+      if (signal.aborted || runtime.isClosing()) return false;
+      // A dispatch failure is one failed try of the sequence. While tries remain, ask for the next restart: the gateway
+      // restart policy waits the delay of that try. After the 5th try the replacement is abandoned and the limit handling runs.
+      if (!reconnectSequence.exhausted(binding.accountId) && !reconnectSequence.stopped(binding.accountId)
+        && requestRestart(binding)) return false;
+      reconnectSequence.stop(binding.accountId);
+      abandon(false, true);
+      return false;
     }
   }
 
@@ -478,6 +606,6 @@ export function createAccountLifecycle(deps: AccountLifecycleDeps): AccountLifec
     });
   }
 
-  return { releaseAccountSession, recoverPendingAfterReady, startStoredAccount, attemptStartupAutoLogin, scheduleStartupAutoLoginRetry,
+  return { releaseAccountSession, recoverPendingAfterReady, restoreTokenForBinding, restoreRestartedBinding, startStoredAccount, attemptStartupAutoLogin, scheduleStartupAutoLoginRetry,
     reloginAccountWithQr, replaceAgentAccountWithQr };
 }

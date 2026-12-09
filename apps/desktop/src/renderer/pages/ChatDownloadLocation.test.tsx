@@ -23,7 +23,7 @@ describe('ChatDownloadLocation', () => {
   it('shows the fixed location and the empty lists, and maps an error code to text', async () => {
     const api = {
       listChatExtraFolders: vi.fn(async () => ({ defaultFolder: null, folders: [], waitingClassification: 0, decisions: [] })),
-      setDefaultChatExtraFolder: vi.fn(async () => ({ ok: false as const, code: 'PROTECTED_FOLDER' as const })),
+      addChatExtraFolder: vi.fn(async () => ({ ok: false as const, code: 'FIXED_FOLDER' as const })),
       openStoredAttachmentsFolder: vi.fn(async () => true),
     };
     wrap(api, group);
@@ -31,8 +31,9 @@ describe('ChatDownloadLocation', () => {
     expect(await screen.findByText('沒有分類資料夾。')).toBeTruthy();
     fireEvent.click(screen.getAllByRole('button', { name: '開啟' })[0]!);
     await waitFor(() => expect(api.openStoredAttachmentsFolder).toHaveBeenCalledWith(group));
-    fireEvent.click(screen.getByRole('button', { name: '選擇' }));
-    expect(await screen.findByText('不能使用系統資料夾或附件主資料夾')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('新分類資料夾名稱'), { target: { value: '發票' } });
+    fireEvent.click(screen.getByRole('button', { name: '新增資料夾' }));
+    expect(await screen.findByText('預設資料夾不能變更或移除。')).toBeTruthy();
   });
 
   it('lists the default folder and the classification folders with progress, hint, waiting count and decisions', async () => {
@@ -60,7 +61,7 @@ describe('ChatDownloadLocation', () => {
     await waitFor(() => expect(api.setChatExtraFolderDescription).toHaveBeenCalledWith(group, FOLDER_B, '施工照片'));
     fireEvent.click(screen.getByRole('button', { name: '重試失敗' }));
     await waitFor(() => expect(api.retryChatExtraFolders).toHaveBeenCalledWith(group));
-    fireEvent.click(screen.getAllByRole('button', { name: '移除' })[1]!);
+    fireEvent.click(screen.getAllByRole('button', { name: '移除' })[0]!);
     expect(screen.getByText('移除後不再複製到這個資料夾，已複製的檔案會保留。')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '確認' }));
     await waitFor(() => expect(api.removeChatExtraFolder).toHaveBeenCalledWith(group, FOLDER_B));
@@ -91,8 +92,8 @@ describe('ChatDownloadLocation', () => {
     fireEvent.click(screen.getByRole('button', { name: '聊天室設定' }));
     expect(screen.getByRole('tab', { name: '下載資料夾' }).getAttribute('aria-selected')).toBe('true');
     expect(await screen.findByText('沒有分類資料夾。')).toBeTruthy();
-    fireEvent.click(screen.getByRole('tab', { name: 'Agent 權限資料夾' }));
-    expect(screen.getByRole('tab', { name: 'Agent 權限資料夾' }).getAttribute('aria-selected')).toBe('true');
+    fireEvent.click(screen.getByRole('tab', { name: '指定資料夾' }));
+    expect(screen.getByRole('tab', { name: '指定資料夾' }).getAttribute('aria-selected')).toBe('true');
     expect(await screen.findByText('D:\\Project')).toBeTruthy();
     expect(screen.queryByText('沒有分類資料夾。')).toBeNull();
     expect(api.listProjectFolders).toHaveBeenCalledWith({ accountId: 'acct-1', chatType: 'group', chatId: 'group-1' });
@@ -112,7 +113,7 @@ describe('ChatDownloadLocation', () => {
         <ChatDownloadLocation api={api as DesktopApi} route={group} accessFolders />
       </LocaleProvider>);
     fireEvent.click(screen.getByRole('button', { name: '聊天室設定' }));
-    fireEvent.click(screen.getByRole('tab', { name: 'Agent 權限資料夾' }));
+    fireEvent.click(screen.getByRole('tab', { name: '指定資料夾' }));
   };
 
   it('adds a picked folder as read-only only after 確定 in the confirm dialog', async () => {
@@ -146,7 +147,7 @@ describe('ChatDownloadLocation', () => {
     const confirmDialog = await screen.findByRole('alertdialog');
     fireEvent.keyDown(confirmDialog, { key: 'Escape' });
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
-    expect(screen.getByRole('tab', { name: 'Agent 權限資料夾' })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: '指定資料夾' })).toBeTruthy();
   });
 
   it('shows a bind error inside the dialog and keeps it open', async () => {
@@ -173,7 +174,7 @@ describe('ChatDownloadLocation', () => {
         <ChatDownloadLocation api={api as unknown as DesktopApi} route={group} accessFolders />
       </LocaleProvider>);
     fireEvent.click(screen.getByRole('button', { name: '聊天室設定' }));
-    expect(screen.getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['下載資料夾', 'Agent 權限資料夾', '權限設定']);
+    expect(screen.getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['下載資料夾', '指定資料夾', '權限設定']);
     fireEvent.click(screen.getByRole('tab', { name: '權限設定' }));
     expect(screen.getByText('Agent 在此聊天室為白名單使用者工作時的權限。')).toBeTruthy();
     await waitFor(() => expect(screen.getAllByRole('radiogroup')).toHaveLength(AGENT_PERMISSIONS.length + 1));

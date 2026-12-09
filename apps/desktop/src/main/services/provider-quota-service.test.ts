@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { codexQuotaWindows, formatProviderQuota, ProviderQuotaService } from './provider-quota-service.js';
+import { agyQuotaWindows, codexQuotaWindows, formatProviderQuota, ProviderQuotaService } from './provider-quota-service.js';
 
 describe('provider quota formatting', () => {
   it('uses the provider supplied duration and reset time for each Codex window', () => {
@@ -78,5 +78,26 @@ describe('provider quota formatting', () => {
       expect.objectContaining({ label: 'five_hour', usedPercent: 37, blocksProvider: true }),
       expect.objectContaining({ label: 'seven_day', usedPercent: 61, blocksProvider: true }),
     ]);
+  });
+});
+
+describe('AGY quota windows', () => {
+  it('reads used percent, remaining fraction and blocks at 100 percent', () => {
+    const windows = agyQuotaWindows({ models: [{ name: 'a', usedPercent: 40 }, { name: 'b', remainingFraction: 0 }] });
+    expect(windows.map((w) => [w.usedPercent, w.blocksProvider])).toEqual([[40, false], [100, true]]);
+  });
+  it('gives no window for an unknown shape', () => {
+    expect(agyQuotaWindows({ hello: 'world' })).toEqual([]);
+  });
+  it('reads a reset number above 1e12 as milliseconds and a smaller one as seconds', () => {
+    const ms = 1_790_000_000_000;
+    expect(agyQuotaWindows({ usedPercent: 10, resetsAt: ms })[0]?.resetsAt).toBe(new Date(ms).toISOString());
+    expect(agyQuotaWindows({ usedPercent: 10, resetsAt: ms / 1000 })[0]?.resetsAt).toBe(new Date(ms).toISOString());
+  });
+  it('shows 無法確認 for every failure of the AGY usage query', async () => {
+    const failing = new ProviderQuotaService(async () => { throw new Error('AGY usage query failed'); });
+    expect((await failing.get('agy')).error).toBe('無法確認');
+    const unknownShape = new ProviderQuotaService(async () => ({ hello: 'world' }));
+    expect((await unknownShape.get('agy')).error).toBe('無法確認');
   });
 });

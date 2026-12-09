@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { AGENT_PERMISSIONS, diagnosticFailure, type AgentPermissionId, type SafeDiagnostic } from '@line-agent/contracts';
+import { ACP_BOT_OFFERED_TOOL_NAMES, ACP_PERMISSION_KINDS, AGENT_PERMISSIONS, diagnosticFailure, type AcpPermissionKind, type AgentPermissionId, type SafeDiagnostic } from '@line-agent/contracts';
 import type { AgentExecutionLevel, LineWorkerCommand, LineWorkerEvent } from '@line-agent/contracts';
 import { AgentPermissionError, type AgentPermissionRepository } from '@line-agent/database';
 import type { RoomAutomationTransport } from './room-automation.js';
@@ -20,14 +20,29 @@ export type PermissionCommandTransport = RoomAutomationTransport;
 type Base = { id: number; armed: boolean; expiresAt: number; invalid: number };
 type ChoosePending = Base & { stage: 'choose'; policyVersion: number | null };
 type ConfirmPending = Base & { stage: 'confirm'; policyVersion: number; level: AgentExecutionLevel };
-type GroupRef = { chatType: 'group' | 'room'; chatId: string; title: string };
+type GroupRef = { chatType: 'group' | 'room' | 'community'; chatId: string; title: string };
 type PersonRef = { mid: string; name: string };
-type TargetEntry = ({ kind: 'group' } & GroupRef) | ({ kind: 'person' } & PersonRef);
+type BotRef = { botId: string; name: string };
+type TargetEntry = ({ kind: 'group' } & GroupRef) | ({ kind: 'person' } & PersonRef) | ({ kind: 'bot' } & BotRef);
+/** The ACP bot operations of the `/權限` dialogue (AcpBotService). Only approved bots are listed. */
+export type PermissionAcpBots = {
+  listApprovedBots(): Promise<Array<{ botId: string; name: string; mcpToolScopes: string[]; permissionAllow: AcpPermissionKind[] }>>;
+  changeAllowances(botId: string, change: { mcpToolScopes: string[]; permissionAllow: AcpPermissionKind[] }): Promise<unknown>;
+};
+/** One numbered item of a bot list: an MCP tool or an auto-allowed kind of tool. `on` is the value that the user saw. */
+type BotItem = { group: 'tool' | 'kind'; id: string; label: string; on: boolean };
+/**
+ * The capability list of one ACP bot. `items` is the snapshot that the user saw (only the rows that were really sent); each write is checked
+ * against it. `hiddenScopes` are the tools that the bot has and the list did not show; a write keeps them.
+ */
+type BotPending = Base & { stage: 'bot'; bot: BotRef; items: BotItem[]; hiddenScopes: string[]; changed: number };
+/** A selection that turns an item on waits here; the whole selection is applied together or not at all. */
+type BotConfirmPending = Base & { stage: 'botConfirm'; bot: BotRef; items: BotItem[]; hiddenScopes: string[]; toggled: number[]; changed: number };
 /** Step 1: the numbered target list. `targets` holds only the rows that were really sent (item 1 is the level dialogue). */
 type TargetPending = Base & { stage: 'target'; targets: TargetEntry[] };
 /** Step 2: the whitelisted persons of one group. */
 type PersonPending = Base & { stage: 'person'; group: GroupRef; people: PersonRef[] };
-type CapSubject = PersonRef & { chatType: 'group' | 'room' | 'direct'; chatId: string; scope: string };
+type CapSubject = PersonRef & { chatType: 'group' | 'room' | 'community' | 'direct'; chatId: string; scope: string };
 /**
  * Step 3: the capability list of one or more persons of the same chat. `values` and `versions` are the snapshot that the user
  * saw: per item, true (all picked persons have it), false (none) or null (mixed); `versions[item][person]` guards each write.
@@ -39,7 +54,7 @@ const GROUP_ADMIN_TOGGLE = 'group_admin';
 type Toggle = { permission: AgentPermissionId | typeof GROUP_ADMIN_TOGGLE; effect: 'ALLOW' | 'DENY'; label: string;
   writes: Array<{ subject: CapSubject; expectedVersion: number }> };
 type CapConfirmPending = Base & { stage: 'capConfirm'; subjects: CapSubject[]; toggles: Toggle[]; riskyLabels: string[]; changed: number };
-type Pending = ChoosePending | ConfirmPending | TargetPending | PersonPending | CapsPending | CapConfirmPending;
+type Pending = ChoosePending | ConfirmPending | TargetPending | PersonPending | CapsPending | CapConfirmPending | BotPending | BotConfirmPending;
 type Queued = { envelope: Envelope; ticket: PermissionTicket };
 export type PermissionTicket =
   | { kind: 'list' }
@@ -58,6 +73,13 @@ export type PermissionCommandOptions = {
   locale?: Locale | string;
   /** The member mids of one group or room. When it is missing or it fails, the group has no members. */
   groupMembers?: (key: { accountId: string; chatType: 'group' | 'room'; chatId: string }) => Promise<ReadonlySet<string>>;
+  /** The ACP bot service. A getter, because the service is built after this one. When it is missing or fails, no bot is listed. */
+  acpBots?: () => PermissionAcpBots | undefined;
+  /**
+   * The community chats with at least one grant row or a Primary Admin mark, each with its ACTIVE members (member MID p..., name).
+   * Grants are set in the App only; this dialogue changes the capability rules of a granted member. When it is missing or fails, no community is listed.
+   */
+  communityChats?: (accountId: string) => Promise<Array<{ chatId: string; title: string; members: Array<{ memberMid: string; name: string }> }>>;
 };
 
 /** LINE accepts 5000 characters per text; the lists stay below this and say how many rows were left out. */
@@ -66,7 +88,7 @@ const NAME_LIMIT = 80;
 const NOTE_RESERVE = 120;
 export const PENDING_TTL_MS = 120_000;
 /** A numbers-only reply this soon after expiry gets the expiry notice. The memory is the pending map itself, bounded by PENDING_LIMIT. */
-const EXPIRED_NOTICE_MS = 600_000;
+export const EXPIRED_NOTICE_MS = 600_000;
 const INVALID_LIMIT = 3;
 const INVALID_ECHO_LIMIT = 20;
 const CAP_NAMES_LIMIT = 60;
@@ -97,15 +119,15 @@ const keyOf = (envelope: Envelope) => `${envelope.accountId}\0${envelope.chatId}
 const isCommand = (text: string) => PERMISSION_COMMAND_PATTERN.test(text);
 export const isConfirmation = (text: string) => text === '確認' || text === '是' || /^(?:yes|[yｙＹ])$/i.test(text);
 /** Full-width ASCII (U+FF01-FF5E) and the ideographic space become plain ASCII. */
-const asciiText = (text: string) => text.replace(/[！-～]/g, (char) => String.fromCharCode(char.charCodeAt(0) - 0xFEE0)).replace(/　/g, ' ');
-const isDone = (text: string) => doneWords.has(asciiText(text.trim()).toLowerCase());
+export const asciiText = (text: string) => text.replace(/[！-～]/g, (char) => String.fromCharCode(char.charCodeAt(0) - 0xFEE0)).replace(/　/g, ' ');
+export const isDone = (text: string) => doneWords.has(asciiText(text.trim()).toLowerCase());
 const SELECTION_TEXT_LIMIT = 200;
 const RANGE_DASHES = '\\-~–—‐‑−';
 const rangeToken = new RegExp(`^\\d{1,4}(?:[${RANGE_DASHES}]\\d{1,4})?$`);
 const rangeSplit = new RegExp(`[${RANGE_DASHES}]`);
 const numbersOnly = new RegExp(`^[\\d\\s,、${RANGE_DASHES}]+$`);
 /** A reply that has only numbers, ranges and their separators (after full-width conversion). */
-const isNumbersOnly = (text: string) => { const value = asciiText(text.trim()); return /\d/.test(value) && numbersOnly.test(value); };
+export const isNumbersOnly = (text: string) => { const value = asciiText(text.trim()); return /\d/.test(value) && numbersOnly.test(value); };
 type Selection = { kind: 'done' } | { kind: 'items'; indexes: number[] };
 /** One entry by exact name, else by the one entry whose name contains the text (case-insensitive); -1 when none or ambiguous. */
 const findName = (query: string, names: readonly string[]): number => {
@@ -121,7 +143,7 @@ const findName = (query: string, names: readonly string[]): number => {
  * separated by space, comma or 、. Indexes are zero-based, ascending and unique. A stage with `multi` false
  * accepts exactly one item. Returns null for an invalid reply.
  */
-const parseSelection = (text: string, count: number, names: readonly string[], multi: boolean): Selection | null => {
+export const parseSelection = (text: string, count: number, names: readonly string[], multi: boolean): Selection | null => {
   const value = asciiText(text.trim());
   if (!value || value.length > SELECTION_TEXT_LIMIT) return null;
   if (doneWords.has(value.toLowerCase())) return { kind: 'done' };
@@ -216,10 +238,13 @@ export class PermissionCommandService {
   private readonly locale: Locale | string;
   private readonly onDiagnostic: PermissionCommandOptions['onDiagnostic'];
   private readonly groupMembers: PermissionCommandOptions['groupMembers'];
+  private readonly acpBots: PermissionCommandOptions['acpBots'];
+  private readonly communityChats: PermissionCommandOptions['communityChats'];
   private queued = 0;
   private nextId = 1;
 
-  constructor(private readonly repository: Pick<AgentPermissionRepository, 'getExecutionPolicy' | 'setExecutionPolicy' | 'getState' | 'setPermission' | 'setGroupAdmin'>,
+  constructor(private readonly repository: Pick<AgentPermissionRepository, 'getExecutionPolicy' | 'setExecutionPolicy' | 'getState' | 'setPermission' | 'setGroupAdmin'>
+      & Partial<Pick<AgentPermissionRepository, 'getCommunityRules'>>,
     private readonly transport: PermissionCommandTransport, options: PermissionCommandOptions = {}) {
     this.now = options.now ?? Date.now;
     this.onPolicyChanged = options.onPolicyChanged;
@@ -227,6 +252,39 @@ export class PermissionCommandService {
     this.locale = options.locale ?? 'en';
     this.onDiagnostic = options.onDiagnostic;
     this.groupMembers = options.groupMembers;
+    this.acpBots = options.acpBots;
+    this.communityChats = options.communityChats;
+  }
+
+  /** The community chats of the account for the target list. None when the option is missing; a failed read is reported and gives none. */
+  private async communitiesOf(accountId: string): Promise<Array<{ ref: GroupRef; people: PersonRef[] }>> {
+    const lookup = this.communityChats;
+    if (!lookup || this.closed) return [];
+    try {
+      return (await lookup(accountId)).map((chat) => ({
+        ref: { chatType: 'community', chatId: chat.chatId, title: cleanName(chat.title || chat.chatId) || chat.chatId },
+        people: chat.members.map((member) => ({ mid: member.memberMid, name: cleanName(member.name || member.memberMid) || member.memberMid })),
+      }));
+    } catch (error) { if (!this.closed) this.report(error); return []; }
+  }
+
+  /** The state with the capability rules of one community chat added. The shared state view holds Talk rules only. */
+  private async withCommunityRules(state: PermissionState, chatId: string): Promise<PermissionState> {
+    const rules = await this.repository.getCommunityRules?.(chatId) ?? [];
+    return { ...state, rules: [...state.rules, ...rules.map((rule) => ({ subject: { kind: 'USER' as const, mid: rule.mid },
+      chatType: 'community' as unknown as 'group', chatId, permission: rule.permission, effect: rule.effect, version: rule.version }))] };
+  }
+
+  /** The approved ACP bots; none when the service is missing. A read failure throws, so each caller decides how to report it. */
+  private async approvedBots(): Promise<Awaited<ReturnType<PermissionAcpBots['listApprovedBots']>>> {
+    const service = this.acpBots?.();
+    if (!service || this.closed) return [];
+    return service.listApprovedBots();
+  }
+
+  /** Reports a failure through onDiagnostic. The reply behavior stays authoritative, so a listener failure is ignored. */
+  private report(error: unknown): void {
+    try { this.onDiagnostic?.(diagnosticFailure('database', 'persist', error)); } catch { /* Reply behavior remains authoritative. */ }
   }
 
   /** Loads the member set of each group or room of the state (or only of `only`). A missing option or a failed lookup gives an empty set. */
@@ -260,7 +318,7 @@ export class PermissionCommandService {
     if (isCommand(text)) return { kind: 'list' };
     const pending = this.pending.get(keyOf(envelope));
     if (!pending || !pending.armed) return null;
-    const numbered = pending.stage !== 'confirm' && pending.stage !== 'capConfirm';
+    const numbered = pending.stage !== 'confirm' && pending.stage !== 'capConfirm' && pending.stage !== 'botConfirm';
     if (pending.expiresAt <= this.now()) {
       // A numbers-only reply soon after expiry gets the expiry notice instead of reaching the Agent.
       return numbered && this.now() - pending.expiresAt <= EXPIRED_NOTICE_MS && !text.startsWith('/') && envelope.mentionIds.length === 0
@@ -274,8 +332,9 @@ export class PermissionCommandService {
   }
 
   /** The parsed reply of a numbered stage, or null when it is invalid there. */
-  private parse(pending: ChoosePending | TargetPending | PersonPending | CapsPending | ConfirmPending | CapConfirmPending, text: string): Selection | null {
+  private parse(pending: ChoosePending | TargetPending | PersonPending | CapsPending | BotPending | ConfirmPending | CapConfirmPending | BotConfirmPending, text: string): Selection | null {
     if (pending.stage === 'choose') return parseSelection(text, levels.length, [], false);
+    if (pending.stage === 'bot') return parseSelection(text, pending.items.length, [], true);
     if (pending.stage === 'target') return parseSelection(text, pending.targets.length + 1, ['', ...pending.targets.map((entry) => entry.kind === 'group' ? entry.title : entry.name)], false);
     if (pending.stage === 'person') return parseSelection(text, pending.people.length, pending.people.map((person) => person.name), true);
     if (pending.stage === 'caps') return parseSelection(text, pending.values.length, [], true);
@@ -285,7 +344,8 @@ export class PermissionCommandService {
   /** The highest number of the stage's list, for the invalid reply. */
   private optionCount(pending: Pending): number {
     return pending.stage === 'choose' ? levels.length : pending.stage === 'target' ? pending.targets.length + 1
-      : pending.stage === 'person' ? pending.people.length : pending.stage === 'caps' ? pending.values.length : 1;
+      : pending.stage === 'person' ? pending.people.length : pending.stage === 'caps' ? pending.values.length
+      : pending.stage === 'bot' ? pending.items.length : 1;
   }
 
   /**
@@ -406,7 +466,7 @@ export class PermissionCommandService {
       }
       pending.expiresAt = this.now() + PENDING_TTL_MS;
       const echo = (envelope.text ?? '').replace(/\s+/g, ' ').trim().slice(0, INVALID_ECHO_LIMIT);
-      await this.reply(envelope, linePrompt(this.locale, pending.stage === 'person' || pending.stage === 'caps' ? 'permissionInvalidReply' : 'permissionInvalidReplyOne',
+      await this.reply(envelope, linePrompt(this.locale, pending.stage === 'person' || pending.stage === 'caps' || pending.stage === 'bot' ? 'permissionInvalidReply' : 'permissionInvalidReplyOne',
         { name: echo, text: String(this.optionCount(pending)) }));
       return;
     }
@@ -421,11 +481,19 @@ export class PermissionCommandService {
         if (!this.current(key, pending)) return;
         const members = await this.loadMembers(envelope.accountId, state);
         if (!this.current(key, pending)) return;
-        const groups = groupsOf(state, members).map((group): TargetEntry => ({ kind: 'group', ...group }));
+        const communities = await this.communitiesOf(envelope.accountId);
+        if (!this.current(key, pending)) return;
+        const groups = [...groupsOf(state, members), ...communities.map((community) => community.ref)].map((group): TargetEntry => ({ kind: 'group', ...group }));
         const persons = personalOf(state).map((person): TargetEntry => ({ kind: 'person', ...person }));
-        const rows = [...groups, ...persons];
+        // A failed bot read leaves the bots out of the list; the groups and persons still work.
+        let bots: Awaited<ReturnType<PermissionCommandService['approvedBots']>> = [];
+        try { bots = await this.approvedBots(); } catch (error) { if (!this.closed) this.report(error); }
+        if (!this.current(key, pending)) return;
+        const botRows = bots.map((bot): TargetEntry => ({ kind: 'bot', botId: bot.botId, name: cleanName(bot.name) || bot.name }));
+        const rows = [...groups, ...persons, ...botRows];
         const list = this.numberedList(linePrompt(this.locale, 'permissionTargetHeader'), [`1. ${linePrompt(this.locale, 'permissionTargetLevel')}`],
-          rows.map((row) => row.kind === 'group' ? `${linePrompt(this.locale, 'permissionTargetGroup')} ${row.title}`
+          rows.map((row) => row.kind === 'group' ? `${linePrompt(this.locale, row.chatType === 'community' ? 'permissionTargetCommunity' : 'permissionTargetGroup')} ${row.title}`
+            : row.kind === 'bot' ? `${linePrompt(this.locale, 'permissionTargetBot')} ${row.name}`
             : `${linePrompt(this.locale, 'permissionTargetPerson')} ${row.name}`), 2);
         pending.targets = rows.slice(0, list.shown);
         await this.prompt(key, pending, envelope, list.text);
@@ -438,6 +506,12 @@ export class PermissionCommandService {
       if (pending.stage === 'target') { await this.pickTarget(key, envelope, pending, text); return; }
       if (pending.stage === 'person') { await this.pickPerson(key, envelope, pending, text); return; }
       if (pending.stage === 'caps') { await this.pickCapabilities(key, envelope, pending, text); return; }
+      if (pending.stage === 'bot') { await this.pickBotItems(key, envelope, pending, text); return; }
+      if (pending.stage === 'botConfirm') {
+        if (!isConfirmation(text)) { await this.reply(envelope, linePrompt(this.locale, 'permissionCancelled')); return; }
+        await this.applyBot(key, envelope, pending.bot, pending.items, pending.hiddenScopes, pending.toggled, pending.changed);
+        return;
+      }
       if (pending.stage === 'capConfirm') {
         if (!isConfirmation(text)) { await this.reply(envelope, linePrompt(this.locale, 'permissionCancelled')); return; }
         await this.applyToggles(key, envelope, pending.subjects, pending.toggles, pending.changed);
@@ -520,11 +594,23 @@ export class PermissionCommandService {
     if (index === 0) { await this.startLevels(key, envelope); return; }
     const entry = pending.targets[index - 1];
     if (!entry) { await this.reply(envelope, linePrompt(this.locale, 'permissionStale')); return; }
+    if (entry.kind === 'bot') {
+      const bot = (await this.approvedBots()).find((item) => item.botId === entry.botId);
+      if (!bot) { await this.reply(envelope, linePrompt(this.locale, 'permissionStale')); return; }
+      await this.showBot(key, envelope, bot, 0, '');
+      return;
+    }
     const state = await this.readState(envelope.accountId);
     if (entry.kind === 'group') {
-      const members = await this.loadMembers(envelope.accountId, state, entry);
-      const group = groupsOf(state, members).find((item) => item.chatType === entry.chatType && item.chatId === entry.chatId);
-      const people = group ? peopleOfGroup(state, group, members) : [];
+      let group: GroupRef | undefined, people: PersonRef[];
+      if (entry.chatType === 'community') {
+        const community = (await this.communitiesOf(envelope.accountId)).find((item) => item.ref.chatId === entry.chatId);
+        group = community?.ref; people = community?.people ?? [];
+      } else {
+        const members = await this.loadMembers(envelope.accountId, state, entry);
+        group = groupsOf(state, members).find((item) => item.chatType === entry.chatType && item.chatId === entry.chatId);
+        people = group ? peopleOfGroup(state, group, members) : [];
+      }
       if (!group || !people.length) { await this.reply(envelope, linePrompt(this.locale, 'permissionStale')); return; }
       if (this.closed) return;
       const next = this.create<PersonPending>(key, { stage: 'person', group, people });
@@ -545,9 +631,15 @@ export class PermissionCommandService {
     const chosen = selection ? selection.indexes.map((index) => pending.people[index]) : [];
     if (!chosen.length || chosen.some((person) => !person)) { await this.reply(envelope, linePrompt(this.locale, 'permissionStale')); return; }
     const state = await this.readState(envelope.accountId);
-    const members = await this.loadMembers(envelope.accountId, state, pending.group);
-    const group = groupsOf(state, members).find((item) => item.chatType === pending.group.chatType && item.chatId === pending.group.chatId);
-    const current = group ? peopleOfGroup(state, group, members) : [];
+    let group: GroupRef | undefined, current: PersonRef[];
+    if (pending.group.chatType === 'community') {
+      const community = (await this.communitiesOf(envelope.accountId)).find((item) => item.ref.chatId === pending.group.chatId);
+      group = community?.ref; current = community?.people ?? [];
+    } else {
+      const members = await this.loadMembers(envelope.accountId, state, pending.group);
+      group = groupsOf(state, members).find((item) => item.chatType === pending.group.chatType && item.chatId === pending.group.chatId);
+      current = group ? peopleOfGroup(state, group, members) : [];
+    }
     const people = chosen.map((person) => current.find((item) => item.mid === person!.mid));
     if (!group || people.some((person) => !person)) { await this.reply(envelope, linePrompt(this.locale, 'permissionStale')); return; }
     await this.showCapabilities(key, envelope, state, people.map((person) => ({ ...person!, chatType: group.chatType, chatId: group.chatId, scope: group.title })), 0, '');
@@ -571,16 +663,19 @@ export class PermissionCommandService {
   private async showCapabilities(key: string, envelope: Envelope, state: PermissionState, subjects: CapSubject[], changed: number, prefix: string): Promise<void> {
     if (this.closed) return;
     const first = subjects[0]!;
+    // A community chat has no group admin role: its Primary Admin member is marked in the App.
+    const community = first.chatType === 'community';
+    if (community) state = await this.withCommunityRules(state, first.chatId);
     const perSubject = subjects.map((subject) => {
       const items = capabilityStates(state, subject).map((item) => ({ allowed: item.allowed, version: item.version }));
-      if (subject.chatType !== 'direct') {
+      if (subject.chatType !== 'direct' && !community) {
         const admin = state.groupAdmins.find((item) => item.mid === subject.mid && item.chatType === subject.chatType && item.chatId === subject.chatId);
         items.push({ allowed: !!admin, version: admin?.version ?? 0 });
       }
       return items;
     });
     const labels = dialogueCapabilities.map((entry) => linePrompt(this.locale, capabilityKeys[entry.id as DialogueCapability]));
-    if (first.chatType !== 'direct') labels.push(linePrompt(this.locale, 'permissionCapGroupAdmin'));
+    if (first.chatType !== 'direct' && !community) labels.push(linePrompt(this.locale, 'permissionCapGroupAdmin'));
     const current = labels.map((_, index) => perSubject.map((items) => items[index]!.allowed));
     const values = current.map((row): boolean | null => row.every(Boolean) ? true : row.some(Boolean) ? null : false);
     const versions = labels.map((_, index) => perSubject.map((items) => items[index]!.version));
@@ -629,7 +724,7 @@ export class PermissionCommandService {
         // Defense in depth: no reply can reach the Settings-only capability.
         if (toggle.permission === SETTINGS_ONLY_CAPABILITY) throw new AgentPermissionError('UNKNOWN_PERMISSION', 'This permission can be changed only in Settings.');
         if (toggle.permission === GROUP_ADMIN_TOGGLE) {
-          if (subject.chatType === 'direct') throw new AgentPermissionError('INVALID_CHAT', 'A group admin belongs to a group or room.');
+          if (subject.chatType === 'direct' || subject.chatType === 'community') throw new AgentPermissionError('INVALID_CHAT', 'A group admin belongs to a group or room.');
           await this.repository.setGroupAdmin({ accountId: envelope.accountId, mid: subject.mid, chatType: subject.chatType, chatId: subject.chatId,
             enabled: toggle.effect === 'ALLOW', expectedVersion }, 'line_primary_admin');
           written += 1;
@@ -654,6 +749,90 @@ export class PermissionCommandService {
       return;
     }
     await this.showCapabilities(key, envelope, state, subjects, changedBefore + toggles.length, `${summary}\n\n`);
+  }
+
+  /**
+   * Sends the list of one ACP bot: the MCP tools first, then the nine kinds of tool, numbered in one run. An item that is on carries the marker.
+   * A tool that the bot has and the offered list lacks is listed too, so a save cannot drop it by accident; each name has one row.
+   * The whole text stays inside the safe length. The nine kinds always fit; tool rows that do not fit are left out with a note, are not
+   * numbered and are kept as they are by a write (`hiddenScopes`). A tool name shows with control characters replaced by a space.
+   */
+  private async showBot(key: string, envelope: Envelope, bot: { botId: string; name: string; mcpToolScopes: string[]; permissionAllow: AcpPermissionKind[] },
+    changed: number, prefix: string): Promise<void> {
+    if (this.closed) return;
+    const marker = linePrompt(this.locale, 'permissionBotMarker');
+    const toolIds = [...new Set([...ACP_BOT_OFFERED_TOOL_NAMES, ...bot.mcpToolScopes])];
+    const toolItems = toolIds.map((id): BotItem => ({ group: 'tool', id, label: id.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' '), on: bot.mcpToolScopes.includes(id) }));
+    const kindItems = ACP_PERMISSION_KINDS.map((id): BotItem => ({ group: 'kind', id, label: linePrompt(this.locale, 'permissionBotKind', { code: id }), on: bot.permissionAllow.includes(id) }));
+    const head = `${prefix}${linePrompt(this.locale, 'permissionBotHeader', { name: bot.name })}\n${linePrompt(this.locale, 'permissionBotTools')}\n`;
+    const kindsLabel = `${linePrompt(this.locale, 'permissionBotKinds')}\n`;
+    const reply = linePrompt(this.locale, 'permissionBotReply');
+    // The kind rows are measured with a three-digit number, which is never short.
+    const kindsLength = kindItems.reduce((sum, item) => sum + `000. ${item.label}${marker}`.length + 1, 0);
+    const budget = LIST_TEXT_LIMIT - NOTE_RESERVE - head.length - kindsLabel.length - reply.length - kindsLength;
+    const toolLines: string[] = [];
+    let used = 0;
+    for (const [index, item] of toolItems.entries()) {
+      const line = `${index + 1}. ${item.label}${item.on ? marker : ''}`;
+      if (used + line.length + 1 > budget) break;
+      toolLines.push(line);
+      used += line.length + 1;
+    }
+    const shown = toolItems.slice(0, toolLines.length);
+    const hidden = toolItems.length - shown.length;
+    const shownIds = new Set(shown.map((item) => item.id));
+    const hiddenScopes = [...new Set(bot.mcpToolScopes.filter((name) => !shownIds.has(name)))];
+    const items = [...shown, ...kindItems];
+    const note = hidden > 0 ? `${linePrompt(this.locale, 'permissionTargetTruncated', { name: String(hidden) })}\n` : '';
+    const kindLines = kindItems.map((item, index) => `${shown.length + index + 1}. ${item.label}${item.on ? marker : ''}`);
+    const pending = this.create<BotPending>(key, { stage: 'bot', bot: { botId: bot.botId, name: bot.name }, items, hiddenScopes, changed });
+    await this.prompt(key, pending, envelope, `${head}${toolLines.map((line) => `${line}\n`).join('')}${note}${kindsLabel}${kindLines.join('\n')}\n${reply}`);
+  }
+
+  private async pickBotItems(key: string, envelope: Envelope, pending: BotPending, text: string): Promise<void> {
+    const selection = this.parse(pending, text);
+    if (selection?.kind === 'done') { await this.reply(envelope, linePrompt(this.locale, 'permissionCapDone', { name: String(pending.changed) })); return; }
+    if (!selection) { await this.reply(envelope, linePrompt(this.locale, 'permissionCancelled')); return; }
+    const toggled = selection.indexes;
+    if (toggled.some((index) => !pending.items[index])) { await this.reply(envelope, linePrompt(this.locale, 'permissionStale')); return; }
+    const turningOn = toggled.filter((index) => !pending.items[index]!.on);
+    // Only turning items off applies at once. Turning one on asks first; the whole selection is applied together or not at all.
+    if (!turningOn.length) { await this.applyBot(key, envelope, pending.bot, pending.items, pending.hiddenScopes, toggled, pending.changed); return; }
+    if (this.closed) return;
+    const confirm = this.create<BotConfirmPending>(key, { stage: 'botConfirm', bot: pending.bot, items: pending.items, hiddenScopes: pending.hiddenScopes, toggled, changed: pending.changed });
+    const names = (indexes: number[]) => indexes.map((index) => pending.items[index]!.label).join(linePrompt(this.locale, 'permissionBotItemSep'));
+    await this.prompt(key, confirm, envelope, linePrompt(this.locale, 'permissionBotConfirm',
+      { text: names(turningOn), off: names(toggled.filter((index) => pending.items[index]!.on)) }));
+  }
+
+  /** Applies the toggles through AcpBotService (the settings save path), replies with the change and sends the new list. */
+  private async applyBot(key: string, envelope: Envelope, ref: BotRef, items: BotItem[], hiddenScopes: string[], toggled: number[], changedBefore: number): Promise<void> {
+    const service = this.acpBots?.();
+    // A read failure throws to run(), which answers permissionFailure. Only a bot that is gone or not approved gives permissionStale.
+    const fresh = (await this.approvedBots()).find((bot) => bot.botId === ref.botId);
+    if (!service || !fresh) { await this.reply(envelope, linePrompt(this.locale, 'permissionStale')); return; }
+    // The list that the user saw must still be the stored state; a change in Settings in between asks for a new dialogue.
+    const isOn = (item: BotItem) => item.group === 'tool' ? fresh.mcpToolScopes.includes(item.id) : fresh.permissionAllow.includes(item.id as AcpPermissionKind);
+    const shownIds = new Set(items.filter((item) => item.group === 'tool').map((item) => item.id));
+    const freshHidden = new Set(fresh.mcpToolScopes.filter((name) => !shownIds.has(name)));
+    if (items.some((item) => isOn(item) !== item.on) || freshHidden.size !== hiddenScopes.length || hiddenScopes.some((name) => !freshHidden.has(name))) {
+      await this.reply(envelope, linePrompt(this.locale, 'permissionConflict'));
+      return;
+    }
+    const next = items.map((item, index) => toggled.includes(index) ? !item.on : item.on);
+    const mcpToolScopes = [...items.flatMap((item, index) => item.group === 'tool' && next[index] ? [item.id] : []), ...hiddenScopes];
+    const permissionAllow = ACP_PERMISSION_KINDS.filter((kind) => items.some((item, index) => item.group === 'kind' && item.id === kind && next[index]));
+    if (this.closed) throw new Error('Permission command service closed.');
+    await service.changeAllowances(ref.botId, { mcpToolScopes, permissionAllow });
+    const labels = (on: boolean) => toggled.filter((index) => next[index] === on).map((index) => items[index]!.label).join(linePrompt(this.locale, 'permissionBotItemSep'));
+    const parts = [labels(true) ? linePrompt(this.locale, 'permissionBotOn', { text: labels(true) }) : '',
+      labels(false) ? linePrompt(this.locale, 'permissionBotOff', { text: labels(false) }) : ''].filter(Boolean);
+    const summary = linePrompt(this.locale, 'permissionBotUpdated', { name: ref.name, text: parts.join(linePrompt(this.locale, 'permissionBotPartSep')) });
+    // The change is committed. When the new list cannot be read, the summary is still sent.
+    let updated;
+    try { updated = (await this.approvedBots()).find((bot) => bot.botId === ref.botId); } catch (error) { if (!this.closed) this.report(error); }
+    if (!updated) { await this.reply(envelope, summary); return; }
+    await this.showBot(key, envelope, updated, changedBefore + toggled.length, `${summary}\n\n`);
   }
 
   /** Awaits the repository until it commits or rolls back; a write that commits during close() stays committed. */

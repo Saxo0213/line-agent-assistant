@@ -25,6 +25,7 @@ import {
   ATTACHMENT_STORED_STATUS,
   McpDomainError,
   findSharedAdminChat,
+  isMemberPrincipalId,
   type ExternalSessionRepository,
   type LineSendAuditRow,
   type MessageRepository,
@@ -102,6 +103,8 @@ export const PROVIDER_QUOTA_PRINCIPAL = 'system:provider_quota';
 /** Audit principal of the notice that follows a quoted reply of the Primary Admin to an external session. */
 export const EXTERNAL_SESSION_PRINCIPAL = 'system:external_session';
 export const STARTUP_NOTICE_PRINCIPAL = 'system:startup_notice';
+/** Audit principal of the reply, the tool question and the notices of an ACP bot (docs/architecture/acp-bots.md). */
+export const ACP_BOT_PRINCIPAL = 'system:acp_bot';
 
 export interface SystemTextInput {
   /** Audit `job_id`: the schedule run id (a system message has no Agent job). */
@@ -111,7 +114,9 @@ export interface SystemTextInput {
   /** System forwarding persists one physical part; no markdown splitting is permitted. */
   physicalPart?: boolean;
   /** Audit principal; defaults to the schedule principal. */
-  principalId?: typeof SYSTEM_SCHEDULE_PRINCIPAL | typeof SYSTEM_FORWARD_PRINCIPAL | typeof FREE_MODE_PRINCIPAL | typeof PROJECT_FOLDER_PRINCIPAL | typeof EXTENSION_COMMAND_PRINCIPAL | typeof PROVIDER_QUOTA_PRINCIPAL | typeof EXTERNAL_SESSION_PRINCIPAL | typeof STARTUP_NOTICE_PRINCIPAL;
+  principalId?: typeof SYSTEM_SCHEDULE_PRINCIPAL | typeof SYSTEM_FORWARD_PRINCIPAL | typeof FREE_MODE_PRINCIPAL | typeof PROJECT_FOLDER_PRINCIPAL | typeof EXTENSION_COMMAND_PRINCIPAL | typeof PROVIDER_QUOTA_PRINCIPAL | typeof EXTERNAL_SESSION_PRINCIPAL | typeof STARTUP_NOTICE_PRINCIPAL | typeof ACP_BOT_PRINCIPAL;
+  /** Called with the LINE message id of each part that went out. A failure of the callback never changes the send result. */
+  onMessageSent?: (lineMessageId: string) => Promise<void> | void;
   signal?: AbortSignal;
   /** Rechecked after FIFO wait and immediately before LINE send; false means a safely skipped write. */
   validateBeforeSend?: (binding: WorkerBinding) => Promise<boolean>;
@@ -140,6 +145,8 @@ export interface SendPlan {
   workspacePath: string | null;
   /** Readable project folders of the job's chat at authorization time; only used to check `workspace` file items. */
   projectFolders?: readonly string[];
+  /** A whitelisted member call: every item is a file that must be inside `projectFolders`. The workspace is never used. */
+  memberFilesOnly?: true;
   items: PlannedItem[];
   /** The direct chat has no conversation row yet; the first sent item creates it. */
   createDirectConversation?: boolean;
@@ -149,17 +156,33 @@ export interface SendPlan {
    * `tagOnlyText` is set when no text item carries the tag: the tag goes out first as one extra text message that is not an item.
    */
   session?: { key: string; seq: number; label: string; tagOnlyText?: true; contact?: true };
+  /** System text only: called with the LINE message id of each part that went out (the ACP bot stores them for quote routing). */
+  onMessageSent?: (lineMessageId: string) => Promise<void> | void;
 }
 /** A rejected outcome carries the rows that the caller writes after the transaction commits (finishRejected): the skipped rows, and the denied row when its write in the transaction failed. */
 export type AuthorizeOutcome = { kind: 'rejected'; output: McpSendToTargetOutput; afterCommitRows?: readonly LineSendAuditRow[] } | { kind: 'plan'; plan: SendPlan };
 
+/** Input of the authorize transaction. `ownChat` and `memberSendScope` come from the job row and the resolved principal, never from the tool arguments. */
+export interface AuthorizeInput {
+  jobId: string;
+  principalId: string;
+  rawInput: unknown;
+  accountScope?: readonly string[] | null;
+  /** The chat of the job row. Used for a whitelisted member. */
+  ownChat?: { accountId: string; chatType: string; chatId: string };
+  /** `own_chat_files`: the principal is a whitelisted member (only file items of project folders, only to `ownChat`). */
+  memberSendScope?: 'own_chat_files';
+}
+
 export interface AgentLineSendHandler {
+  /** The project folders of the job's chat that the job may read now (the folders a member may send files from). Used for tools/list. */
+  readableProjectFolders?(jobId: string): Promise<readonly string[]>;
   /** The authorize transaction committed but run() was never reached (for example CONTROL_CHANGED or a cancel after the commit): writes the refusal rows. It never throws. */
   abandonPlan?(plan: SendPlan, cause: 'cancelled' | 'refused'): Promise<void>;
   /** Writes the skipped rows of a rejected outcome after the authorize transaction committed. It never throws. */
   finishRejected?(outcome: Extract<AuthorizeOutcome, { kind: 'rejected' }>): Promise<void>;
   listTargets(client: Queryable, rawInput: unknown, accountScope?: readonly string[] | null): Promise<McpListSendTargetsOutput>;
-  authorize(client: Queryable, input: { jobId: string; principalId: string; rawInput: unknown; accountScope?: readonly string[] | null }): Promise<AuthorizeOutcome>;
+  authorize(client: Queryable, input: AuthorizeInput): Promise<AuthorizeOutcome>;
   run(plan: SendPlan, context: { signal: AbortSignal; isLive(): boolean }): Promise<McpSendToTargetOutput>;
 }
 
@@ -246,6 +269,10 @@ export class AgentLineSendService implements AgentLineSendHandler {
     return this.queue.length > 0 || this.active !== undefined;
   }
 
+  async readableProjectFolders(jobId: string): Promise<readonly string[]> {
+    return await this.options.projectFolders?.(jobId).catch(() => []) ?? [];
+  }
+
   async listTargets(client: Queryable, rawInput: unknown, accountScope?: readonly string[] | null): Promise<McpListSendTargetsOutput> {
     const parsed = McpListSendTargetsInputSchema.safeParse(rawInput);
     if (!parsed.success) throw new McpDomainError('INVALID_INPUT', parsed.error.issues[0]?.message ?? 'Invalid list_send_targets arguments.');
@@ -266,7 +293,7 @@ export class AgentLineSendService implements AgentLineSendHandler {
   }
 
   /** Runs inside the short MCP transaction: principal is already verified; checks the Agent account, target, caps and sources. */
-  async authorize(client: Queryable, input: { jobId: string; principalId: string; rawInput: unknown; accountScope?: readonly string[] | null }): Promise<AuthorizeOutcome> {
+  async authorize(client: Queryable, input: AuthorizeInput): Promise<AuthorizeOutcome> {
     // community and thread are well-formed chat types the Agent may read but never write. They are refused before the account
     // and the chat type are resolved, and they write no agent_line_sends row.
     const raw = input.rawInput as { chatType?: unknown; items?: unknown } | null;
@@ -310,6 +337,18 @@ export class AgentLineSendService implements AgentLineSendHandler {
     const accountId = await messages.findAgentSendAccount(client);
     if (input.accountScope !== undefined && input.accountScope !== null && (!accountId || !input.accountScope.includes(accountId))) return reject(0, 'send_line_unavailable');
     if (!accountId || !await this.options.canWriteLine(accountId)) return reject(0, 'send_line_unavailable');
+    // A whitelisted member (principal chat-scoped or account-scoped) sends project folder files to the chat of its own job and nothing else.
+    // The chat comes from the job row (`ownChat`, set by the repository), never from the tool arguments. A member principal without it has no send.
+    const memberMode = input.memberSendScope === 'own_chat_files' || isMemberPrincipalId(input.principalId);
+    let memberFolders: readonly string[] = [];
+    if (memberMode) {
+      const own = input.ownChat;
+      if (!own || own.accountId !== accountId || own.chatType !== chatType || own.chatId !== chatId) return reject(0, 'send_not_permitted');
+      // The first item is denied and every other item is skipped_after_failure, whatever item kind caused the refusal.
+      if (items.some((item) => item.type !== 'file')) return reject(0, 'send_not_permitted');
+      memberFolders = await this.options.projectFolders?.(input.jobId).catch(() => []) ?? [];
+      if (memberFolders.length === 0) return reject(0, 'send_not_permitted');
+    }
     const target = await messages.getAgentSendTarget(accountId, chatType, chatId, client);
     if (!target) return reject(0, 'send_target_invalid');
     // `session` is valid for an external MCP call to a direct chat: the Primary Admin (tagged) or a contact (docs/design/external-session-contact-reply.md).
@@ -331,7 +370,8 @@ export class AgentLineSendService implements AgentLineSendHandler {
     let workspacePath: string | null = null;
     let projectFolders: readonly string[] = [];
     const hasFile = items.some((item) => item.type === 'file');
-    if (hasFile || (this.options.redactText && items.some((item) => item.type === 'text'))) {
+    if (memberMode) projectFolders = memberFolders;
+    else if (hasFile || (this.options.redactText && items.some((item) => item.type === 'text'))) {
       const job = await client.query<{ workspace_path: string }>('SELECT workspace_path FROM agent_jobs WHERE job_id = $1', [input.jobId]);
       workspacePath = job.rows[0]?.workspace_path ?? await this.options.workspacePath?.() ?? null;
       if (hasFile && workspacePath !== null && this.options.projectFolders) projectFolders = await this.options.projectFolders(input.jobId).catch(() => []);
@@ -342,7 +382,10 @@ export class AgentLineSendService implements AgentLineSendHandler {
       if (input.accountScope !== undefined && input.accountScope !== null && item.type === 'message' && !input.accountScope.includes(item.accountId)) {
         return reject(index, 'send_source_unavailable');
       }
-      const outcome = await this.planItem(client, item, index, workspacePath, input.accountScope, redactText);
+      // A member file item has no workspace: prepare() checks the real path against the project folders only.
+      const outcome: PlannedItem | { code: SendErrorCode } = memberMode && item.type === 'file'
+        ? { index, auditKind: 'file', kind: 'media', mediaKind: 'file', name: path.basename(item.path), source: { type: 'workspace', path: item.path } }
+        : await this.planItem(client, item, index, workspacePath, input.accountScope, redactText);
       if ('code' in outcome) return reject(index, outcome.code);
       if (outcome.kind === 'media' && target.chatType === 'room') return reject(index, 'send_media_unsupported_chat');
       planned.push(outcome);
@@ -364,7 +407,8 @@ export class AgentLineSendService implements AgentLineSendHandler {
         ...(contactSession ? { contact: true as const } : firstText < 0 ? { tagOnlyText: true as const } : {}) };
     }
     return { kind: 'plan', plan: { jobId: input.jobId, principalId: input.principalId, accountId, chatType: target.chatType,
-      chatId: target.chatId, workspacePath, ...(projectFolders.length > 0 ? { projectFolders } : {}), items: planned, ...(target.newDirect ? { createDirectConversation: true } : {}),
+      chatId: target.chatId, workspacePath: memberMode ? null : workspacePath, ...(projectFolders.length > 0 ? { projectFolders } : {}),
+      ...(memberMode ? { memberFilesOnly: true as const } : {}), items: planned, ...(target.newDirect ? { createDirectConversation: true } : {}),
       ...(session ? { session } : {}) } };
   }
 
@@ -437,6 +481,18 @@ export class AgentLineSendService implements AgentLineSendHandler {
           const resolved = await resolveManagedAttachment(this.options.attachmentRoot, item.source.relativePath);
           if (!resolved) return { ok: false, index: item.index, code: unavailable };
           absolutePath = resolved;
+        } else if (plan.memberFilesOnly) {
+          // A member sends a file of a bound project folder only, given by its full path. The work directory is never a source.
+          if (!path.isAbsolute(item.source.path)) return { ok: false, index: item.index, code: unavailable };
+          const real = await realpath(item.source.path);
+          if (projectReals === null) {
+            projectReals = [];
+            for (const folder of plan.projectFolders ?? []) { try { projectReals.push(await realpath(folder)); } catch { /* left out */ } }
+          }
+          if (!projectReals.some((folder) => isInside(folder, real))) return { ok: false, index: item.index, code: unavailable };
+          absolutePath = real;
+          name = path.basename(real);
+          mediaKind = IMAGE_EXTENSIONS.has(path.extname(real).toLowerCase()) ? 'image' : 'file';
         } else {
           workspaceReal ??= await realpath(plan.workspacePath!);
           const real = await realpath(path.resolve(workspaceReal, item.source.path));
@@ -523,7 +579,8 @@ export class AgentLineSendService implements AgentLineSendHandler {
     const target = await messages.getSendTarget(accountId, input.target.chatType, input.target.chatId).catch(() => null);
     if (!target) return deny('send_target_invalid');
     const plan: SendPlan = { jobId: input.runId, principalId, accountId, chatType: target.chatType,
-      chatId: target.chatId, workspacePath: null, items: [{ index: 0, auditKind: 'text', kind: 'text', parts, byteSize }] };
+      chatId: target.chatId, workspacePath: null, items: [{ index: 0, auditKind: 'text', kind: 'text', parts, byteSize }],
+      ...(input.onMessageSent ? { onMessageSent: input.onMessageSent } : {}) };
     const output = await this.run(plan, { signal: input.signal ?? new AbortController().signal, isLive: () => !this.stopping,
       ...(input.validateBeforeSend ? { validateBeforeSend: input.validateBeforeSend } : {}) });
     const result = output.results[0];
@@ -767,6 +824,11 @@ export class AgentLineSendService implements AgentLineSendHandler {
      * the watch of the chat. A failure never changes the result.
      */
     const rememberSessionMessage = async (): Promise<void> => {
+      if (plan.onMessageSent && sentMessageId !== null) {
+        try { await plan.onMessageSent(sentMessageId); }
+        catch { recordSendFault(this.options.audit, { accountId: plan.accountId, jobId: plan.jobId, requestId: randomUUID(), operation: 'sendText' },
+          { source: 'local', outcome: 'failed', code: 'session_write_failed' }); }
+      }
       if (!plan.session || !this.options.sessions || sentMessageId === null) return;
       try {
         await this.options.sessions.recordMessage({ accountId: plan.accountId, lineMessageId: sentMessageId, sessionKey: plan.session.key });

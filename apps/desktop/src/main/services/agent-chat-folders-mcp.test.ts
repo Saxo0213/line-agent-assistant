@@ -16,7 +16,7 @@ const resultOf = (response: Awaited<ReturnType<Rpc>>) =>
 const FOLDER_ID = '22222222-2222-4222-8222-222222222222';
 const DEFAULT_ID = '33333333-3333-4333-8333-333333333333';
 
-function harness(options: { chatFolders?: boolean; deny?: boolean; storage?: AgentChatFolderHandler; scope?: 'full' | 'own_chat'; permissions?: ReturnType<typeof allPermissions> } = {}) {
+function harness(options: { chatFolders?: boolean; deny?: boolean; storage?: AgentChatFolderHandler; scope?: 'full' | 'own_chat'; permissions?: ReturnType<typeof allPermissions>; freeMode?: boolean } = {}) {
   const refusals: Array<string | undefined> = [];
   const status = { defaultFolder: { folderId: DEFAULT_ID, root: 'C:\\default', queued: 0, claimed: 0, completed: 1, failed: 0 },
     folders: [{ folderId: FOLDER_ID, root: 'C:\\invoices', description: 'invoices', queued: 0, claimed: 0, completed: 2, failed: 0 }], waitingClassification: 0, decisions: [] };
@@ -35,7 +35,7 @@ function harness(options: { chatFolders?: boolean; deny?: boolean; storage?: Age
     executeForInternalAgent: async (input: { execute: (context: unknown) => Promise<{ data: unknown; refused?: string }> }) => {
       if (options.deny) throw new McpDomainError('PERMISSION_DENIED', 'no');
       const client = { query: async (sql: string) => sql.includes('FROM agent_jobs')
-        ? { rows: [{ account_id: 'acc', chat_type: 'group', chat_id: 'Cgroup' }] } : { rows: [{}], rowCount: 1 } };
+        ? { rows: [{ account_id: 'acc', chat_type: 'group', chat_id: 'Cgroup', free_mode: options.freeMode ?? false, source_type: 'line' }] } : { rows: [{}], rowCount: 1 } };
       const result = await input.execute({ client, principalId: 'internal:primary_admin:1', authorizedAccountIds: ['acc'], chatFolderScope: options.scope ?? 'full',
         permissions: options.permissions ?? allPermissions('ALLOW') });
       refusals.push(result.refused);
@@ -81,12 +81,25 @@ describe('download folder tools', () => {
     await denied.service.shutdown();
   });
 
-  it('returns the real folder error code of an invalid path', async () => {
+  it('returns the real folder error code of an absolute path (the folder is fixed to 附件)', async () => {
     const storage = new AttachmentStorageService({ repository: {} as never, messages: {} as never, attachmentRoot: 'C:\\attachments' });
     const h = harness({ storage });
-    const response = resultOf(await h.call('add_chat_download_folder', { path: 'relative\\folder', description: 'x' }));
+    const response = resultOf(await h.call('add_chat_download_folder', { path: 'D:\\new', description: 'x' }));
     expect(response.isError).toBe(true);
-    expect(JSON.parse(response.content[0]!.text)).toEqual({ error: { code: 'NOT_ABSOLUTE' } });
+    expect(JSON.parse(response.content[0]!.text)).toEqual({ error: { code: 'FIXED_FOLDER' } });
+    const setDefault = resultOf(await h.call('set_chat_default_download_folder', { path: 'D:\\default' }));
+    expect(JSON.parse(setDefault.content[0]!.text)).toEqual({ error: { code: 'FIXED_FOLDER' } });
+    await h.service.shutdown();
+  });
+
+  it('refuses every action of a free-mode member job', async () => {
+    const h = harness({ freeMode: true, scope: 'own_chat' });
+    const response = resultOf(await h.call('list_chat_download_folders', {}));
+    expect(response.isError).toBe(true);
+    expect(JSON.parse(response.content[0]!.text)).toEqual({ error: { code: 'PERMISSION_DENIED', message: 'This job does not have permission to use this tool.' } });
+    expect(h.refusals).toEqual(['PERMISSION_DENIED']);
+    expect(resultOf(await h.call('add_chat_download_folder', { path: 'a', description: 'x' })).isError).toBe(true);
+    expect(h.storage.addSubfolder).not.toHaveBeenCalled();
     await h.service.shutdown();
   });
 });
@@ -163,19 +176,23 @@ describe('download folder tools for a whitelisted user (own chat)', () => {
       const outside = join(base, 'outside');
       await mkdir(outside);
       const added: string[] = [];
-      const defaultFolder = { accountId: 'acc', chatType: 'group' as const, chatId: 'Cgroup', folderId: DEFAULT_ID, root, description: '', kind: 'default' as const };
+      const defaultFolder = { accountId: 'acc', chatType: 'group' as const, chatId: 'Cgroup', folderId: DEFAULT_ID, root: '', description: '', kind: 'default' as const,
+        placement: 'chat_attachments' as const, relativeRoot: '' };
       const repository = {
+        ensureChatAttachmentsFolder: async () => defaultFolder,
         listFolders: async () => [defaultFolder],
-        addFolder: async (_key: unknown, folderRoot: string) => {
-          added.push(folderRoot);
-          return { folders: [defaultFolder, { ...defaultFolder, folderId: FOLDER_ID, root: folderRoot, kind: 'classified' as const }] };
+        addFolder: async (_key: unknown, relativeRoot: string) => {
+          added.push(join(root, ...relativeRoot.split('/')));
+          const folder = { ...defaultFolder, folderId: FOLDER_ID, kind: 'classified' as const, relativeRoot };
+          return { folder, folders: [defaultFolder, folder] };
         },
       };
-      const service = new AttachmentStorageService({ repository: repository as never, messages: {} as never, attachmentRoot: join(base, 'attachments') });
+      const service = new AttachmentStorageService({ repository: repository as never, messages: {} as never, attachmentRoot: join(base, 'attachments'),
+        chatAttachmentsRoot: async () => root });
       return { base, root, outside, added, service, cleanup: () => rm(base, { recursive: true, force: true }) };
     };
 
-    it('creates a subfolder inside the default folder and saves it', async () => {
+    it('creates a subfolder inside 附件 and saves its relative name', async () => {
       const s = await setup();
       try {
         const result = await s.service.addSubfolder(key, '2026/發票', 'invoices');

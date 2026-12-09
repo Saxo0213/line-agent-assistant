@@ -174,3 +174,16 @@ describe('provider failover rules (CTA port)', () => {
     expect(blockSource(state, { sourceId: 'claude-a', now: 2_000, recoveryAt: 5_000, evidence: 'again' })).toMatchObject({ failureCount: 2, recoveryAt: 5_000 });
   });
 });
+
+describe('provider failover with AGY', () => {
+  it('walks Claude, then Codex, then AGY', () => {
+    const candidates = [candidate('claude', 'claude-a', true), candidate('codex', 'codex-a', true), candidate('agy', 'agy', true)];
+    const sources = new Map<string, SourceFailoverState>();
+    const route = (): RouteDecision => routeNext({ preferredProvider: 'claude', currentSourceId: 'claude-a', candidates,
+      normalizedOrder: ['claude-a', 'codex-a', 'agy'], failover: { sources } });
+    sources.set('claude-a', blocked('claude-a'));
+    expect(route()).toMatchObject({ kind: 'switch_required', sourceId: 'codex-a' });
+    sources.set('codex-a', blocked('codex-a'));
+    expect(route()).toMatchObject({ kind: 'switch_required', sourceId: 'agy' });
+  });
+});

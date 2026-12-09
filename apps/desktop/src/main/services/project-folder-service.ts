@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { win32 } from 'node:path';
-import type { ProjectFolderEntry, ProjectFolderErrorCode, WritableConversationKey } from '@line-agent/contracts';
+import type { ProjectFolderEntry, ProjectFolderErrorCode, TalkConversationKey } from '@line-agent/contracts';
 import { type ProjectFolderMode, type ProjectFolderRepository } from '@line-agent/database';
 import type { SystemTextInput, SystemTextResult } from './agent-line-send-service.js';
 import { systemPrefixed } from './line-prompts.js';
@@ -28,6 +28,7 @@ export const PROJECT_FOLDER_TEXT = {
   unsupportedChars: '路徑含有 Windows 不允許的字元：< > " | ? *',
   usage: '用法：/folder <絕對路徑>（唯讀）、/folder rw <絕對路徑>（讀寫）、/folder（列出）、/folder off [絕對路徑]（解除）',
   failed: '專案資料夾設定失敗，請稍後再試',
+  tempFixed: '下載資料夾已固定為本聊天室資料夾的「附件」',
 } as const;
 
 const REASON_TEXT: Record<ProjectPathReason, string> = {
@@ -61,14 +62,14 @@ export interface ProjectFolderServiceOptions {
   locale?: string;
   /** Evaluated on every bind and every job start. */
   policy: ProjectPathPolicy;
-  secondaryStorage?: { executeFolderCommand(key: WritableConversationKey, actor: string, command: FolderCommand): Promise<string> };
+  secondaryStorage?: { executeFolderCommand(key: TalkConversationKey, actor: string, command: FolderCommand): Promise<string> };
   onError?(error: unknown): void;
 }
 
 /** A bound folder that passed the job-start check: canonical, existing and still an allowed location. */
 export interface ProjectFolderMount { path: string; mode: ProjectFolderMode }
 
-const laneKey = (key: WritableConversationKey): string => JSON.stringify([key.accountId, key.chatType, key.chatId]);
+const laneKey = (key: TalkConversationKey): string => JSON.stringify([key.accountId, key.chatType, key.chatId]);
 const same = (left: string, right: string): boolean => win32.normalize(left).replace(/[\\/]+$/, '').toLowerCase() === win32.normalize(right).replace(/[\\/]+$/, '').toLowerCase();
 
 /**
@@ -80,7 +81,7 @@ export class ProjectFolderService {
 
   constructor(private readonly options: ProjectFolderServiceOptions) {}
 
-  handleCommand(key: WritableConversationKey, actor: string, command: FolderCommand): Promise<void> {
+  handleCommand(key: TalkConversationKey, actor: string, command: FolderCommand): Promise<void> {
     const id = laneKey(key);
     const run = (this.lanes.get(id) ?? Promise.resolve()).then(async () => {
       let reply: string;
@@ -99,7 +100,7 @@ export class ProjectFolderService {
    */
   async resolveMounts(chat: { accountId: string; chatType: string; chatId: string }): Promise<ProjectFolderMount[]> {
     if (chat.chatType !== 'direct' && chat.chatType !== 'group' && chat.chatType !== 'room') return [];
-    const key: WritableConversationKey = { accountId: chat.accountId, chatType: chat.chatType, chatId: chat.chatId };
+    const key: TalkConversationKey = { accountId: chat.accountId, chatType: chat.chatType, chatId: chat.chatId };
     const rows = await this.options.store.list(key);
     const mounts: ProjectFolderMount[] = [];
     for (const row of rows) {
@@ -112,7 +113,7 @@ export class ProjectFolderService {
   }
 
   /** Settings → 資料夾: the folders of one chat. */
-  async listFolders(key: WritableConversationKey): Promise<ProjectFolderEntry[]> {
+  async listFolders(key: TalkConversationKey): Promise<ProjectFolderEntry[]> {
     return (await this.options.store.list(key)).map((row) => ({ path: row.path, mode: row.mode }));
   }
 
@@ -120,7 +121,7 @@ export class ProjectFolderService {
    * Settings → 資料夾: binds a folder, or changes the mode of a bound one. Same path check as `/folder`.
    * It writes the row and the audit row only; it never sends a LINE message.
    */
-  async bindFromSettings(key: WritableConversationKey, path: string, mode: ProjectFolderMode): Promise<{ status: 'created' | 'updated' | 'unchanged'; folder: ProjectFolderEntry }> {
+  async bindFromSettings(key: TalkConversationKey, path: string, mode: ProjectFolderMode): Promise<{ status: 'created' | 'updated' | 'unchanged'; folder: ProjectFolderEntry }> {
     const check = await validateProjectFolderPath(path, this.options.policy);
     if (!check.ok) throw new ProjectFolderUiError(REASON_CODE[check.reason], REASON_TEXT[check.reason]);
     const result = await this.options.store.bind(key, check.path, mode, PROJECT_FOLDER_UI_ACTOR);
@@ -128,11 +129,11 @@ export class ProjectFolderService {
   }
 
   /** Settings → 資料夾: removes the binding only. The folder on disk is not touched. Resolves to false when the path was not bound. */
-  async unbindFromSettings(key: WritableConversationKey, path: string): Promise<boolean> {
+  async unbindFromSettings(key: TalkConversationKey, path: string): Promise<boolean> {
     return this.options.store.unbind(key, path, PROJECT_FOLDER_UI_ACTOR);
   }
 
-  private async execute(key: WritableConversationKey, actor: string, command: FolderCommand): Promise<string> {
+  private async execute(key: TalkConversationKey, actor: string, command: FolderCommand): Promise<string> {
     const store = this.options.store;
     switch (command.action) {
       case 'usage': return PROJECT_FOLDER_TEXT.usage;
@@ -160,11 +161,12 @@ export class ProjectFolderService {
         return PROJECT_FOLDER_TEXT.removed(target.path);
       }
       case 'temp_show': case 'temp_set': case 'temp_off': case 'temp_retry':
-        return this.options.secondaryStorage?.executeFolderCommand(key, actor, command) ?? PROJECT_FOLDER_TEXT.failed;
+        // Every `/folder temp ...` form changes nothing; the download folder is fixed to 附件.
+        return this.options.secondaryStorage?.executeFolderCommand(key, actor, command) ?? PROJECT_FOLDER_TEXT.tempFixed;
     }
   }
 
-  private async notify(key: WritableConversationKey, text: string): Promise<void> {
+  private async notify(key: TalkConversationKey, text: string): Promise<void> {
     try {
       await this.options.sendSystemText({ runId: randomUUID(), principalId: PROJECT_FOLDER_AUDIT_PRINCIPAL,
         target: { accountId: key.accountId, chatType: key.chatType, chatId: key.chatId }, text: systemPrefixed(this.options.locale ?? 'en', text) });

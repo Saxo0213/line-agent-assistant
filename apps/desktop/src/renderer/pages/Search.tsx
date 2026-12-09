@@ -98,13 +98,13 @@ export function Search({ api, accounts, conversations, accountScopeId, onAccount
     <header className="page-header compact"><div><span className="eyebrow">{extraText('archiveSearch')}</span><div className="page-title-row"><h1 tabIndex={-1} ref={headingRef}>{desktopText('searchChatHistory')}</h1><p>{desktopText('searchByAccountTypeDateAndMessageContent')}</p></div></div></header>
     <form className="panel filter-grid" onSubmit={(event) => { event.preventDefault(); if (!searching) runSearch(accountScopeId); }}>
       <div className="search-row-main">
-        <label>{desktopText('messageOrFilename')}<input value={text} onChange={(event) => setText(event.target.value)} /></label>
+        <label className="field">{desktopText('messageOrFilename')}<input value={text} onChange={(event) => setText(event.target.value)} /></label>
         <button type="submit" className="primary" disabled={searching}>{searching ? desktopText('searching') : desktopText('search')}</button>
       </div>
       <div className="search-row-filters">
-        <label>{desktopText('type')}<select value={chatType} onChange={(event) => setChatType(event.target.value)}><option value="">{desktopText('all')}</option><option value="direct">{desktopText('direct')}</option><option value="group">{desktopText('group')}</option><option value="room">{desktopText('room')}</option><option value="community">{desktopText('community')}</option><option value="thread">{desktopText('thread')}</option></select></label>
-        <label>{desktopText('startDate492')}<input type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label>
-        <label>{desktopText('endDate')}<input type="date" value={to} onChange={(event) => setTo(event.target.value)} /></label>
+        <label className="field">{desktopText('type')}<select value={chatType} onChange={(event) => setChatType(event.target.value)}><option value="">{desktopText('all')}</option><option value="direct">{desktopText('direct')}</option><option value="group">{desktopText('group')}</option><option value="room">{desktopText('room')}</option><option value="community">{desktopText('community')}</option><option value="thread">{desktopText('thread')}</option></select></label>
+        <label className="field">{desktopText('startDate492')}<input type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label>
+        <label className="field">{desktopText('endDate')}<input type="date" value={to} onChange={(event) => setTo(event.target.value)} /></label>
         <label className="check"><input type="checkbox" checked={attachments} onChange={(event) => setAttachments(event.target.checked)} />{desktopText('attachmentsOnly')}</label>
       </div>
     </form>

@@ -6,7 +6,7 @@ export const ChatTypeSchema = z.enum(['direct', 'group', 'room', 'community', 't
 export type ChatType = z.infer<typeof ChatTypeSchema>;
 
 /** Categories that the current LINE transport can address for operations. */
-export const WritableChatTypeSchema = z.enum(['direct', 'group', 'room']);
+export const WritableChatTypeSchema = z.enum(['direct', 'group', 'room', 'community']);
 export type WritableChatType = z.infer<typeof WritableChatTypeSchema>;
 export function isWritableChatType(value: ChatType): value is WritableChatType {
   return WritableChatTypeSchema.safeParse(value).success;
@@ -37,6 +37,23 @@ export const WritableConversationKeySchema = z.strictObject({
   chatId: IdSchema,
 });
 export type WritableConversationKey = z.infer<typeof WritableConversationKeySchema>;
+
+/**
+ * Talk conversations only (direct, group, room). IPC requests of Talk-only actions use this key, so a community key fails
+ * the schema. C3 lifts it per action when the UI supports a community.
+ */
+export const TalkChatTypeSchema = z.enum(['direct', 'group', 'room']);
+export type TalkChatType = z.infer<typeof TalkChatTypeSchema>;
+/** True for direct, group and room. False for community and thread: the explicit Talk-only check. */
+export function isTalkChatType(value: ChatType): value is TalkChatType {
+  return value === 'direct' || value === 'group' || value === 'room';
+}
+export const TalkConversationKeySchema = z.strictObject({
+  accountId: IdSchema,
+  chatType: TalkChatTypeSchema,
+  chatId: IdSchema,
+});
+export type TalkConversationKey = z.infer<typeof TalkConversationKeySchema>;
 
 export const ArchiveConversationKeySchema = ConversationKeySchema;
 export type ArchiveConversationKey = z.infer<typeof ArchiveConversationKeySchema>;

@@ -11,7 +11,8 @@ const TASKS_TODOS_FOLDERS_REQUEST_TYPE_LIST = [
   'getChatWorkNotes', 'getChatWorkNoteVersion', 'saveChatWorkNote',
   'listAgentTasks', 'getAgentTask',
   'listTodos', 'addTodo', 'updateTodo', 'setTodoPinned', 'getTodoOpenCount', 'getTodoAutoCapture', 'setTodoAutoCapture',
-  'listChatExtraFolders', 'addChatExtraFolder', 'removeChatExtraFolder', 'setDefaultChatExtraFolder',
+  'getTodoJudgeSettings', 'setTodoJudgeSettings',
+  'listChatExtraFolders', 'addChatExtraFolder', 'removeChatExtraFolder',
   'setChatExtraFolderDescription', 'retryChatExtraFolders', 'openChatExtraFolder',
   'listProjectFolders', 'chooseProjectFolder', 'bindProjectFolder', 'unbindProjectFolder',
 ] as const;
@@ -31,7 +32,7 @@ export interface TasksTodosFoldersDispatchDeps {
   chatFolders: Pick<ChatFolderService, 'resolve' | 'stats'>;
   chatNotes: Pick<ChatNotesService, 'view' | 'version' | 'write'>;
   agentTaskView: Pick<AgentTaskRepository, 'listTasks' | 'getTaskByNumber' | 'listNotes' | 'openAsks' | 'listTriggers' | 'listRecentEvents'>;
-  todoRepository: Pick<TodoRepository, 'page' | 'add' | 'update' | 'setPinned' | 'openCount' | 'getAutoCapture' | 'setAutoCapture'>;
+  todoRepository: Pick<TodoRepository, 'page' | 'add' | 'update' | 'setPinned' | 'openCount' | 'getAutoCapture' | 'setAutoCapture' | 'getJudgeSettings' | 'setJudgeSettings'>;
   attachmentStorageService: Pick<AttachmentStorageService, 'getStatus' | 'retryFailed' | 'removeFolder' | 'setDefaultFolder' | 'setFolderDescription' | 'addFolder' | 'getFolderRoot'>;
   /** A getter: the service is set after the facade is built. */
   projectFolders: () => ProjectFolderService | undefined;
@@ -41,7 +42,6 @@ export interface TasksTodosFoldersDispatchDeps {
     openAttachmentPath?: (file: string) => Promise<string>;
     openFolderPath?: (folder: string) => Promise<string>;
     chooseProjectFolder?: () => Promise<string | null>;
-    chooseChatExtraFolder?: () => Promise<string | null>;
   };
   failure: (requestId: string, code: string, message: string) => IpcResult;
 }
@@ -140,8 +140,13 @@ export async function handleTasksTodosFoldersRequest(request: TasksTodosFoldersR
     await todoRepository.setAutoCapture(request.enabled);
     return { type: request.type, requestId, ok: true, enabled: request.enabled };
   }
+  if (request.type === 'getTodoJudgeSettings') return { type: request.type, requestId, ok: true, settings: await todoRepository.getJudgeSettings() };
+  if (request.type === 'setTodoJudgeSettings') {
+    // The request schema validated the settings already; the repository validates again before it stores them.
+    return { type: request.type, requestId, ok: true, settings: await todoRepository.setJudgeSettings(request.settings) };
+  }
   if (request.type === 'listChatExtraFolders' || request.type === 'addChatExtraFolder' || request.type === 'removeChatExtraFolder'
-    || request.type === 'setDefaultChatExtraFolder' || request.type === 'setChatExtraFolderDescription' || request.type === 'retryChatExtraFolders'
+    || request.type === 'setChatExtraFolderDescription' || request.type === 'retryChatExtraFolders'
     || request.type === 'openChatExtraFolder') {
     // The extra folders of one chat. The fixed attachment location never changes; a change here only adds or removes a copy target.
     const key = { accountId: request.accountId, chatType: request.chatType, chatId: request.chatId };
@@ -149,16 +154,10 @@ export async function handleTasksTodosFoldersRequest(request: TasksTodosFoldersR
     if (request.type === 'listChatExtraFolders') return { type: request.type, requestId, ok: true, status: await attachmentStorageService.getStatus(key) };
     if (request.type === 'retryChatExtraFolders') return { type: request.type, requestId, ok: true, count: await attachmentStorageService.retryFailed(key) };
     if (request.type === 'removeChatExtraFolder') return { type: request.type, requestId, ok: true, result: folderResult(await attachmentStorageService.removeFolder(key, request.folderId)) };
-    if (request.type === 'setDefaultChatExtraFolder') {
-      if (!options.chooseChatExtraFolder) return failure(requestId, 'CHAT_EXTRA_FOLDER_PICKER_UNAVAILABLE', '此環境無法開啟資料夾選擇視窗。');
-      const chosen = await options.chooseChatExtraFolder();
-      return { type: request.type, requestId, ok: true, result: chosen === null ? null : folderResult(await attachmentStorageService.setDefaultFolder(key, chosen)) };
-    }
     if (request.type === 'setChatExtraFolderDescription') return { type: request.type, requestId, ok: true, result: folderResult(await attachmentStorageService.setFolderDescription(key, request.folderId, request.description)) };
     if (request.type === 'addChatExtraFolder') {
-      if (!options.chooseChatExtraFolder) return failure(requestId, 'CHAT_EXTRA_FOLDER_PICKER_UNAVAILABLE', '此環境無法開啟資料夾選擇視窗。');
-      const chosen = await options.chooseChatExtraFolder();
-      return { type: request.type, requestId, ok: true, result: chosen === null ? null : folderResult(await attachmentStorageService.addFolder(key, chosen)) };
+      // A name inside 附件; no folder picker opens.
+      return { type: request.type, requestId, ok: true, result: folderResult(await attachmentStorageService.addFolder(key, request.name, request.description)) };
     }
     const open = options.openFolderPath ?? options.openAttachmentPath;
     const root = await attachmentStorageService.getFolderRoot(key, request.folderId);

@@ -137,7 +137,10 @@ function redactValue(value: unknown, mask: (text: string) => string): unknown {
   return value;
 }
 
-type Entry = { section: 'audit' | 'attachment'; time: number; order: number; row: unknown; size: number };
+type Entry = { section: 'audit' | 'attachment'; action: string; time: number; order: number; row: unknown; size: number };
+
+/** The group name of the attachment rows in `meta.dropped`. */
+const ATTACHMENT_GROUP = 'attachments';
 
 /** The bytes one row takes inside the array of the file (2-space indent, nested two levels, plus the comma and the line end). */
 function rowBytes(row: unknown): number {
@@ -147,7 +150,8 @@ function rowBytes(row: unknown): number {
 
 /**
  * Builds the export file: `meta`, `audit_logs` and `attachments`, oldest first. Every string value is masked.
- * When the file is too large, the oldest rows (of both lists) are dropped.
+ * When the file is too large, the oldest row of the action with the most rows is dropped, again and again, until the file fits.
+ * `meta.dropped` lists each action that lost rows.
  */
 export function buildLogExport(input: LogExportInput): LogExportResult {
   const end = input.now.getTime();
@@ -159,13 +163,13 @@ export function buildLogExport(input: LogExportInput): LogExportResult {
   const auditEntries: Entry[] = [];
   const attachmentEntries: Entry[] = [];
   for (const row of input.auditRows) {
-    const entry: Entry = { section: 'audit', time: Date.parse(row.createdAt), order: entries.length,
+    const entry: Entry = { section: 'audit', action: String(row.action), time: Date.parse(row.createdAt), order: entries.length,
       row: redactValue({ created_at: row.createdAt, action: row.action, actor: row.actor, details: row.details }, mask), size: 0 };
     entry.size = rowBytes(entry.row);
     entries.push(entry); auditEntries.push(entry);
   }
   for (const row of input.attachmentRows) {
-    const entry: Entry = { section: 'attachment', time: Date.parse(row.updatedAt), order: entries.length,
+    const entry: Entry = { section: 'attachment', action: ATTACHMENT_GROUP, time: Date.parse(row.updatedAt), order: entries.length,
       row: redactValue({ attachment_id: row.attachmentId, kind: row.kind, status: row.status, retry_count: row.retryCount, error: row.error,
         retry_after: row.retryAfter, created_at: row.createdAt, updated_at: row.updatedAt }, mask), size: 0 };
     entry.size = rowBytes(entry.row);
@@ -173,31 +177,89 @@ export function buildLogExport(input: LogExportInput): LogExportResult {
   }
 
   const maxBytes = input.maxBytes ?? LOG_MAX_BYTES;
-  const budget = Math.max(0, maxBytes - HEADER_RESERVE_BYTES);
-  // Keep the newest rows first until the budget ends.
-  const newestFirst = [...entries].sort((a, b) => (Number.isFinite(b.time) ? b.time : 0) - (Number.isFinite(a.time) ? a.time : 0) || b.order - a.order);
-  const kept = new Set<Entry>();
-  let used = 0;
-  let full = false;
-  for (const entry of newestFirst) {
-    if (full || used + entry.size > budget) { full = true; continue; }
-    used += entry.size;
-    kept.add(entry);
+  let budget = Math.max(0, maxBytes - HEADER_RESERVE_BYTES);
+  // Group the rows by action (the attachment rows form one group). Each group is oldest first.
+  type Group = { action: string; rows: Entry[]; head: number };
+  const groups = new Map<string, Group>();
+  for (const entry of entries) {
+    const action = entry.section === 'attachment' ? ATTACHMENT_GROUP : entry.action;
+    let group = groups.get(action);
+    if (!group) { group = { action, rows: [], head: 0 }; groups.set(action, group); }
+    group.rows.push(entry);
   }
-  const truncated = kept.size < entries.length;
-  const oldestKept = [...kept].reduce((min, entry) => (Number.isFinite(entry.time) ? Math.min(min, entry.time) : min), end);
+  const timeOf = (entry: Entry): number => (Number.isFinite(entry.time) ? entry.time : 0);
+  for (const group of groups.values()) group.rows.sort((a, b) => timeOf(a) - timeOf(b) || a.order - b.order);
 
-  const file = {
-    meta: {
-      appVersion: input.appVersion, packaged: input.packaged, minutes: input.minutes,
-      from: new Date(start).toISOString(), to: input.now.toISOString(),
-      auditRows: auditEntries.length, attachmentRows: attachmentEntries.length,
-      truncated, ...(truncated ? { keptFrom: new Date(oldestKept).toISOString() } : {}),
-    },
-    audit_logs: auditEntries.filter((entry) => kept.has(entry)).map((entry) => entry.row),
-    attachments: attachmentEntries.filter((entry) => kept.has(entry)).map((entry) => entry.row),
+  // Max-heap of the groups that still have rows. The key is the remaining row count. Equal counts: the smaller action name is first.
+  const remaining = (group: Group): number => group.rows.length - group.head;
+  const before = (a: Group, b: Group): boolean => remaining(a) > remaining(b) || (remaining(a) === remaining(b) && a.action < b.action);
+  const heap: Group[] = [...groups.values()];
+  const siftDown = (from: number): void => {
+    let i = from;
+    for (;;) {
+      const left = 2 * i + 1;
+      const right = left + 1;
+      let top = i;
+      if (left < heap.length && before(heap[left]!, heap[top]!)) top = left;
+      if (right < heap.length && before(heap[right]!, heap[top]!)) top = right;
+      if (top === i) return;
+      [heap[i], heap[top]] = [heap[top]!, heap[i]!];
+      i = top;
+    }
   };
-  const text = JSON.stringify(file, null, 2) + '\n';
-  return { fileName: logFileName(input.now, input.minutes), text, bytes: Buffer.byteLength(text), auditRows: auditEntries.length,
-    attachmentRows: attachmentEntries.length, truncated, redactions };
+  for (let i = (heap.length >> 1) - 1; i >= 0; i -= 1) siftDown(i);
+
+  /** An upper bound of the bytes of one `meta.dropped` entry (the longest ISO time, the most digits, indent of four levels). */
+  const droppedEntryBytes = (group: Group): number => {
+    const text = JSON.stringify({ action: group.action, deleted: group.rows.length, earliestKept: '0000-00-00T00:00:00.000Z' }, null, 2);
+    return Buffer.byteLength(text) + (text.split('\n').length * 6) + 2;
+  };
+
+  let used = entries.reduce((sum, entry) => sum + entry.size, 0);
+  const kept = new Set<Entry>(entries);
+  /** Drops the oldest row of the group with the most rows, again and again, until `used` is not more than `limit`. */
+  const trim = (limit: number): void => {
+    while (used > limit && heap.length > 0) {
+      const largest = heap[0]!;
+      const removed = largest.rows[largest.head]!;
+      if (largest.head === 0) used += droppedEntryBytes(largest);
+      largest.head += 1;
+      used -= removed.size;
+      kept.delete(removed);
+      if (remaining(largest) === 0) { const last = heap.pop()!; if (heap.length > 0) { heap[0] = last; siftDown(0); } } else siftDown(0);
+    }
+  };
+
+  const build = (): { text: string; truncated: boolean } => {
+    const truncated = kept.size < entries.length;
+    const dropped = [...groups.values()].filter((group) => group.head > 0).map((group) => {
+      const first = group.rows[group.head];
+      return { action: group.action, deleted: group.head,
+        earliestKept: first && Number.isFinite(first.time) ? new Date(first.time).toISOString() : null };
+    });
+    const file = {
+      meta: {
+        appVersion: input.appVersion, packaged: input.packaged, minutes: input.minutes,
+        from: new Date(start).toISOString(), to: input.now.toISOString(),
+        auditRows: auditEntries.length, attachmentRows: attachmentEntries.length,
+        truncated, ...(truncated ? { dropped } : {}),
+      },
+      audit_logs: auditEntries.filter((entry) => kept.has(entry)).map((entry) => entry.row),
+      attachments: attachmentEntries.filter((entry) => kept.has(entry)).map((entry) => entry.row),
+    };
+    return { text: JSON.stringify(file, null, 2) + '\n', truncated };
+  };
+
+  trim(budget);
+  let built = build();
+  let bytes = Buffer.byteLength(built.text);
+  // The estimate can be too low. Lower the budget by the excess and drop more rows. Each pass drops at least one row, so the loop ends.
+  while (bytes > maxBytes && heap.length > 0) {
+    budget = used - (bytes - maxBytes);
+    trim(budget);
+    built = build();
+    bytes = Buffer.byteLength(built.text);
+  }
+  return { fileName: logFileName(input.now, input.minutes), text: built.text, bytes, auditRows: auditEntries.length,
+    attachmentRows: attachmentEntries.length, truncated: built.truncated, redactions };
 }

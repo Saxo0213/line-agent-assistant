@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FakeLineTransport } from './fake-transport.js';
-import { LineWorkerLoop, type SquareSyncResult } from './worker-loop.js';
+import { LineWorkerLoop, type SquareChatInfo, type SquareSyncResult } from './worker-loop.js';
 import { LineSquareRejection } from './line-server-error.js';
 
 const binding = { accountId: 'account-A', workerInstanceId: 'worker-1', controlEpoch: 7 };
@@ -30,11 +30,14 @@ class SquareFakeTransport extends FakeLineTransport {
     if (next instanceof Error) throw next;
     return next;
   }
-  async getSquareChatTitle(chatId: string): Promise<string | null> {
+  async getSquareChatTitle(chatId: string): Promise<SquareChatInfo> {
     this.titleCalls.push(chatId);
     if (this.titleError) throw this.titleError;
-    return chatId === CHAT_1 ? 'Chat One' : null;
+    return chatId === CHAT_1
+      ? { title: this.nameless ? null : 'Chat One', squareMid: `s${'a'.repeat(32)}`, ownMemberMid: `p${'b'.repeat(32)}` }
+      : { title: null, squareMid: null, ownMemberMid: null };
   }
+  nameless = false;
   lastSquareHttpStatus(): number | null { return this.httpStatus; }
 }
 
@@ -70,6 +73,15 @@ describe('community receive step', () => {
     expect(events.filter((event) => event.type === 'error' && event.diagnostic?.detail === 'square_receive_skipped:phone_not_registered')).toHaveLength(1);
   });
 
+  it('keeps the community id and own member id of a chat that LINE gives no name', async () => {
+    vi.useFakeTimers();
+    const { transport, batches, advance } = await setup();
+    transport.nameless = true;
+    transport.queue.push(page([squareEvent(CHAT_1, '1')], 'T1'));
+    await advance(1_000);
+    expect(batches()[0].titles).toEqual([{ chatId: CHAT_1, squareMid: `s${'a'.repeat(32)}`, ownMemberMid: `p${'b'.repeat(32)}` }]);
+  });
+
   it('fetches without a token on the first run, emits one batch with titles and waits for the ack', async () => {
     vi.useFakeTimers();
     const { transport, batches, advance, ack } = await setup();
@@ -78,7 +90,8 @@ describe('community receive step', () => {
     expect(transport.squareCalls).toEqual([{}]);
     expect(batches()).toHaveLength(1);
     const batch = batches()[0];
-    expect(batch).toMatchObject({ tokenBefore: null, tokenAfter: 'T1', titles: [{ chatId: CHAT_1, title: 'Chat One' }] });
+    expect(batch).toMatchObject({ tokenBefore: null, tokenAfter: 'T1', titles: [{ chatId: CHAT_1, title: 'Chat One',
+      squareMid: `s${'a'.repeat(32)}`, ownMemberMid: `p${'b'.repeat(32)}` }] });
     expect(batch.envelopes.map((item: any) => item.messageId)).toEqual(['1', '2', '3']);
     expect(transport.titleCalls).toEqual([CHAT_1, CHAT_2]);
     // No fetch while the batch waits; the same batch goes again, with the same id.

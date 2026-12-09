@@ -13,6 +13,7 @@ export async function lockAndCheckAgentAuthorization(
   client: PoolClient, accountId: string, chatType: ConversationKey['chatType'], chatId: string, senderId: string,
   authorization: AgentAdmissionAuthorization,
 ): Promise<boolean> {
+  if (chatType === 'community') return lockAndCheckCommunityAuthorization(client, accountId, chatId, senderId, authorization);
   // The lock keys match friend-whitelist-repository.ts: a grant of the Agent role has no account in its key.
   const locks = [grantLockKey(senderId)];
   if (chatType !== 'direct') locks.push(grantChatLockKey(senderId, chatType, chatId));
@@ -32,6 +33,45 @@ export async function lockAndCheckAgentAuthorization(
   if (direct.rowCount !== 1) return false;
   // A group or room needs no activation: the whitelist grant alone authorizes the sender.
   return chatType !== 'direct' || direct.rows[0]!.scope_kind === 'ACCOUNT';
+}
+
+/**
+ * The community half of the predicate above. The sender is a Square member (p...), so no whitelist grant applies: the ACTIVE row of
+ * community_member_grants for the community of the chat, with the grant id and version that the job holds, must still exist.
+ * FOR SHARE blocks a concurrent change of that row until the caller's transaction ends.
+ */
+async function lockAndCheckCommunityAuthorization(
+  client: PoolClient, accountId: string, chatId: string, senderId: string, authorization: AgentAdmissionAuthorization,
+): Promise<boolean> {
+  const grant = await client.query(
+    `SELECT 1 FROM conversations c
+     JOIN line_accounts a ON a.account_id = c.account_id AND a.product_role = 'AGENT'
+     JOIN community_member_grants g ON g.account_id = c.account_id AND g.square_mid = c.native_metadata->>'communityId'
+       AND g.member_mid = $3
+     WHERE c.account_id = $1 AND c.chat_type = 'community' AND c.chat_id = $2
+       AND g.grant_id = $4 AND g.version = $5 AND g.status = 'ACTIVE' AND g.level = 'AGENT_USE'
+     FOR SHARE OF g`,
+    [accountId, chatId, senderId, authorization.directGrantId, authorization.directGrantVersion]);
+  return grant.rowCount === 1;
+}
+
+/**
+ * True when the ACTIVE grant of a member in a community chat has the role PRIMARY_ADMIN. Locks the grant row FOR SHARE.
+ * The admission of a Primary Admin job of a community uses it in place of the account_administrators check.
+ */
+export async function lockAndCheckCommunityPrimaryAdmin(
+  client: PoolClient, accountId: string, chatId: string, memberMid: string,
+): Promise<boolean> {
+  const grant = await client.query(
+    `SELECT 1 FROM conversations c
+     JOIN line_accounts a ON a.account_id = c.account_id AND a.product_role = 'AGENT'
+     JOIN community_member_grants g ON g.account_id = c.account_id AND g.square_mid = c.native_metadata->>'communityId'
+       AND g.member_mid = $3
+     WHERE c.account_id = $1 AND c.chat_type = 'community' AND c.chat_id = $2
+       AND g.role = 'PRIMARY_ADMIN' AND g.status = 'ACTIVE' AND g.level = 'AGENT_USE'
+     FOR SHARE OF g`,
+    [accountId, chatId, memberMid]);
+  return grant.rowCount === 1;
 }
 
 /**

@@ -21,7 +21,7 @@ import type { InternalStagedToolHandler, McpToolDeps } from './types.js';
 
 type ScheduleOutput = { data: unknown } | { error: { code: string; message?: string } };
 
-type ScheduleJob = { scheduledRun: boolean; provider: 'codex' | 'claude'; accountScope: readonly string[] | null | undefined };
+type ScheduleJob = { scheduledRun: boolean; provider: 'codex' | 'claude' | 'agy'; accountScope: readonly string[] | null | undefined };
 
 const notPermitted = { error: { code: 'schedule_not_permitted' } } as const;
 
@@ -48,7 +48,7 @@ export const scheduleHandler: InternalStagedToolHandler<NonNullable<McpServiceOp
   },
   stageInput: ({ name }) => ({ toolName: name as McpInternalToolName }),
   stage: async (_deps, { context }, _handler, { client, accountScope }) => {
-    const row = (await client.query<{ source_type: string; source_request_id: string | null; provider: 'codex' | 'claude' }>(
+    const row = (await client.query<{ source_type: string; source_request_id: string | null; provider: 'codex' | 'claude' | 'agy' }>(
       'SELECT source_type, source_request_id, provider FROM agent_jobs WHERE job_id = $1', [context.jobId])).rows[0];
     return { data: { scheduledRun: row?.source_type === 'schedule' || row?.source_type === 'task' || isScheduledRunRequestId(row?.source_request_id), provider: row?.provider ?? 'claude' as const,
       accountScope }, resultCount: 0 };
@@ -71,9 +71,11 @@ export const scheduleHandler: InternalStagedToolHandler<NonNullable<McpServiceOp
       const parsed = CreateScheduleToolInputSchema.safeParse(rawArguments);
       if (!parsed.success) return invalid(parsed.error);
       const input = parsed.data;
+      // A schedule stores any provider (codex, claude or agy). Without a named provider it takes the provider of the job.
+      const provider = input.provider ?? job.provider;
       const targets = input.targets ?? [];
       const schedule = await handler.create({
-        title: input.title, prompt: input.prompt ?? '', recurrence: scheduleRecurrence(deps, input.recurrence), provider: input.provider ?? job.provider,
+        title: input.title, prompt: input.prompt ?? '', recurrence: scheduleRecurrence(deps, input.recurrence), provider,
         timezone: input.timezone ?? 'Asia/Taipei', targets, task: input.task ?? (targets.length > 0 ? { type: 'summary' } : { type: 'custom' }),
         window: input.window ?? { mode: 'since_last_run' }, delivery: input.delivery ?? { mode: 'primary_admin' }, enabled: input.enabled ?? true,
         jitterMinutes: input.jitterMinutes ?? 0,

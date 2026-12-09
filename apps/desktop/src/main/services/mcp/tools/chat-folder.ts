@@ -63,8 +63,12 @@ export const chatFolderHandler: InternalStagedToolHandler<NonNullable<McpService
     if (!parsed.success) return { data: { kind: 'invalid', message: formatValidationIssues(parsed.error) }, resultCount: 0 };
     const { accountId, chatType, chatId, ...args } = parsed.data as { accountId?: string; chatType?: WritableConversationKey['chatType']; chatId?: string } & Record<string, unknown>;
     // The own chat of the job comes from the durable job row; an Agent room job has no account and no chat.
-    const job = (await client.query<{ account_id: string | null; chat_type: string | null; chat_id: string | null }>(
-      'SELECT account_id, chat_type, chat_id FROM agent_jobs WHERE job_id = $1', [context.jobId])).rows[0];
+    const job = (await client.query<{ account_id: string | null; chat_type: string | null; chat_id: string | null; free_mode: boolean | null; source_type: string | null }>(
+      'SELECT account_id, chat_type, chat_id, free_mode, source_type FROM agent_jobs WHERE job_id = $1', [context.jobId])).rows[0];
+    // A free-mode member job (principal user with FREE_MODE_MEMBER_ID) never reaches 附件: the tool refuses every action.
+    if (job?.source_type === 'line' && job.free_mode === true) {
+      return { data: { kind: 'error', code: 'PERMISSION_DENIED', message: 'This job does not have permission to use this tool.' }, resultCount: 0, refused: 'PERMISSION_DENIED' as const };
+    }
     let key: WritableConversationKey;
     if (authority === 'own_chat') {
       // A member job: listing needs chat_folder.read, every change needs chat_folder.write (re-resolved for this call; absent fails closed).

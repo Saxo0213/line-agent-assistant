@@ -198,7 +198,7 @@ export function isUncRoot(root: string): boolean {
   return !!server && !!share && server !== "." && server !== "?" && !/[\0:*?"<>|]/.test(`${server}${share}`);
 }
 
-function validateRoot(root: string, allowUnc = false): string {
+export function validateRoot(root: string, allowUnc = false): string {
   const windowsNormalized = root.replaceAll("/", "\\");
   const unc = allowUnc && isUncRoot(root);
   if (

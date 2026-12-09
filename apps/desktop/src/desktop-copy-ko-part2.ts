@@ -42,6 +42,7 @@ export const KOREAN_DESKTOP_COPY_PART2 = {
   deny129: '✕ 거부',
   allow130: '✓ 허용',
   logOutOfArg0Cli: '{arg0} CLI에서 로그아웃할까요?',
+  agyLoginInTerminal: '터미널에서 agy를 실행하여 Google 계정으로 로그인하세요.',
   arg0StatusActionCompleted: '{arg0} 상태 작업이 완료되었습니다.',
   arg0StatusActionFailed: '{arg0} 상태 작업에 실패했습니다.',
   recheckArg0: '{arg0} 다시 확인',

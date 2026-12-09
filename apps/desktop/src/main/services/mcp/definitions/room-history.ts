@@ -13,7 +13,7 @@ export const AGENT_ROOM_HISTORY_TOOL_DEFINITION = {
     additionalProperties: false,
     properties: {
       query: { type: 'string', minLength: 1, maxLength: 200, description: 'Keyword. Case-insensitive match against prompts and replies.' },
-      provider: { type: 'string', enum: ['codex', 'claude'] },
+      provider: { type: 'string', enum: ['codex', 'claude', 'agy'] },
       from: { type: 'string', description: 'Start of the window. ISO-8601 datetime with offset.' },
       to: { type: 'string', description: 'End of the window. ISO-8601 datetime with offset.' },
       cursor: { type: 'string', description: 'Take the `nextCursor` of the previous page.' },

@@ -1,6 +1,7 @@
 import {toolApprovalMode,type AgentRunRequest} from '@line-agent/contracts';
 import {claudeToolArguments} from './claude.js';
 import {codexArguments} from './codex.js';
+import {agyRunAccess} from './agy.js';
 
 /** What a run can do with files and commands, read from the final provider configuration of the run. */
 export interface RunAccess {
@@ -23,9 +24,10 @@ const split=(values:readonly string[]):string[]=>values.flatMap(value=>value.spl
  * `request` needs `tools`, `workspacePath` and `extensions`. `mcp` is true when the run has the internal MCP endpoint.
  * `codexPermissionHook` is true when the bridge can start the Codex hook of a member job.
  */
-export function effectiveRunAccess(provider:'claude'|'codex',request:Pick<AgentRunRequest,'tools'|'workspacePath'|'extensions'>,
+export function effectiveRunAccess(provider:'claude'|'codex'|'agy',request:Pick<AgentRunRequest,'tools'|'workspacePath'|'extensions'>,
   options:{mcp:boolean;codexPermissionHook:boolean}):RunAccess {
   const tools=request.tools;
+  if(provider==='agy') return agyRunAccess(tools);
   const level=tools.level ?? (tools.localTools?'workspace_write':'read_only');
   const policy=toolApprovalMode(tools)==='policy';
   if(provider==='codex') {

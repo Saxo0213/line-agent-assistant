@@ -17,12 +17,12 @@ export async function callTaskTool(
 ): Promise<AgentTaskToolResult> {
   const store = deps.options.tasks;
   if (!store) return { error: { code: 'task_not_permitted', message: 'The task tools are not available.' } };
-  let job: { principalId: string; provider: 'codex' | 'claude' };
+  let job: { principalId: string; provider: 'codex' | 'claude' | 'agy' };
   try {
     job = await deps.track(() => deps.options.tokens.executeForInternalAgent({
       context, toolName, signal,
       execute: async ({ client, principalId }) => {
-        const row = (await client.query<{ provider: 'codex' | 'claude' }>('SELECT provider FROM agent_jobs WHERE job_id = $1', [context.jobId])).rows[0];
+        const row = (await client.query<{ provider: 'codex' | 'claude' | 'agy' }>('SELECT provider FROM agent_jobs WHERE job_id = $1', [context.jobId])).rows[0];
         return { data: { principalId, provider: row?.provider ?? 'claude' as const }, resultCount: 0 };
       },
     }), signal);

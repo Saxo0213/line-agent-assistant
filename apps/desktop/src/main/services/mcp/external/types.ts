@@ -7,12 +7,22 @@ export interface ExternalToolDeps {
   options: McpServiceOptions;
 }
 
+/** The identity that the HTTP layer verified from the bearer token of an ACP bot process. */
+export interface ExternalToolCaller {
+  tokenId: string;
+  principalId: string;
+  accountScopes: readonly string[];
+  toolScopes: readonly string[];
+}
+
 export interface ExternalToolContext {
   toolName: McpInternalToolName;
   rawArgs: Record<string, unknown>;
   requestedAccountId: string | undefined;
   /** One id for the request. The audit principal is `local-client:${requestId}`. */
   requestId: string;
+  /** The verified identity of an ACP bot token. Absent for the token-less local client. */
+  caller?: ExternalToolCaller | undefined;
   signal: AbortSignal;
   releaseRequestSlot(): void;
   isClosing(): boolean;

@@ -29,6 +29,14 @@ describe('resident reap (idle and capacity reap)', () => {
     expect(h.calls).toEqual(['distill']);
   });
 
+  it('an AGY resident distills and cuts the session at its own provider', async () => {
+    const providers: string[] = [];
+    const h = harness({ slimReason: () => 'turns', clearExternalSession: async (_identity, _generation, _session, provider) => { providers.push(provider); return true; } });
+    await handleResidentReaped(reaped(residentKey(['line', 'direct', 'mid-a'], 3, 'agy', 'agy')), h.deps);
+    expect(h.distills).toEqual([{ kind: 'chat', chatId: 'mid-a', provider: 'agy', generation: 3 }]);
+    expect(providers).toEqual(['agy']);
+  });
+
   it('distills the jobs of the Agent room for the room process, and nothing for a group chat or an unknown key', async () => {
     const room = harness();
     await handleResidentReaped(reaped(residentKey(['ui'], 2, 'system')), room.deps);

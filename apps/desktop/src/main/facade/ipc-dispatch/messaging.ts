@@ -345,9 +345,9 @@ export async function handleMessagingRequest(request: MessagingRequest, deps: Me
     if (!resultPromise || !ownMid) return failure(request.requestId, 'LINE_UNSEND_NOT_STARTED', 'LINE account is not ready to unsend messages.');
     const result = await resultPromise;
     if (result.status !== 'unsent' && !isLineServerErrorCode(result.error)) recordSendFault(options.audit, { accountId: request.accountId,
-      requestId: request.requestId, operation: 'unsendMessage' }, workerFault({ error: result.error }, result.status === 'failed' ? 'failed' : 'unknown'));
+      requestId: request.requestId, operation: 'unsendMessage' }, workerFault({ error: result.error, detail: result.detail }, result.status === 'failed' ? 'failed' : 'unknown'));
     if (result.status === 'failed') return failure(request.requestId, 'LINE_UNSEND_NOT_STARTED',
-      lineResultErrorMessage(result.error, 'LINE message was not unsent.'), false,
+      lineResultErrorMessage(result.error, 'LINE message was not unsent.', result.detail), false,
       isLineServerErrorCode(result.error) ? result.error : undefined);
     if (result.status === 'unknown') return failure(request.requestId, 'LINE_UNSEND_OUTCOME_UNKNOWN', 'LINE unsend outcome is unknown.');
     try {

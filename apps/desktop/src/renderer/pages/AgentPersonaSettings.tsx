@@ -43,7 +43,7 @@ export function AgentPersonaSettings({ api }: { api: DesktopApi }) {
   return <section className="panel agent-persona-settings" aria-labelledby="agent-persona-title">
     <div className="panel-top"><div><h2 id="agent-persona-title">{desktopText('personaTitle')}</h2><p>{desktopText('personaIntro')}</p></div>
       <button className="primary" disabled={busy || !loaded || description.length > AGENT_PERSONA_MAX_LENGTH} onClick={() => void save()}>{desktopText('personaSave')}</button></div>
-    <label>{desktopText('personaDescriptionLabel')}
+    <label className="field">{desktopText('personaDescriptionLabel')}
       <textarea aria-label={desktopText('personaDescriptionLabel')} value={description} maxLength={AGENT_PERSONA_MAX_LENGTH} rows={4}
         placeholder={desktopText('personaDescriptionPlaceholder')} disabled={!loaded} onChange={(event) => setDescription(event.target.value)} />
       <small>{desktopText('personaCount', { arg0: String(description.length), arg1: String(AGENT_PERSONA_MAX_LENGTH) })}</small>

@@ -255,7 +255,7 @@ describe('administrative archive admission', () => {
 
 describe('LineService group mention authorization fast path', () => {
   function setup(options: { primary?: boolean; primaryError?: boolean; friend?: boolean; handledMessageId?: string;
-    groupAdmin?: boolean; freeMode?: never; freeActive?: boolean; chatProvider?: 'claude' | 'codex'; quotaRoute?: { provider: 'claude' | 'codex'; sourceId: string | null } | null;
+    groupAdmin?: boolean; freeMode?: never; freeActive?: boolean; freeAudience?: 'whitelist' | 'all'; chatProvider?: 'claude' | 'codex'; quotaRoute?: { provider: 'claude' | 'codex'; sourceId: string | null } | null;
     matchesTaskTrigger?: (probe: any) => Promise<boolean>; taskChat?: TaskChatControl; directTurnGate?: DirectTurnGateControl } = {}) {
     const providerChanges: Array<string | null> = [];
     const modelWrites: Array<{ provider: string; model: string | null }> = [];
@@ -267,7 +267,9 @@ describe('LineService group mention authorization fast path', () => {
     const replies: string[] = [];
     const commands: LineWorkerCommand[] = [];
     const freeCommands: Array<{ enabledBy: string; command: unknown; sourceMessageId: string | undefined }> = [];
-    const freeMode = { isActive: () => options.freeActive ?? false, statusText: () => null, addMessage() {},
+    const freeAdded: string[] = [];
+    const freeMode = { isActive: () => options.freeActive ?? false, statusText: () => null,
+      audience: () => options.freeActive ? options.freeAudience ?? 'all' : null, addMessage(envelope: InboundEnvelope) { freeAdded.push(envelope.messageId); },
       async handleCommand(_key: unknown, enabledBy: string, command: unknown, sourceMessageId?: string) { freeCommands.push({ enabledBy, command, sourceMessageId }); } };
     const folderCommands: Array<{ actor: string; chatType: string; command: unknown }> = [];
     const projectFolders = { async handleCommand(key: { chatType: string }, actor: string, command: unknown) { folderCommands.push({ actor, chatType: key.chatType, command }); } };
@@ -317,7 +319,7 @@ describe('LineService group mention authorization fast path', () => {
       undefined, undefined, async () => options.groupAdmin === true, options.matchesTaskTrigger,
       undefined, undefined, undefined, options.directTurnGate, options.taskChat,
     );
-    return { service, freeCommands, folderCommands, calls, archived, kicked, replies, enrollmentInputs, friendScopes, commands, providerChanges, modelWrites, personaChanges };
+    return { service, freeCommands, freeAdded, folderCommands, calls, archived, kicked, replies, enrollmentInputs, friendScopes, commands, providerChanges, modelWrites, personaChanges };
   }
 
   const groupMessage = (overrides: Partial<InboundEnvelope> = {}): InboundEnvelope => ({
@@ -511,6 +513,39 @@ describe('LineService group mention authorization fast path', () => {
       const h = await run({ primary: false, freeActive: true }, groupMessage({ messageId: 'member-switch', text: '/agent claude' }));
       expect(h.providerChanges).toEqual([]);
       expect(sentTexts(h.commands)).toEqual([]);
+    });
+  });
+
+  describe('free-mode audience', () => {
+    async function run(options: Parameters<typeof setup>[0]) {
+      const harness = setup(options);
+      await harness.service.bind({ accountId: 'a', workerInstanceId: 'w1', controlEpoch: 1, mode: 'ACTIVE_CONTROL' });
+      await harness.service.handleWorkerEvent('w1', { ...batch(), envelopes: [groupMessage({ messageId: 'free-plain' })] });
+      await harness.service.idleRoomEffects();
+      return harness;
+    }
+    it('audience whitelist: a member outside the whitelist is not added', async () => {
+      const h = await run({ primary: false, friend: false, freeActive: true, freeAudience: 'whitelist' });
+      expect(h.freeAdded).toEqual([]);
+      expect(h.archived[0]!.decisions).toEqual([{ eligible: false, action: 'ignore' }]);
+    });
+    it('audience whitelist: a member with a chat whitelist authorization is added, after a CHAT-scope lookup', async () => {
+      const h = await run({ primary: false, friend: true, freeActive: true, freeAudience: 'whitelist' });
+      expect(h.freeAdded).toEqual(['free-plain']);
+      expect(h.friendScopes).toEqual([{ kind: 'CHAT', chatType: 'group', chatId: 'g' }]);
+    });
+    it('audience whitelist: the Primary Admin is added', async () => {
+      const h = await run({ primary: true, friend: false, freeActive: true, freeAudience: 'whitelist' });
+      expect(h.freeAdded).toEqual(['free-plain']);
+    });
+    it('audience whitelist: a failed lookup does not add the message', async () => {
+      const h = await run({ primaryError: true, friend: false, freeActive: true, freeAudience: 'whitelist' });
+      expect(h.freeAdded).toEqual([]);
+    });
+    it('audience all: a member outside the whitelist is added without any lookup', async () => {
+      const h = await run({ primary: false, friend: false, freeActive: true, freeAudience: 'all' });
+      expect(h.freeAdded).toEqual(['free-plain']);
+      expect(h.calls).toEqual([]);
     });
   });
 
@@ -1981,10 +2016,12 @@ database('LineService transaction and worker identity', () => {
   });
   it('recovers an unmatched live prompt after restart without worker replay and admits it once', async () => {
     const commands: LineWorkerCommand[] = [];
+    const kicked: string[] = [];
     const first = new LineService(accounts, messages, settings, { async send(command) { commands.push(command); } },
-      { kick() {}, async stopChat() {}, async resetChat() {} }, undefined, undefined, undefined, admins);
+      { kick(key) { kicked.push(key.chatId); }, async stopChat() {}, async resetChat() {} }, undefined, undefined, undefined, admins);
     const failOnce = vi.spyOn(messages, 'admitLiveBatch').mockRejectedValueOnce(new Error('forced admission failure'));
-    await first.bind({ accountId: 'a', workerInstanceId: 'w1', controlEpoch: 1, mode: 'ACTIVE_CONTROL' });
+    const firstBinding = { accountId: 'a', workerInstanceId: 'w1', controlEpoch: 1, mode: 'ACTIVE_CONTROL' as const };
+    await first.bind(firstBinding);
     const input = { ...batch(), batchId: 'recover-after-ack', cursorAfter: cursor('100'), envelopes: [
       { ...batch().envelopes[0]!, eventId: 'recover-after-ack-event', messageId: 'recover-after-ack-message', text: 'do this' },
     ] };
@@ -1999,14 +2036,11 @@ database('LineService transaction and worker identity', () => {
       .toMatchObject([{ envelope: { messageId: 'recover-after-ack-message', text: 'do this' },
         receiptMode: 'ACTIVE_CONTROL', receiptControlEpoch: 1, sensitive: false }]);
 
-    const kicked: string[] = [];
-    const restarted = new LineService(accounts, messages, settings, { async send() {} },
-      { kick(key) { kicked.push(key.chatId); }, async stopChat() {}, async resetChat() {} }, undefined, undefined, undefined, admins);
+    // The live batch above ended the startup sync of this binding (startupSync false). A bind of the same
+    // worker now recovers the unrouted message. A bind during the startup sync suppresses it instead.
     const recoveredAdmit = vi.spyOn(messages, 'admitLiveBatch');
-    await restarted.bind({ accountId: 'a', workerInstanceId: 'restart-worker', controlEpoch: 1, mode: 'ACTIVE_CONTROL' });
-    expect(await messages.listUnroutedLiveSourceMessages({ accountId: 'a', workerInstanceId: 'restart-worker', controlEpoch: 1 }))
-      .toMatchObject([{ envelope: { messageId: 'recover-after-ack-message', ingestion: { source: 'live' } } }]);
-    await restarted.handleWorkerEvent('restart-worker', { type: 'status', accountId: 'a', workerInstanceId: 'restart-worker',
+    await first.bind(firstBinding);
+    await first.handleWorkerEvent('w1', { type: 'status', accountId: 'a', workerInstanceId: 'w1',
       controlEpoch: 1, state: 'ready', message: null });
     expect(kicked).toEqual(['c']);
     expect(recoveredAdmit).toHaveBeenCalled();
@@ -2030,10 +2064,12 @@ database('LineService transaction and worker identity', () => {
       accounts, messages, settings, { async send(command) { commands.push(command); } },
       { kick() {}, async stopChat() {}, async resetChat() {} }, undefined, undefined, undefined, admins,
       { async respond(_envelope, body) { responses.push(body); } }, whitelist);
-    const firstCommands: LineWorkerCommand[] = [];
-    const first = makeService(firstCommands, []);
+    const commands: LineWorkerCommand[] = [];
+    const responses: string[] = [];
+    const first = makeService(commands, responses);
     const failOnce = vi.spyOn(messages, 'admitLiveBatch').mockRejectedValueOnce(new Error('forced admission failure'));
-    await first.bind({ accountId: 'a', workerInstanceId: 'w1', controlEpoch: 1, mode: 'ACTIVE_CONTROL' });
+    const firstBinding = { accountId: 'a', workerInstanceId: 'w1', controlEpoch: 1, mode: 'ACTIVE_CONTROL' as const };
+    await first.bind(firstBinding);
     await first.handleWorkerEvent('w1', { ...batch(), batchId: `batch-${chatId}`, envelopes: [envelope] });
     failOnce.mockRestore();
     await pool.query(`UPDATE external_source_observations SET normalized_payload=jsonb_set(jsonb_set(normalized_payload,
@@ -2041,11 +2077,9 @@ database('LineService transaction and worker identity', () => {
       '{livePayload,recovery,controlEpoch}',to_jsonb($3::int),true)
       WHERE source_id=$1 AND observation_id=$4`, [loginSourceId, receiptMode, receiptEpoch, envelope.messageId]);
 
-    const commands: LineWorkerCommand[] = [];
-    const responses: string[] = [];
-    const restarted = makeService(commands, responses);
-    await restarted.bind({ accountId: 'a', workerInstanceId: 'recovery-worker', controlEpoch: 1, mode: 'ACTIVE_CONTROL' });
-    await restarted.handleWorkerEvent('recovery-worker', { type: 'status', accountId: 'a', workerInstanceId: 'recovery-worker',
+    // The live batch above ended the startup sync of this binding, so the next bind of the same worker runs the recovery.
+    await first.bind(firstBinding);
+    await first.handleWorkerEvent('w1', { type: 'status', accountId: 'a', workerInstanceId: 'w1',
       controlEpoch: 1, state: 'ready', message: null });
     expect(responses).toEqual([]);
     expect(commands.filter((command) => command.type === 'sendText')).toEqual([]);
@@ -2182,6 +2216,10 @@ database('LineService transaction and worker identity', () => {
         },
       };
     };
+    /** The first reply of /權限: the target menu. Item 1 opens the Agent execution level list. */
+    const targetMenu = expect.stringContaining('選擇要設定的對象，回覆數字（2 分鐘內有效）：\n1. Agent 執行層級');
+    /** Every fixed reply of the command carries the system prefix. */
+    const sys = (text: string) => `[系統] ${text}`;
     const listOf = (current: string) => expect.stringContaining(`目前 Agent 執行權限：${current}\n`);
     const routeOf = async (messageId: string) => (await pool.query(
       "SELECT r.action, (SELECT count(*)::int FROM agent_jobs j WHERE j.account_id=r.account_id AND j.source_message_id=r.message_id) jobs FROM message_routes r WHERE r.account_id='a' AND r.message_id=$1",
@@ -2194,7 +2232,7 @@ database('LineService transaction and worker identity', () => {
       await vi.waitFor(() => expect(sent()).toHaveLength(1));
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(sent()).toEqual([expect.objectContaining({ type: 'sendText', accountId: 'a', chatType: 'direct', chatId: 'c',
-        replyToMessageId: 'permission-admin-list', text: expect.stringContaining('目前 Agent 執行權限：') })]);
+        replyToMessageId: 'permission-admin-list', text: targetMenu })]);
       expect(await routeOf('permission-admin-list')).toEqual({ action: 'ignore', jobs: 0 });
       expect(kicked).toEqual([]);
     });
@@ -2221,11 +2259,14 @@ database('LineService transaction and worker identity', () => {
         await settle();
         expect(await deliverMany('permission-replay-list-batch', '1710', [{ id: 'permission-replay-list', text: '/權限' }])).toEqual([]);
         await settle();
-        expect(texts()).toEqual([listOf('信任')]);
-        await deliverMany('permission-replay-choice-batch', '1711', [{ id: 'permission-replay-choice', text: '1' }]);
+        expect(texts()).toEqual([targetMenu]);
+        await deliverMany('permission-replay-target-batch', '1711', [{ id: 'permission-replay-target', text: '1' }]);
         await vi.waitFor(() => expect(texts()).toHaveLength(2));
         await settle();
-        expect(texts()).toEqual([listOf('信任'), '已改為 唯讀']);
+        await deliverMany('permission-replay-choice-batch', '1712', [{ id: 'permission-replay-choice', text: '1' }]);
+        await vi.waitFor(() => expect(texts()).toHaveLength(3));
+        await settle();
+        expect(texts()).toEqual([targetMenu, listOf('信任'), sys('已改為 唯讀')]);
         expect(await policy.current()).toMatchObject({ level: 'read_only', version: policy.start.version + 1 });
         expect(await routeOf('permission-replay-choice')).toEqual({ action: 'ignore', jobs: 0 });
         expect(kicked).toEqual([]);
@@ -2237,21 +2278,28 @@ database('LineService transaction and worker identity', () => {
       try {
         const { service, binding, kicked, deliverMany, texts } = permissionService('permission-replay-confirm-worker');
         await service.bind(binding);
-        await deliverMany('permission-replay-confirm-list-batch', '1712', [{ id: 'permission-replay-confirm-list', text: '/權限' }]);
+        await deliverMany('permission-replay-confirm-list-batch', '1713', [{ id: 'permission-replay-confirm-list', text: '/權限' }]);
         await vi.waitFor(() => expect(texts()).toHaveLength(1));
         await settle();
-        await deliverMany('permission-replay-confirm-choice-batch', '1713', [{ id: 'permission-replay-confirm-choice', text: '4' }]);
+        await deliverMany('permission-replay-confirm-target-batch', '1714', [{ id: 'permission-replay-confirm-target', text: '1' }]);
         await vi.waitFor(() => expect(texts()).toHaveLength(2));
         await settle();
-        await deliverMany('permission-replay-confirm-choice-batch', '1713', [{ id: 'permission-replay-confirm-choice', text: '4' }]);
+        await deliverMany('permission-replay-confirm-target-batch', '1714', [{ id: 'permission-replay-confirm-target', text: '1' }]);
         await settle();
         expect(texts()).toHaveLength(2);
-        await deliverMany('permission-replay-confirm-yes-batch', '1714', [{ id: 'permission-replay-confirm-yes', text: '確認' }]);
+        await deliverMany('permission-replay-confirm-choice-batch', '1715', [{ id: 'permission-replay-confirm-choice', text: '4' }]);
         await vi.waitFor(() => expect(texts()).toHaveLength(3));
         await settle();
-        await deliverMany('permission-replay-confirm-yes-batch', '1714', [{ id: 'permission-replay-confirm-yes', text: '確認' }]);
+        await deliverMany('permission-replay-confirm-choice-batch', '1715', [{ id: 'permission-replay-confirm-choice', text: '4' }]);
         await settle();
-        expect(texts()).toEqual([listOf('工作區可寫'), '確定要放寬為 全部放行？\n回覆 y 確認／n 取消（2 分鐘內有效）', '已放寬為 全部放行']);
+        expect(texts()).toHaveLength(3);
+        await deliverMany('permission-replay-confirm-yes-batch', '1716', [{ id: 'permission-replay-confirm-yes', text: '確認' }]);
+        await vi.waitFor(() => expect(texts()).toHaveLength(4));
+        await settle();
+        await deliverMany('permission-replay-confirm-yes-batch', '1716', [{ id: 'permission-replay-confirm-yes', text: '確認' }]);
+        await settle();
+        expect(texts()).toEqual([targetMenu, listOf('工作區可寫'),
+          sys('確定要放寬為 全部放行？\n回覆 y 確認／n 取消（2 分鐘內有效）'), sys('已放寬為 全部放行')]);
         expect(await policy.current()).toMatchObject({ level: 'full', version: policy.start.version + 1 });
         expect(await routeOf('permission-replay-confirm-choice')).toEqual({ action: 'ignore', jobs: 0 });
         expect(await routeOf('permission-replay-confirm-yes')).toEqual({ action: 'ignore', jobs: 0 });
@@ -2264,15 +2312,19 @@ database('LineService transaction and worker identity', () => {
       try {
         const { service, binding, kicked, deliverMany, texts } = permissionService('permission-batch-duplicate-worker');
         await service.bind(binding);
-        await deliverMany('permission-batch-duplicate-list-batch', '1715', [
+        await deliverMany('permission-batch-duplicate-list-batch', '1717', [
           { id: 'permission-batch-duplicate-list', text: '/權限' }, { id: 'permission-batch-duplicate-list', text: '/權限' }]);
         await vi.waitFor(() => expect(texts()).toHaveLength(1));
         await settle();
-        await deliverMany('permission-batch-duplicate-choice-batch', '1716', [
-          { id: 'permission-batch-duplicate-choice', text: '1' }, { id: 'permission-batch-duplicate-choice', text: '1' }]);
+        await deliverMany('permission-batch-duplicate-target-batch', '1718', [
+          { id: 'permission-batch-duplicate-target', text: '1' }, { id: 'permission-batch-duplicate-target', text: '1' }]);
         await vi.waitFor(() => expect(texts()).toHaveLength(2));
         await settle();
-        expect(texts()).toEqual([listOf('信任'), '已改為 唯讀']);
+        await deliverMany('permission-batch-duplicate-choice-batch', '1719', [
+          { id: 'permission-batch-duplicate-choice', text: '1' }, { id: 'permission-batch-duplicate-choice', text: '1' }]);
+        await vi.waitFor(() => expect(texts()).toHaveLength(3));
+        await settle();
+        expect(texts()).toEqual([targetMenu, listOf('信任'), sys('已改為 唯讀')]);
         expect(await policy.current()).toMatchObject({ level: 'read_only', version: policy.start.version + 1 });
         expect(kicked).toEqual([]);
       } finally { await policy.restore(); }
@@ -2286,23 +2338,26 @@ database('LineService transaction and worker identity', () => {
         await service.bind(binding);
         const list = [{ id: 'permission-ingest-retry-list', text: '/權限' }];
         ingest.mockRejectedValueOnce(new Error('commit failed'));
-        await expect(deliverMany('permission-ingest-retry-list-batch', '1717', list)).rejects.toThrow('commit failed');
+        await expect(deliverMany('permission-ingest-retry-list-batch', '1720', list)).rejects.toThrow('commit failed');
         await settle();
         expect(texts()).toEqual([]);
-        await deliverMany('permission-ingest-retry-list-batch', '1717', list);
+        await deliverMany('permission-ingest-retry-list-batch', '1720', list);
         await vi.waitFor(() => expect(texts()).toHaveLength(1));
+        await settle();
+        await deliverMany('permission-ingest-retry-target-batch', '1721', [{ id: 'permission-ingest-retry-target', text: '1' }]);
+        await vi.waitFor(() => expect(texts()).toHaveLength(2));
         await settle();
         const choice = [{ id: 'permission-ingest-retry-choice', text: '1' }];
         ingest.mockRejectedValueOnce(new Error('commit failed'));
-        await expect(deliverMany('permission-ingest-retry-choice-batch', '1718', choice)).rejects.toThrow('commit failed');
+        await expect(deliverMany('permission-ingest-retry-choice-batch', '1722', choice)).rejects.toThrow('commit failed');
         await settle();
-        expect(texts()).toHaveLength(1);
+        expect(texts()).toHaveLength(2);
         expect((await policy.current()).version).toBe(policy.start.version);
-        await deliverMany('permission-ingest-retry-choice-batch', '1718', choice);
-        await vi.waitFor(() => expect(texts()).toHaveLength(2));
-        await deliverMany('permission-ingest-retry-choice-batch', '1718', choice);
+        await deliverMany('permission-ingest-retry-choice-batch', '1722', choice);
+        await vi.waitFor(() => expect(texts()).toHaveLength(3));
+        await deliverMany('permission-ingest-retry-choice-batch', '1722', choice);
         await settle();
-        expect(texts()).toEqual([listOf('信任'), '已改為 唯讀']);
+        expect(texts()).toEqual([targetMenu, listOf('信任'), sys('已改為 唯讀')]);
         expect(await policy.current()).toMatchObject({ level: 'read_only', version: policy.start.version + 1 });
         expect(await routeOf('permission-ingest-retry-choice')).toEqual({ action: 'ignore', jobs: 0 });
         expect(kicked).toEqual([]);
@@ -2315,23 +2370,28 @@ database('LineService transaction and worker identity', () => {
       try {
         const { service, binding, kicked, deliverMany, texts } = permissionService('permission-confirm-route-worker');
         await service.bind(binding);
-        await deliverMany('permission-confirm-route-list-batch', '1719', [{ id: 'permission-confirm-route-list', text: '/權限' }]);
+        await deliverMany('permission-confirm-route-list-batch', '1723', [{ id: 'permission-confirm-route-list', text: '/權限' }]);
         await vi.waitFor(() => expect(texts()).toHaveLength(1));
-        await deliverMany('permission-confirm-route-choice-batch', '1720', [{ id: 'permission-confirm-route-choice', text: '3' }]);
+        await deliverMany('permission-confirm-route-target-batch', '1724', [{ id: 'permission-confirm-route-target', text: '1' }]);
         await vi.waitFor(() => expect(texts()).toHaveLength(2));
-        await deliverMany('permission-confirm-route-cancel-batch', '1721', [{ id: 'permission-confirm-route-cancel', text: '幫我寫程式' }]);
+        await deliverMany('permission-confirm-route-choice-batch', '1725', [{ id: 'permission-confirm-route-choice', text: '3' }]);
         await vi.waitFor(() => expect(texts()).toHaveLength(3));
-        await deliverMany('permission-confirm-route-list2-batch', '1722', [{ id: 'permission-confirm-route-list2', text: '/permissions' }]);
+        await deliverMany('permission-confirm-route-cancel-batch', '1726', [{ id: 'permission-confirm-route-cancel', text: '幫我寫程式' }]);
         await vi.waitFor(() => expect(texts()).toHaveLength(4));
-        await deliverMany('permission-confirm-route-choice2-batch', '1723', [{ id: 'permission-confirm-route-choice2', text: '3' }]);
+        await deliverMany('permission-confirm-route-list2-batch', '1727', [{ id: 'permission-confirm-route-list2', text: '/permissions' }]);
         await vi.waitFor(() => expect(texts()).toHaveLength(5));
-        await deliverMany('permission-confirm-route-yes-batch', '1724', [{ id: 'permission-confirm-route-yes', text: 'yes' }]);
+        await deliverMany('permission-confirm-route-target2-batch', '1728', [{ id: 'permission-confirm-route-target2', text: '1' }]);
         await vi.waitFor(() => expect(texts()).toHaveLength(6));
+        await deliverMany('permission-confirm-route-choice2-batch', '1729', [{ id: 'permission-confirm-route-choice2', text: '3' }]);
+        await vi.waitFor(() => expect(texts()).toHaveLength(7));
+        await deliverMany('permission-confirm-route-yes-batch', '1730', [{ id: 'permission-confirm-route-yes', text: 'yes' }]);
+        await vi.waitFor(() => expect(texts()).toHaveLength(8));
         await settle();
-        expect(texts().slice(2)).toEqual(['已取消', listOf('工作區可寫'),
-          '確定要放寬為 信任？\n回覆 y 確認／n 取消（2 分鐘內有效）', '已放寬為 信任']);
-        for (const id of ['permission-confirm-route-list', 'permission-confirm-route-choice', 'permission-confirm-route-cancel',
-          'permission-confirm-route-list2', 'permission-confirm-route-choice2', 'permission-confirm-route-yes']) {
+        expect(texts().slice(3)).toEqual([sys('已取消'), targetMenu, listOf('工作區可寫'),
+          sys('確定要放寬為 信任？\n回覆 y 確認／n 取消（2 分鐘內有效）'), sys('已放寬為 信任')]);
+        for (const id of ['permission-confirm-route-list', 'permission-confirm-route-target', 'permission-confirm-route-choice',
+          'permission-confirm-route-cancel', 'permission-confirm-route-list2', 'permission-confirm-route-target2',
+          'permission-confirm-route-choice2', 'permission-confirm-route-yes']) {
           expect(await routeOf(id)).toEqual({ action: 'ignore', jobs: 0 });
         }
         expect(await policy.current()).toMatchObject({ level: 'trust', version: policy.start.version + 1 });
@@ -2345,17 +2405,17 @@ database('LineService transaction and worker identity', () => {
         const policy = await withPolicy('workspace_write');
         try {
           const prefix = `permission-unsent-${status}`;
-          const revision = (base: number) => String(1730 + index * 10 + base);
+          const revision = (base: number) => String(1740 + index * 10 + base);
           const { service, binding, commands, kicked, deliverMany, texts, reply, permissionCommands } =
-            permissionService(`${prefix}-worker`, Date.now, index === 0 ? '0' : '1734');
+            permissionService(`${prefix}-worker`, Date.now, index === 0 ? '0' : '1745');
           await service.bind(binding);
           const acks = () => commands.filter((command) => command.type === 'ackBatch').length;
 
-          // An unsent list leaves the following digit to the Agent.
+          // An unsent target menu leaves the following digit to the Agent.
           reply.status = status;
           await deliverMany(`${prefix}-list-batch`, revision(0), [{ id: `${prefix}-list`, text: '/權限' }]);
           await vi.waitFor(() => expect(permissionCommands.sizes().runners).toBe(0));
-          expect(texts()).toEqual([listOf('工作區可寫')]);
+          expect(texts()).toEqual([targetMenu]);
           reply.status = 'sent';
           await deliverMany(`${prefix}-digit-batch`, revision(1), [{ id: `${prefix}-digit`, text: '1' }]);
           await settle();
@@ -2366,19 +2426,23 @@ database('LineService transaction and worker identity', () => {
           await deliverMany(`${prefix}-list2-batch`, revision(2), [{ id: `${prefix}-list2`, text: '/權限' }]);
           await vi.waitFor(() => expect(texts()).toHaveLength(2));
           await vi.waitFor(() => expect(permissionCommands.sizes().runners).toBe(0));
-          reply.status = status;
-          await deliverMany(`${prefix}-choice-batch`, revision(3), [{ id: `${prefix}-choice`, text: '4' }]);
+          await deliverMany(`${prefix}-target-batch`, revision(3), [{ id: `${prefix}-target`, text: '1' }]);
           await vi.waitFor(() => expect(texts()).toHaveLength(3));
           await vi.waitFor(() => expect(permissionCommands.sizes().runners).toBe(0));
+          reply.status = status;
+          await deliverMany(`${prefix}-choice-batch`, revision(4), [{ id: `${prefix}-choice`, text: '4' }]);
+          await vi.waitFor(() => expect(texts()).toHaveLength(4));
+          await vi.waitFor(() => expect(permissionCommands.sizes().runners).toBe(0));
           reply.status = 'sent';
-          await deliverMany(`${prefix}-yes-batch`, revision(4), [{ id: `${prefix}-yes`, text: '確認' }]);
+          await deliverMany(`${prefix}-yes-batch`, revision(5), [{ id: `${prefix}-yes`, text: '確認' }]);
           await settle();
-          expect(texts()).toEqual([listOf('工作區可寫'), listOf('工作區可寫'),
-            '確定要放寬為 全部放行？\n回覆 y 確認／n 取消（2 分鐘內有效）']);
+          expect(texts()).toEqual([targetMenu, targetMenu, listOf('工作區可寫'),
+            sys('確定要放寬為 全部放行？\n回覆 y 確認／n 取消（2 分鐘內有效）')]);
+          expect(await routeOf(`${prefix}-target`)).toEqual({ action: 'ignore', jobs: 0 });
           expect(await routeOf(`${prefix}-choice`)).toEqual({ action: 'ignore', jobs: 0 });
           expect(await routeOf(`${prefix}-yes`)).toEqual({ action: 'prompt', jobs: 1 });
           expect(await policy.current()).toMatchObject({ level: 'workspace_write', version: policy.start.version });
-          expect(acks()).toBe(5);
+          expect(acks()).toBe(6);
           expect(kicked).toEqual(['c', 'c']);
           await permissionCommands.close();
         } finally { await policy.restore(); }

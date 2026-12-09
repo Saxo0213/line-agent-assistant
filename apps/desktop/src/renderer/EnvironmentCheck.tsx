@@ -6,10 +6,10 @@ import { useDesktopLocale } from './desktop-i18n.js';
 import { HeaderDialog } from './HeaderDialog.js';
 
 const NAME_KEY: Record<EnvironmentItemId, EnvironmentCopyKey> = {
-  chrome: 'chromeName', lineExtension: 'lineExtensionName', lineDesktop: 'lineDesktopName', nodejs: 'nodejsName', claude: 'claudeName', codex: 'codexName',
+  chrome: 'chromeName', lineExtension: 'lineExtensionName', lineDesktop: 'lineDesktopName', nodejs: 'nodejsName', git: 'gitName', claude: 'claudeName', codex: 'codexName', agy: 'agyName',
 };
 const PURPOSE_KEY: Record<EnvironmentItemId, EnvironmentCopyKey> = {
-  chrome: 'chromePurpose', lineExtension: 'lineExtensionPurpose', lineDesktop: 'lineDesktopPurpose', nodejs: 'nodejsPurpose', claude: 'claudePurpose', codex: 'codexPurpose',
+  chrome: 'chromePurpose', lineExtension: 'lineExtensionPurpose', lineDesktop: 'lineDesktopPurpose', nodejs: 'nodejsPurpose', git: 'gitPurpose', claude: 'claudePurpose', codex: 'codexPurpose', agy: 'agyPurpose',
 };
 const STATUS_KEY = { ok: 'statusOk', missing: 'statusMissing', unknown: 'statusUnknown' } as const satisfies Record<string, EnvironmentCopyKey>;
 
@@ -18,9 +18,11 @@ export function useEnvironmentCheck(api: DesktopApi) {
   const [result, setResult] = useState<EnvironmentCheckResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [installRunning, setInstallRunning] = useState(false);
   const live = useRef(true);
   const refresh = useCallback(async () => {
     if (!api.getEnvironmentCheck) return;
+    setInstallRunning(false);
     setBusy(true);
     try {
       const next = await api.getEnvironmentCheck();
@@ -34,8 +36,11 @@ export function useEnvironmentCheck(api: DesktopApi) {
     const unsubscribe = api.onEnvironmentCheckChanged?.(() => { void refresh(); });
     return () => { live.current = false; unsubscribe?.(); };
   }, [api, refresh]);
-  const install = useCallback((id: EnvironmentItemId) => { void api.installEnvironmentItem?.(id).catch(() => undefined); }, [api]);
-  return { result, busy, failed, refresh, install, available: api.getEnvironmentCheck !== undefined, needsAttention: result?.items.some((item) => item.status === 'missing') === true };
+  const install = useCallback((id: EnvironmentItemId) => {
+    setInstallRunning(false);
+    void api.installEnvironmentItem?.(id).then((started) => { if (live.current && !started.started) setInstallRunning(true); }).catch(() => undefined);
+  }, [api]);
+  return { result, busy, failed, installRunning, refresh, install, available: api.getEnvironmentCheck !== undefined, needsAttention: result?.items.some((item) => item.status === 'missing') === true };
 }
 
 export type EnvironmentCheckState = ReturnType<typeof useEnvironmentCheck>;
@@ -66,6 +71,7 @@ export function EnvironmentCheckDialog({ check, onClose }: { check: EnvironmentC
       </tbody>
     </table>
     {check.failed && <p role="alert">{text('checkFailed')}</p>}
+    {check.installRunning && <p role="status">{text('installRunning')}</p>}
     <div className="modal-actions">
       <button type="button" disabled={check.busy} onClick={() => void check.refresh()}>{check.busy ? text('checking') : text('recheck')}</button>
     </div>

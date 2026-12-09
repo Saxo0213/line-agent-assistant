@@ -29,7 +29,7 @@ export interface ReceiveMessageInput extends ConversationKey {
   messageId: string;
   kind: string;
   occurredAt: Date;
-  providerOverride?: 'codex' | 'claude';
+  providerOverride?: 'codex' | 'claude' | 'agy';
   /** Default true: in a queued Session the message joins the active Turn. False: the message stays pending (it becomes the next Turn). */
   joinQueuedTurn?: boolean;
 }
@@ -51,7 +51,7 @@ export interface ConversationMessage {
   version: number;
   state: ConversationMessageState;
   turnId: string | null;
-  providerOverride: 'codex' | 'claude' | null;
+  providerOverride: 'codex' | 'claude' | 'agy' | null;
 }
 
 export interface AppendEventInput {
@@ -516,7 +516,7 @@ export class ConversationRepository {
    * Sets queued to processing and returns the messages of the Turn in order. Returns null when the Session is not open and queued
    * or when the Turn is not the active Turn.
    */
-  async claimTurn(client: PoolClient, input: { sessionId: string; turnId: string }): Promise<Array<{ messageId: string; kind: string; providerOverride: 'codex' | 'claude' | null }> | null> {
+  async claimTurn(client: PoolClient, input: { sessionId: string; turnId: string }): Promise<Array<{ messageId: string; kind: string; providerOverride: 'codex' | 'claude' | 'agy' | null }> | null> {
     if (!(await this.lockQueuedTurn(client, input))) return null;
     await client.query("UPDATE conversation_sessions SET state = 'processing' WHERE session_id = $1", [input.sessionId]);
     return (await this.listTurnMessages(input.turnId, client)).map((m) => ({ messageId: m.messageId, kind: m.kind, providerOverride: m.providerOverride }));

@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import { DIAGNOSTIC_DETAIL_PATTERN, SafeDiagnosticSchema, SendDetailSchema } from './diagnostics.js';
-import { AccountModeSchema, isLinejsTransport, WritableConversationKeySchema, WorkerBindingSchema } from './account.js';
+import { AccountModeSchema, isLinejsTransport, TalkConversationKeySchema, WritableConversationKeySchema, WorkerBindingSchema } from './account.js';
 import { JsonValueSchema } from './json.js';
-import { ArchiveInboundEnvelopeSchema, AttachmentResultSchema, InboundEnvelopeSchema, OutgoingMentionSchema, OUTGOING_MENTIONS_MAX, outgoingMentionsIssue } from './line.js';
+import { ArchiveInboundEnvelopeSchema, AttachmentResultSchema, TalkInboundEnvelopeSchema, OutgoingMentionSchema, OUTGOING_MENTIONS_MAX, outgoingMentionIdsIssue, outgoingMentionsIssue } from './line.js';
 import { lineServerErrorMessage, type LineServerErrorCode } from './line-server-error.js';
 
 const Id = z.string().min(1);
@@ -55,6 +55,8 @@ const AddFriendBasisSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('qrTicket'), ticket: TicketIdSchema }),
 ]);
 const Conversation = Bound.merge(WritableConversationKeySchema);
+/** A Talk-only conversation: notes and albums have no community form. */
+const TalkConversation = Bound.merge(TalkConversationKeySchema);
 const LoginAttempt = Bound.extend({ loginAttemptId: Id });
 export const LOGIN_FAILURES = {
   LOGIN_TIMEOUT: 'LINE login timed out. Try again.',
@@ -103,7 +105,7 @@ const ChatResourceAlbum = z.strictObject({ albumId: ResourceId, chatId: Id.max(2
   updateTime: z.number().int().nonnegative().nullable() });
 const ChatResourcePhoto = z.strictObject({ photoId: ResourceId, oid: ResourceId, prefix: z.enum(['album/a', 'album/v']),
   shotTime: z.number().int().nonnegative().nullable(), width: z.number().int().positive().nullable(), height: z.number().int().positive().nullable() });
-export const ChatResourceReadCommandSchema = Conversation.extend({ type: z.literal('chatResourceRead'), requestId: Id.max(128),
+export const ChatResourceReadCommandSchema = TalkConversation.extend({ type: z.literal('chatResourceRead'), requestId: Id.max(128),
   action: ChatResourceAction, cursor: ResourceCursor.optional(), limit: z.number().int().min(1).max(50).optional(),
   /** The LINE one-to-one chat id of a direct chat ("o" + 32 lowercase hex). Notes and albums of a direct chat use it, not the peer MID. */
   homeChatId: z.string().regex(/^o[0-9a-f]{32}$/).optional(),
@@ -209,16 +211,18 @@ export const LineWorkerCommandSchema = z.discriminatedUnion('type', [
   Conversation.extend({ type: z.literal('sendText'), requestId: Id, text: Id, replyToMessageId: Id.nullable(),
     mentions: z.array(OutgoingMentionSchema).max(OUTGOING_MENTIONS_MAX).optional(),
     operationId: Id.optional(), attemptId: Id.optional(), effectPermit: Id.optional() }).superRefine((command, context) => {
-    const issue = command.mentions && command.mentions.length > 0 ? outgoingMentionsIssue(command.text, command.mentions) : null;
+    const issue = command.mentions && command.mentions.length > 0
+      ? outgoingMentionsIssue(command.text, command.mentions) ?? outgoingMentionIdsIssue(command.chatType, command.mentions) : null;
     if (issue) context.addIssue({ code: 'custom', path: ['mentions'], message: issue });
   }),
   Conversation.extend({ type: z.literal('manualSendText'), requestId: Id, text: Id, replyToMessageId: Id.nullable(),
     mentions: z.array(OutgoingMentionSchema).max(OUTGOING_MENTIONS_MAX).optional(),
     operationId: Id.optional(), attemptId: Id.optional(), effectPermit: Id.optional() }).superRefine((command, context) => {
-    const issue = command.mentions && command.mentions.length > 0 ? outgoingMentionsIssue(command.text, command.mentions) : null;
+    const issue = command.mentions && command.mentions.length > 0
+      ? outgoingMentionsIssue(command.text, command.mentions) ?? outgoingMentionIdsIssue(command.chatType, command.mentions) : null;
     if (issue) context.addIssue({ code: 'custom', path: ['mentions'], message: issue });
   }),
-  Conversation.extend({ type: z.literal('sendMedia'), chatType: z.enum(['direct', 'group']), requestId: Id,
+  Conversation.extend({ type: z.literal('sendMedia'), chatType: z.enum(['direct', 'group', 'community']), requestId: Id,
     manualSend: z.literal(true).optional(),
     kind: z.enum(['image', 'file']), filePath: AbsoluteFilePathSchema,
     fileName: z.string().min(1).refine((value) => new TextEncoder().encode(value).length <= 180, 'fileName exceeds 180 bytes'),
@@ -228,7 +232,11 @@ export const LineWorkerCommandSchema = z.discriminatedUnion('type', [
     command.kind !== 'image' || command.sizeBytes <= MEDIA_IMAGE_MAX_BYTES, 'image exceeds 20 MiB'),
   Conversation.extend({ type: z.literal('reactMessage'), requestId: Id, messageId: Decimal,
     reaction: z.enum(['NICE', 'AMAZING', 'FUN', 'LOVE', 'SAD', 'OMG', 'UNDO']) }),
-  Conversation.extend({ type: z.literal('unsendMessage'), requestId: Id, messageId: Decimal }),
+  Conversation.extend({ type: z.literal('unsendMessage'), requestId: Id, messageId: Decimal,
+    /** Community only (required there): the Square member MID (p...) that sent the message. The worker unsends only an own message, as SquareMessage.unsend does. */
+    senderMid: z.string().regex(/^p[0-9a-f]{32}$/).optional() }).superRefine((command, context) => {
+    if ((command.chatType === 'community') !== (command.senderMid !== undefined)) context.addIssue({ code: 'custom', path: ['senderMid'], message: 'senderMid is required for a community and not allowed in another chat' });
+  }),
   Bound.extend({ type: z.literal('checkFriendRelation'), requestId: Id, targetMid: UserMid }),
   Bound.extend({ type: z.literal('readContactRelation'), requestId: Id, targetMid: UserMid }),
   Bound.extend({ type: z.literal('addFriendByMid'), requestId: Id, targetMid: UserMid, sourceChatMid: SourceChatMid.optional() }),
@@ -267,7 +275,7 @@ export const LineWorkerEventSchema = z.union([
     Bound.extend({ type: z.literal('logoutResult'), requestId: Id.max(128), ok: z.literal(true), error: z.null() }),
     Bound.extend({ type: z.literal('logoutResult'), requestId: Id.max(128), ok: z.literal(false), error: z.enum(['LINE_LOGOUT_FAILED', 'LINE_AUTH_INVALIDATED']) }),
   ]),
-  Bound.extend({ type: z.literal('batch'), batchId: Id, cursorBefore: TalkCursorV1Schema, cursorAfter: TalkCursorV1Schema, envelopes: z.array(InboundEnvelopeSchema),
+  Bound.extend({ type: z.literal('batch'), batchId: Id, cursorBefore: TalkCursorV1Schema, cursorAfter: TalkCursorV1Schema, envelopes: z.array(TalkInboundEnvelopeSchema),
     /** Startup sync batches are archived without inbound automation. */
     startupSync: z.boolean().optional(), startupFinal: z.boolean().optional(),
     readReceipts: z.array(ReadReceiptSchema).max(500).optional(),
@@ -275,17 +283,23 @@ export const LineWorkerEventSchema = z.union([
   /** Community (Square) events for archive only. tokenBefore is null on the first run (no stored token). */
   Bound.extend({ type: z.literal('squareBatch'), batchId: Id.max(128), tokenBefore: SquareToken.nullable(), tokenAfter: SquareToken,
     envelopes: z.array(ArchiveInboundEnvelopeSchema).max(SQUARE_BATCH_MAX_ENVELOPES),
-    titles: z.array(z.strictObject({ chatId: z.string().regex(/^m[0-9a-f]{32}$/), title: z.string().min(1).max(256) }))
-      .max(SQUARE_BATCH_MAX_ENVELOPES).optional() }),
+    // squareMid and ownMemberMid come from the same getSquareChat read as the title: the community (s...) and the own member (p...).
+    titles: z.array(z.strictObject({ chatId: z.string().regex(/^m[0-9a-f]{32}$/), title: z.string().min(1).max(256).optional(),
+      squareMid: z.string().regex(/^s[0-9a-f]{32}$/).optional(), ownMemberMid: z.string().regex(/^p[0-9a-f]{32}$/).optional() }))
+      .max(SQUARE_BATCH_MAX_ENVELOPES).optional(),
+    /** True while the worker fetches the events that were queued before this worker instance started. Main stores and acks such a batch and routes no message of it. */
+    startup: z.boolean().optional() }),
   Bound.extend({ type: z.literal('startupSyncComplete'), batchId: Id }),
   Bound.extend({ type: z.literal('conversationCatalog'), conversations: z.array(ConversationCatalogItemSchema) }),
-  Conversation.extend({ type: z.literal('historyResult'), requestId: Id, nextCursor: Id.nullable(), envelopes: z.array(InboundEnvelopeSchema) }),
+  Conversation.extend({ type: z.literal('historyResult'), requestId: Id, nextCursor: Id.nullable(), envelopes: z.array(TalkInboundEnvelopeSchema) }),
   ChatResourceReadResultSchema,
   Bound.extend({ type: z.literal('sendResult'), requestId: Id, status: z.enum(['sent', 'failed', 'unknown']), messageId: Id.nullable(), error: z.string().nullable(),
     /** Bounded failure detail (for example the media upload stage); see SendDetailSchema. */
     detail: SendDetailSchema.optional(),
     operationId: Id.optional(), attemptId: Id.optional() }),
-  Conversation.extend({ type: z.literal('unsendResult'), requestId: Id, messageId: Decimal, status: z.enum(['unsent', 'failed', 'unknown']), error: z.string().nullable() }),
+  Conversation.extend({ type: z.literal('unsendResult'), requestId: Id, messageId: Decimal, status: z.enum(['unsent', 'failed', 'unknown']), error: z.string().nullable(),
+    /** Bounded failure detail, same rule as sendResult.detail. */
+    detail: SendDetailSchema.optional() }),
   Bound.extend({ type: z.literal('friendRelationResult'), requestId: Id, targetMid: UserMid,
     status: z.enum(['friend', 'not_friend', 'unknown']), error: z.string().nullable(),
     failureKind: z.enum(['linejs_internal', 'effect_denied', 'type_error', 'range_error', 'timeout_error', 'abort_error', 'other']).optional(),

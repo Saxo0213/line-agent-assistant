@@ -1,12 +1,12 @@
-import { mkdir, realpath } from 'node:fs/promises';
+import { mkdir, realpath, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ensureNoLocalFileMemoryRule } from '@line-agent/agent-bridge';
 import type { AgentExtensionScope, AgentRunExtensions, AgentToolPolicy } from '@line-agent/contracts';
-import { deriveToolPolicy, type JobPolicy } from '@line-agent/database';
+import { FREE_MODE_MEMBER_ID, deriveToolPolicy, jobPrincipalLineSendAbility, jobPrincipalMayLineSend, type JobPolicy } from '@line-agent/database';
 import type { AgentExecutionLevel } from '@line-agent/contracts';
 import type { MemberToolState } from './agent-member-permission.js';
 import type { WritableFolder } from './agent-delete-files.js';
-import type { ChatFolderService } from './chat-folders.js';
+import { CHAT_ATTACHMENTS_DIRECTORY, type ChatFolderService } from './chat-folders.js';
 import type { ChatRulesService } from './chat-rules-service.js';
 import type { NetworkDriveMapper } from './network-drive-path.js';
 
@@ -25,6 +25,15 @@ export interface SpeakerCapabilities {
   localCommands: boolean;
   /** The job may query the messages of its chat. */
   chatHistory: boolean;
+  /** The job has at least one writable folder, so `save_message_attachment` is offered (the same condition as `deleteFiles`). */
+  saveAttachment: boolean;
+  /** The job principal has the full send ability (MCP tool `send_to_target`); the same decision as `mayLineSend` of the MCP server. */
+  send: boolean;
+  /**
+   * A whitelisted member that has at least one readable project folder bound to this chat: `send_to_target` for the files of those folders,
+   * to this chat only. The same decision as `lineSendAbility` of the MCP server (`own_chat_files`). Never true when `send` is true.
+   */
+  sendFiles: boolean;
 }
 
 export type AgentJobPlan =
@@ -56,6 +65,8 @@ export interface AgentJobEnvironmentDependencies {
   /** UNC path -> mapped drive-letter form, for the tool policy that goes to the provider. Absent: UNC paths stay as they are. */
   mapNetworkDrives?: NetworkDriveMapper;
   workspace: { current(): Promise<string> };
+  /** The system attachment root (absolute path), or null. Mounted only for operator and admin jobs. Absent: no attachment mount. */
+  attachmentRoot?(): Promise<string | null>;
   /** Per-chat Agent rules: synced at the start of a chat-folder job, protected until its end. */
   chatRules?: Pick<ChatRulesService, 'begin' | 'end'>;
 }
@@ -92,17 +103,26 @@ function withProjectDirs(tools: AgentToolPolicy, projectDirs: AgentToolPolicy['p
  * `localTools` and a level above read_only, delete_files needs a writable folder (a writable project folder, or the chat folder
  * with chat_folder.write ALLOW), and the chat history needs a record-query permission.
  */
-export function speakerCapabilities(policy: Pick<JobPolicy, 'permissions'>, tools: AgentToolPolicy): SpeakerCapabilities {
+export function speakerCapabilities(policy: Pick<JobPolicy, 'permissions' | 'principal'>, tools: AgentToolPolicy): SpeakerCapabilities {
   const writes = tools.level !== 'read_only';
   const { permissions } = policy;
+  const writableFolder = writes && (permissions['chat_folder.write'] === 'ALLOW' || tools.projectDirs.some((dir) => dir.writable));
+  const chatHistory = permissions['records.query_current_chat'] === 'ALLOW' || permissions['records.query_all_chats'] === 'ALLOW';
   return {
     fileRead: tools.fileRead,
     fileWrite: tools.fileWrite && writes,
-    deleteFiles: writes && (permissions['chat_folder.write'] === 'ALLOW' || tools.projectDirs.some((dir) => dir.writable)),
+    deleteFiles: writableFolder,
+    saveAttachment: writableFolder && chatHistory,
     localCommands: tools.localTools && writes,
-    chatHistory: permissions['records.query_current_chat'] === 'ALLOW' || permissions['records.query_all_chats'] === 'ALLOW',
+    chatHistory,
+    send: jobPrincipalMayLineSend(policy.principal),
+    sendFiles: jobPrincipalLineSendAbility(policy.principal) === 'own_chat_files' && tools.projectDirs.length > 0,
   };
 }
+
+/** A free-mode member job: principal `user` with the free-mode member id. Its chat folder child `附件` is blocked. */
+const isFreeModeJob = (policy: Pick<JobPolicy, 'principal'>): boolean =>
+  policy.principal.kind === 'user' && policy.principal.senderMid === FREE_MODE_MEMBER_ID;
 
 const fail = (code: string, message: string): AgentJobPlan => ({ ok: false, code, message });
 
@@ -197,7 +217,11 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
       const level = await this.dependencies.getExecutionLevel?.() ?? 'workspace_write';
       const folders: WritableFolder[] = (await this.projectDirs(policy, level)).filter((dir) => dir.writable).map((dir) => ({ path: dir.path, chatFolder: false }));
       if (policy.permissions['chat_folder.write'] === 'ALLOW' && level !== 'read_only') {
-        try { folders.push({ path: (await this.dependencies.folders.resolve(policy.accountId, policy.chatType, policy.chatId, 'system:agent-job')).path, chatFolder: true }); }
+        try {
+          const path = (await this.dependencies.folders.resolve(policy.accountId, policy.chatType, policy.chatId, 'system:agent-job')).path;
+          // A free-mode job may not change the chat attachments: 附件 is not part of its writable folders.
+          folders.push({ path, chatFolder: true, ...(isFreeModeJob(policy) ? { blockedPaths: [join(path, CHAT_ATTACHMENTS_DIRECTORY)] } : {}) });
+        }
         catch { /* The chat folder is unavailable: only the project folders stay. */ }
       }
       return folders;
@@ -226,8 +250,25 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
       if (this.dependencies.resolveChatExtensionServers && chatType !== null && chatId !== null) {
         try { extensionServers = await this.dependencies.resolveChatExtensionServers({ accountId, chatType, chatId }); } catch { extensionServers = []; }
       }
-      return { permissions: policy.permissions, level, webTools: tools.webTools, folders, extensionServers };
+      return { permissions: policy.permissions, level, webTools: tools.webTools, folders, extensionServers,
+        ...(isFreeModeJob(policy) ? { chatAttachmentsBlocked: true } : {}) };
     } catch { return null; }
+  }
+
+  /**
+   * The system attachment root as one more mount, for operator and admin jobs only (never a member, free mode or task job). The path
+   * is the real path and must be an existing directory; any failure leaves the mount out and the job continues. The provider adapters
+   * make it writable unless the level is read_only.
+   */
+  private async withAttachmentRoot(policy: JobPolicy, tools: AgentToolPolicy): Promise<AgentToolPolicy> {
+    if (!this.dependencies.attachmentRoot || (policy.principal.kind !== 'operator' && policy.principal.kind !== 'admin')) return tools;
+    try {
+      const configured = await this.dependencies.attachmentRoot();
+      if (!configured) return tools;
+      const real = await realpath(configured);
+      if (!(await stat(real)).isDirectory()) return tools;
+      return { ...tools, attachmentRootDir: real };
+    } catch { return tools; }
   }
 
   private async prepareWorkspace(jobId: string, topLayer: string | undefined, resolved: { policy: JobPolicy | null }): Promise<AgentJobPlan> {
@@ -242,7 +283,7 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
     const tools = deriveToolPolicy(policy, level);
     try {
       if (policy.principal.kind === 'operator') {
-        return { ok: true, workspacePath: topLayer ?? await realpath(await this.dependencies.workspace.current()), tools };
+        return { ok: true, workspacePath: topLayer ?? await realpath(await this.dependencies.workspace.current()), tools: await this.withAttachmentRoot(policy, tools) };
       }
       if (policy.principal.kind === 'task') {
         // One folder per task, named by the task id, inside the workspace. The folder is the stable working directory of the task session.
@@ -253,7 +294,7 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
       }
       if (policy.principal.kind === 'admin' && policy.chatType === 'direct') {
         return { ok: true, workspacePath: topLayer ?? await realpath(await this.dependencies.workspace.current()),
-          tools: withProjectDirs(tools, await this.providerDirs(await this.projectDirs(policy, level))) };
+          tools: withProjectDirs(await this.withAttachmentRoot(policy, tools), await this.providerDirs(await this.projectDirs(policy, level))) };
       }
       if (policy.accountId === null || policy.chatType === null || policy.chatId === null) {
         return fail('JOB_POLICY_UNRESOLVED', 'The Agent job permissions could not be resolved.');
@@ -261,11 +302,12 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
       const own = await this.dependencies.folders.resolve(policy.accountId, policy.chatType, policy.chatId, 'system:agent-job');
       // Per-chat rules: sync the rule files, keep their bytes. Only the Primary Admin's direct job (above) may change them.
       await this.dependencies.chatRules?.begin(jobId, own.path, { protect: true, ...(policy.accountId ? { accountId: policy.accountId } : {}) });
-      const protectedTools: AgentToolPolicy = { ...tools, chatRulesProtected: true };
+      // A free-mode job gets no unrestricted local commands (Bash could reach 附件): localTools is off, file tools stay per permission.
+      const protectedTools: AgentToolPolicy = { ...tools, chatRulesProtected: true, ...(isFreeModeJob(policy) ? { chatAttachmentsBlocked: true, localTools: false } : {}) };
       // The admin/operator layer is the whole system: below the top layer it still mounts the workspace root.
       // Whitelisted users never get it.
       if (policy.principal.kind === 'admin') {
-        return { ok: true, workspacePath: own.path, tools: withProjectDirs({ ...protectedTools, workspaceRootDir: await realpath(await this.dependencies.workspace.current()) },
+        return { ok: true, workspacePath: own.path, tools: withProjectDirs(await this.withAttachmentRoot(policy, { ...protectedTools, workspaceRootDir: await realpath(await this.dependencies.workspace.current()) }),
           await this.providerDirs(await this.projectDirs(policy, level))) };
       }
       // Linked group folders are read-only mounts: given only with chat_folder.read ALLOW.

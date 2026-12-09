@@ -6,7 +6,7 @@ import { AGENT_ROOM_ID, type AgentProvider, type ConversationKey } from '@line-a
  */
 export const AGENT_PROVIDER_KEY_PREFIX = 'linejs.agentProvider.v1:';
 export const AGENT_PROVIDER_MAX_ENTRIES = 500;
-const PROVIDERS: readonly AgentProvider[] = ['codex', 'claude'];
+const PROVIDERS: readonly AgentProvider[] = ['codex', 'claude', 'agy'];
 
 const storage = (): Storage | null => {
   try { return typeof localStorage === 'undefined' ? null : localStorage; } catch { return null; }

@@ -1,13 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import type { AccountRepository, SettingsRepository } from '@line-agent/database';
 import { CHROME_EXTENSION_STORE_URL, diagnosticFailure, isLocalAgentRoom } from '@line-agent/contracts';
-import type { AgentProvider, ChromeLtsmUnavailableStatus, IpcEvent, IpcRequest, IpcResult, LineTransportKind, LineWorkerCommand, LineWorkerEvent, WorkerBinding } from '@line-agent/contracts';
+import type { AgentCliProvider, AgentProvider, ChromeLtsmUnavailableStatus, IpcEvent, IpcRequest, IpcResult, LineTransportKind, LineWorkerCommand, LineWorkerEvent, WorkerBinding } from '@line-agent/contracts';
 import { CHROME_EXTENSION_VERSION } from '@line-agent/line-chrome';
 import { PRIMARY_ADMIN_LINE_LOGIN_ENABLED } from '../../../primary-admin-line-login.js';
 import { AccountSourceServiceError } from '../../services/account-source-service.js';
 import type { AccountSourceService } from '../../services/account-source-service.js';
 import type { ChromeLtsmControl } from '../../services/chrome-ltsm-service.js';
 import type { HealthService } from '../../services/health-service.js';
+import { applyAgyInstallStatus } from '../../agy-status.js';
 import type { AccountSupervisor, LineService } from '../../services/line-service.js';
 import type { AuditAction, OperationalAudit } from '../../services/operational-audit.js';
 import type { SecretStore } from '../../services/secret-store.js';
@@ -60,6 +61,7 @@ export interface LineLoginDispatchDeps {
     agent: {
       agentRefreshStatus(provider: AgentProvider, account?: AgentAccount): Promise<AuthStatus>;
       getAuthStatus(provider: AgentProvider, account?: AgentAccount): Promise<AuthStatus>;
+      health?(provider: AgentProvider): Promise<{ installed: boolean }>;
       openLogin(provider: AgentProvider, account?: AgentAccount): Promise<{ ok: boolean; detail?: string }>;
       logout(provider: AgentProvider, account?: AgentAccount): Promise<{ ok: boolean; detail?: string }>;
     };
@@ -69,7 +71,7 @@ export interface LineLoginDispatchDeps {
       stopBinding(binding: WorkerBinding): Promise<void>;
     };
   };
-  quotaAccount: (provider: AgentProvider, sourceId?: string | null) => Promise<AgentAccount>;
+  quotaAccount: (provider: AgentCliProvider, sourceId?: string | null) => Promise<AgentAccount>;
   applyProviderAuthStatus: (health: HealthService, auth: AuthStatus & { provider: AgentProvider }) => void;
   reloginAccountWithQr: (accountId: string, requestId: string, requestedTransport?: LineTransportKind) => Promise<IpcResult>;
   replaceAgentAccountWithQr: (accountId: string, requestId: string, requestedTransport?: LineTransportKind) => Promise<IpcResult>;
@@ -98,6 +100,12 @@ export async function handleLineLoginRequest(request: LineLoginRequest, deps: Li
   if (request.type === 'setWorkspace') { await workspace.configure(request.workspacePath); return accepted(request.requestId); }
   if (request.type === 'agentRefreshStatus') {
     await options.refreshProcessEnvironment?.().catch(() => undefined);
+    if (request.provider === 'agy') {
+      // AGY has no account source and no login probe: the status is the install state only.
+      await applyAgyInstallStatus(health, options.agent);
+      await publishSnapshot()();
+      return accepted(request.requestId);
+    }
     const auth = await options.agent.agentRefreshStatus(request.provider, await quotaAccount(request.provider));
     if (auth.status === 'error') options.audit?.failure({ ...diagnosticFailure('provider_auth', 'authenticate'), provider: request.provider });
     applyProviderAuthStatus(health, {provider:request.provider,...auth});
