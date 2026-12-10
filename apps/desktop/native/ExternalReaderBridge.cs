@@ -551,6 +551,11 @@ internal static class ExternalReaderBridge {
     object[] roundTailParsed = null;
     int roundTailOffset = 0;
     Dictionary<string, object> roundUnreadCounts = null;
+    // Fingerprint diff (see FingerprintState): account tail rows come first in roundTailRows, changed rows after them.
+    FingerprintState fingerprintState = new FingerprintState();
+    int roundAccountTailCount = 0;
+    object[] roundPresenceWindows = null;
+    FingerprintPick roundFingerprintPick = null;
     for (;;) {
       cancellation.ThrowIfCancellationRequested();
       ArmWatchdog(FirstImportIdleWatchdogMs);
@@ -593,6 +598,11 @@ internal static class ExternalReaderBridge {
             for (int i = 0; i < roundTailRows.Length; i++) {
               roundTailParsed[i] = Json.DeserializeObject(roundTailRows[i]);
             }
+            roundAccountTailCount = roundTailRows.Length;
+            if (!roundBoundEmpty) {
+              roundFingerprintPick = ReadRoundFingerprint(reader, fingerprintState, roundUpperTime, roundSignalBefore, roundTailParsed,
+                out roundPresenceWindows, ref roundTailRows, ref roundTailParsed);
+            }
             bool unreadSupported;
             List<KeyValuePair<string, long>> unread = reader.ReadChatUnreadCounts(out unreadSupported);
             roundUnreadCounts = unreadSupported ? BuildUnreadCounts(unread) : null;
@@ -617,8 +627,10 @@ internal static class ExternalReaderBridge {
       // The complete tail key range rides on the page that delivers the last tail slice; its bytes are reserved on every
       // page of a captured round so the final page can never exceed the frame limit.
       Dictionary<string, object> tailWindow = roundTailCaptured && !roundBoundEmpty
-        ? BuildTailWindow(roundUpperTime, roundUpperId, roundTailParsed) : null;
-      int reservedBytes = (tailWindow == null ? 0 : MeasureRowBytes(tailWindow) + 16) + (roundUnreadCounts == null ? 0 : MeasureRowBytes(roundUnreadCounts) + 16);
+        ? BuildTailWindow(roundUpperTime, roundUpperId, SliceObjectsRange(roundTailParsed, 0, roundAccountTailCount)) : null;
+      int reservedBytes = (tailWindow == null ? 0 : MeasureRowBytes(tailWindow) + 16) + (roundUnreadCounts == null ? 0 : MeasureRowBytes(roundUnreadCounts) + 16)
+        + (roundPresenceWindows == null ? 0 : MeasureRowBytes(roundPresenceWindows) + 16)
+        + (fingerprintState.PendingStatus == null ? 0 : MeasureRowBytes(fingerprintState.PendingStatus) + 32);
       FitPagePrefix(candidateParsed, tailCandidates, requestedPage, cursor, false, forwardMore,
         !roundTailCaptured || tailCandidates.Length > 0, reservedBytes, out forwardCount, out tailCount);
       bool forwardPending = forwardMore || forwardCount < candidateRows.Length;
@@ -640,7 +652,13 @@ internal static class ExternalReaderBridge {
         { "pageNumber", requestedPage }, { "batchDigest", digest }, { "rows", parsed }, { "tailRows", tailParsed },
         { "lastCursor", pageCursor }, { "hasMore", pageMore }
       };
-      if (tailWindow != null && roundTailCaptured && roundTailOffset + tailCount == roundTailRows.Length) pageFields.Add("tailWindow", tailWindow);
+      string sentFingerprintStatus = null;
+      bool windowPage = tailWindow != null && roundTailCaptured && roundTailOffset + tailCount == roundTailRows.Length;
+      if (windowPage) {
+        pageFields.Add("tailWindow", tailWindow);
+        if (roundPresenceWindows != null) pageFields.Add("presenceWindows", roundPresenceWindows);
+        if (fingerprintState.PendingStatus != null) { sentFingerprintStatus = fingerprintState.PendingStatus; pageFields.Add("fingerprintStatus", sentFingerprintStatus); }
+      }
       if (!pageMore && roundUnreadCounts != null) pageFields.Add("unreadCounts", roundUnreadCounts);
       EmitPage(output, pageFields);
       Dictionary<string, object> ack = ReadFrame(input);
@@ -648,10 +666,14 @@ internal static class ExternalReaderBridge {
       if (!DirectAckMatches(ack, requestedPage, digest, pageCursor))
         throw new InvalidDataException("protocol_invalid");
       if (tailCount > 0) roundTailOffset += tailCount;
+      // Queue items leave the queues only after the page that carried them is acknowledged.
+      if (windowPage && sentFingerprintStatus != null) fingerprintState.CompleteStatus(sentFingerprintStatus);
+      if (windowPage && roundFingerprintPick != null) { fingerprintState.Complete(roundFingerprintPick); roundFingerprintPick = null; }
       pageNumber++;
       if (!pageMore) {
         roundBoundCaptured = false; roundBoundEmpty = false; roundUpperTime = null; roundUpperId = null; roundSignalBefore = null;
         roundTailCaptured = false; roundTailRows = null; roundTailParsed = null; roundTailOffset = 0; roundUnreadCounts = null;
+        roundAccountTailCount = 0; roundPresenceWindows = null; roundFingerprintPick = null;
       }
     }
     cancellation.ThrowIfCancellationRequested();
@@ -673,6 +695,251 @@ internal static class ExternalReaderBridge {
       { "upper", new Dictionary<string, object> { { "createdTime", upperTime }, { "id", upperId } } },
       { "lower", lower }, { "complete", true }, { "ids", ids }
     };
+  }
+
+  // One presence window: ids is every current row id of one chat with lowerTime < _createdTime <= upper time (lowerTime exclusive,
+  // at most 500 ids). Rows of one millisecond are never split across two windows.
+  internal static Dictionary<string, object> BuildPresenceWindow(string chatId, long lowerTime, long upperTime, string upperId, string[] ids) {
+    return new Dictionary<string, object> {
+      { "chatId", chatId },
+      { "upper", new Dictionary<string, object> { { "createdTime", upperTime.ToString(System.Globalization.CultureInfo.InvariantCulture) }, { "id", upperId } } },
+      { "lowerTime", Math.Max(0L, lowerTime).ToString(System.Globalization.CultureInfo.InvariantCulture) }, { "ids", ids }
+    };
+  }
+
+  static object[] SliceObjectsRange(object[] values, int start, int count) {
+    object[] result = new object[count];
+    if (count > 0) Array.Copy(values, start, result, 0, count);
+    return result;
+  }
+
+  static long UnixNowMs() {
+    return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+  }
+
+  // Fingerprint round: runs the diff when due, reads up to 50 changed rows (appended to the round tail after the account tail,
+  // skipping ids already there) and builds up to 4 presence windows. Returns the pick (completed after the ACK of the page that
+  // carries the windows) or null when nothing is pending.
+  static FingerprintPick ReadRoundFingerprint(Sqlite3Mc reader, FingerprintState state, string roundUpperTime, string signal,
+      object[] accountTail, out object[] windows, ref string[] tailRows, ref object[] tailParsed) {
+    windows = null;
+    long tick = FingerprintState.TickMs();
+    long nowMs = UnixNowMs();
+    long sinceMs = nowMs - FingerprintState.PeriodMs;
+    if (state.DiffDue(tick, signal)) {
+      bool supported; string reason;
+      List<Sqlite3Mc.MessageFingerprint> fingerprints = reader.ReadMessageFingerprints(sinceMs, out supported, out reason);
+      if (supported) state.ApplyDiff(fingerprints, sinceMs, nowMs);
+      state.NoteSupport(reason);
+      state.MarkDiff(tick, signal);
+    }
+    FingerprintPick pick = new FingerprintPick();
+    string[] changedIds = state.PeekChanged(FingerprintState.MaxChangedPerPage);
+    if (changedIds.Length > 0) {
+      pick.ChangedIds.AddRange(changedIds);
+      string[] changedRows = new string[0];
+      try {
+        changedRows = reader.ReadMessageRowsByIds(changedIds);
+      } catch (InvalidOperationException error) {
+        // A single oversized or malformed row must not stall the monitor: read the ids one at a time and drop only the bad ones.
+        if (!IsRowSpecificReadError(error)) throw;
+        List<string> single = new List<string>();
+        foreach (string changedId in changedIds) {
+          try { single.AddRange(reader.ReadMessageRowsByIds(new string[] { changedId })); }
+          catch (InvalidOperationException rowError) { if (!IsRowSpecificReadError(rowError)) throw; }
+        }
+        changedRows = single.ToArray();
+      }
+      HashSet<string> inTail = new HashSet<string>(StringComparer.Ordinal);
+      for (int i = 0; i < accountTail.Length; i++) {
+        string time, id;
+        if (TryReadNativeCursor(accountTail[i] as Dictionary<string, object>, out time, out id)) inTail.Add(id);
+      }
+      List<string> extraRows = new List<string>(); List<object> extraParsed = new List<object>();
+      foreach (string row in changedRows) {
+        object parsedRow = Json.DeserializeObject(row);
+        string time, id;
+        if (!TryReadNativeCursor(parsedRow as Dictionary<string, object>, out time, out id)) throw new InvalidOperationException("SOURCE_ROW_INVALID");
+        if (inTail.Contains(id)) continue;
+        extraRows.Add(row); extraParsed.Add(parsedRow);
+      }
+      string[] rows = new string[tailRows.Length + extraRows.Count];
+      object[] parsed = new object[tailParsed.Length + extraParsed.Count];
+      Array.Copy(tailRows, rows, tailRows.Length); Array.Copy(tailParsed, parsed, tailParsed.Length);
+      extraRows.CopyTo(rows, tailRows.Length); extraParsed.CopyTo(parsed, tailParsed.Length);
+      tailRows = rows; tailParsed = parsed;
+    }
+    List<object> built = state.BuildWindows(reader, pick);
+    if (built.Count > 0) windows = built.ToArray();
+    return pick.ChangedIds.Count == 0 && pick.Takes.Count == 0 ? null : pick;
+  }
+
+  static bool IsRowSpecificReadError(InvalidOperationException error) {
+    return error.Message == "SOURCE_ROW_TOO_LARGE" || error.Message == "SOURCE_ROW_INVALID" || error.Message == "RESULT_TOO_LARGE";
+  }
+
+  // A chat range that still needs a presence check: Lower is exclusive, Upper inclusive (epoch milliseconds).
+  internal sealed class PresenceRange {
+    internal string ChatId; internal long Lower, Upper;
+  }
+
+  internal sealed class PresenceTake {
+    internal PresenceRange Item; internal bool Done; internal long NextLower;
+  }
+
+  internal sealed class FingerprintPick {
+    internal readonly List<string> ChangedIds = new List<string>();
+    internal readonly List<PresenceTake> Takes = new List<PresenceTake>();
+  }
+
+  // Bridge memory for the fingerprint diff (a restart starts over). fp holds one fingerprint per official row of the last 3 hours.
+  // A row that disappears queues a presence range of its chat; a row whose fingerprint changed queues its id for a full re-read.
+  // Rows older than the period are not checked. Queue items leave the queues only after the ACK of the page that carried them.
+  internal sealed class FingerprintState {
+    internal const long DiffGapMs = 60000;
+    internal const long PeriodMs = 3L * 60 * 60 * 1000;
+    internal const int MaxWindowIds = 500;
+    internal const int MaxWindowsPerPage = 4;
+    internal const int MaxChangedPerPage = 50;
+    internal const int ReadRowsPerItem = 2000;
+
+    sealed class FpEntry { internal string ChatId; internal long Time; internal ulong Fingerprint; }
+
+    Dictionary<string, FpEntry> fp;
+    readonly List<string> changed = new List<string>();
+    readonly HashSet<string> changedSet = new HashSet<string>(StringComparer.Ordinal);
+    readonly List<PresenceRange> ranges = new List<PresenceRange>();
+    long lastDiffTick;
+    string lastDiffSignal;
+    bool diffTicked;
+
+    internal static long TickMs() { return Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency; }
+    // Due every DiffGapMs; a run is skipped when the official change signal shows no write since the last run.
+    internal bool DiffDue(long tick, string signal) {
+      return !diffTicked || (tick - lastDiffTick >= DiffGapMs && !String.Equals(signal, lastDiffSignal, StringComparison.Ordinal));
+    }
+    // Count-only status for the controller, sent once per state change: the reason the diff cannot read, or "ok" when it recovers.
+    string lastReason;
+    internal string PendingStatus;
+    internal void NoteSupport(string reason) {
+      if (String.Equals(reason, lastReason, StringComparison.Ordinal)) return;
+      PendingStatus = reason ?? "ok";
+      lastReason = reason;
+    }
+    internal void CompleteStatus(string sent) {
+      if (String.Equals(PendingStatus, sent, StringComparison.Ordinal)) PendingStatus = null;
+    }
+    internal void MarkDiff(long tick, string signal) { lastDiffTick = tick; diffTicked = true; lastDiffSignal = signal; }
+
+    internal void ApplyDiff(List<Sqlite3Mc.MessageFingerprint> rows, long sinceMs, long nowMs) {
+      Dictionary<string, FpEntry> next = new Dictionary<string, FpEntry>(rows.Count, StringComparer.Ordinal);
+      foreach (Sqlite3Mc.MessageFingerprint row in rows) next[row.Id] = new FpEntry { ChatId = row.ChatId, Time = row.CreatedTime, Fingerprint = row.Fingerprint };
+      if (fp == null) {
+        // First run: no changed rows; every chat with rows in the period gets a presence range over the whole period.
+        SortedDictionary<string, bool> chats = new SortedDictionary<string, bool>(StringComparer.Ordinal);
+        foreach (FpEntry entry in next.Values) chats[entry.ChatId] = true;
+        foreach (string chatId in chats.Keys) ranges.Add(new PresenceRange { ChatId = chatId, Lower = sinceMs - 1, Upper = nowMs });
+      } else {
+        Dictionary<string, long[]> missing = new Dictionary<string, long[]>(StringComparer.Ordinal);
+        foreach (KeyValuePair<string, FpEntry> old in fp) {
+          FpEntry current;
+          // A row that aged out of the period is not a removal.
+          if (!next.TryGetValue(old.Key, out current)) {
+            if (old.Value.Time < sinceMs) continue;
+            long[] span;
+            if (!missing.TryGetValue(old.Value.ChatId, out span)) { span = new long[] { Int64.MaxValue, Int64.MinValue }; missing[old.Value.ChatId] = span; }
+            long time = old.Value.Time;
+            if (time < span[0]) span[0] = time;
+            if (time > span[1]) span[1] = time;
+          } else if (current.Fingerprint != old.Value.Fingerprint) QueueChanged(old.Key);
+        }
+        foreach (KeyValuePair<string, long[]> span in missing) ranges.Add(new PresenceRange { ChatId = span.Key, Lower = span.Value[0] - 1, Upper = span.Value[1] });
+      }
+      fp = next;
+    }
+
+    void QueueChanged(string id) {
+      if (changedSet.Add(id)) changed.Add(id);
+    }
+
+    internal string[] PeekChanged(int max) {
+      int count = Math.Min(max, changed.Count);
+      string[] ids = new string[count];
+      changed.CopyTo(0, ids, 0, count);
+      return ids;
+    }
+
+    // Reads the current ids of the first queued ranges and cuts them into windows (at most MaxWindowsPerPage in total).
+    internal List<object> BuildWindows(Sqlite3Mc reader, FingerprintPick pick) {
+      List<object> windows = new List<object>();
+      for (int index = 0; index < ranges.Count && windows.Count < MaxWindowsPerPage; index++) {
+        PresenceRange item = ranges[index];
+        long upper = item.Upper;
+        PresenceTake take = new PresenceTake { Item = item, Done = true, NextLower = item.Lower };
+        if (upper > item.Lower) {
+          List<KeyValuePair<long, string>> keys = reader.ReadChatRangeKeys(item.ChatId, item.Lower, upper, ReadRowsPerItem);
+          CutWindows(item.ChatId, keys, item.Lower, upper, windows, take);
+        }
+        pick.Takes.Add(take);
+      }
+      return windows;
+    }
+
+    static void CutWindows(string chatId, List<KeyValuePair<long, string>> keys, long lower, long upper, List<object> windows, PresenceTake take) {
+      int count = keys.Count, start = 0;
+      bool truncated = count >= ReadRowsPerItem;
+      long previousUpper = lower;
+      if (count == 0) {
+        // The range held rows that vanished: an empty window lets the repository mark every stored row in it.
+        windows.Add(BuildPresenceWindow(chatId, lower, upper, "-", new string[0]));
+        take.Done = true; take.NextLower = upper;
+        return;
+      }
+      if (truncated) {
+        // The last millisecond of a truncated read may be incomplete: never end a window on it; the next round continues from there.
+        long lastTime = keys[count - 1].Key;
+        int cut = count;
+        while (cut > 0 && keys[cut - 1].Key == lastTime) cut--;
+        if (cut == 0) {
+          // One millisecond fills the whole read: skip it.
+          take.Done = false; take.NextLower = lastTime;
+          return;
+        }
+        count = cut;
+      }
+      while (start < count && windows.Count < MaxWindowsPerPage) {
+        int end = Math.Min(start + MaxWindowIds, count);
+        // Cut only between two different milliseconds.
+        if (end < count && keys[end].Key == keys[end - 1].Key) {
+          while (end > start && keys[end - 1].Key == keys[end].Key) end--;
+        }
+        if (end == start) {
+          // One millisecond holds more rows than a window: skip that millisecond.
+          long skipped = keys[start].Key;
+          while (start < count && keys[start].Key == skipped) start++;
+          previousUpper = skipped;
+          continue;
+        }
+        bool last = end == count && !truncated;
+        long windowUpper = last ? upper : keys[end - 1].Key;
+        string[] ids = new string[end - start];
+        for (int i = start; i < end; i++) ids[i - start] = keys[i].Value;
+        windows.Add(BuildPresenceWindow(chatId, previousUpper, windowUpper, keys[end - 1].Value, ids));
+        previousUpper = windowUpper; start = end;
+      }
+      take.Done = !(start < count || truncated);
+      take.NextLower = previousUpper;
+    }
+
+    // Called after the page that carried the windows is acknowledged.
+    internal void Complete(FingerprintPick pick) {
+      if (pick.ChangedIds.Count > 0) {
+        foreach (string id in pick.ChangedIds) { changedSet.Remove(id); changed.Remove(id); }
+      }
+      foreach (PresenceTake take in pick.Takes) {
+        if (take.Done) ranges.Remove(take.Item); else take.Item.Lower = take.NextLower;
+      }
+    }
   }
 
   internal static Dictionary<string, object> BuildUnreadCounts(List<KeyValuePair<string, long>> counts) {

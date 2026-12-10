@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AgentProvider, WritableConversationKey } from '@line-agent/contracts';
+import type { AgentProvider, ReplyConversationKey, WritableConversationKey } from '@line-agent/contracts';
 import type { Pool } from 'pg';
 import { currentRoleAccountSql } from './account-ref.js';
 import { lockAgentSession } from './agent-sessions.js';
@@ -9,6 +9,11 @@ import { ownMessageSql } from './name-resolution.js';
 
 export type FreeModeChatType = 'group' | 'room' | 'community';
 export interface FreeModeKey extends WritableConversationKey { chatType: FreeModeChatType }
+/**
+ * The chat of a free-mode reply: a free-mode chat, or a thread of a community. A thread has no window row: it uses the window of its
+ * community chat (lockAndCheckFreeMode), and its reply job has the thread key.
+ */
+export interface FreeModeReplyKey extends ReplyConversationKey { chatType: FreeModeChatType | 'thread' }
 
 /** Which senders feed the free-mode batch: 'whitelist' (admins and whitelisted members) or 'all' (every member). */
 export type FreeModeAudience = 'whitelist' | 'all';
@@ -20,7 +25,7 @@ export interface FreeModeRow extends FreeModeKey {
 }
 
 export interface FreeModeJobInput {
-  key: FreeModeKey;
+  key: FreeModeReplyKey;
   /** The last message of the batch; the job row needs a real message and the unique index keeps one job per message. */
   sourceMessageId: string;
   provider: AgentProvider;
@@ -159,7 +164,7 @@ export class RoomFreeModeRepository {
   }
 
   /** The newest text messages of the chat (oldest first), including the Agent account's own. Recalled messages are left out. */
-  async recentConversation(key: FreeModeKey, limit: number): Promise<FreeModeRecentMessage[]> {
+  async recentConversation(key: FreeModeReplyKey, limit: number): Promise<FreeModeRecentMessage[]> {
     const result = await this.pool.query<{ sender_id: string; name: string | null; text_content: string; occurred_at: Date; own: boolean }>(
       `SELECT m.sender_id, m.text_content, m.occurred_at, ${ownMessageSql('m', 'la')} AS own,
          COALESCE(NULLIF(lc.nickname, ''), NULLIF(lc.display_name, ''), NULLIF(cm.display_name, '')) AS name

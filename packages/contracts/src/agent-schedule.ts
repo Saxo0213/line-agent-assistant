@@ -127,10 +127,10 @@ export const AgentScheduleReadTargetSchema = z.strictObject({
   title: z.string().max(200).default(''),
 });
 export type AgentScheduleReadTarget = z.infer<typeof AgentScheduleReadTargetSchema>;
-/** A conversation the schedule sends to: the Agent account's direct, group or room chats (list_send_targets). */
+/** A conversation the schedule sends to: the Agent account's direct, group, room or community chats (list_send_targets). */
 export const AgentScheduleSendTargetSchema = z.strictObject({
   accountId: z.string().min(1).max(256),
-  chatType: z.enum(['direct', 'group', 'room']),
+  chatType: z.enum(['direct', 'group', 'room', 'community']),
   chatId: z.string().min(1).max(256),
   title: z.string().max(200).default(''),
 });
@@ -374,7 +374,7 @@ export function agentScheduleShapeError(shape: {
     if (actions.forward) {
       if (shape.delivery?.mode !== 'line_target') return 'Message forwarding requires an explicit LINE destination';
       const destination = shape.delivery.target;
-      if (destination.chatType === 'room') return 'Message forwarding requires a destination that supports original images and files';
+      if (destination.chatType === 'room' || destination.chatType === 'community') return 'Message forwarding requires a destination that supports original images and files';
       if (shape.targets.some((source) => source.accountId === destination.accountId && source.chatType === destination.chatType && source.chatId === destination.chatId)) return 'Forwarding source and destination must differ';
     } else if (shape.delivery?.mode !== 'record_only') return 'A rule without forwarding must use record-only delivery';
     const sender = shape.task.sender;

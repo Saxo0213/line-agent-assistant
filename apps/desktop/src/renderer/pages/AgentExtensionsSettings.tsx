@@ -352,7 +352,7 @@ function ImportDialog({ api, text, onImported, onClose }: { api: DesktopApi; tex
 
 // ---------------------------------------------------------------- chat binding dialog
 
-const CHAT_TYPE_LABEL = { direct: 'chatTypeDirect', group: 'chatTypeGroup', room: 'chatTypeRoom' } as const satisfies Record<AgentMcpServerChat['chatType'], ExtensionsCopyKey>;
+const CHAT_TYPE_LABEL = { direct: 'chatTypeDirect', group: 'chatTypeGroup', room: 'chatTypeRoom', community: 'chatTypeCommunity' } as const satisfies Record<AgentMcpServerChat['chatType'], ExtensionsCopyKey>;
 const SEARCH_DELAY_MS = 250;
 const SEARCH_LIMIT = 50;
 type ChatFilter = 'all' | 'group' | 'direct';

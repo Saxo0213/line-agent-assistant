@@ -12,7 +12,7 @@ const CHAT_NOTES_CHAT_SCHEMA = {
   description: 'The chat. Leave it out in a chat job: the tool then uses the chat of the job.',
   properties: {
     accountId: { type: 'string' },
-    chatType: { type: 'string', enum: ['direct', 'group', 'room'] },
+    chatType: { type: 'string', enum: ['direct', 'group', 'room', 'community'] },
     chatId: { type: 'string' },
   },
   required: ['accountId', 'chatType', 'chatId'],
@@ -50,8 +50,8 @@ export const UPDATE_CHAT_NOTES_TOOL_DEFINITION = {
 const TODO_CHAT_REF_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  description: 'A group or room.',
-  properties: { chatType: { type: 'string', enum: ['group', 'room'] }, chatId: { type: 'string' } },
+  description: 'A group, room or community.',
+  properties: { chatType: { type: 'string', enum: ['group', 'room', 'community'] }, chatId: { type: 'string' } },
   required: ['chatType', 'chatId'],
 } as const;
 
@@ -76,13 +76,13 @@ export const TODO_LIST_TOOL_DEFINITION = {
   },
 } as const;
 
-/** Offered to the Primary Admin job, the desktop operator, a chat job in a group or room, and a schedule job of a forwarding rule. */
+/** Offered to the Primary Admin job, the desktop operator, a chat job in a group, room or community, and a schedule job of a forwarding rule. */
 export const TODO_ADD_TOOL_DEFINITION = {
   name: TODO_ADD_TOOL_NAME,
   description:
-    'Adds one todo for a group or room: a message or a matter that the Primary Admin must handle. `text` is at most 500 characters. ' +
+    'Adds one todo for a group, room or community: a message or a matter that the Primary Admin must handle. `text` is at most 500 characters. ' +
     'Give `sourceMessageId` when the todo is about one message: a message that has a todo already gives `created: false` and its todo. ' +
-    'In a chat job leave out `chat`: the todo goes to the group or room of the job. In a schedule job of a forwarding rule leave out `chat`: the todo goes to the source chat of the rule. ' +
+    'In a chat job leave out `chat`: the todo goes to the group, room or community of the job. In a schedule job of a forwarding rule leave out `chat`: the todo goes to the source chat of the rule. ' +
     'The Primary Admin job and the desktop operator name `chat`.',
   inputSchema: {
     type: 'object',
@@ -91,8 +91,8 @@ export const TODO_ADD_TOOL_DEFINITION = {
       chat: {
         type: 'object',
         additionalProperties: false,
-        description: 'The group or room. Leave it out in a chat job and in a schedule job.',
-        properties: { accountId: { type: 'string' }, chatType: { type: 'string', enum: ['group', 'room'] }, chatId: { type: 'string' } },
+        description: 'The group, room or community. Leave it out in a chat job and in a schedule job.',
+        properties: { accountId: { type: 'string' }, chatType: { type: 'string', enum: ['group', 'room', 'community'] }, chatId: { type: 'string' } },
         required: ['accountId', 'chatType', 'chatId'],
       },
       text: { type: 'string', minLength: 1, maxLength: 500 },

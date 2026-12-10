@@ -16,7 +16,7 @@ const SQUARE_MID = /^s[0-9a-f]{32}$/;
 const MEMBER_MID = /^p[0-9a-f]{32}$/;
 
 export class CommunityGrantError extends Error {
-  constructor(readonly code: 'INVALID_INPUT' | 'NOT_AGENT_ACCOUNT' | 'NOT_A_COMMUNITY' | 'NOT_A_MEMBER', message: string) {
+  constructor(readonly code: 'INVALID_INPUT' | 'NOT_AGENT_ACCOUNT' | 'NOT_A_COMMUNITY' | 'NOT_A_MEMBER' | 'OWN_MEMBER', message: string) {
     super(message);
     this.name = 'CommunityGrantError';
   }
@@ -94,12 +94,15 @@ export class CommunityMemberGrantRepository {
     return mid !== null && SQUARE_MID.test(mid) ? mid : null;
   }
 
-  /** The own member of the Agent account in the community of a chat, or null when no row exists (then no mention matches). */
+  /**
+   * The own member of the Agent account in the community of a chat, or null when no row exists (then no mention matches).
+   * `chatId` is a community chat (m...) or a thread MID: the thread row carries the community id of its community chat.
+   */
   async resolveOwnMember(accountId: string, chatId: string): Promise<{ squareMid: string; ownMemberMid: string } | null> {
     const result = await this.pool.query<{ square_mid: string; own_member_mid: string }>(
       `SELECT o.square_mid, o.own_member_mid FROM conversations c
        JOIN community_own_members o ON o.account_id=c.account_id AND o.square_mid=c.native_metadata->>'communityId'
-       WHERE c.account_id=$1 AND c.chat_type='community' AND c.chat_id=$2`, [accountId, chatId]);
+       WHERE c.account_id=$1 AND c.chat_type IN ('community','thread') AND c.chat_id=$2`, [accountId, chatId]);
     const row = result.rows[0];
     return row ? { squareMid: row.square_mid, ownMemberMid: row.own_member_mid } : null;
   }
@@ -126,6 +129,10 @@ export class CommunityMemberGrantRepository {
     const rows = new Map<string, CommunityMemberRow>();
     for (const row of names.rows) rows.set(row.member_id, { memberMid: row.member_id, nickname: row.display_name, grant: grants.get(row.member_id) ?? null });
     for (const [memberMid, grant] of grants) if (!rows.has(memberMid)) rows.set(memberMid, { memberMid, nickname: null, grant });
+    // The Agent's own member is not a person to grant: it stays out of the list.
+    const own = await this.pool.query<{ own_member_mid: string }>(
+      'SELECT own_member_mid FROM community_own_members WHERE account_id=$1 AND square_mid=$2', [accountId, squareMid]);
+    if (own.rows[0]) rows.delete(own.rows[0].own_member_mid);
     const members = [...rows.values()].sort((a, b) => (a.nickname ?? '￿').localeCompare(b.nickname ?? '￿') || a.memberMid.localeCompare(b.memberMid));
     return { squareMid, members };
   }
@@ -154,6 +161,9 @@ export class CommunityMemberGrantRepository {
       if (squareMid === null || !SQUARE_MID.test(squareMid)) throw new CommunityGrantError('NOT_A_COMMUNITY', 'The selected chat is not a community of the Agent account.');
       // One lock per community: the one-ACTIVE-PRIMARY_ADMIN rule is checked and changed under it.
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 5))', [JSON.stringify(['community-grant', input.accountId, squareMid])]);
+      const ownMember = await client.query('SELECT 1 FROM community_own_members WHERE account_id=$1 AND square_mid=$2 AND own_member_mid=$3',
+        [input.accountId, squareMid, input.memberMid]);
+      if (ownMember.rowCount) throw new CommunityGrantError('OWN_MEMBER', 'The own member of the Agent account cannot get a grant.');
       const current = (await client.query<GrantRow>(
         `SELECT ${grantColumns} FROM community_member_grants WHERE account_id=$1 AND square_mid=$2 AND member_mid=$3 FOR UPDATE`,
         [input.accountId, squareMid, input.memberMid])).rows[0];
@@ -228,7 +238,10 @@ export class CommunityMemberGrantRepository {
   }
 }
 
-/** The ACTIVE grant of a member for the community of a chat. Runs on a pool or inside a caller's transaction (no lock). */
+/**
+ * The ACTIVE grant of a member for the community of a chat. Runs on a pool or inside a caller's transaction (no lock).
+ * `chatId` is a community chat (m...) or a thread MID: a thread has the grants of the community that holds it.
+ */
 export async function resolveCommunityActor(queryable: Pick<Pool, 'query'> | Pick<PoolClient, 'query'>,
   accountId: string, chatId: string, memberMid: string): Promise<CommunityActor | null> {
   if (!MEMBER_MID.test(memberMid)) return null;
@@ -238,7 +251,7 @@ export async function resolveCommunityActor(queryable: Pick<Pool, 'query'> | Pic
      JOIN line_accounts a ON a.account_id=c.account_id AND a.product_role='AGENT'
      JOIN community_member_grants g ON g.account_id=c.account_id AND g.square_mid=c.native_metadata->>'communityId'
        AND g.member_mid=$3 AND g.status='ACTIVE'
-     WHERE c.account_id=$1 AND c.chat_type='community' AND c.chat_id=$2`, [accountId, chatId, memberMid]);
+     WHERE c.account_id=$1 AND c.chat_type IN ('community','thread') AND c.chat_id=$2`, [accountId, chatId, memberMid]);
   const row = result.rows[0];
   return row ? { squareMid: row.square_mid, memberMid, role: row.role, level: row.level, grantId: row.grant_id, version: Number(row.version) } : null;
 }

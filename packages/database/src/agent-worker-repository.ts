@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   AGENT_WORKER_LIMIT_ERROR, AGENT_WORKER_LIMITS,
-  type AgentProvider, type AgentWorkerKind, type AgentWorkerReportState, type AgentWorkerStatus, type WritableChatType,
+  type AgentProvider, type AgentWorkerKind, type AgentWorkerReportState, type AgentWorkerStatus, type ReplyChatType,
 } from '@line-agent/contracts';
 import type { Pool, PoolClient } from 'pg';
 import { lockAccountSourceShared } from './agent-repository.js';
@@ -9,7 +9,7 @@ import { lockAccountSourceShared } from './agent-repository.js';
 type Queryable = Pick<Pool, 'query'> | Pick<PoolClient, 'query'>;
 
 /** The chat that a worker reports to: the same key as its parent job. */
-export interface AgentWorkerChatKey { accountId: string; chatType: WritableChatType; chatId: string }
+export interface AgentWorkerChatKey { accountId: string; chatType: ReplyChatType; chatId: string }
 
 export interface AgentWorker extends AgentWorkerChatKey {
   workerId: string;

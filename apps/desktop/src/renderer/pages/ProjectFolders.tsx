@@ -7,7 +7,7 @@ import { ProjectFoldersPanel, type OwnedChatType } from './ProjectFoldersPanel.j
 
 export type ProjectFolderChat = ConversationKey & { title?: string | undefined; localOnly?: boolean | undefined };
 
-export const CHAT_TYPE_TEXT = { direct: 'chatTypeDirect', group: 'chatTypeGroup', room: 'chatTypeRoom' } as const satisfies Record<OwnedChatType, ProjectFoldersCopyKey>;
+export const CHAT_TYPE_TEXT = { direct: 'chatTypeDirect', group: 'chatTypeGroup', room: 'chatTypeRoom', community: 'chatTypeCommunity' } as const satisfies Record<OwnedChatType, ProjectFoldersCopyKey>;
 export const isOwnedChatType = (value: string): value is OwnedChatType => value in CHAT_TYPE_TEXT;
 export const optionValue = (chat: { chatType: string; chatId: string }): string => JSON.stringify([chat.chatType, chat.chatId]);
 

@@ -82,6 +82,57 @@ describe('community receive step', () => {
     expect(batches()[0].titles).toEqual([{ chatId: CHAT_1, squareMid: `s${'a'.repeat(32)}`, ownMemberMid: `p${'b'.repeat(32)}` }]);
   });
 
+  it('emits a thread envelope in the batch and reads the title, community id and own member of its community chat', async () => {
+    vi.useFakeTimers();
+    const { transport, batches, advance } = await setup();
+    const threadEvent = { type: 54, payload: { notificationThreadMessage: { threadMid: 'thread-mid-1', chatMid: CHAT_1, senderDisplayName: 'Alice',
+      squareMessage: { message: { from: MEMBER, to: CHAT_1, toType: 5, id: '7', createdTime: 1_700_000_000_000n, contentType: 0, text: 'in thread',
+        contentMetadata: {} }, threadInfo: { chatThreadMid: 'thread-mid-1', threadRoot: false } } } } };
+    transport.queue.push(page([threadEvent], 'T1'));
+    await advance(1_000);
+    expect(batches()).toHaveLength(1);
+    expect(batches()[0].envelopes).toMatchObject([{ chatType: 'thread', chatId: 'thread-mid-1', parentChatId: CHAT_1, messageId: '7', senderId: MEMBER }]);
+    // The read is of the community chat; the thread MID is never read as a chat.
+    expect(transport.titleCalls).toEqual([CHAT_1]);
+    expect(batches()[0].titles).toMatchObject([{ chatId: CHAT_1, title: 'Chat One', squareMid: `s${'a'.repeat(32)}`, ownMemberMid: `p${'b'.repeat(32)}` }]);
+  });
+
+  it('marks the thread message of the own member as own, with one chat read for each community chat', async () => {
+    vi.useFakeTimers();
+    const { transport, batches, advance } = await setup();
+    const ownMember = `p${'b'.repeat(32)}`; // the own member that the fake transport gives for CHAT_1
+    const threadEvent = (id: string, from: string) => ({ type: 54, payload: { notificationThreadMessage: { threadMid: 'thread-mid-1', chatMid: CHAT_1,
+      squareMessage: { message: { from, to: CHAT_1, toType: 5, id, createdTime: 1_700_000_000_000n, contentType: 0, text: `t${id}`, contentMetadata: {} } } } } });
+    transport.queue.push(page([threadEvent('8', ownMember), threadEvent('9', `p${'e'.repeat(32)}`)], 'T1'));
+    await advance(1_000);
+    expect(batches()[0].envelopes.map((item: any) => item.raw.square.own)).toEqual([true, false]);
+    expect(transport.titleCalls).toEqual([CHAT_1]);
+    expect(batches()[0].titles).toMatchObject([{ chatId: CHAT_1, ownMemberMid: ownMember }]);
+  });
+
+  it('reads a failing community chat of a thread once in a worker session, and at most 20 chats in one step', async () => {
+    vi.useFakeTimers();
+    const { transport, batches, advance, ack } = await setup();
+    transport.titleError = new Error('read failed');
+    const threadEvent = (chat: string, id: string) => ({ type: 54, payload: { notificationThreadMessage: { threadMid: `thread-${id}`, chatMid: chat,
+      squareMessage: { message: { from: MEMBER, to: chat, toType: 5, id, createdTime: 1_700_000_000_000n, contentType: 0, text: `t${id}`, contentMetadata: {} } } } } });
+    transport.queue.push(page([threadEvent(CHAT_1, '20')], 'T1'));
+    await advance(1_000);
+    await ack(batches()[0].batchId, 'T1');
+    transport.queue.push(page([threadEvent(CHAT_1, '21')], 'T2'));
+    await advance(11_000);
+    expect(batches().at(-1)).toMatchObject({ tokenAfter: 'T2' });
+    expect(transport.titleCalls).toEqual([CHAT_1]);
+    await ack(batches().at(-1).batchId, 'T2');
+    // 25 different community chats in one step: at most 20 reads.
+    const chats = Array.from({ length: 25 }, (_, index) => `m${index.toString(16).padStart(32, '0')}`);
+    transport.titleCalls.length = 0;
+    transport.queue.push(page(chats.map((chat, index) => threadEvent(chat, `3${index}`)), 'T3'));
+    await advance(11_000);
+    expect(batches().at(-1)).toMatchObject({ tokenAfter: 'T3' });
+    expect(transport.titleCalls).toHaveLength(20);
+  });
+
   it('fetches without a token on the first run, emits one batch with titles and waits for the ack', async () => {
     vi.useFakeTimers();
     const { transport, batches, advance, ack } = await setup();

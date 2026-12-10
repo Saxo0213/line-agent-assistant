@@ -362,9 +362,11 @@ export class AttachmentPreviewService {
     try {
       const record = await abortable(this.#authority.lookup(attachmentId, requester), readSignal);
       if (readSignal.aborted || this.#shutDown || !record || record.attachmentId !== attachmentId || record.accountId !== key.accountId
-        || record.chatType !== key.chatType || record.chatId !== key.chatId || record.kind !== 'image') return null;
+        || record.chatType !== key.chatType || record.chatId !== key.chatId || (record.kind !== 'image' && record.kind !== 'video')) return null;
       // An attachment that is not ready shows its preview file, if it has one. The ready path below is not used for it.
       if (record.status !== 'ready') return await this.#readPreviewFile(attachmentId, requester, maxBytes, readSignal);
+      // A ready video has no image preview.
+      if (record.kind === 'video') return null;
       if (!record.relativePath || !record.sha256 || !/^[0-9a-f]{64}$/i.test(record.sha256)
         || record.sizeBytes === null || record.sizeBytes <= 0 || record.sizeBytes > maxBytes) return null;
       const cacheKey = record.sha256.toLowerCase();
@@ -422,7 +424,7 @@ export class AttachmentPreviewService {
   }
 
   /**
-   * Reads the preview file of a not-ready image attachment with the same checks as a ready file.
+   * Reads the preview file of a not-ready image or video attachment with the same checks as a ready file.
    * A preview that fails a check serves nothing. It does not change the attachment row and does not use the image cache.
    */
   async #readPreviewFile(attachmentId: string, requester: PreviewRequester, maxBytes: number, signal: AbortSignal): Promise<{ bytes: Buffer; mimeType: string } | null> {

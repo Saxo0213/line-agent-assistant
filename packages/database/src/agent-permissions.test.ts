@@ -521,6 +521,35 @@ database('Agent permissions, chat folders and folder links', () => {
     expect(await repo.getChatFolder(randomUUID())).toBeNull();
   });
 
+  it('community: has a chat folder, is a selectable chat and its member rules are in the state; folder links ignore it', async () => {
+    const square = `s${'1'.repeat(32)}`;
+    const chatId = `m${'1'.repeat(32)}`;
+    const member = `p${'2'.repeat(32)}`;
+    await pool.query("INSERT INTO conversations (account_id, chat_type, chat_id, title) VALUES ($1, 'community', $2, 'Community One')", [ACCOUNT, chatId]);
+    await pool.query("INSERT INTO community_member_grants (account_id, square_mid, member_mid, role, level, status) VALUES ($1, $2, $3, 'MEMBER', 'AGENT_USE', 'ACTIVE')", [ACCOUNT, square, member]);
+    try {
+      const folder = await repo.ensureChatFolder(ACCOUNT, 'community', chatId, 'tester');
+      expect(folder).toMatchObject({ chatType: 'community', chatId, title: 'Community One' });
+      expect((await repo.ensureChatFolder(ACCOUNT, 'community', chatId, 'tester')).folderId).toBe(folder.folderId);
+      expect((await repo.getChatFolder(folder.folderId))?.chatType).toBe('community');
+      const state = await repo.getState(ACCOUNT);
+      expect(state.eligibleChats).toContainEqual({ chatType: 'community', chatId, title: 'Community One' });
+      expect(state.folders).toContainEqual(expect.objectContaining({ chatType: 'community', chatId }));
+      await pool.query("INSERT INTO agent_permission_rules (subject_kind, subject_mid, chat_type, chat_id, permission, effect, version, updated_by) VALUES ('USER', $1, 'community', $2, 'records.query_current_chat', 'DENY', 1, 'test')", [member, chatId]);
+      expect((await repo.getState(ACCOUNT)).rules).toContainEqual(expect.objectContaining({ subject: { kind: 'USER', mid: member }, chatType: 'community', chatId }));
+      await expect(repo.setFolderLink({ accountId: ACCOUNT, subjectMid: 'user-a', folderId: folder.folderId, access: 'READ', expectedVersion: 0 }, 'tester'))
+        .rejects.toMatchObject({ code: 'INVALID_LINK' });
+      // A folder link of a community folder never reaches resolveLinkedChats (group and room only).
+      await pool.query("INSERT INTO agent_folder_links (subject_mid, folder_id, access, version) VALUES ($1, $2, 'READ', 1)", ['user-a', folder.folderId]);
+      expect((await resolveLinkedChats(pool, ACCOUNT, 'user-a')).some((chat) => chat.chatId === chatId)).toBe(false);
+    } finally {
+      await pool.query("DELETE FROM chat_folders WHERE chat_type = 'community' AND chat_id = $1", [chatId]);
+      await pool.query("DELETE FROM agent_permission_rules WHERE chat_type = 'community' AND chat_id = $1", [chatId]);
+      await pool.query('DELETE FROM community_member_grants WHERE account_id = $1', [ACCOUNT]);
+      await pool.query("DELETE FROM conversations WHERE account_id = $1 AND chat_type = 'community'", [ACCOUNT]);
+    }
+  });
+
   it('folder links: IPC-level rules, READ-only runtime, records union, removal on the next call, other users unaffected', async () => {
     await clearRules();
     const g1 = await repo.ensureChatFolder(ACCOUNT, 'group', 'g1', 'tester');

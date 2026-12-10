@@ -1008,8 +1008,12 @@ function lastSender(metas: readonly ConversationMessage[], contents: readonly Tu
   return undefined;
 }
 
-/** The decision of the admission with the Turn prompt, and the provider of the last `/agent <provider>` message when there is one. */
+/**
+ * The decision of the admission with the Turn prompt, and the provider of the last `/agent <provider>` message when there is one.
+ * An override pins the provider of the job: the failover router prefers it over the chat preference.
+ */
 function withPrompt(decision: TurnJobDecision, prompt: string, override: AgentProvider | null): TurnJobDecision {
-  if (decision.eligible) return { ...decision, prompt, provider: override ?? decision.provider };
-  return { ...decision, workspaceFailure: { ...decision.workspaceFailure, prompt, provider: override ?? decision.workspaceFailure.provider } };
+  const pinned = override === null ? {} : { providerPinned: true as const };
+  if (decision.eligible) return { ...decision, prompt, provider: override ?? decision.provider, ...pinned };
+  return { ...decision, ...pinned, workspaceFailure: { ...decision.workspaceFailure, prompt, provider: override ?? decision.workspaceFailure.provider } };
 }

@@ -1,6 +1,7 @@
 import { LOCAL_AGENT_ROOM_CHAT_ID, AGENT_PERSONA_MAX_LENGTH, AgentLivelinessSchema, AgentResidentLimitsSchema, DEFAULT_AGENT_RESIDENT_LIMITS, type AgentResidentLimits, type AgentLiveliness, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX,AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN, AgentStatusIconsSchema, DEFAULT_AGENT_STATUS_ICONS, type AgentProvider,type AgentStatusIcons, type ConversationKey, DEFAULT_DOWNLOAD_BRIDGE_INTERVALS, DownloadBridgeIntervalsSchema, type DownloadBridgeIntervals } from '@line-agent/contracts';
 import type { Pool } from 'pg';
 import { currentRoleAccountSql } from './account-ref.js';
+import { resolveThreadParentChatId } from './agent-permissions.js';
 
 /** The Claude model aliases a chat may select with /model. */
 export type ClaudeModelAlias = 'haiku' | 'sonnet' | 'opus';
@@ -384,7 +385,18 @@ export class SettingsRepository {
    * `provider` is the chat's override set by the Primary Administrator's /agent command; null follows the global default.
    * A chat without a row is off, except the local Agent room, which is on.
    */
-  async getConversationAgent(key: ConversationKey): Promise<{ enabled: boolean; provider: AgentProvider | null } | null> {
+  /**
+   * The chat whose settings apply: a thread uses the settings of its community chat (docs/architecture/agent-community-receive.md, C4),
+   * every other chat its own. A thread without a stored community chat keeps its own key (no settings, so the defaults apply).
+   */
+  private async settingsKey(key: ConversationKey): Promise<ConversationKey> {
+    if (key.chatType !== 'thread') return key;
+    const parent = await resolveThreadParentChatId(this.pool, key.accountId, key.chatId);
+    return parent === null ? key : { accountId: key.accountId, chatType: 'community', chatId: parent };
+  }
+
+  async getConversationAgent(threadOrChat: ConversationKey): Promise<{ enabled: boolean; provider: AgentProvider | null } | null> {
+    const key = await this.settingsKey(threadOrChat);
     const result = await this.pool.query<{ agent_enabled: boolean; default_provider: AgentProvider | null }>(
       `SELECT COALESCE(s.agent_enabled, c.chat_id = $4::text) AS agent_enabled, s.default_provider
        FROM conversations c
@@ -407,7 +419,8 @@ export class SettingsRepository {
   }
 
   /** The chat's Claude model set by the Primary Administrator's /model command; null follows the bridge default (or the account is not the Agent). */
-  async getConversationClaudeModel(key: ConversationKey): Promise<ClaudeModelAlias | null> {
+  async getConversationClaudeModel(threadOrChat: ConversationKey): Promise<ClaudeModelAlias | null> {
+    const key = await this.settingsKey(threadOrChat);
     const result = await this.pool.query<{ claude_model: ClaudeModelAlias | null }>(
       `SELECT claude_model FROM agent_chat_settings WHERE chat_type = $2 AND chat_id = $3 AND ${currentRoleAccountSql('$1', 'AGENT')}`,
       [key.accountId, key.chatType, key.chatId]);
@@ -420,7 +433,8 @@ export class SettingsRepository {
   }
 
   /** The chat's Codex model set by the Primary Administrator's /model command; null follows the Codex default (or the account is not the Agent). */
-  async getConversationCodexModel(key: ConversationKey): Promise<string | null> {
+  async getConversationCodexModel(threadOrChat: ConversationKey): Promise<string | null> {
+    const key = await this.settingsKey(threadOrChat);
     const result = await this.pool.query<{ codex_model: string | null }>(
       `SELECT codex_model FROM agent_chat_settings WHERE chat_type = $2 AND chat_id = $3 AND ${currentRoleAccountSql('$1', 'AGENT')}`,
       [key.accountId, key.chatType, key.chatId]);
@@ -433,7 +447,8 @@ export class SettingsRepository {
   }
 
   /** The chat's persona overrides set by the Primary Administrator's /persona; a null field follows the global value. Null when the account is not the Agent or has no such conversation. */
-  async getConversationPersona(key: ConversationKey): Promise<{ description: string | null; liveliness: AgentLiveliness | null } | null> {
+  async getConversationPersona(threadOrChat: ConversationKey): Promise<{ description: string | null; liveliness: AgentLiveliness | null } | null> {
+    const key = await this.settingsKey(threadOrChat);
     const result = await this.pool.query<{ persona_description: string | null; persona_liveliness: AgentLiveliness | null }>(
       `SELECT s.persona_description, s.persona_liveliness
        FROM conversations c

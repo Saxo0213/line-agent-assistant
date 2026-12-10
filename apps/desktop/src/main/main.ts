@@ -46,7 +46,7 @@ import { createNodeProvisionerDeps, createServerDeps, createSidReader, resolveCu
 import { embeddedPaths } from './services/embedded-postgres/pin.js';
 import { runProcess } from './services/embedded-postgres/process.js';
 import { changeEmbeddedPassword, connectWithPasswordRecovery, passwordFromDatabaseUrl, resetAdminPasswordViaLocalSocket, setRolePassword } from './services/embedded-postgres/password.js';
-import { AgentCliBridge, NodeProcessRunner, cleanupAgyConversations } from '@line-agent/agent-bridge';
+import { AgentCliBridge, NodeProcessRunner, agyCwdRoot, cleanupAgyConversations, cleanupAgyCwds } from '@line-agent/agent-bridge';
 import { prepareAgentUpgradeNotice } from './services/agent-upgrade-notice.js';
 import { AccountRepository, AgentRepository, MessageRepository, SettingsRepository, createPool, migrate } from '@line-agent/database';
 import { StartupCleanup } from './startup-cleanup.js';
@@ -349,6 +349,10 @@ async function initializeServices(): Promise<void> {
   // Old AGY conversation data holds the job token string, so it goes after 7 days. A failure is logged and never blocks the start.
   void cleanupAgyConversations(agyHomeDirectory).catch((error: unknown) => {
     console.warn(`[agy] conversation cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+  });
+  // The empty AGY run folders (<userData>/agy-cwd) of a closed app are leftovers. No AGY process of this app runs yet, so all older ones go.
+  await cleanupAgyCwds(agyCwdRoot(agyHomeDirectory)).catch((error: unknown) => {
+    console.warn(`[agy] run folder cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
   });
   // Local log of the HTTP requests to LINE hosts. It only observes; a failure inside it never reaches a request.
   const trafficLogDir = path.join(app.getPath('userData'), 'logs', 'line-traffic');

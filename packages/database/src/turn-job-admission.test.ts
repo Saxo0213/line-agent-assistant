@@ -60,6 +60,21 @@ database('admission of a Turn job (real database)', () => {
     expect(rows.rows).toEqual([{ turn_id: t.turnId, source_message_id: t.messageId, prompt: 'hello', status: 'queued' }]);
   });
 
+  it('stores provider_pinned true only for a decision from a one-off provider prefix', async () => {
+    const plain = await turn();
+    const pinned = await turn();
+    const failed = await turn();
+    await admit(plain);
+    await admit(pinned, { decision: { ...eligible, provider: 'agy', providerPinned: true } });
+    await admit(failed, { decision: { eligible: false, providerPinned: true,
+      workspaceFailure: { provider: 'agy', prompt: 'x', workspacePath: null, code: 'INVALID_WORKSPACE', reason: 'bad folder' } } });
+    const read = async (t: Awaited<ReturnType<typeof turn>>) => (await pool.query(
+      'SELECT provider, provider_pinned FROM agent_jobs WHERE account_id = $1 AND source_message_id = $2', [ACCOUNT, t.messageId])).rows;
+    expect(await read(plain)).toEqual([{ provider: 'codex', provider_pinned: false }]);
+    expect(await read(pinned)).toEqual([{ provider: 'agy', provider_pinned: true }]);
+    expect(await read(failed)).toEqual([{ provider: 'agy', provider_pinned: true }]);
+  });
+
   it('creates a failed job with a failed event for a workspace failure', async () => {
     const t = await turn();
     const result = await admit(t, { decision: { eligible: false, workspaceFailure: { provider: 'claude', prompt: 'x', workspacePath: null, code: 'INVALID_WORKSPACE', reason: 'bad folder' } } });

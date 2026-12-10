@@ -60,6 +60,8 @@ class FakeWorker implements AgentLineSendWorker {
   instance = 'w-1';
   mode: 'ACTIVE_CONTROL' | 'MONITOR_ONLY' = 'ACTIVE_CONTROL';
   acknowledged = true;
+  /** A sent result without a LINE message id (SquareChat.sendImage). */
+  noMessageId = false;
   sent: Sent[] = [];
   active = 0;
   maxActive = 0;
@@ -89,7 +91,7 @@ class FakeWorker implements AgentLineSendWorker {
       if (outcome === 'throw') throw new Error('gateway down');
       return { type: 'sendResult' as const, accountId: command.accountId, workerInstanceId: command.workerInstanceId,
         controlEpoch: command.controlEpoch, requestId: command.requestId, status: outcome ?? 'sent' as const,
-        messageId: outcome ? null : `m-${number}`, error: null };
+        messageId: outcome || this.noMessageId ? null : `m-${number}`, error: null };
     } finally { this.active -= 1; }
   }
   send: AgentLineSendWorker['send'] = (command, signal) =>
@@ -239,13 +241,39 @@ describe('target and account authorization', () => {
     expect(output).toEqual({ accountId: ACCOUNT, targets: [{ no: 1, chatType: 'direct', chatId: 'u-friend', title: 'Friend', members: ['Friend'], memberCount: 1 }] });
   });
 
-  it('rejects community and thread targets without touching LINE', async () => {
-    for (const chatType of ['community', 'thread']) {
-      const results = await submit([{ type: 'text', text: 'hi' }, { type: 'text', text: 'again' }], { chatType });
-      expect(statuses(results)).toEqual(['failed', 'skipped']);
-      expect(results[0]!.code).toBe('send_target_invalid');
-    }
+  it('rejects a thread target without touching LINE', async () => {
+    const results = await submit([{ type: 'text', text: 'hi' }, { type: 'text', text: 'again' }], { chatType: 'thread' });
+    expect(statuses(results)).toEqual(['failed', 'skipped']);
+    expect(results[0]!.code).toBe('send_target_invalid');
     expect(worker.sent).toHaveLength(0);
+  });
+
+  it('sends a workspace image to a community and refuses a workspace pdf before LINE', async () => {
+    repo.chats.add('community:c-1');
+    await writeFile(path.join(workspace, 'a.png'), 'png bytes');
+    await writeFile(path.join(workspace, 'a.pdf'), 'pdf bytes');
+    worker.noMessageId = true;
+    expect(statuses(await submit([{ type: 'file', path: 'a.png' }], { chatType: 'community', chatId: 'c-1' }))).toEqual(['sent']);
+    expect(worker.sent).toMatchObject([{ kind: 'media', mediaKind: 'image', chatType: 'community' }]);
+    const refused = await submit([{ type: 'file', path: 'a.pdf' }], { chatType: 'community', chatId: 'c-1' });
+    expect(statuses(refused)).toEqual(['failed']);
+    expect(refused[0]!.code).toBe('send_media_unsupported_chat');
+    expect(worker.sent).toHaveLength(1);
+  });
+
+  it('sends text and an image to a community, and refuses a community file before LINE', async () => {
+    repo.chats.add('community:c-1');
+    await storedAttachment('att-img', 'image-bytes', { kind: 'image' });
+    await storedAttachment('att-file', 'file-bytes');
+    expect(statuses(await submit([{ type: 'text', text: 'hi' }], { chatType: 'community', chatId: 'c-1' }))).toEqual(['sent']);
+    // LINE returns no message id for a community image: the item is still sent.
+    worker.noMessageId = true;
+    expect(statuses(await submit([{ type: 'attachment', attachmentId: 'att-img' }], { chatType: 'community', chatId: 'c-1' }))).toEqual(['sent']);
+    expect(worker.sent).toMatchObject([{ kind: 'text', chatType: 'community' }, { kind: 'media', mediaKind: 'image', chatType: 'community' }]);
+    const refused = await submit([{ type: 'attachment', attachmentId: 'att-file' }, { type: 'text', text: 'after' }], { chatType: 'community', chatId: 'c-1' });
+    expect(statuses(refused)).toEqual(['failed', 'skipped']);
+    expect(refused[0]!.code).toBe('send_media_unsupported_chat');
+    expect(worker.sent).toHaveLength(2);
   });
 
   it('rejects a chat that does not belong to the Agent account and the local room', async () => {

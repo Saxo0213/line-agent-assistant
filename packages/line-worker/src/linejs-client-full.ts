@@ -161,6 +161,34 @@ export class LinejsFullClient {
    */
   squareSend(args: Parameters<BaseClient['square']['sendMessage']>[0]) { return this.#base.square.sendMessage(args); }
   /**
+   * linejs `base.square.sendSquareThreadMessage({ request })` (base/service/square/mod.ts:1128), with the request that
+   * `SquareThreadMessage.send` builds (client/features/message/square.ts:476-495): reqSeq of `getReqseq("sq")`, `chatMid`, `threadMid`,
+   * and a message to the community chat with `toType` SQUARE_THREAD. `SquareThreadMessage.send` drops `contentMetadata`; this method
+   * keeps it, so that a MENTION reaches LINE (the same field that `base.square.sendMessage` sets). The REPLY relation is the one of
+   * `base.square.sendMessage`.
+   */
+  async squareThreadSend(args: Readonly<{ chatMid: string; threadMid: string; text: string;
+    contentMetadata?: Record<string, string>; relatedMessageId?: string }>) {
+    return await this.#base.square.sendSquareThreadMessage({
+      request: {
+        reqSeq: await this.#base.getReqseq('sq'),
+        chatMid: args.chatMid,
+        threadMid: args.threadMid,
+        threadMessage: {
+          message: {
+            to: args.chatMid,
+            text: args.text,
+            contentType: 'NONE',
+            toType: 'SQUARE_THREAD',
+            ...(args.contentMetadata === undefined ? {} : { contentMetadata: args.contentMetadata }),
+            ...(args.relatedMessageId === undefined ? {} : {
+              relatedMessageId: args.relatedMessageId, relatedMessageServiceCode: 'SQUARE', messageRelationType: 'REPLY' }),
+          },
+        },
+      },
+    });
+  }
+  /**
    * `SquareChat.sendImage` (client/features/square/mod.ts:122-145): an OBS upload without `oid`, so that
    * LINE creates the message itself. The SquareChat object is built from the chat MID only; its constructor makes no request.
    * The linejs method gives no reply relation and no message id (only the OBS object id).
@@ -291,6 +319,15 @@ export class LinejsFullClient {
     const message = await TalkMessage.fromRawTalk(raw, this.#client);
     // `guard` only waits for the linejs promise (the engine races it with an abort signal). It starts no request.
     return await guard(message.getData());
+  }
+  /**
+   * linejs `base.obs.downloadMessageData({ messageId, isSquare: true })` (base/obs/mod.ts:102-125): the OBS branch of
+   * `SquareMessage.getData()` (client/features/message/square.ts:379-383) for a message without DOWNLOAD_URL.
+   * It does not call `SquareMessage.getData`, which fetches DOWNLOAD_URL. `guard` only waits for the linejs promise.
+   */
+  async squareDownloadMessageData(messageId: string,
+    guard: (data: Promise<File>) => Promise<File> = (data) => data): Promise<File> {
+    return await guard(this.#base.obs.downloadMessageData({ messageId, isSquare: true }));
   }
   /**
    * linejs `TalkMessage.fromRawTalk(raw, client)` (client/features/message/talk.ts:438), then

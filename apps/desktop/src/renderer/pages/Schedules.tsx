@@ -62,6 +62,11 @@ export function describeRunAt(schedule: AgentSchedule, now: Date = new Date()): 
   return { text: '—', past: false };
 }
 
+/** A finished one-time schedule: `once`, disabled, and it has fired. Derived, never stored. */
+export function isArchivedSchedule(schedule: AgentSchedule): boolean {
+  return schedule.recurrence.kind === 'once' && !schedule.enabled && schedule.lastFireAt !== null && schedule.lastOutcome !== 'submitting';
+}
+
 export function Schedules({ api, defaultProvider, providers, accounts, headingRef, onNotice }: {
   api: DesktopApi; defaultProvider: AgentProvider; providers?: readonly ProviderStatus[];
   /** The accounts with their roles; a stored account reference (role:AGENT) becomes the live account id in the edit form. */
@@ -86,6 +91,13 @@ export function Schedules({ api, defaultProvider, providers, accounts, headingRe
   const reloadTimer = useRef<number | null>(null);
   const trigger = useRef<HTMLElement | null>(null);
   const deleteCancel = useRef<HTMLButtonElement>(null);
+  const bulkCancel = useRef<HTMLButtonElement>(null);
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkCount, setBulkCount] = useState(0);
+  const schedulesRef = useRef<AgentSchedule[] | null>(null);
+  const [bulkError, setBulkError] = useState('');
   expandedRef.current = expanded;
   const notify = (message: string) => { if (onNotice) onNotice(message); else setNotice(message); };
 
@@ -104,7 +116,7 @@ export function Schedules({ api, defaultProvider, providers, accounts, headingRe
     try {
       const rows = await api.listAgentSchedules();
       if (loadToken.current !== token) return;
-      setSchedules(rows); setLoadFailed(false);
+      schedulesRef.current = rows; setSchedules(rows); setLoadFailed(false);
       const open = expandedRef.current;
       if (open) { if (rows.some((row) => row.scheduleId === open)) void loadRuns(open); else { setExpanded(null); setRuns(null); } }
     } catch {
@@ -127,6 +139,7 @@ export function Schedules({ api, defaultProvider, providers, accounts, headingRe
   }, [api, load]);
 
   useEffect(() => { if (deleting) deleteCancel.current?.focus(); }, [deleting]);
+  useEffect(() => { if (bulkDeleting) bulkCancel.current?.focus(); }, [bulkDeleting]);
   const replyClose = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (replyView) replyClose.current?.focus(); }, [replyView]);
 
@@ -187,6 +200,8 @@ export function Schedules({ api, defaultProvider, providers, accounts, headingRe
     } catch { notify(text('runReplyLoadFailed')); }
     finally { setBusyReplies((current) => { const next = new Set(current); next.delete(jobId); return next; }); }
   }
+  const mainRows = (schedules ?? []).filter((schedule) => !isArchivedSchedule(schedule));
+  const archivedRows = (schedules ?? []).filter(isArchivedSchedule);
   const timeTitle = (schedule: AgentSchedule) => [`${describeRecurrence(schedule, text)}${zoneSuffix(schedule)}`,
     schedule.enabled && schedule.nextFireAt ? `${text('nextRun')}: ${wallDisplay(schedule.nextFireAt, schedule.timezone)}` : '',
     schedule.lastFireAt ? `${text('lastRun')}: ${wallDisplay(schedule.lastFireAt, schedule.timezone)}` : ''].filter(Boolean).join(' · ');
@@ -214,6 +229,60 @@ export function Schedules({ api, defaultProvider, providers, accounts, headingRe
     </section>;
   };
 
+  const scheduleRow = (schedule: AgentSchedule) => {
+    const runAt = describeRunAt(schedule);
+    const delivery = deliveryText(schedule);
+    const lastOutcome = schedule.enabled || isArchivedSchedule(schedule) ? schedule.lastOutcome : null;
+    const statusTitle = lastOutcome ? `${outcomeText(lastOutcome)}${schedule.lastFireAt ? ` · ${wallDisplay(schedule.lastFireAt, schedule.timezone)}` : ''}` : !schedule.enabled ? text('disabledBadge') : text('statusWaiting');
+    const titles = new Map(schedule.targets.map((chat) => [chat.chatId, chat.title]));
+    const forwardRule = describeForwardRule(schedule, text);
+    const llmWhen = schedule.execution === 'program' && schedule.mayUseLlm ? describeLlmRules(schedule.task, text, { chatTitle: (id) => titles.get(id) }) : '';
+    return <tr key={schedule.scheduleId} className={schedule.enabled ? 'schedule-row-main' : 'schedule-row-main disabled'}
+      onClick={(event) => { const button = event.currentTarget.querySelector<HTMLElement>('button.schedule-name-button'); if (button) openEditor(schedule, button); }}>
+      <td><div className="schedule-title-line">
+        <button type="button" className="schedule-name-button" title={schedule.title} aria-label={text('editSchedule', { arg0: schedule.title })}>{schedule.title}</button>
+      </div>
+      <div className="schedule-badge-line">
+        <span className="badge">{text(TASK_KEYS[schedule.task.type])}</span>
+        <span className="badge">{text(EXECUTION_KEYS[schedule.execution])}</span>
+        {schedule.execution === 'program' && schedule.mayUseLlm && <span className="badge">{text('llmBadge')}</span>}
+        {forwardRule.tags.map((tag) => <span key={tag} className="badge">{tag}</span>)}
+      </div>
+      {forwardRule.condition && <div className="schedule-sub-line" title={forwardRule.condition}>{forwardRule.condition}</div>}
+      {llmWhen && <div className="schedule-sub-line" title={text('llmWhen', { arg0: llmWhen })}>{text('llmWhen', { arg0: llmWhen })}</div>}</td>
+      <td className={runAt.past ? 'schedule-time-past' : undefined} title={timeTitle(schedule)}>{schedule.enabled && schedule.task.type==='message_forward'?text('forwardWaiting'):runAt.text}</td>
+      <td title={delivery}>{delivery}</td>
+      <td className="schedule-status" title={statusTitle}>{lastOutcome ? <span className="schedule-outcome"><span className={`status-dot ${outcomeDot(lastOutcome)}`.trim()} aria-hidden="true" />{outcomeText(lastOutcome)}</span>
+        : !schedule.enabled ? <span className="muted">{text('disabledBadge')}</span>
+          : <span className="muted">{text('statusWaiting')}</span>}</td>
+    </tr>;
+  };
+  const scheduleTable = (rows: AgentSchedule[], labelProps: { 'aria-label': string } | { 'aria-labelledby': string }) => <div className="job-table-scroll schedule-table-scroll"><table className="job-table schedule-table" {...labelProps}>
+    <colgroup><col /><col style={{ width: 96 }} /><col style={{ width: 120 }} /><col style={{ width: 96 }} /></colgroup>
+    <thead><tr>
+      <th scope="col">{text('colName')}</th><th scope="col">{text('colTime')}</th><th scope="col">{text('colTarget')}</th><th scope="col">{text('colStatus')}</th>
+    </tr></thead>
+    <tbody>{rows.map(scheduleRow)}</tbody>
+  </table></div>;
+
+  async function confirmBulkDelete() {
+    if (bulkBusy) return;
+    setBulkBusy(true); setBulkError('');
+    let failed = false;
+    try {
+      for (const { scheduleId } of archivedRows) {
+        const latest = schedulesRef.current?.find((row) => row.scheduleId === scheduleId);
+        if (!latest || !isArchivedSchedule(latest)) continue;
+        const result = await api.deleteAgentSchedule(scheduleId);
+        if (result.type === 'error' && result.code !== 'SCHEDULE_NOT_FOUND') { setBulkError(errorMessage(result, 'errDeleteFailed')); failed = true; break; }
+      }
+    } catch { setBulkError(text('errDeleteFailed')); failed = true; }
+    setBulkBusy(false);
+    if (failed) window.setTimeout(() => bulkCancel.current?.focus(), 0);
+    else { setBulkDeleting(false); setArchiveOpen(false); window.setTimeout(() => headingRef.current?.focus(), 0); }
+    void load();
+  }
+
     return <div className="page jobs-page schedules-page">
     <header className="page-header compact"><div><span className="eyebrow">{text('eyebrow')}</span>
       <div className="page-title-row"><h1 tabIndex={-1} ref={headingRef}>{text('heading')}</h1><p>{text('intro')}</p></div></div>
@@ -224,40 +293,15 @@ export function Schedules({ api, defaultProvider, providers, accounts, headingRe
       {schedules === null && !loadFailed && <p className="empty" role="status">{text('loading')}</p>}
       {loadFailed && <p className="schedule-error" role="alert">{text('loadFailed')} <button type="button" onClick={() => void load()}>{text('retry')}</button></p>}
       {schedules !== null && schedules.length === 0 && <div className="panel schedule-empty"><h2>{text('emptyTitle')}</h2><p>{text('emptyBody')}</p></div>}
-      {schedules !== null && schedules.length > 0 && <div className="job-table-scroll schedule-table-scroll"><table className="job-table schedule-table" aria-label={text('listLabel')}>
-        <colgroup><col /><col style={{ width: 96 }} /><col style={{ width: 120 }} /><col style={{ width: 96 }} /></colgroup>
-        <thead><tr>
-          <th scope="col">{text('colName')}</th><th scope="col">{text('colTime')}</th><th scope="col">{text('colTarget')}</th><th scope="col">{text('colStatus')}</th>
-        </tr></thead>
-        <tbody>{schedules.map((schedule) => {
-          const runAt = describeRunAt(schedule);
-          const delivery = deliveryText(schedule);
-          const lastOutcome = schedule.enabled ? schedule.lastOutcome : null;
-          const statusTitle = !schedule.enabled ? text('disabledBadge') : lastOutcome ? `${outcomeText(lastOutcome)}${schedule.lastFireAt ? ` · ${wallDisplay(schedule.lastFireAt, schedule.timezone)}` : ''}` : text('statusWaiting');
-          const titles = new Map(schedule.targets.map((chat) => [chat.chatId, chat.title]));
-          const forwardRule = describeForwardRule(schedule, text);
-          const llmWhen = schedule.execution === 'program' && schedule.mayUseLlm ? describeLlmRules(schedule.task, text, { chatTitle: (id) => titles.get(id) }) : '';
-          return <tr key={schedule.scheduleId} className={schedule.enabled ? 'schedule-row-main' : 'schedule-row-main disabled'}
-            onClick={(event) => { const button = event.currentTarget.querySelector<HTMLElement>('button.schedule-name-button'); if (button) openEditor(schedule, button); }}>
-            <td><div className="schedule-title-line">
-              <button type="button" className="schedule-name-button" title={schedule.title} aria-label={text('editSchedule', { arg0: schedule.title })}>{schedule.title}</button>
-            </div>
-            <div className="schedule-badge-line">
-              <span className="badge">{text(TASK_KEYS[schedule.task.type])}</span>
-              <span className="badge">{text(EXECUTION_KEYS[schedule.execution])}</span>
-              {schedule.execution === 'program' && schedule.mayUseLlm && <span className="badge">{text('llmBadge')}</span>}
-              {forwardRule.tags.map((tag) => <span key={tag} className="badge">{tag}</span>)}
-            </div>
-            {forwardRule.condition && <div className="schedule-sub-line" title={forwardRule.condition}>{forwardRule.condition}</div>}
-            {llmWhen && <div className="schedule-sub-line" title={text('llmWhen', { arg0: llmWhen })}>{text('llmWhen', { arg0: llmWhen })}</div>}</td>
-            <td className={runAt.past ? 'schedule-time-past' : undefined} title={timeTitle(schedule)}>{schedule.enabled && schedule.task.type==='message_forward'?text('forwardWaiting'):runAt.text}</td>
-            <td title={delivery}>{delivery}</td>
-            <td className="schedule-status" title={statusTitle}>{!schedule.enabled ? <span className="muted">{text('disabledBadge')}</span>
-              : lastOutcome ? <span className="schedule-outcome"><span className={`status-dot ${outcomeDot(lastOutcome)}`.trim()} aria-hidden="true" />{outcomeText(lastOutcome)}</span>
-                : <span className="muted">{text('statusWaiting')}</span>}</td>
-          </tr>;
-        })}</tbody>
-      </table></div>}
+      {schedules !== null && mainRows.length > 0 && scheduleTable(mainRows, { 'aria-label': text('listLabel') })}
+      {schedules !== null && archivedRows.length > 0 && <section className="schedule-archive" aria-labelledby="schedule-archive-toggle">
+        <div className="schedule-archive-head">
+          <button type="button" id="schedule-archive-toggle" className="schedule-link" aria-expanded={archiveOpen} aria-controls="schedule-archive-table" onClick={() => setArchiveOpen((open) => !open)}>
+            <span aria-hidden="true">{archiveOpen ? '▾' : '▸'} </span>{text('archiveHeading', { arg0: archivedRows.length })}</button>
+          {archiveOpen && <button type="button" className="schedule-danger" onClick={(event) => { trigger.current = event.currentTarget; setBulkError(''); setBulkCount(archivedRows.length); setBulkDeleting(true); }}>{text('archiveDeleteAll')}</button>}
+        </div>
+        <div id="schedule-archive-table" hidden={!archiveOpen}>{archiveOpen && scheduleTable(archivedRows, { 'aria-labelledby': 'schedule-archive-toggle' })}</div>
+      </section>}
     </div>
     {editing && <ScheduleForm api={api} schedule={editing === 'new' ? null : editing} defaultProvider={defaultProvider} {...(providers ? { providers } : {})} {...(accounts ? { accounts } : {})} onSubmit={save} onClose={closeEditor}
       {...(editing !== 'new' ? { onDelete: (element: HTMLElement) => { trigger.current = element; setDeleteError(''); setDeleting(editing); }, history: recentRuns(editing) } : {})} />}
@@ -268,6 +312,18 @@ export function Schedules({ api, defaultProvider, providers, accounts, headingRe
           <button type="button" ref={replyClose} className="job-preview-close" aria-label={text('closePreview')} onClick={() => { setReplyView(null); restoreFocus(); }}><span aria-hidden="true">×</span></button></div>
         <div className="job-preview-content">{replyView.content}</div>
       </div>
+    </div>}
+    {bulkDeleting && <div className="modal-scrim" onMouseDown={(event) => { if (event.target === event.currentTarget && !bulkBusy) { setBulkDeleting(false); restoreFocus(); } }}>
+      <section className="modal" role="alertdialog" aria-modal="true" aria-labelledby="schedule-bulk-delete-title" aria-describedby="schedule-bulk-delete-body"
+        onKeyDown={(event) => { if (event.key === 'Escape' && !bulkBusy) { setBulkDeleting(false); restoreFocus(); } }}>
+        <h2 id="schedule-bulk-delete-title">{text('archiveDeleteTitle')}</h2>
+        <p id="schedule-bulk-delete-body">{text('archiveDeleteBody', { arg0: bulkCount })}</p>
+        <p role="alert" className="schedule-error">{bulkError}</p>
+        <div className="modal-actions">
+          <button type="button" ref={bulkCancel} disabled={bulkBusy} onClick={() => { setBulkDeleting(false); restoreFocus(); }}>{text('cancel')}</button>
+          <button type="button" className="primary schedule-danger" disabled={bulkBusy || archivedRows.length === 0} onClick={() => void confirmBulkDelete()}>{text('remove')}</button>
+        </div>
+      </section>
     </div>}
     {deleting && <div className="modal-scrim" onMouseDown={(event) => { if (event.target === event.currentTarget) { setDeleting(null); restoreFocus(); } }}>
       <section className="modal" role="alertdialog" aria-modal="true" aria-labelledby="schedule-delete-title" aria-describedby="schedule-delete-body"

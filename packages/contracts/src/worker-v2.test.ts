@@ -148,9 +148,9 @@ it('accepts sendMedia only for direct, group and community chats with bounded si
   expect(LineWorkerCommandSchema.safeParse(command).success).toBe(true);
   expect(LineWorkerCommandSchema.safeParse({ ...command, chatType: 'direct', kind: 'file', sizeBytes: 100 * 1024 * 1024 }).success).toBe(true);
   expect(LineWorkerCommandSchema.safeParse({ ...command, chatType: 'community', chatId: `m${'1'.repeat(32)}` }).success).toBe(true);
-  for (const chatType of ['room', 'thread']) {
-    expect(LineWorkerCommandSchema.safeParse({ ...command, chatType }).success).toBe(false);
-  }
+  expect(LineWorkerCommandSchema.safeParse({ ...command, chatType: 'room' }).success).toBe(false);
+  // A thread passes the schema; the worker answers it with COMMUNITY_SEND_UNSUPPORTED before it reads the file.
+  expect(LineWorkerCommandSchema.safeParse({ ...command, chatType: 'thread', chatId: 'thread-mid-1' }).success).toBe(true);
   expect(LineWorkerCommandSchema.safeParse({ ...command, sizeBytes: 20 * 1024 * 1024 + 1 }).success).toBe(false);
   expect(LineWorkerCommandSchema.safeParse({ ...command, kind: 'file', sizeBytes: 100 * 1024 * 1024 + 1 }).success).toBe(false);
   expect(LineWorkerCommandSchema.safeParse({ ...command, sizeBytes: 0 }).success).toBe(false);

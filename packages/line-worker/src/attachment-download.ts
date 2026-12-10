@@ -4,7 +4,7 @@ import { SafeAttachmentError } from './attachment-error.js';
 
 export type AttachmentDownloadIdentity = Readonly<{
   accountId: string;
-  chatType: 'direct' | 'group' | 'room';
+  chatType: 'direct' | 'group' | 'room' | 'community';
   chatId: string;
   ownMid: string;
   messageId: string;
@@ -80,8 +80,14 @@ export function validateAttachmentMessage(value: JsonValue, identity: Attachment
   const message = raw;
   const from = message.from;
   const to = message.to;
-  if (typeof from !== 'string' || typeof to !== 'string' || !/^u[0-9A-Fa-f]{32}$/.test(identity.ownMid)) return failure();
-  if (identity.chatType === 'direct') {
+  // A community has no Talk MID for the own account. Its sender is a community member ID (p...), so the u... ownMid check is for Talk only.
+  if (typeof from !== 'string' || typeof to !== 'string'
+    || (identity.chatType !== 'community' && !/^u[0-9A-Fa-f]{32}$/.test(identity.ownMid))) return failure();
+  if (identity.chatType === 'community') {
+    // The message of a community chat is addressed to the chat (m...) with toType SQUARE_CHAT (4). The sender is a member (p...).
+    if (to !== identity.chatId || (message.toType !== 4 && message.toType !== 'SQUARE_CHAT') || !/^m[0-9A-Fa-f]{32}$/.test(identity.chatId)
+      || !/^p[0-9A-Fa-f]{32}$/.test(from)) return failure();
+  } else if (identity.chatType === 'direct') {
     const correct = (from === identity.ownMid && to === identity.chatId)
       || (to === identity.ownMid && from === identity.chatId);
     if (!correct || (message.toType !== 0 && message.toType !== 'USER') || !/^u[0-9A-Fa-f]{32}$/.test(identity.chatId)) return failure();
@@ -104,6 +110,8 @@ export function validateAttachmentMessage(value: JsonValue, identity: Attachment
   const oidValue = metadata.OID;
   const sidValue = metadata.SID;
   const encrypted = typeof oidValue === 'string' && oidValue.length > 0;
+  // A community file is a plain OBS file. The E2EE path is Talk only, so an encrypted community message is refused.
+  if (identity.chatType === 'community' && encrypted) return failure();
   const sid = SID_BY_KIND[identity.kind];
   let oid: string;
   let tid: string | null = null;

@@ -170,7 +170,8 @@ describe('task, window, delivery and targets', () => {
     expect(AgentScheduleDeliverySchema.safeParse({ mode: 'record_only' }).success).toBe(true);
     expect(AgentScheduleDeliverySchema.safeParse({ mode: 'agent_room' }).success).toBe(false);
     expect(AgentScheduleDeliverySchema.safeParse({ mode: 'line_target', target: target('g1') }).success).toBe(true);
-    expect(AgentScheduleDeliverySchema.safeParse({ mode: 'line_target', target: { ...target('g1'), chatType: 'community' } }).success).toBe(false);
+    expect(AgentScheduleDeliverySchema.safeParse({ mode: 'line_target', target: { ...target('g1'), chatType: 'community' } }).success).toBe(true);
+    expect(AgentScheduleDeliverySchema.safeParse({ mode: 'line_target', target: { ...target('g1'), chatType: 'thread' } }).success).toBe(false);
     expect(AgentScheduleDeliverySchema.safeParse({ mode: 'line_target' }).success).toBe(false);
   });
 
@@ -201,12 +202,12 @@ describe('read targets, delivery and tool input', () => {
   const chat = (chatType: string) => ({ accountId: 'a', chatType, chatId: 'c1' });
   const daily = { kind: 'daily', time: '09:00' } as const;
 
-  it('read targets accept communities and threads; delivery targets reject them', () => {
+  it('read targets accept communities and threads; delivery targets accept a community and reject a thread', () => {
     for (const chatType of ['direct', 'group', 'room', 'community', 'thread']) {
       expect(AgentScheduleCreateInputSchema.safeParse({ title: 't', provider: 'claude', recurrence: daily, task: { type: 'summary' }, targets: [chat(chatType)] }).success, chatType).toBe(true);
     }
     expect(AgentScheduleDeliverySchema.safeParse({ mode: 'line_target', target: chat('group') }).success).toBe(true);
-    expect(AgentScheduleDeliverySchema.safeParse({ mode: 'line_target', target: chat('community') }).success).toBe(false);
+    expect(AgentScheduleDeliverySchema.safeParse({ mode: 'line_target', target: chat('community') }).success).toBe(true);
     expect(AgentScheduleDeliverySchema.safeParse({ mode: 'line_target', target: chat('thread') }).success).toBe(false);
   });
 

@@ -2,7 +2,7 @@ import type { Pool } from 'pg';
 import { currentRoleAccountSql } from './account-ref.js';
 import { withBoundedTransaction, type BoundedTransactionClient } from './bounded-transaction.js';
 
-export type ProjectFolderChatType = 'direct' | 'group' | 'room';
+export type ProjectFolderChatType = 'direct' | 'group' | 'room' | 'community';
 export type ProjectFolderMode = 'READ' | 'READ_WRITE';
 export interface ProjectFolderKey { accountId: string; chatType: ProjectFolderChatType; chatId: string }
 export interface ProjectFolderRow extends ProjectFolderKey { path: string; mode: ProjectFolderMode; createdBy: string; createdAt: Date; updatedAt: Date }

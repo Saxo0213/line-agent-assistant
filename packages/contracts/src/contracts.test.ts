@@ -8,6 +8,7 @@ import {
   DEFAULT_AGENT_STATUS_ICONS,
   ChatTypeSchema,
   WritableChatTypeSchema,
+  ReplyChatTypeSchema,
   ArchiveChatTypeSchema,
   ArchiveConversationKeySchema,
   NativeConversationMetadataSchema,
@@ -215,8 +216,14 @@ describe('renderer IPC', () => {
       attachmentId: '2a653934-7064-4d90-a9f0-e6e24cf4f93d' }).success).toBe(false);
     expect(IpcRequestSchema.safeParse({ type: 'downloadAttachment', requestId: 'download-1',
       attachmentId: '2a653934-7064-4d90-a9f0-e6e24cf4f93d', accountId: 'a', chatType: 'group', chatId: 'g' }).success).toBe(true);
+    expect(IpcRequestSchema.safeParse({ type: 'downloadAttachment', requestId: 'download-2',
+      attachmentId: '2a653934-7064-4d90-a9f0-e6e24cf4f93d', accountId: 'a', chatType: 'community', chatId: 'm' }).success).toBe(true);
+    expect(IpcRequestSchema.safeParse({ type: 'downloadAttachment', requestId: 'download-3',
+      attachmentId: '2a653934-7064-4d90-a9f0-e6e24cf4f93d', accountId: 'a', chatType: 'thread', chatId: 't' }).success).toBe(false);
     expect(IpcRequestSchema.safeParse({ type: 'listMessages', requestId: 'list-community', accountId: 'a', chatType: 'community', chatId: 'c', before: null, limit: 20 }).success).toBe(true);
-    expect(IpcRequestSchema.safeParse({ type: 'sendText', requestId: 'send-community', accountId: 'a', chatType: 'community', chatId: 'c', text: 'blocked' }).success).toBe(false);
+    expect(IpcRequestSchema.safeParse({ type: 'sendText', requestId: 'send-community', accountId: 'a', chatType: 'community', chatId: 'c', text: 'allowed' }).success).toBe(true);
+    expect(IpcRequestSchema.safeParse({ type: 'sendText', requestId: 'send-thread', accountId: 'a', chatType: 'thread', chatId: 't', text: 'blocked' }).success).toBe(false);
+    expect(IpcRequestSchema.safeParse({ type: 'reactMessage', requestId: 'react-community', accountId: 'a', chatType: 'community', chatId: 'c', messageId: '1', reaction: 'NICE' }).success).toBe(false);
     expect(IpcRequestSchema.safeParse({ type: 'sendManualMedia', requestId: 'media-1', accountId: 'a', chatType: 'direct', chatId: 'u-peer', files: [{ name: 'a.txt', bytes: new Uint8Array([1]) }] }).success).toBe(true);
     expect(IpcRequestSchema.safeParse({ type: 'sendManualMedia', requestId: 'media-2', accountId: 'a', chatType: 'room', chatId: 'r-room', text: '', files: [] }).success).toBe(false);
     expect(IpcRequestSchema.safeParse({ type: 'sendManualMedia', requestId: 'media-3', accountId: 'a', chatType: 'group', chatId: 'c-peer', files: [] }).success).toBe(false);
@@ -334,6 +341,8 @@ describe('multi-account domain', () => {
     expect(ConversationKeySchema.parse({ accountId: 'account-1', chatType: 'thread', chatId: 'thread-1' }))
       .toEqual({ accountId: 'account-1', chatType: 'thread', chatId: 'thread-1' });
     expect(WritableChatTypeSchema.safeParse('thread').success).toBe(false);
+    expect(ReplyChatTypeSchema.safeParse('thread').success).toBe(true);
+    expect(ReplyChatTypeSchema.safeParse('community').success).toBe(true);
     expect(NativeConversationMetadataSchema.parse({ midType: 7, parentChatId: 'parent-chat', communityId: 'community-id' }))
       .toEqual({ midType: 7, parentChatId: 'parent-chat', communityId: 'community-id' });
     expect(NativeConversationMetadataSchema.safeParse({ midType: 7, parentChatId: 'x'.repeat(257), communityId: null }).success).toBe(false);

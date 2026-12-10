@@ -166,7 +166,7 @@ export const AgentPermissionSubjectSchema = z.discriminatedUnion('kind', [
 ]);
 export type AgentPermissionSubject = z.infer<typeof AgentPermissionSubjectSchema>;
 
-export const ChatFolderChatTypeSchema = z.enum(['direct', 'group', 'room']);
+export const ChatFolderChatTypeSchema = z.enum(['direct', 'group', 'room', 'community']);
 
 export const AgentPermissionSubjectSummarySchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('USER'), mid: z.string().min(1), displayName: z.string(), grantScope: z.enum(['ACCOUNT', 'CHAT']),

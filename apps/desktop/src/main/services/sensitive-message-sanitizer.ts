@@ -58,7 +58,7 @@ export function sanitizeInbound(
   const code = envelope.text?.match(CODE_PATTERN)?.[0] ?? null;
   const liveUserMessage = envelope.ingestion.source === 'live' && options.ownMid !== undefined && envelope.senderId !== options.ownMid;
   let candidateText = envelope.text;
-  if (candidateText !== null && (envelope.chatType === 'group' || envelope.chatType === 'room')) {
+  if (candidateText !== null && (envelope.chatType === 'group' || envelope.chatType === 'room' || envelope.chatType === 'community')) {
     const ownRanges = envelope.mentionRanges.filter((range) => range.userId === options.ownMid);
     candidateText = ownRanges.length === 1
       ? candidateText.slice(0, ownRanges[0]!.start) + candidateText.slice(ownRanges[0]!.end) : null;

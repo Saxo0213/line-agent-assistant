@@ -111,17 +111,26 @@ describe('AttachmentService block reasons', () => {
     } finally { await h.service.shutdown(); }
   });
 
-  it('keeps COMMUNITY_DOWNLOAD_UNSUPPORTED on a community row of a logged-in account with no worker call, claim or audit', async () => {
-    const attachment = row('community', { chatType: 'community', chatId: `m${'0'.repeat(32)}` });
+  it('claims and downloads a community row, and the claim clears the old COMMUNITY_DOWNLOAD_UNSUPPORTED reason', async () => {
+    const attachment = row('community', { chatType: 'community', chatId: `m${'0'.repeat(32)}`, error: 'COMMUNITY_DOWNLOAD_UNSUPPORTED' });
+    const h = harness(attachment, { binding: (accountId) => active(accountId) });
+    try {
+      await expect(h.service.downloadById(attachment.attachmentId)).resolves.toBe(true);
+      expect(h.writes).toEqual([]);
+      expect(h.claims).toEqual([attachment.attachmentId]);
+      expect(h.download).toHaveBeenCalledOnce();
+      expect(h.download.mock.calls[0]![0]).toMatchObject({ chatType: 'community', chatId: `m${'0'.repeat(32)}` });
+      expect(attachment).toMatchObject({ status: 'ready', error: null });
+    } finally { await h.service.shutdown(); }
+  });
+
+  it('does not download a thread row', async () => {
+    const attachment = row('thread', { chatType: 'thread', chatId: `t${'0'.repeat(32)}` });
     const h = harness(attachment, { binding: (accountId) => active(accountId) });
     try {
       await expect(h.service.downloadById(attachment.attachmentId)).resolves.toBe(false);
-      await expect(h.service.downloadById(attachment.attachmentId)).resolves.toBe(false);
-      expect(h.writes).toEqual([[attachment.attachmentId, 'COMMUNITY_DOWNLOAD_UNSUPPORTED']]);
-      expect(h.audits).toEqual([]);
       expect(h.claims).toEqual([]);
       expect(h.download).not.toHaveBeenCalled();
-      expect(attachment).toMatchObject({ status: 'queued', error: 'COMMUNITY_DOWNLOAD_UNSUPPORTED', retryCount: 0 });
     } finally { await h.service.shutdown(); }
   });
 

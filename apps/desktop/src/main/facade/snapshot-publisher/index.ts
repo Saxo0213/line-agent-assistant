@@ -31,7 +31,7 @@ export interface SnapshotBuilderDeps {
   /** Reads the checkpoint of a source. True when the first import is complete, false when it is not, null when there is no checkpoint. */
   initialImportComplete: (accountId: string, sourceId: string, generation: number) => Promise<boolean | null>;
   phoneRegisteredByAccount: Map<string, boolean | null>;
-  bridgeVerificationSummary: (accountId: string) => Promise<{ image: BridgeVerificationKindSummary; file: BridgeVerificationKindSummary }>;
+  bridgeVerificationSummary: (accountId: string) => Promise<{ image: BridgeVerificationKindSummary; file: BridgeVerificationKindSummary; video: BridgeVerificationKindSummary }>;
   runtimeSettings: {
     get(key: 'externalBridgeAutoDownload' | 'externalBridgeDownloadEnabled' | 'addFriendBasisEnabled'): boolean;
     get(key: 'externalBridgeDownloadIntervals'): DownloadBridgeIntervals;

@@ -13,7 +13,7 @@ import { AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX, AGENT_STATUS_ROTATION_INTER
 import { DownloadBridgeIntervalsSchema } from './download-bridge-intervals.js';
 import { AgentResidentLimitsSchema } from './agent-resident-limits.js';
 import { AutoResponderRuleSchema, AutoResponderSettingsSchema, validateAutoresponderConfig } from './autoresponder.js';
-import { AccountModeSchema, ChatTypeSchema, ConversationKeySchema, LineTransportKindSchema, TalkConversationKeySchema } from './account.js';
+import { AccountModeSchema, ChatTypeSchema, ConversationKeySchema, LineTransportKindSchema, TalkConversationKeySchema, WritableConversationKeySchema } from './account.js';
 import { ChromeLtsmInstallResultSchema, ChromeLtsmStatusSchema, ChromeLtsmUnavailableStatusSchema } from './chrome-login.js';
 import { MentionRangeSchema, MessageContentSchema, MessageKindSchema, OutgoingMentionSchema, OUTGOING_MENTIONS_MAX, outgoingMentionIdsIssue, outgoingMentionsIssue, SticonRangeSchema } from './line.js';
 import {
@@ -209,11 +209,11 @@ export const IpcRequestSchema = z.discriminatedUnion('type', [
   RequestIdSchema.merge(ConversationKeySchema).extend({ type: z.literal('openChatAlbum'), albumId: IdSchema.max(256) }),
   RequestIdSchema.merge(ConversationKeySchema).extend({ type: z.literal('openReadableChatAlbumFolder'), albumId: IdSchema.max(256) }),
   RequestIdSchema.extend({ type: z.literal('cancelChatResourceRequest'), targetRequestId: IdSchema }),
-  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('sendText'), text: z.string().min(1),
+  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('sendText'), text: z.string().min(1),
     mentions: z.array(OutgoingMentionSchema).max(OUTGOING_MENTIONS_MAX).optional() }),
-  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('replyText'), replyToMessageId: IdSchema, text: z.string().min(1),
+  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('replyText'), replyToMessageId: IdSchema, text: z.string().min(1),
     mentions: z.array(OutgoingMentionSchema).max(OUTGOING_MENTIONS_MAX).optional() }),
-  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('sendManualMedia'),
+  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('sendManualMedia'),
     files: AgentAttachmentUploadsSchema.min(1) }),
   RequestIdSchema.merge(ConversationKeySchema).extend({ type: z.literal('unsendMessage'), messageId: z.string().regex(/^(?:0|[1-9][0-9]*)$/) }),
   /** A manual reaction on one message. UNDO removes the own reaction. Main applies the same checks as a manual send. */
@@ -236,27 +236,28 @@ export const IpcRequestSchema = z.discriminatedUnion('type', [
   RequestIdSchema.extend({ type: z.literal('refreshLineCatalog'), accountId: IdSchema }),
   RequestIdSchema.extend({ type: z.literal('getAgentPersona') }),
   RequestIdSchema.extend({ type: z.literal('setAgentPersona'), persona: AgentPersonaSchema }),
-  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('stopJob'), jobId: IdSchema }),
-  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('retryJob'), jobId: IdSchema }),
-  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('newSession'), provider: AgentProviderSchema }),
-  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('getJobEvents'), jobId: IdSchema }),
+  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('stopJob'), jobId: IdSchema }),
+  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('retryJob'), jobId: IdSchema }),
+  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('newSession'), provider: AgentProviderSchema }),
+  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('getJobEvents'), jobId: IdSchema }),
   RequestIdSchema.extend({ type: z.literal('searchMessages'), query: z.strictObject({ key: ConversationKeySchema.optional(), accountId: IdSchema.optional(), scope: MessageSearchScopeSchema.optional(), senderId: IdSchema.optional(), text: z.string().optional(), from: TimestampSchema.optional(), to: TimestampSchema.optional(), hasAttachment: z.boolean().optional(), attachmentKind: z.enum(['image', 'video', 'audio', 'file']).optional(), limit: z.number().int().positive().max(500) }) }),
   RequestIdSchema.extend({ type: z.literal('openExternalUrl'), url: z.string().min(1).max(8192) }),
   RequestIdSchema.extend({ type: z.literal('openAttachment'), attachmentId: IdSchema }),
   RequestIdSchema.merge(ConversationKeySchema).extend({ type: z.literal('openStoredAttachmentsFolder') }),
-  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('listChatExtraFolders') }),
-  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('addChatExtraFolder'), name: z.string().trim().min(1).max(1024),
+  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('listChatExtraFolders') }),
+  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('addChatExtraFolder'), name: z.string().trim().min(1).max(1024),
     description: z.string().max(CHAT_EXTRA_FOLDER_DESCRIPTION_MAX) }),
-  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('removeChatExtraFolder'), folderId: z.uuid() }),
-  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('setChatExtraFolderDescription'), folderId: z.uuid(),
+  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('removeChatExtraFolder'), folderId: z.uuid() }),
+  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('setChatExtraFolderDescription'), folderId: z.uuid(),
     description: z.string().max(CHAT_EXTRA_FOLDER_DESCRIPTION_MAX) }),
-  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('retryChatExtraFolders') }),
-  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('openChatExtraFolder'), folderId: z.uuid() }),
-  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('downloadAttachment'), attachmentId: IdSchema }),
+  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('retryChatExtraFolders') }),
+  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('openChatExtraFolder'), folderId: z.uuid() }),
+  // C5: a community row downloads like a Talk row, so this request takes a writable key (community, no thread).
+  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('downloadAttachment'), attachmentId: IdSchema }),
   RequestIdSchema.extend({ type: z.literal('revealAttachment'), attachmentId: IdSchema }),
   RequestIdSchema.extend({ type: z.literal('resolveFileTypeIcon'), extension: z.string().regex(/^[a-z0-9]{1,12}$/) }),
   RequestIdSchema.extend({ type: z.literal('subscribeEvents'), topics: z.array(z.enum(['snapshot', 'agentEvent', 'message', 'attachment', 'control', 'health'])).min(1) }),
-  RequestIdSchema.merge(TalkConversationKeySchema).extend({ type: z.literal('setConversationAgent'), enabled: z.boolean(), provider: AgentProviderSchema }),
+  RequestIdSchema.merge(WritableConversationKeySchema).extend({ type: z.literal('setConversationAgent'), enabled: z.boolean(), provider: AgentProviderSchema }),
   RequestIdSchema.extend({ type: z.literal('switchControl'), accountId: IdSchema, expectedEpoch: z.number().int().nonnegative() }),
   RequestIdSchema.extend({ type: z.literal('setDefaultAgent'), provider: AgentProviderSchema }),
   RequestIdSchema.extend({ type: z.literal('setWorkspace'), workspacePath: z.string().min(1) }),
@@ -423,7 +424,7 @@ export const LineAccountSummarySchema = z.strictObject({
     detail: z.string().max(200).regex(/^[A-Za-z0-9_.:/|=,-]*$/).optional(), autoDownload: z.boolean().optional(),
     downloadEnabled: z.boolean().optional(), intervals: DownloadBridgeIntervalsSchema.optional(), qrExpiresAt: z.number().int().positive().optional(),
     identity: z.enum(['pending', 'verified']).optional(),
-    verification: z.strictObject({ image: DownloadBridgeVerificationKindSchema, file: DownloadBridgeVerificationKindSchema }).optional() }).optional(),
+    verification: z.strictObject({ image: DownloadBridgeVerificationKindSchema, file: DownloadBridgeVerificationKindSchema, video: DownloadBridgeVerificationKindSchema }).optional() }).optional(),
   externalImportProgress: z.strictObject({
     stage: z.enum(['checking_source', 'closing_line_window', 'copying_snapshot', 'counting_rows', 'importing_history', 'purging', 'syncing', 'monitoring', 'complete', 'failed']),
     copiedBytes: z.string().regex(/^\d+$/).nullable(),

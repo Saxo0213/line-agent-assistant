@@ -103,7 +103,8 @@ describe('mention rules and rule actions', () => {
     const agent = AgentScheduleForwardTaskSchema.parse(mention({ actions: { forward: false, agent: { target: agentTarget } } }, { all: true }));
     expect(agent.actions).toMatchObject({ forward: false, notify: false, agent: { prompt: '', target: agentTarget } });
     expect(parse(mention({ actions: { forward: false, agent: { prompt: 'x'.repeat(4001), target: agentTarget } } }, { all: true })).success).toBe(false);
-    expect(parse(mention({ actions: { forward: false, agent: { target: { ...agentTarget, chatType: 'community' } } } }, { all: true })).success).toBe(false);
+    expect(parse(mention({ actions: { forward: false, agent: { target: { ...agentTarget, chatType: 'community' } } } }, { all: true })).success).toBe(true);
+    expect(parse(mention({ actions: { forward: false, agent: { target: { ...agentTarget, chatType: 'thread' } } } }, { all: true })).success).toBe(false);
     expect(parse(mention({ actions: { forward: false, notify: true, extra: 1 } }, { all: true })).success).toBe(false);
     expect(parse({ type: 'message_forward', match: { mode: 'sender' }, sender: { accountId: 'a', mid: 'u' } }).success).toBe(true);
   });

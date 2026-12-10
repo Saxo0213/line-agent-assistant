@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentPersona, AgentProvider, InboundEnvelope } from '@line-agent/contracts';
 import { buildFreeModeJudgePrompt, personaFingerprint } from './agent-persona.js';
-import type { FreeModeAudience, FreeModeKey, FreeModeRow, RoomFreeModeRepository } from '@line-agent/database';
+import type { FreeModeAudience, FreeModeKey, FreeModeReplyKey, FreeModeRow, RoomFreeModeRepository } from '@line-agent/database';
 import type { SystemTextInput, SystemTextResult } from './agent-line-send-service.js';
 import { systemPrefixed } from './line-prompts.js';
 import { FREE_MODE_MAX_MINUTES, FREE_MODE_MIN_MINUTES, type FreeCommand } from './trigger-router.js';
@@ -81,7 +81,7 @@ export type FreeModeStore = Pick<RoomFreeModeRepository,
   'activate' | 'deactivate' | 'list' | 'expire' | 'isJobActive' | 'enqueueJob' | 'memberNames'>;
 
 export interface FreeModeJudgeInput {
-  key: FreeModeKey;
+  key: FreeModeReplyKey;
   provider: AgentProvider;
   systemPrompt: string;
   prompt: string;
@@ -94,10 +94,10 @@ export interface FreeModeJudgeVerdict { reply: boolean; urgency: number; reason:
 
 export type FreeModeAuditEvent =
   /** `held` is true when flood control kept back a reply verdict (`replying` is then false). */
-  | { type: 'judge'; key: FreeModeKey; verdict: FreeModeJudgeVerdict; replying: boolean; held: boolean }
-  | { type: 'judge_failed'; key: FreeModeKey; error: unknown }
-  | { type: 'interrupt'; key: FreeModeKey; jobId: string; interrupts: number }
-  | { type: 'interrupt_refused'; key: FreeModeKey; jobId: string; reason: 'limit' | 'urgency' | 'not_running' };
+  | { type: 'judge'; key: FreeModeReplyKey; verdict: FreeModeJudgeVerdict; replying: boolean; held: boolean }
+  | { type: 'judge_failed'; key: FreeModeReplyKey; error: unknown }
+  | { type: 'interrupt'; key: FreeModeReplyKey; jobId: string; interrupts: number }
+  | { type: 'interrupt_refused'; key: FreeModeReplyKey; jobId: string; reason: 'limit' | 'urgency' | 'not_running' };
 
 export interface FreeModeServiceOptions {
   store: FreeModeStore;
@@ -117,12 +117,12 @@ export interface FreeModeServiceOptions {
   /** The Agent workspace path, or null when none is available. */
   workspacePath(): Promise<string | null>;
   /** The newest chat lines (oldest first), including the Agent's own, for the judge. Absent or failing: the judge gets none. */
-  recentConversation?(key: FreeModeKey, limit: number): Promise<FreeModeRecentLine[]>;
+  recentConversation?(key: FreeModeReplyKey, limit: number): Promise<FreeModeRecentLine[]>;
   /** One fast, tool-less judge turn. Absent: nothing is ever judged to need a reply. */
   judge?(input: FreeModeJudgeInput): Promise<FreeModeJudgeOutput>;
   /** Cancels a free-mode job that has not completed. Resolves true when this call cancelled it (nothing it produced is sent). */
-  interruptJob?(key: FreeModeKey, jobId: string): Promise<boolean>;
-  kick(key: FreeModeKey): void;
+  interruptJob?(key: FreeModeReplyKey, jobId: string): Promise<boolean>;
+  kick(key: FreeModeReplyKey): void;
   now?: () => Date;
   onError?(error: unknown): void;
   /** Judge verdicts, judge failures and interruptions. */
@@ -131,7 +131,12 @@ export interface FreeModeServiceOptions {
 
 interface PendingMessage { messageId: string; senderId: string; text: string; occurredAt: Date }
 interface ChatState {
-  key: FreeModeKey;
+  key: FreeModeReplyKey;
+  /**
+   * Set for a thread: the community chat whose window this thread uses. The enable state and the audience come from that chat; the
+   * thread has its own batch, judge session and reply job, and the reply goes to the thread. A thread state has no `expiresAt` of its own.
+   */
+  parent?: FreeModeKey;
   expiresAt: Date | null;
   /** Which senders feed the batch in this window; set by every open or reset. */
   audience: FreeModeAudience;
@@ -164,7 +169,7 @@ interface ChatState {
   lane: Promise<unknown>;
 }
 
-const keyOf = (key: FreeModeKey): string => JSON.stringify([key.accountId, key.chatType, key.chatId]);
+const keyOf = (key: FreeModeReplyKey): string => JSON.stringify([key.accountId, key.chatType, key.chatId]);
 const taipeiTime = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hour12: false });
 const capMessages = (messages: PendingMessage[]): PendingMessage[] =>
   messages.length > FREE_MODE_BATCH_MESSAGES_MAX ? messages.slice(-FREE_MODE_BATCH_MESSAGES_MAX) : messages;
@@ -269,12 +274,22 @@ export class FreeModeService {
 
   isActive(key: FreeModeKey): boolean {
     const state = this.chats.get(keyOf(key));
-    return !!state?.expiresAt && state.expiresAt.getTime() > this.now().getTime();
+    const expiresAt = state ? this.expiryOf(state) : null;
+    return !!expiresAt && expiresAt.getTime() > this.now().getTime();
+  }
+
+  /** The window of a state: its own, or for a thread the window of its community chat. */
+  private windowOf(state: ChatState): ChatState | undefined {
+    return state.parent ? this.chats.get(keyOf(state.parent)) : state;
+  }
+
+  private expiryOf(state: ChatState): Date | null {
+    return this.windowOf(state)?.expiresAt ?? null;
   }
 
   /** The audience of the chat's open window, or null when free mode is not on. */
   audience(key: FreeModeKey): FreeModeAudience | null {
-    return this.isActive(key) ? this.chats.get(keyOf(key))!.audience : null;
+    return this.isActive(key) ? this.windowOf(this.chats.get(keyOf(key))!)!.audience : null;
   }
 
   /** The `/status` line while free mode is on, else null. */
@@ -306,9 +321,19 @@ export class FreeModeService {
 
   /** Adds one member text to the chat's pending batch. A chat that is not on is ignored. */
   addMessage(envelope: InboundEnvelope): void {
-    const key = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId } as FreeModeKey;
-    const state = this.chats.get(keyOf(key));
-    if (this.stopped || !state || !this.isActive(key) || envelope.text === null) return;
+    if (this.stopped || envelope.text === null) return;
+    let key = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId } as FreeModeKey;
+    let state = this.chats.get(keyOf(key));
+    if (envelope.chatType === 'thread') {
+      // A thread uses the window of its community chat; it has its own batch, and the reply goes to the thread.
+      if (envelope.parentChatId === undefined) return;
+      const parent: FreeModeKey = { accountId: envelope.accountId, chatType: 'community', chatId: envelope.parentChatId };
+      if (!this.isActive(parent)) return;
+      state = this.state({ accountId: envelope.accountId, chatType: 'thread', chatId: envelope.chatId });
+      state.parent = parent;
+      key = parent;
+    }
+    if (!state || !this.isActive(key)) return;
     const at = this.now().getTime();
     if (state.pending.length === 0) state.firstAt = at;
     state.lastAt = at;
@@ -327,7 +352,7 @@ export class FreeModeService {
     state.unanswered = state.unanswered.filter((message) => message.messageId !== messageId);
   }
 
-  private state(key: FreeModeKey): ChatState {
+  private state(key: FreeModeReplyKey): ChatState {
     const id = keyOf(key);
     let state = this.chats.get(id);
     if (!state) {
@@ -359,14 +384,16 @@ export class FreeModeService {
   private async expire(state: ChatState, expiresAt: Date): Promise<void> {
     await this.enqueue(state, async () => {
       if (state.expiresAt?.getTime() !== expiresAt.getTime()) return; // reset in the meantime
-      const removed = await this.options.store.expire(state.key, expiresAt);
-      this.clear(state.key);
-      if (removed) await this.notify(state.key, FREE_MODE_TEXT.ended);
+      // Only a window of a free-mode chat arms a timer: a thread state never does.
+      const key = state.key as FreeModeKey;
+      const removed = await this.options.store.expire(key, expiresAt);
+      this.clear(key);
+      if (removed) await this.notify(key, FREE_MODE_TEXT.ended);
     });
   }
 
   /** Ends the window of a chat: forgets the on state, the batches, the judge session and the timers. A job already in flight is left to finish. */
-  private clear(key: FreeModeKey): void {
+  private clear(key: FreeModeReplyKey): void {
     const state = this.chats.get(keyOf(key));
     if (!state) return;
     clearTimeout(state.expiryTimer);
@@ -381,11 +408,15 @@ export class FreeModeService {
     state.membersSinceReply = 0;
     state.failureNotified = false;
     if (!state.inflight && !state.busy) this.chats.delete(keyOf(key));
+    // The threads of this chat lose their window with it.
+    if (!state.parent) {
+      for (const child of [...this.chats.values()]) if (child.parent && keyOf(child.parent) === keyOf(key)) this.clear(child.key);
+    }
   }
 
   private scheduleFlush(state: ChatState, minimumDelay = 0): void {
     clearTimeout(state.flushTimer);
-    if (this.stopped || !state.expiresAt) return;
+    if (this.stopped || !this.expiryOf(state)) return;
     let delay: number;
     if (state.pending.length > 0) {
       const due = Math.min(state.lastAt + FREE_MODE_QUIET_MS, state.firstAt + FREE_MODE_MAX_WAIT_MS);
@@ -400,7 +431,7 @@ export class FreeModeService {
     if (state.busy || this.stopped) return;
     state.busy = true;
     try {
-      if (!state.expiresAt) return;
+      if (!this.expiryOf(state)) return;
       if (state.inflight && !await this.options.store.isJobActive(state.inflight.jobId)) {
         state.inflight = undefined;
         state.interrupts = 0; // the round ends with the last job's completion
@@ -418,13 +449,19 @@ export class FreeModeService {
       this.options.onError?.(error);
     } finally {
       state.busy = false;
-      if (state.expiresAt) this.scheduleFlush(state);
+      if (this.expiryOf(state)) this.scheduleFlush(state);
       else if (!state.inflight) this.chats.delete(keyOf(state.key));
     }
   }
 
+  /** The chat whose settings (Agent provider, persona, member names) apply: the community chat for a thread, else the chat itself. */
+  private settingsKey(state: ChatState): FreeModeKey {
+    return state.parent ?? state.key as FreeModeKey;
+  }
+
   /** The chat's provider, except that Codex falls back to Claude when the member principal could not run it. */
-  private async effectiveProvider(key: FreeModeKey): Promise<AgentProvider> {
+  private async effectiveProvider(state: ChatState): Promise<AgentProvider> {
+    const key = this.settingsKey(state);
     const provider = await this.options.provider(key);
     if (provider === 'codex' && this.options.canUseProvider && !await this.options.canUseProvider(key, provider)) return 'claude';
     return provider;
@@ -433,10 +470,12 @@ export class FreeModeService {
   /** A free-mode reply job ended failed. One notice per window; jobs this service cancelled itself are ignored. */
   noteJobFailed(jobId: string, message: string): void {
     const state = [...this.chats.values()].find((candidate) => candidate.recentJobs.includes(jobId));
-    if (!state || state.interruptedJobs.has(jobId) || state.failureNotified || !state.expiresAt) return;
+    if (!state || state.interruptedJobs.has(jobId) || state.failureNotified || !this.expiryOf(state)) return;
     state.failureNotified = true;
+    // No system text goes to a thread: a failed thread reply gets no notice.
+    if (state.parent) return;
     const reason = message.replace(/\s+/g, ' ').trim().slice(0, 80) || '未知原因';
-    void this.enqueue(state, () => this.notify(state.key, FREE_MODE_TEXT.replyFailed(reason)));
+    void this.enqueue(state, () => this.notify(state.key as FreeModeKey, FREE_MODE_TEXT.replyFailed(reason)));
   }
 
   private async names(key: FreeModeKey, messages: readonly PendingMessage[]): Promise<Map<string, string>> {
@@ -454,7 +493,7 @@ export class FreeModeService {
     state.pending = [];
     const epoch = state.windowEpoch;
     const verdict = await this.askJudge(state, batch);
-    if (state.windowEpoch !== epoch || !state.expiresAt) return; // the window ended while judging
+    if (state.windowEpoch !== epoch || !this.expiryOf(state)) return; // the window ended while judging
     const inflight = state.inflight;
     // Flood control: after an Agent reply, a non-urgent reply verdict needs the cooldown time and enough member messages.
     const held = !!verdict?.reply && verdict.urgency < FREE_MODE_INTERRUPT_URGENCY && state.lastReplyAt > 0
@@ -496,8 +535,8 @@ export class FreeModeService {
     const epoch = state.windowEpoch;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const provider = await this.effectiveProvider(key);
-      const names = await this.names(key, [...(state.inflight?.messages ?? []), ...state.unanswered, ...batch]);
+      const provider = await this.effectiveProvider(state);
+      const names = await this.names(this.settingsKey(state), [...(state.inflight?.messages ?? []), ...state.unanswered, ...batch]);
       const recent = await this.options.recentConversation?.(key, FREE_MODE_RECENT_MESSAGES).catch(() => []) ?? [];
       // The newest Agent line is the real send time of its last reply (the job start is only a lower bound).
       let lastAgentIndex = recent.length - 1;
@@ -510,7 +549,7 @@ export class FreeModeService {
         inflight: state.inflight ? this.batchMessages(state.inflight.messages, names) : null,
         skipped: this.batchMessages(state.unanswered, names), batch: this.batchMessages(batch, names), recent });
       // The judge's standing instructions carry the liveliness and persona; a resumed session would keep the old ones.
-      const persona = await this.options.persona?.(key).catch(() => null) ?? { description: '', liveliness: 'normal' as const };
+      const persona = await this.options.persona?.(this.settingsKey(state)).catch(() => null) ?? { description: '', liveliness: 'normal' as const };
       const fingerprint = personaFingerprint(persona);
       const resume = state.judgeSession?.provider === provider && state.judgeSession.persona === fingerprint ? state.judgeSession.id : undefined;
       const timeoutMs = FREE_MODE_JUDGE_TIMEOUT_MS;
@@ -533,9 +572,9 @@ export class FreeModeService {
   private async startReply(state: ChatState, messages: PendingMessage[], interrupted: boolean): Promise<void> {
     const key = state.key;
     const workspacePath = await this.options.workspacePath();
-    if (!workspacePath || !state.expiresAt) { state.unanswered = capMessages([...messages, ...state.unanswered]); return; }
-    const provider = await this.effectiveProvider(key);
-    const names = await this.names(key, messages);
+    if (!workspacePath || !this.expiryOf(state)) { state.unanswered = capMessages([...messages, ...state.unanswered]); return; }
+    const provider = await this.effectiveProvider(state);
+    const names = await this.names(this.settingsKey(state), messages);
     const prompt = composeFreeModePrompt(this.batchMessages(messages, names), { interrupted });
     const job = await this.options.store.enqueueJob({ key, sourceMessageId: messages.at(-1)!.messageId, provider, prompt,
       workspacePath });
@@ -548,8 +587,6 @@ export class FreeModeService {
   }
 
   private async notify(key: FreeModeKey, text: string): Promise<void> {
-    // The system text path refuses a community target until C2b, so a community gets no free-mode notice.
-    if (key.chatType === 'community') return;
     try {
       await this.options.sendSystemText({ runId: randomUUID(), principalId: FREE_MODE_AUDIT_PRINCIPAL,
         target: { accountId: key.accountId, chatType: key.chatType, chatId: key.chatId }, text: systemPrefixed(this.options.locale ?? 'en', text) });

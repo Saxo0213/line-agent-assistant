@@ -507,6 +507,84 @@
   font-size: 12px;
 }
 
+/* External Monitor video that only the official LINE app can play: preview or neutral 16:9 box, no download control. */
+.external-video-tile {
+  display: block;
+  width: 240px;
+  max-width: 100%;
+}
+
+.external-video-frame {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--subtle);
+}
+
+.external-video-frame .inline-attachment-image-container,
+.external-video-frame .inline-attachment-image,
+.external-video-frame .inline-attachment-image.tall {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  object-fit: cover;
+  object-position: center;
+}
+
+.external-video-frame .inline-attachment-image-placeholder {
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border-radius: 0;
+  font-size: 0;
+}
+
+.external-video-play {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  pointer-events: none;
+}
+
+.external-video-play svg {
+  padding: 8px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.5);
+  box-sizing: content-box;
+}
+
+.external-video-duration {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  padding: 1px 8px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font-size: 11px;
+  line-height: 18px;
+  pointer-events: none;
+}
+
+.external-video-caption {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+  font-size: 12px;
+}
+
+.external-video-caption small {
+  color: var(--secondary);
+}
+
 /* Stickers: no bubble, ~140px. */
 .message-sticker {
   display: flex;

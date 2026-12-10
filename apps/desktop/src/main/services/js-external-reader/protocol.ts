@@ -97,6 +97,10 @@ export type DirectMonitorPage = Readonly<{
   hasMore: boolean;
   /** Present only on the page that delivers the last slice of the round tail: its complete key range and every row id. */
   tailWindow?: DirectTailWindow;
+  /** Present only with a tailWindow on the same page: at most 4 presence windows (one chat's current row ids in a time range). */
+  presenceWindows?: readonly DirectPresenceWindow[];
+  /** Present only with a tailWindow, once per state change: why the fingerprint diff cannot read, or `ok` after it recovers. */
+  fingerprintStatus?: DirectFingerprintStatus;
   /** Present only on the final page of a round, and only when LINE's own _unreadCount column was readable. */
   unreadCounts?: DirectUnreadCounts;
 }>;
@@ -105,6 +109,15 @@ export type DirectTailWindow = Readonly<{
   upper: ImportCursor;
   lower: ImportCursor | null;
   complete: true;
+  ids: readonly string[];
+}>;
+export const DIRECT_FINGERPRINT_STATUSES = ['chat_cap', 'row_cap', 'schema_missing', 'ok'] as const;
+export type DirectFingerprintStatus = typeof DIRECT_FINGERPRINT_STATUSES[number];
+export type DirectPresenceWindow = Readonly<{
+  chatId: string;
+  upper: ImportCursor;
+  /** Exclusive lower time bound in epoch milliseconds. */
+  lowerTime: string;
   ids: readonly string[];
 }>;
 export type ImportProgress = Readonly<{

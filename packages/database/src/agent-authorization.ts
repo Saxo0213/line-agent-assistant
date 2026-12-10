@@ -13,7 +13,8 @@ export async function lockAndCheckAgentAuthorization(
   client: PoolClient, accountId: string, chatType: ConversationKey['chatType'], chatId: string, senderId: string,
   authorization: AgentAdmissionAuthorization,
 ): Promise<boolean> {
-  if (chatType === 'community') return lockAndCheckCommunityAuthorization(client, accountId, chatId, senderId, authorization);
+  // A thread has the grants of the community that holds it (its conversation row carries that community id).
+  if (chatType === 'community' || chatType === 'thread') return lockAndCheckCommunityAuthorization(client, accountId, chatId, senderId, authorization);
   // The lock keys match friend-whitelist-repository.ts: a grant of the Agent role has no account in its key.
   const locks = [grantLockKey(senderId)];
   if (chatType !== 'direct') locks.push(grantChatLockKey(senderId, chatType, chatId));
@@ -48,7 +49,7 @@ async function lockAndCheckCommunityAuthorization(
      JOIN line_accounts a ON a.account_id = c.account_id AND a.product_role = 'AGENT'
      JOIN community_member_grants g ON g.account_id = c.account_id AND g.square_mid = c.native_metadata->>'communityId'
        AND g.member_mid = $3
-     WHERE c.account_id = $1 AND c.chat_type = 'community' AND c.chat_id = $2
+     WHERE c.account_id = $1 AND c.chat_type IN ('community', 'thread') AND c.chat_id = $2
        AND g.grant_id = $4 AND g.version = $5 AND g.status = 'ACTIVE' AND g.level = 'AGENT_USE'
      FOR SHARE OF g`,
     [accountId, chatId, senderId, authorization.directGrantId, authorization.directGrantVersion]);
@@ -67,7 +68,7 @@ export async function lockAndCheckCommunityPrimaryAdmin(
      JOIN line_accounts a ON a.account_id = c.account_id AND a.product_role = 'AGENT'
      JOIN community_member_grants g ON g.account_id = c.account_id AND g.square_mid = c.native_metadata->>'communityId'
        AND g.member_mid = $3
-     WHERE c.account_id = $1 AND c.chat_type = 'community' AND c.chat_id = $2
+     WHERE c.account_id = $1 AND c.chat_type IN ('community', 'thread') AND c.chat_id = $2
        AND g.role = 'PRIMARY_ADMIN' AND g.status = 'ACTIVE' AND g.level = 'AGENT_USE'
      FOR SHARE OF g`,
     [accountId, chatId, memberMid]);
@@ -82,6 +83,20 @@ export async function lockAndCheckFreeMode(
   client: PoolClient, accountId: string, chatType: ConversationKey['chatType'], chatId: string,
 ): Promise<boolean> {
   if (chatType === 'direct') return false;
+  if (chatType === 'thread') {
+    // A thread uses the free-mode window of the community chat that holds it (docs/architecture/agent-community-receive.md, C4).
+    const parent = await client.query(
+      // room_free_mode has no account column (the Agent role owns it), so the account of the thread is bound through the community
+      // conversation row: the parent must exist for the same account as the thread.
+      `SELECT 1 FROM room_free_mode f
+         JOIN conversations t ON t.account_id = $1 AND t.chat_type = 'thread' AND t.chat_id = $2 AND f.chat_type = 'community'
+         JOIN conversations p ON p.account_id = t.account_id AND p.chat_type = 'community' AND p.chat_id = f.chat_id
+           AND p.chat_id = t.native_metadata->>'parentChatId'
+       WHERE ${currentRoleAccountSql('$1', 'AGENT')} AND f.expires_at > clock_timestamp() FOR SHARE OF f`,
+      [accountId, chatId],
+    );
+    return parent.rowCount === 1;
+  }
   const room = await client.query(
     `SELECT 1 FROM room_free_mode
      WHERE ${currentRoleAccountSql('$1', 'AGENT')} AND chat_type = $2 AND chat_id = $3 AND expires_at > clock_timestamp() FOR SHARE`,

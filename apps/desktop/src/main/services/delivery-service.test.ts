@@ -593,8 +593,9 @@ describe('delivery composition', () => {
 describe('delivery mentions', () => {
   const memberMid = `u${'1'.repeat(32)}`;
   const selfMid = `u${'f'.repeat(32)}`;
-  async function run(chatType: 'direct' | 'group' | 'room', text: string, options: {
-    members?: Array<{ mid: string; name: string }>; lookupFails?: boolean; withLookup?: boolean; sender?: string; partIndex?: number } = {}) {
+  async function run(chatType: 'direct' | 'group' | 'room' | 'thread', text: string, options: {
+    members?: Array<{ mid: string; name: string }>; lookupFails?: boolean; withLookup?: boolean; sender?: string; partIndex?: number;
+    threadParent?: string | null } = {}) {
     const claimed: ClaimedLineDelivery = { deliveryId: 'd', jobId: 'j', partIndex: options.partIndex ?? 0, text, idempotencyKey: 'j:0',
       status: 'sending', lineMessageId: null, accountId: 'account', chatType, chatId: 'real-chat', controlEpoch: 4 };
     const lookups: unknown[][] = [];
@@ -606,6 +607,7 @@ describe('delivery mentions', () => {
       async claimLineDelivery() { return claimed; },
       async markDeliveryUnknown() { return true; }, async markDeliverySent() { return true; },
       ...(options.sender ? { async getJobSender() { return options.sender!; } } : {}),
+      ...(options.threadParent === undefined ? {} : { async resolveThreadParent() { return options.threadParent!; } }),
       ...(options.withLookup === false ? {} : {
         async listMentionCandidates(...args: unknown[]) {
           lookups.push(args);
@@ -630,6 +632,27 @@ describe('delivery mentions', () => {
     expect(commands).toHaveLength(1);
     expect(commands[0]).toMatchObject({ type: 'sendText', text: '好的 @小明 完成了，@Agent 也同意', mentions: [{ start: 3, end: 6, userId: memberMid }] });
     expect(commands[0].mentions).toHaveLength(1);
+  });
+
+  it('sends a thread reply with the community chat of the thread, and mentions by the thread member list', async () => {
+    const parent = `m${'1'.repeat(32)}`;
+    const member = `p${'1'.repeat(32)}`;
+    const { commands, lookups } = await run('thread', '@小明 hi', { threadParent: parent, members: [{ mid: member, name: '小明' }] });
+    expect(lookups).toEqual([['account', 'thread', 'real-chat']]);
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toMatchObject({ type: 'sendText', chatType: 'thread', chatId: 'real-chat', parentChatId: parent,
+      mentions: [{ start: 0, end: 3, userId: member }] });
+  });
+
+  it('sends nothing for a thread whose community chat is unknown', async () => {
+    const { commands } = await run('thread', 'hi', { threadParent: null });
+    expect(commands).toEqual([]);
+    expect((await run('thread', 'hi')).commands).toEqual([]);
+  });
+
+  it('never sends a parent community chat field for a group', async () => {
+    const { commands } = await run('group', 'hi');
+    expect(commands[0]).not.toHaveProperty('parentChatId');
   });
 
   it('mentions in a multi-person room too', async () => {

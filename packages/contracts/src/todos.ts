@@ -19,8 +19,8 @@ export const TODO_RETENTION_DAYS = 90;
 /** Most todos that one list call returns. */
 export const TODO_LIST_MAX = 200;
 
-/** A todo belongs to a group or a room. A direct chat never has todos. */
-export const TodoChatTypeSchema = z.enum(['group', 'room']);
+/** A todo belongs to a group, a room or a community. A direct chat never has todos. */
+export const TodoChatTypeSchema = z.enum(['group', 'room', 'community']);
 export type TodoChatType = z.infer<typeof TodoChatTypeSchema>;
 /**
  * pending: an automatic capture that the judge has not decided yet (never listed, never counted).

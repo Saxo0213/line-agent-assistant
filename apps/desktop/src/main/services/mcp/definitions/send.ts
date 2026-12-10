@@ -25,12 +25,12 @@ export const LIST_SEND_TARGETS_TOOL_DEFINITION = {
 export const SEND_TO_TARGET_TOOL_DEFINITION = {
   name: SEND_TO_TARGET_TOOL_NAME,
   description:
-    'Sends messages to one LINE chat of the Agent account (`chatType` `direct`, `group` or `room`). `chatId` of a direct chat can be the user MID (`u` + 32 hex characters) of a friend, or of a member of a group or room, of the Agent account. A chat with that user need not exist. The tool refuses strangers, blocked users and the Agent account itself. Each item becomes one LINE message. The tool sends the items in order. Item types: `{type:"text", text}` (up to 5000 characters). `{type:"message", accountId, chatType, chatId, messageId}` forwards an archived message (take the ids from the `query_target_messages` results; text, images and files are forwarded). `{type:"attachment", attachmentId}` sends a stored attachment. `{type:"file", path}` sends a file in the authorized workspace (the job workspace for internal calls, the configured Agent workspace for external local calls), or in a project folder that is bound to this chat and that the job may read; give a project folder file by its own path. `jpg`, `jpeg`, `png` and `gif` files go as images. Other files go as files. Images: 20 MiB at most. Files: 100 MiB at most. Media can go to direct and group chats only. A call has 10 items at most. A job has 30 items at most. The result has a status for each item: `sent`, `failed`, `unknown` or `skipped`. The first `failed` or `unknown` item stops the call. The later items are `skipped`. When an item has status `unknown`: tell the admin. Send that item once only, because the item may be delivered. A reply to the sent message starts no run by itself. To act on a reply: create a task with `task_create`; the task run sends the message and sets the message trigger.',
+    'Sends messages to one LINE chat of the Agent account (`chatType` `direct`, `group`, `room` or `community`). `chatId` of a direct chat can be the user MID (`u` + 32 hex characters) of a friend, or of a member of a group or room, of the Agent account. A chat with that user need not exist. The tool refuses strangers, blocked users and the Agent account itself. Each item becomes one LINE message. The tool sends the items in order. Item types: `{type:"text", text}` (up to 5000 characters). `{type:"message", accountId, chatType, chatId, messageId}` forwards an archived message (take the ids from the `query_target_messages` results; text, images and files are forwarded). `{type:"attachment", attachmentId}` sends a stored attachment. `{type:"file", path}` sends a file in the authorized workspace (the job workspace for internal calls, the configured Agent workspace for external local calls), or in a project folder that is bound to this chat and that the job may read; give a project folder file by its own path. `jpg`, `jpeg`, `png` and `gif` files go as images. Other files go as files. Images: 20 MiB at most. Files: 100 MiB at most. Files can go to direct and group chats only. Images can go to direct, group and community chats. A room takes text only. A call has 10 items at most. A job has 30 items at most. The result has a status for each item: `sent`, `failed`, `unknown` or `skipped`. The first `failed` or `unknown` item stops the call. The later items are `skipped`. When an item has status `unknown`: tell the admin. Send that item once only, because the item may be delivered. A reply to the sent message starts no run by itself. To act on a reply: create a task with `task_create`; the task run sends the message and sets the message trigger.',
   inputSchema: {
     type: 'object',
     additionalProperties: false,
     properties: {
-      chatType: { type: 'string', enum: ['direct', 'group', 'room'] },
+      chatType: { type: 'string', enum: ['direct', 'group', 'room', 'community'] },
       chatId: { type: 'string', minLength: 1, description: 'Take `chatId` from `list_send_targets`. For a direct chat, the user MID (`u` + 32 hex characters) of a friend, or of a member of a group or room, of the Agent account is also valid.' },
       items: {
         type: 'array', minItems: 1, maxItems: 10,
@@ -69,7 +69,7 @@ export const MEMBER_SEND_TO_TARGET_TOOL_DEFINITION = {
     type: 'object',
     additionalProperties: false,
     properties: {
-      chatType: { type: 'string', enum: ['direct', 'group', 'room'], description: 'The type of this chat.' },
+      chatType: { type: 'string', enum: ['direct', 'group', 'room', 'community'], description: 'The type of this chat.' },
       chatId: { type: 'string', minLength: 1, description: 'The id of this chat.' },
       items: {
         type: 'array', minItems: 1, maxItems: 10,

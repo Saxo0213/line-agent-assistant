@@ -116,16 +116,49 @@ database('community batch ingestion on PostgreSQL', () => {
     expect((await own()).rows).toEqual([{ square_mid: squareMid, own_member_mid: replaced }]);
   });
 
-  it('lets the seven agent tables hold a community chat type after migration 173', async () => {
-    const tables = ['agent_sessions', 'agent_jobs', 'agent_deliveries', 'line_mutation_intents', 'line_inbox_events', 'line_dispatch_outbox', 'agent_line_sends'];
+  it('stores a thread message as a thread chat with the community chat and community id, and resolves the parent', async () => {
+    const threadId = 'thread-mid-1';
+    const community = (await pool.query("SELECT native_metadata->>'communityId' AS id FROM conversations WHERE account_id=$1 AND chat_type='community' AND chat_id=$2",
+      [accountId, chatId])).rows[0]?.id as string;
+    const threadEnvelope = (messageId: string): ArchiveInboundEnvelope => ({ ...envelope(messageId), chatType: 'thread', chatId: threadId, parentChatId: chatId });
+    expect(await repo.ingestSquareBatch({ accountId, batchId: 'sq-t1', tokenBefore: 'token-5', tokenAfter: 'token-t1',
+      envelopes: [threadEnvelope('9101'), threadEnvelope('9102')] })).toEqual({ status: 'stored', inserted: 2 });
+    const row = (await pool.query('SELECT native_metadata, unread_count FROM conversations WHERE account_id=$1 AND chat_type=$2 AND chat_id=$3',
+      [accountId, 'thread', threadId])).rows[0];
+    expect(row).toEqual({ native_metadata: { midType: null, parentChatId: chatId, communityId: community }, unread_count: 2 });
+    expect((await pool.query('SELECT count(*)::int n FROM messages WHERE account_id=$1 AND chat_type=$2 AND chat_id=$3', [accountId, 'thread', threadId])).rows[0]?.n).toBe(2);
+    expect(await repo.resolveThreadParent(accountId, threadId)).toBe(chatId);
+    expect(await repo.resolveThreadParent(accountId, 'unknown-thread')).toBeNull();
+    // The community chat keeps its own unread count and its messages.
+    expect((await pool.query('SELECT unread_count FROM conversations WHERE account_id=$1 AND chat_type=$2 AND chat_id=$3', [accountId, 'community', chatId])).rows[0]?.unread_count)
+      .toBeGreaterThanOrEqual(0);
+  });
+
+  it('lets the eight agent tables hold a thread chat type after migration 180, and keeps the community type', async () => {
+    const tables = ['agent_sessions', 'agent_jobs', 'agent_deliveries', 'line_mutation_intents', 'line_inbox_events', 'line_dispatch_outbox', 'agent_line_sends', 'agent_workers'];
     const constraints = await pool.query<{ table_name: string; def: string }>(
       `SELECT conrelid::regclass::text AS table_name, pg_get_constraintdef(oid) AS def FROM pg_constraint
        WHERE contype='c' AND conname = conrelid::regclass::text || '_chat_type_check' AND conrelid::regclass::text = ANY($1)`, [tables]);
     expect(constraints.rows.map((row) => row.table_name).sort()).toEqual([...tables].sort());
     for (const row of constraints.rows) {
       expect(row.def).toContain('community');
-      expect(row.def).not.toContain('thread');
+      expect(row.def).toContain('thread');
     }
     await expect(pool.query("INSERT INTO community_own_members(account_id,square_mid,own_member_mid) VALUES($1,'bad','bad')", [accountId])).rejects.toThrow();
+  });
+
+  it('records a manual unsend of an own community message: Talk own MID for the account, member MID for the message owner', async () => {
+    const before = (await repo.readSquareCursor(accountId))?.syncToken ?? null;
+    expect(await repo.ingestSquareBatch({ accountId, batchId: 'sq-unsend', tokenBefore: before, tokenAfter: 'token-unsend',
+      envelopes: [envelope('9101', true)] })).toEqual({ status: 'stored', inserted: 1 });
+    const key = { accountId, chatType: 'community' as const, chatId };
+    // The account authority check does not accept the member MID, and the owner check does not accept the Talk MID.
+    await expect(repo.recordManualUnsend(key, '9101', selfId, selfId)).rejects.toThrow('Logged-in source authority is stale');
+    await expect(repo.recordManualUnsend(key, '9101', 'square-own-mid', 'square-own-mid')).rejects.toThrow('not an owned message');
+    await expect(repo.recordManualUnsend(key, '9101', 'square-own-mid', otherId)).rejects.toThrow('not an owned message');
+    expect(await repo.recordManualUnsend(key, '9101', 'square-own-mid', selfId)).toBe(true);
+    expect(await repo.recordManualUnsend(key, '9101', 'square-own-mid', selfId)).toBe(false);
+    const row = await pool.query("SELECT content, raw->'message'->'contentMetadata'->>'UNSENT' AS unsent FROM messages WHERE account_id=$1 AND message_id='9101'", [accountId]);
+    expect(row.rows[0]).toMatchObject({ content: { type: 'unsent' } });
   });
 });

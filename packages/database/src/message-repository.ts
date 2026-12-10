@@ -92,8 +92,15 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value) ?? 'null';
 }
 
-function squareObservation(envelope: ArchiveInboundEnvelope): ExternalObservation {
+/**
+ * `communityIds` maps a community chat (m...) to its community id (s...). A thread conversation row gets
+ * native_metadata { parentChatId, communityId }: the community id is copied from the community chat, so the grant queries that join by
+ * conversations.native_metadata->>'communityId' give a thread the grants of its community.
+ */
+function squareObservation(envelope: ArchiveInboundEnvelope, communityIds: ReadonlyMap<string, string> = new Map()): ExternalObservation {
   return { observationId: envelope.messageId, canonicalMessageId: envelope.messageId,
+    ...(envelope.chatType === 'thread' && envelope.parentChatId !== undefined
+      ? { nativeMetadata: { midType: null, parentChatId: envelope.parentChatId, communityId: communityIds.get(envelope.parentChatId) ?? null } } : {}),
     nativeConversationKind: envelope.chatType, nativeConversationId: envelope.chatId, nativeMessageId: envelope.messageId,
     chatType: envelope.chatType, chatId: envelope.chatId, senderId: envelope.senderId,
     ...(envelope.senderName === undefined ? {} : { senderName: envelope.senderName }),
@@ -108,9 +115,13 @@ export type RoutingDecision =
   /** `unrouted`: a check of the message failed (an ownership lookup). It gets no route and no job, so the heal of the unrouted live messages asks again. */
   | { eligible: false; action?: 'ignore' | 'stop' | 'new' | 'status' | 'session' | 'unrouted'; primaryAdminSenderId?: string }
   | { eligible: false; workspaceFailure: { provider: AgentProvider; prompt: string; workspacePath: string | null;
-      code: 'INVALID_WORKSPACE'; reason: string }; authorization?: AgentAdmissionAuthorization; primaryAdminSenderId?: string }
+      code: 'INVALID_WORKSPACE'; reason: string }; authorization?: AgentAdmissionAuthorization; primaryAdminSenderId?: string;
+      /** The provider came from a one-off `/agent <provider> <text>` prefix (agent_jobs.provider_pinned). */
+      providerPinned?: true }
   | { eligible: true; provider: AgentProvider; prompt: string; workspacePath: string;
-      authorization?: AgentAdmissionAuthorization; primaryAdminSenderId?: string };
+      authorization?: AgentAdmissionAuthorization; primaryAdminSenderId?: string;
+      /** The provider came from a one-off `/agent <provider> <text>` prefix (agent_jobs.provider_pinned). */
+      providerPinned?: true };
 
 export type PendingRouteAction = 'stop' | 'new' | 'status';
 export type PendingRoute = { key: ConversationKey; messageId: string };
@@ -373,8 +384,8 @@ function messageFilterValues(input: MessageFilterInput): [string[] | null, strin
   return [list(input.excludeChatIds), input.direction ?? null, list(input.kinds), list(input.excludeKinds)];
 }
 
-/** Chat types the Agent may send to. Community and thread are never writable. */
-export const SEND_CHAT_TYPES = ['direct', 'group', 'room'] as const;
+/** Chat types the Agent may send to. A thread is never a send target. */
+export const SEND_CHAT_TYPES = ['direct', 'group', 'room', 'community'] as const;
 export type SendChatType = (typeof SEND_CHAT_TYPES)[number];
 /** Attachment status that means the file is stored on disk (what markAttachmentReady writes). */
 export const ATTACHMENT_STORED_STATUS = 'ready' as const;
@@ -437,7 +448,7 @@ async function isPrimaryAdminStillBound(client: PoolClient, accountId: string, p
   chatType: ConversationKey['chatType'], chatId: string): Promise<boolean> {
   if (primaryAdminSenderId === undefined) return true;
   // A community sender is a Square member: the mark PRIMARY_ADMIN of its ACTIVE grant is the binding.
-  if (chatType === 'community') return lockAndCheckCommunityPrimaryAdmin(client, accountId, chatId, primaryAdminSenderId);
+  if (chatType === 'community' || chatType === 'thread') return lockAndCheckCommunityPrimaryAdmin(client, accountId, chatId, primaryAdminSenderId);
   return (await client.query(
     `SELECT 1 FROM account_administrators WHERE agent_role='AGENT' AND role='PRIMARY_ADMIN' AND user_id=$2
        AND ${currentRoleAccountSql('$1', 'AGENT')} FOR SHARE OF account_administrators`,
@@ -456,6 +467,8 @@ const selectLineJob = (client: PoolClient, accountId: string, messageId: string)
 async function findOrInsertLineJob(client: PoolClient, input: {
   accountId: string; chatType: ConversationKey['chatType']; chatId: string; senderId: string; messageId: string; controlEpoch: number;
   provider: AgentProvider; workspacePath: string; failure?: { code: string; reason: string }; authorization?: AgentAdmissionAuthorization;
+  /** True when the provider came from a one-off `/agent <provider> <text>` prefix. */
+  providerPinned?: boolean;
   turnId: string | null; buildPrompt: () => Promise<string>;
 }): Promise<LineJobRow | null> {
   await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,2))', [`${input.accountId}:${input.messageId}`]);
@@ -468,12 +481,12 @@ async function findOrInsertLineJob(client: PoolClient, input: {
   const jobId = randomUUID();
   const inserted = await client.query<LineJobRow>(
     `INSERT INTO agent_jobs(job_id,account_id,chat_type,chat_id,provider,source_type,source_message_id,source_sender_id,prompt,workspace_path,
-       generation,creation_epoch,status,completed_at,direct_friend_grant_id,direct_friend_grant_version,turn_id)
-     VALUES($1,$2,$3,$4,$5,'line',$6,$7,$8,$9,$10,$11,$12,CASE WHEN $12='failed' THEN now() ELSE NULL END,$13,$14,$15)
+       generation,creation_epoch,status,completed_at,direct_friend_grant_id,direct_friend_grant_version,turn_id,provider_pinned)
+     VALUES($1,$2,$3,$4,$5,'line',$6,$7,$8,$9,$10,$11,$12,CASE WHEN $12='failed' THEN now() ELSE NULL END,$13,$14,$15,$16)
      ON CONFLICT(account_id,source_message_id) WHERE source_type='line' AND retry_of_job_id IS NULL DO NOTHING
      RETURNING job_id,status,free_mode,((extract(epoch FROM updated_at)*1000000)::numeric(20,0))::text revision`,
     [jobId,input.accountId,input.chatType,input.chatId,input.provider,input.messageId,input.senderId,prompt,input.workspacePath,sessionGeneration,
-      input.controlEpoch,input.failure?'failed':'queued',input.authorization?.directGrantId??null,input.authorization?.directGrantVersion??null,input.turnId]);
+      input.controlEpoch,input.failure?'failed':'queued',input.authorization?.directGrantId??null,input.authorization?.directGrantVersion??null,input.turnId,input.providerPinned===true]);
   job = inserted.rows[0] ?? (await selectLineJob(client, input.accountId, input.messageId)).rows[0];
   if (!job) throw new Error('Agent job insert did not produce or find a job');
   if (input.failure && inserted.rowCount) await client.query('INSERT INTO agent_events(job_id,event) VALUES($1,$2::jsonb)',
@@ -871,6 +884,14 @@ export class MessageRepository {
     }
   }
 
+  /** The community chat (m...) that holds a thread (conversations.native_metadata.parentChatId), or null when the thread is unknown. */
+  async resolveThreadParent(accountId: string, threadChatId: string): Promise<string | null> {
+    const result = await this.pool.query<{ parent_chat_id: string | null }>(
+      `SELECT native_metadata->>'parentChatId' AS parent_chat_id FROM conversations
+       WHERE account_id=$1 AND chat_type='thread' AND chat_id=$2`, [accountId, threadChatId]);
+    return result.rows[0]?.parent_chat_id ?? null;
+  }
+
   /** Stored community (Square) sync state of one account, or null when the account has no stored token. */
   async readSquareCursor(accountId: string): Promise<SquareCursorState | null> {
     const result = await this.pool.query<{ sync_token: string; last_batch_id: string | null; last_digest: string | null }>(
@@ -953,8 +974,17 @@ export class MessageRepository {
       }
       let inserted = 0;
       const observations: ExternalObservation[] = [];
+      // The community id of each community chat that holds a thread of this batch (read after the titles above were stored).
+      const parentChatIds = [...new Set(envelopes.flatMap((envelope) => envelope.chatType === 'thread' && envelope.parentChatId !== undefined ? [envelope.parentChatId] : []))];
+      const communityIds = new Map<string, string>();
+      if (parentChatIds.length > 0) {
+        const parents = await client.query<{ chat_id: string; community_id: string | null }>(
+          `SELECT chat_id, native_metadata->>'communityId' AS community_id FROM conversations
+           WHERE account_id=$1 AND chat_type='community' AND chat_id=ANY($2::text[])`, [input.accountId, parentChatIds]);
+        for (const row of parents.rows) if (row.community_id !== null) communityIds.set(row.chat_id, row.community_id);
+      }
       for (const envelope of envelopes) {
-        const observation = squareObservation(envelope);
+        const observation = squareObservation(envelope, communityIds);
         observations.push(observation);
         const staged = await stageSystemLoginObservation(client, {
           accountId: input.accountId, sourceId, generation, batchId: sourceBatchId,
@@ -966,7 +996,7 @@ export class MessageRepository {
         const own = isRecord(envelope.raw) && isRecord(envelope.raw.square) && envelope.raw.square.own === true;
         if (envelope.ingestion.source === 'live' && envelope.kind !== 'event' && !own) await client.query(
           `UPDATE conversations SET unread_count=unread_count+1, updated_at=now()
-           WHERE account_id=$1 AND chat_type='community' AND chat_id=$2`, [input.accountId, envelope.chatId]);
+           WHERE account_id=$1 AND chat_type=$3 AND chat_id=$2`, [input.accountId, envelope.chatId, envelope.chatType]);
       }
       await upsertCommunityMemberNames(client, input.accountId, observations);
       await client.query(`UPDATE external_source_batches SET result=$4::jsonb WHERE source_id=$1 AND generation=$2 AND batch_id=$3`,
@@ -1051,6 +1081,7 @@ export class MessageRepository {
           controlEpoch: batch.controlEpoch, provider: decision.eligible ? decision.provider : failure!.provider,
           workspacePath: decision.eligible ? decision.workspacePath : failure!.workspacePath ?? '',
           ...(failure ? { failure } : {}), ...(requestedAuthorization ? { authorization: requestedAuthorization } : {}), turnId: null,
+          providerPinned: (decision.eligible || 'workspaceFailure' in decision) && decision.providerPinned === true,
           buildPrompt: async () => decision.eligible ? await promptWithContactCards(client, envelope, decision.prompt, batch.envelopes.slice(0, index)) : failure!.prompt,
         });
         if (!job) continue;
@@ -1098,6 +1129,7 @@ export class MessageRepository {
       controlEpoch: input.controlEpoch, provider: decision.eligible ? decision.provider : failure!.provider,
       workspacePath: decision.eligible ? decision.workspacePath : failure!.workspacePath ?? '',
       ...(failure ? { failure } : {}), ...(authorization ? { authorization } : {}), turnId: input.turnId,
+      providerPinned: decision.providerPinned === true,
       buildPrompt: async () => decision.eligible ? decision.prompt : failure!.prompt,
     });
     return job ? { kind: 'job', jobId: job.job_id, status: job.status, revision: job.revision } : { kind: 'no_agent_session' };
@@ -1405,7 +1437,11 @@ export class MessageRepository {
   }
 
   /** Record a confirmed LINE unsend through the selected system-login source copy and its canonical projector. */
-  async recordManualUnsend(key: ConversationKey, messageId: string, ownMid: string): Promise<boolean> {
+  /**
+   * `ownMid` is the Talk MID of the account (the source authority check). `ownSenderMid` is the sender MID of an own message:
+   * the same Talk MID, or the own Square member MID (p...) in a community.
+   */
+  async recordManualUnsend(key: ConversationKey, messageId: string, ownMid: string, ownSenderMid: string = ownMid): Promise<boolean> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -1424,7 +1460,7 @@ export class MessageRepository {
       const message = await client.query<{ chat_type: string; chat_id: string; sender_id: string; content: MessageContent | null }>(
         'SELECT chat_type,chat_id,sender_id,content FROM messages WHERE account_id=$1 AND message_id=$2', [key.accountId, messageId]);
       const current = message.rows[0];
-      if (!current || current.chat_type !== key.chatType || current.chat_id !== key.chatId || current.sender_id !== ownMid) {
+      if (!current || current.chat_type !== key.chatType || current.chat_id !== key.chatId || current.sender_id !== ownSenderMid) {
         throw new Error('Message is not an owned message in the selected conversation');
       }
       if (current.content?.type === 'unsent') { await client.query('COMMIT'); return false; }
@@ -1583,10 +1619,10 @@ export class MessageRepository {
           if (sessionGeneration !== null) {
             jobId = randomUUID();
             const insertedJob = await client.query<{ status: 'queued'; revision: string; free_mode: boolean }>(
-            `INSERT INTO agent_jobs (job_id, account_id, chat_type, chat_id, provider, source_type, source_message_id, prompt, workspace_path, generation, creation_epoch)
-             VALUES ($1, $2, $3, $4, $5, 'line', $6, $7, $8, $9, $10)
+            `INSERT INTO agent_jobs (job_id, account_id, chat_type, chat_id, provider, source_type, source_message_id, prompt, workspace_path, generation, creation_epoch, provider_pinned)
+             VALUES ($1, $2, $3, $4, $5, 'line', $6, $7, $8, $9, $10, $11)
              RETURNING status,free_mode,((extract(epoch FROM updated_at) * 1000000)::numeric(20,0))::text AS revision`,
-            [jobId, envelope.accountId, envelope.chatType, envelope.chatId, routingDecision.provider, envelope.messageId, await promptWithContactCards(client, envelope, routingDecision.prompt), routingDecision.workspacePath, sessionGeneration, control.rows[0]!.control_epoch],
+            [jobId, envelope.accountId, envelope.chatType, envelope.chatId, routingDecision.provider, envelope.messageId, await promptWithContactCards(client, envelope, routingDecision.prompt), routingDecision.workspacePath, sessionGeneration, control.rows[0]!.control_epoch, routingDecision.providerPinned === true],
             );
             const committedJob = insertedJob.rows[0];
             if (committedJob) jobStatus = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId,
@@ -1787,10 +1823,26 @@ export class MessageRepository {
     return result.rows.map((row) => ({ mid: row.reader_mid, name: row.name ?? '', readAt: row.last_read_at.toISOString() }));
   }
 
-  /** The members of one group or room with their resolved names, for the @ mention list. The account's own MID is left out. Read only. */
+  /**
+   * The members of one group, room or community with their resolved names, for the @ mention list. The account's own member is left out
+   * (the own MID for a Talk chat, the own member MID of the community for a community). Read only.
+   */
   async listConversationMembers(key: ConversationKey, opts: { limit?: number } = {}): Promise<Array<{ mid: string; name: string }>> {
-    if (key.chatType !== 'group' && key.chatType !== 'room') return [];
+    if (key.chatType !== 'group' && key.chatType !== 'room' && key.chatType !== 'community') return [];
     const limit = Math.min(Math.max(Math.trunc(opts.limit ?? 500), 1), 1000);
+    if (key.chatType === 'community') {
+      // A community member is a Square member (p + 32 hex), named by its display name in conversation_members.
+      const community = await this.pool.query<{ member_id: string; name: string | null }>(
+        `SELECT cm.member_id, NULLIF(cm.display_name, '') AS name
+           FROM conversation_members cm
+           JOIN conversations c ON c.account_id = cm.account_id AND c.chat_type = cm.chat_type AND c.chat_id = cm.chat_id
+           LEFT JOIN community_own_members own ON own.account_id = cm.account_id AND own.square_mid = c.native_metadata->>'communityId'
+          WHERE cm.account_id = $1 AND cm.chat_type = 'community' AND cm.chat_id = $2
+            AND cm.member_id ~ '^p[0-9a-f]{32}$' AND cm.member_id IS DISTINCT FROM own.own_member_mid
+          ORDER BY lower(COALESCE(NULLIF(cm.display_name, ''), cm.member_id)), cm.member_id LIMIT $3`,
+        [key.accountId, key.chatId, limit]);
+      return community.rows.map((row) => ({ mid: row.member_id, name: row.name ?? '' }));
+    }
     const result = await this.pool.query<{ member_id: string; name: string | null }>(
       `SELECT cm.member_id, ${MEMBER_NAME_SQL} AS name
          FROM conversation_members cm
@@ -1827,11 +1879,11 @@ export class MessageRepository {
            OR (a.status='queued' AND EXISTS (SELECT 1 FROM message_source_provenance p WHERE p.account_id=a.account_id
              AND p.message_id=a.message_id AND p.origin='EXTERNAL_MONITOR'))))
            -- An External Monitor row that the bridge can download does not need a connected account. The bridge login is the gate.
-           OR (a.status IN ('queued','failed') AND a.kind IN ('image','file') AND a.chat_type IN ('direct','group','room')
+           OR (a.status IN ('queued','failed') AND a.kind IN ('image','video','file') AND a.chat_type IN ('direct','group','room')
              AND m.occurred_at >= now() - interval '7 days' AND EXISTS (SELECT 1 FROM message_source_provenance p
                WHERE p.account_id=a.account_id AND p.message_id=a.message_id AND p.origin='EXTERNAL_MONITOR')), FALSE) AS can_retry_manually,
          CASE WHEN a.status='queued' AND a.error = ANY($6::text[]) THEN a.error END AS block_reason,
-         CASE WHEN a.status <> 'ready' AND a.kind = 'image' THEN (SELECT s.source_kind FROM external_attachment_sources s
+         CASE WHEN a.status <> 'ready' AND a.kind IN ('image','video') THEN (SELECT s.source_kind FROM external_attachment_sources s
              WHERE s.attachment_id = a.attachment_id AND s.source_status = 'thumb_ready' AND s.thumbnail_relative_path IS NOT NULL
                AND s.source_kind IN ('original_preview','thumbnail')) END AS preview_kind
        FROM attachments a JOIN messages m ON m.account_id=a.account_id AND m.chat_type=a.chat_type
@@ -2512,7 +2564,7 @@ export class MessageRepository {
         `UPDATE attachments SET status = 'downloading', download_worker_instance_id = $3, download_worker_binding_epoch = 0,
            download_lease_expires_at = now() + interval '${OFFICIAL_BRIDGE_LEASE_INTERVAL}', download_attempt_token = $4, download_owner_id = $5,
            retry_count = retry_count + 1, retry_after = NULL, error = NULL, updated_at = now()
-         WHERE attachment_id = $1 AND account_id = $2 AND kind IN ('image', 'file') AND chat_type IN ('direct', 'group', 'room')
+         WHERE attachment_id = $1 AND account_id = $2 AND kind IN ('image', 'video', 'file') AND chat_type IN ('direct', 'group', 'room')
            AND status IN ('queued', 'failed')
            AND EXISTS (SELECT 1 FROM messages m WHERE m.account_id=attachments.account_id AND m.chat_type=attachments.chat_type
              AND m.chat_id=attachments.chat_id AND m.message_id=attachments.message_id AND m.occurred_at >= now() - interval '7 days')

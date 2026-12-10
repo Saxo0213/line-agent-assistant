@@ -73,6 +73,7 @@ import {
   type ChatExtraFolderStatus,
   type ChatExtraFolderResult,
   type TalkConversationKey,
+  type WritableConversationKey,
   type IpcEvent,
   type IpcRequest,
   type IpcResult,
@@ -144,11 +145,11 @@ export type DesktopApi = {
   listSystemActivity(): Promise<ReturnType<typeof SystemActivityResultSchema.parse>>;
   listSystemErrors(): Promise<ReturnType<typeof SystemErrorsResultSchema.parse>>;
   getControlState(): Promise<{ activeAccountId: string | null; epoch: number; pendingOutbound: number }>;
-  getJobEvents(key: TalkConversationKey, jobId: string): Promise<AgentEvent[]>;
+  getJobEvents(key: WritableConversationKey,jobId: string): Promise<AgentEvent[]>;
   searchMessages(query: { key?: ConversationKey; accountId?: string; scope?: MessageSearchScope; senderId?: string; text?: string; limit: number }): Promise<MessageSearchResult[]>;
   searchAgentJobs(query: AgentJobSearchQuery): Promise<{ jobs: AgentJobSummary[]; nextCursor: NonNullable<AgentJobSearchQuery['cursor']> | null }>;
-  sendText(key: TalkConversationKey, text: string, mentions?: readonly OutgoingMention[]): Promise<IpcResult>;
-  replyText(key: TalkConversationKey, replyToMessageId: string, text: string, mentions?: readonly OutgoingMention[]): Promise<IpcResult>;
+  sendText(key: WritableConversationKey, text: string, mentions?: readonly OutgoingMention[]): Promise<IpcResult>;
+  replyText(key: WritableConversationKey,replyToMessageId: string, text: string, mentions?: readonly OutgoingMention[]): Promise<IpcResult>;
   /** A manual reaction on one message. `UNDO` removes the own reaction. */
   reactMessage?(key: TalkConversationKey, messageId: string, reaction: 'NICE' | 'AMAZING' | 'FUN' | 'LOVE' | 'SAD' | 'OMG' | 'UNDO'): Promise<IpcResult>;
   /** Add the sender of a chat as a LINE friend. Main chooses the basis. The result carries `status` and the real `error` code. */
@@ -156,7 +157,7 @@ export type DesktopApi = {
   /** Read the contact relation of a group or room member and whether the add-friend button shows. Main decides; the result carries `relation` and `addable`. */
   readChatMemberCard?(key: ConversationKey, targetMid: string): Promise<IpcResult>;
   setLineAddFriendBasis?(enabled: boolean): Promise<IpcResult>;
-  sendManualMedia?(key: TalkConversationKey, files: AgentAttachmentUpload[]): Promise<IpcResult>;
+  sendManualMedia?(key: WritableConversationKey,files: AgentAttachmentUpload[]): Promise<IpcResult>;
   unsendMessage(key: ConversationKey, messageId: string): Promise<IpcResult>;
   getManualUnsendWindow(): Promise<'1h' | '7d'>;
   setManualUnsendWindow(window: '1h' | '7d'): Promise<'1h' | '7d'>;
@@ -178,15 +179,15 @@ export type DesktopApi = {
   openAttachment(attachmentId: string): Promise<boolean>;
   openStoredAttachmentsFolder(route: ConversationKey): Promise<boolean>;
   /** The extra attachment folders of one chat, their progress, the classifier queue and the last decisions. The fixed location never changes. */
-  listChatExtraFolders(key: TalkConversationKey): Promise<ChatExtraFolderStatus>;
+  listChatExtraFolders(key: WritableConversationKey): Promise<ChatExtraFolderStatus>;
   /** Adds a classification folder by name (a relative path) inside the chat folder 附件. No folder picker opens. */
-  addChatExtraFolder(key: TalkConversationKey, name: string, description?: string): Promise<ChatExtraFolderResult>;
-  removeChatExtraFolder(key: TalkConversationKey, folderId: string): Promise<ChatExtraFolderResult>;
-  setChatExtraFolderDescription(key: TalkConversationKey, folderId: string, description: string): Promise<ChatExtraFolderResult>;
-  retryChatExtraFolders(key: TalkConversationKey): Promise<number>;
-  openChatExtraFolder(key: TalkConversationKey, folderId: string): Promise<boolean>;
+  addChatExtraFolder(key: WritableConversationKey, name: string, description?: string): Promise<ChatExtraFolderResult>;
+  removeChatExtraFolder(key: WritableConversationKey, folderId: string): Promise<ChatExtraFolderResult>;
+  setChatExtraFolderDescription(key: WritableConversationKey, folderId: string, description: string): Promise<ChatExtraFolderResult>;
+  retryChatExtraFolders(key: WritableConversationKey): Promise<number>;
+  openChatExtraFolder(key: WritableConversationKey, folderId: string): Promise<boolean>;
   openExternalUrl(url: string): Promise<IpcResult>;
-  downloadAttachment(key: TalkConversationKey, attachmentId: string): Promise<IpcResult>;
+  downloadAttachment(key: WritableConversationKey, attachmentId: string): Promise<IpcResult>;
   resolveFileTypeIcon(extension: string): Promise<string | null>;
   lineAddAccountQr(lineTransport?: LineTransportKind): Promise<IpcResult>;
   lineLoginQr(accountId: string, lineTransport?: LineTransportKind): Promise<IpcResult>;
@@ -236,8 +237,8 @@ export type DesktopApi = {
   agentSourceLogout(id: string): Promise<IpcResult>;
   agentSourceRefresh(id: string): Promise<IpcResult>;
   agentSourceUsage(id: string, force: boolean): Promise<IpcResult>;
-  stopJob(key: TalkConversationKey, jobId: string): Promise<IpcResult>;
-  retryJob(key: TalkConversationKey, jobId: string): Promise<IpcResult>;
+  stopJob(key: WritableConversationKey, jobId: string): Promise<IpcResult>;
+  retryJob(key: WritableConversationKey,jobId: string): Promise<IpcResult>;
   setWorkspace(workspacePath: string): Promise<IpcResult>;
   setDefaultAgent(provider: AgentProvider): Promise<IpcResult>;
   getConversationSettings(): Promise<Extract<IpcResult, { type: 'getConversationSettings' }>['settings']>;
@@ -273,9 +274,9 @@ export type DesktopApi = {
   createChatFolder(input: { accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string }): Promise<IpcResult>;
   openChatFolder(folderId: string): Promise<IpcResult>;
   /** The 筆記 window. Each resolves to its own result type (`view`, `version`, `result`) or an error result. A save writes a version with the author `admin`. */
-  getChatWorkNotes(input: { accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string }): Promise<IpcResult>;
-  getChatWorkNoteVersion(input: { accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string; version: number }): Promise<IpcResult>;
-  saveChatWorkNote(input: { accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string; text: string; baseVersion: number }): Promise<IpcResult>;
+  getChatWorkNotes(input: { accountId: string; chatType: 'direct' | 'group' | 'room' | 'community'; chatId: string }): Promise<IpcResult>;
+  getChatWorkNoteVersion(input: { accountId: string; chatType: 'direct' | 'group' | 'room' | 'community'; chatId: string; version: number }): Promise<IpcResult>;
+  saveChatWorkNote(input: { accountId: string; chatType: 'direct' | 'group' | 'room' | 'community'; chatId: string; text: string; baseVersion: number }): Promise<IpcResult>;
   /** The 任務 page. Read only; local data only. Each rejects with the error code of an error result. */
   listAgentTasks(filter: AgentTaskListFilter): Promise<AgentTaskListResult>;
   getAgentTask(taskNumber: number): Promise<AgentTaskDetail | null>;

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { isLineServerErrorCode } from './line-server-error.js';
 import { JsonValueSchema } from './json.js';
-import { AccountModeSchema, ChatTypeSchema, WritableChatTypeSchema, ControlEpochSchema, WritableConversationKeySchema, WorkerBindingSchema } from './account.js';
+import { AccountModeSchema, ChatTypeSchema, ReplyChatTypeSchema, ControlEpochSchema, WritableConversationKeySchema, WorkerBindingSchema } from './account.js';
 
 const IdSchema = z.string().min(1);
 const TimestampSchema = z.iso.datetime({ offset: true });
@@ -90,7 +90,7 @@ export type OutgoingMention = z.infer<typeof OutgoingMentionSchema>;
 
 /** Returns the reason an outgoing mention MID does not fit the chat type (community: p..., any other chat: u...), or null. */
 export function outgoingMentionIdsIssue(chatType: string, mentions: readonly OutgoingMention[]): string | null {
-  const prefix = chatType === 'community' ? 'p' : 'u';
+  const prefix = chatType === 'community' || chatType === 'thread' ? 'p' : 'u';
   return mentions.every((mention) => mention.userId.startsWith(prefix)) ? null : `Mention MID must start with ${prefix} in this chat`;
 }
 
@@ -175,7 +175,7 @@ const InboundEnvelopeShape = {
   eventId: IdSchema,
   accountId: IdSchema,
   chatId: IdSchema,
-  chatType: WritableChatTypeSchema,
+  chatType: ReplyChatTypeSchema,
   senderId: IdSchema,
   messageId: IdSchema,
   kind: MessageKindSchema,
@@ -190,17 +190,25 @@ const InboundEnvelopeShape = {
   raw: JsonValueSchema,
   /** Display name of the sender in a community, when LINE gave one. Community envelopes only. */
   senderName: z.string().min(1).max(256).optional(),
+  /** The community chat (m...) that holds the thread. Thread envelopes only. chatId of a thread envelope is the thread MID. */
+  parentChatId: z.string().regex(/^m[0-9a-f]{32}$/).optional(),
 };
 
 const SQUARE_CHAT_MID = /^m[0-9a-f]{32}$/;
 const SQUARE_MEMBER_MID = /^p[0-9a-f]{32}$/;
 
 function refineInboundEnvelope(envelope: { kind: string; contact?: unknown; text: string | null; mentionIds: string[];
-  mentionRanges: { end: number; userId: string }[]; chatType: string; chatId: string; senderId: string; senderName?: string | undefined },
+  mentionRanges: { end: number; userId: string }[]; chatType: string; chatId: string; senderId: string; senderName?: string | undefined;
+  parentChatId?: string | undefined },
   context: z.RefinementCtx): void {
-  if (envelope.chatType === 'community') {
-    // A community uses Square MIDs only: m... chat, p... sender and p... mentions.
-    if (!SQUARE_CHAT_MID.test(envelope.chatId)) context.addIssue({ code: 'custom', path: ['chatId'], message: 'Community chatId must be a Square chat MID' });
+  if ((envelope.chatType === 'thread') !== (envelope.parentChatId !== undefined)) {
+    context.addIssue({ code: 'custom', path: ['parentChatId'], message: 'parentChatId is required for a thread envelope and not allowed in another envelope' });
+  }
+  if (envelope.chatType === 'community' || envelope.chatType === 'thread') {
+    // A community uses Square MIDs only: m... chat, p... sender and p... mentions. A thread has its own thread MID as chatId
+    // (LINE gives no fixed format for it, so only the difference from the parent is checked).
+    if (envelope.chatType === 'community' && !SQUARE_CHAT_MID.test(envelope.chatId)) context.addIssue({ code: 'custom', path: ['chatId'], message: 'Community chatId must be a Square chat MID' });
+    if (envelope.chatType === 'thread' && envelope.chatId === envelope.parentChatId) context.addIssue({ code: 'custom', path: ['chatId'], message: 'Thread chatId must differ from its parent chat' });
     if (!SQUARE_MEMBER_MID.test(envelope.senderId)) context.addIssue({ code: 'custom', path: ['senderId'], message: 'Community senderId must be a Square member MID' });
     for (const [index, id] of envelope.mentionIds.entries()) {
       if (!SQUARE_MEMBER_MID.test(id)) context.addIssue({ code: 'custom', path: ['mentionIds', index], message: 'Community mention must be a Square member MID' });
@@ -236,16 +244,17 @@ export const InboundEnvelopeSchema = z.strictObject(InboundEnvelopeShape).superR
 export type InboundEnvelope = z.infer<typeof InboundEnvelopeSchema>;
 
 /** An inbound Talk envelope: InboundEnvelopeSchema without community. The Talk batch, history and envelope events use it. */
-export const TalkInboundEnvelopeSchema = InboundEnvelopeSchema.refine((envelope) => envelope.chatType !== 'community',
+export const TalkInboundEnvelopeSchema = InboundEnvelopeSchema.refine((envelope) => envelope.chatType !== 'community' && envelope.chatType !== 'thread',
   { message: 'A community envelope is not a Talk envelope', path: ['chatType'] });
 
 /**
- * A community (Square) message seen by the login source: InboundEnvelopeSchema narrowed to chatType community.
- * chatId is a Square chat MID and senderId is a Square member MID. The Square batch path uses this schema.
+ * A community (Square) message seen by the login source: InboundEnvelopeSchema narrowed to chatType community or thread.
+ * For a community, chatId is a Square chat MID. For a thread, chatId is the thread MID and parentChatId is the community chat.
+ * senderId is a Square member MID. The Square batch path uses this schema.
  */
 export const ArchiveInboundEnvelopeSchema = z.strictObject({
   ...InboundEnvelopeShape,
-  chatType: z.literal('community'),
+  chatType: z.enum(['community', 'thread']),
 }).superRefine(refineInboundEnvelope);
 export type ArchiveInboundEnvelope = z.infer<typeof ArchiveInboundEnvelopeSchema>;
 

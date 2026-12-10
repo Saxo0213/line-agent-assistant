@@ -11,7 +11,7 @@ import type { ExtensionHandles } from './extension-handles.js';
 import { buildMessageFromNativeRow, buildPlainMessageFromNativeRow, nativeIdentityFromRow, type BridgeMessage, type NativeRowInput } from './native-message.js';
 import {
   BRIDGE_COMPARE_FUNCTION, BRIDGE_IDENTITY_FUNCTION, BRIDGE_VERIFY_POLL_MS, bridgeKindContentType, classifyBridgeComparison, classifyBridgeIdentity,
-  isSupportedImageHead, type BridgeIdentity, type BridgeKind, type BridgeVerification,
+  isSupportedImageHead, isSupportedVideoHead, type BridgeIdentity, type BridgeKind, type BridgeVerification,
 } from './bridge-verification.js';
 
 /** Random time in ms from a range in seconds. `random` gives a value from 0 up to (not including) 1. */
@@ -24,6 +24,13 @@ export function randomIntervalMs(range: { readonly minSeconds: number; readonly 
 export const BRIDGE_READ_SLICE_BYTES = 1024 * 1024;
 const CALL_TIMEOUT_MS = 60_000;
 const DOWNLOAD_TIMEOUT_MS = 180_000;
+/** A video call waits 10 s more for each started MiB of FILE_SIZE. The cap stays below the 15-minute download lease. */
+const VIDEO_DOWNLOAD_EXTRA_MS_PER_MIB = 10_000;
+const VIDEO_DOWNLOAD_TIMEOUT_CAP_MS = 14 * 60_000;
+export function bridgeDownloadTimeoutMs(kind: BridgeKind, expectedSize: number | null): number {
+  if (kind !== 'video' || expectedSize === null || !(expectedSize > 0)) return DOWNLOAD_TIMEOUT_MS;
+  return Math.min(VIDEO_DOWNLOAD_TIMEOUT_CAP_MS, DOWNLOAD_TIMEOUT_MS + Math.ceil(expectedSize / (1024 * 1024)) * VIDEO_DOWNLOAD_EXTRA_MS_PER_MIB);
+}
 const SLICE_TIMEOUT_MS = 60_000;
 /** Bytes read from the start of a photo for the format check. */
 const IMAGE_HEAD_BYTES = 12;
@@ -54,6 +61,8 @@ export type BridgeDownloadCode =
   | 'BRIDGE_SIZE_MISMATCH'
   /** A photo File does not start with a known image format. */
   | 'BRIDGE_IMAGE_FORMAT_INVALID'
+  /** A video File does not have `ftyp` at bytes 4 to 7 (MP4). */
+  | 'BRIDGE_VIDEO_FORMAT_INVALID'
   /** The store message differs from the message built from the official row. The attachment service gives this code. */
   | 'BRIDGE_MESSAGE_MISMATCH'
   | 'BRIDGE_VERIFY_FAILED'
@@ -349,7 +358,7 @@ export class OfficialDownloadBridgeDownloader {
           messageArgument = { value: built };
         }
         this.#checkAbort(request, 'download');
-        file = await this.#download(live, messageArgument);
+        file = await this.#download(live, messageArgument, bridgeDownloadTimeoutMs(request.kind, expectedSize));
         attempts.push({ stage: request.source, code: null, httpStatus: null });
       } catch (error) {
         const failure = this.#normalize(error);
@@ -373,6 +382,12 @@ export class OfficialDownloadBridgeDownloader {
         const head = await this.#readHead(live, file.objectId, file.size);
         if (!isSupportedImageHead(head)) {
           throw new BridgeDownloadError('BRIDGE_IMAGE_FORMAT_INVALID', 'read', 'photo does not start with a known image format');
+        }
+      }
+      if (request.kind === 'video') {
+        const head = await this.#readHead(live, file.objectId, file.size);
+        if (!isSupportedVideoHead(head)) {
+          throw new BridgeDownloadError('BRIDGE_VIDEO_FORMAT_INVALID', 'read', 'video does not start with an MP4 header');
         }
       }
       return await consume({ name: file.name, size: file.size, attempts, chunks: this.#readSlices(live, file.objectId, file.size, request) });
@@ -455,13 +470,13 @@ export class OfficialDownloadBridgeDownloader {
    * Calls `eB(message, "media_viewer")`. The message is a store message (by object id) or a built message (by value).
    * Returns the File as a RemoteObject id, plus its name and size.
    */
-  async #download(live: LiveBridge, messageArgument: { objectId: string } | { value: BridgeMessage }): Promise<{ objectId: string; name: string; size: number }> {
+  async #download(live: LiveBridge, messageArgument: { objectId: string } | { value: BridgeMessage }, timeoutMs: number = DOWNLOAD_TIMEOUT_MS): Promise<{ objectId: string; name: string; size: number }> {
     let wrapperId: string | undefined;
     try {
       const wrapper = await this.#call(live, live.handles.ids.eB,
         "function(m,c){return this(m,c).then(f=>({ok:true,file:f}),e=>({ok:false,code:String((e&&e.code)||(e&&e.name)||'UNKNOWN'),status:(e&&e.response&&e.response.status)||null}))}",
         [messageArgument, { value: 'media_viewer' }],
-        { awaitPromise: true, byValue: false, timeoutMs: DOWNLOAD_TIMEOUT_MS });
+        { awaitPromise: true, byValue: false, timeoutMs });
       wrapperId = wrapper.objectId;
       if (!wrapperId) throw new BridgeDownloadError('BRIDGE_DOWNLOAD_FAILED', 'download', 'eB gave no result object');
       const props = (await live.cdp.send('Runtime.getProperties', { objectId: wrapperId, ownProperties: true }, live.handles.sessionId)) as {

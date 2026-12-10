@@ -31,7 +31,7 @@ export function externalAttachmentView(
   if (chatType === 'community' || chatType === 'thread') return { status: 'queued', canRetryManually: false, blockReason: 'BRIDGE_CHAT_TYPE_UNSUPPORTED', bridgeDownload: false };
   // An expired row shows the expired text and has no button. Only a queued or failed row (not older than 7 days) can download.
   if (attachment.status !== 'queued' && attachment.status !== 'failed') return { ...unchanged, canRetryManually: false };
-  if (attachment.kind !== 'image' && attachment.kind !== 'file') return { ...unchanged, canRetryManually: false };
+  if (attachment.kind !== 'image' && attachment.kind !== 'video' && attachment.kind !== 'file') return { ...unchanged, canRetryManually: false };
   if (bridge.state !== 'logged_in') {
     return { status: attachment.status, canRetryManually: false, blockReason: attachment.status === 'queued' ? 'BRIDGE_NOT_LOGGED_IN' : attachment.blockReason, bridgeDownload: false };
   }
@@ -79,7 +79,7 @@ export function FileAttachmentCard({ attachment, api, onDownload, onOpen, showOp
   return <div className="file-attachment-card">
     <span className="file-attachment-icon" aria-hidden="true">{icon ? <img src={icon} alt="" width="32" height="32" /> : <svg className="file-attachment-glyph" viewBox="0 0 24 24" width="28" height="28" focusable="false"><path fill="currentColor" d="M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm7 1.5V9h5.5L13 3.5z" /></svg>}</span>
     <span className="file-attachment-details">
-      <strong title={attachment.name || undefined}>{attachment.kind === 'image' ? desktopText('image') : attachment.name || desktopText('unnamedFile')}</strong>
+      <strong title={attachment.name || undefined}>{attachment.kind === 'image' ? desktopText('image') : attachment.name || (attachment.kind === 'video' ? desktopText('video') : desktopText('unnamedFile'))}</strong>
       <small>{statusLabel[attachment.status] ?? desktopText('processing')}</small>
       {attachment.durationMs != null && <small>{Math.floor(attachment.durationMs / 60000)}:{String(Math.floor(attachment.durationMs / 1000) % 60).padStart(2, '0')}</small>}
     </span>

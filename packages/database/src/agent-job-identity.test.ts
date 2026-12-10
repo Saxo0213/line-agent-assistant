@@ -42,6 +42,35 @@ database('AgentRepository.describeJobIdentity (real database)', () => {
     expect(await agents.listMentionCandidates('acc-missing', 'group', 'g-team')).toEqual({ members: [], selfMid: null });
   });
 
+  it('lists community members and takes the own MID from community_own_members, not from the Talk own MID', async () => {
+    const square = `s${'5'.repeat(32)}`;
+    const chatId = `m${'5'.repeat(32)}`;
+    const ownMember = `p${'a'.repeat(32)}`;
+    const other = `p${'b'.repeat(32)}`;
+    await pool.query("INSERT INTO conversations (account_id, chat_type, chat_id, title, native_metadata) VALUES ('acc-agent','community',$1,'社群',$2::jsonb)",
+      [chatId, JSON.stringify({ midType: null, parentChatId: null, communityId: square })]);
+    for (const [member, name] of [[ownMember, 'AgentDemo'], [other, '社群成員']] as const) {
+      await pool.query("INSERT INTO conversation_members (account_id, chat_type, chat_id, member_id, display_name) VALUES ('acc-agent','community',$1,$2,$3)", [chatId, member, name]);
+    }
+    // No own member row yet: the Talk own MID must not be used.
+    expect((await agents.listMentionCandidates('acc-agent', 'community', chatId)).selfMid).toBeNull();
+    await pool.query("INSERT INTO community_own_members (account_id, square_mid, own_member_mid) VALUES ('acc-agent',$1,$2)", [square, ownMember]);
+    const candidates = await agents.listMentionCandidates('acc-agent', 'community', chatId);
+    expect(candidates.selfMid).toBe(ownMember);
+    expect([...candidates.members].sort((a, b) => a.mid.localeCompare(b.mid))).toEqual([{ mid: ownMember, name: 'AgentDemo' }, { mid: other, name: '社群成員' }]);
+  });
+
+  it('names the asker of a community job from the community member name', async () => {
+    const chatId = `m${'5'.repeat(32)}`;
+    const other = `p${'b'.repeat(32)}`;
+    const jobId = '22222222-2222-4222-8222-222222222222';
+    await pool.query("INSERT INTO messages (account_id, message_id, event_id, chat_id, chat_type, sender_id, kind, text_content, ingestion_source, occurred_at, raw) VALUES ('acc-agent','ask-c1','ev-ask-c1',$1,'community',$2,'text','q','live',now(),'{}'::jsonb)", [chatId, other]);
+    await pool.query(`INSERT INTO agent_jobs (job_id, account_id, chat_type, chat_id, provider, source_type, source_message_id, source_sender_id, prompt, workspace_path, generation, creation_epoch, status)
+      VALUES ($1,'acc-agent','community',$2,'claude','line','ask-c1',$3,'p','C:\\workspace',1,1,'running')`, [jobId, chatId, other]);
+    const identity = await agents.describeJobIdentity({ sourceType: 'line', accountId: 'acc-agent', chatType: 'community', chatId, jobId });
+    expect(identity.current).toMatchObject({ askerName: '社群成員' });
+  });
+
   it('names the asker of a group job like the history does', async () => {
     const mid = `u${'1'.repeat(32)}`;
     await pool.query("INSERT INTO messages (account_id, message_id, event_id, chat_id, chat_type, sender_id, kind, text_content, ingestion_source, occurred_at, raw) VALUES ('acc-agent','ask-1','ev-ask-1','g-team','group',$1,'text','q','live',now(),'{}'::jsonb)", [mid]);

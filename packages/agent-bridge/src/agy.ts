@@ -1,6 +1,6 @@
-import {createHash} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {mkdir,readdir,readFile,realpath,rename,rm,stat,writeFile} from 'node:fs/promises';
-import {extname,join,win32} from 'node:path';
+import {dirname,extname,join,win32} from 'node:path';
 import type {AgentEvent,AgentRunRequest,AgentToolPolicy} from '@line-agent/contracts';
 import {AcpClient,AcpError} from './acp/index.js';
 import type {AcpAgentInfo,AcpHttpMcpServer,AcpOpenSessionOptions,AcpPermissionRequest,AcpPromptOptions,AcpPromptResult,AcpSessionUpdate,AcpStartOptions} from './acp/index.js';
@@ -57,7 +57,7 @@ export function agyRunAccess(tools:AgentToolPolicy):{fileRead:boolean;fileWrite:
 // ---- path check ----
 
 /**
- * Where an AGY file tool may work. `workspace` is the job cwd.
+ * Where an AGY file tool may work. `workspace` is the chat work folder. It is not the AGY `cwd` (that is an empty run folder).
  * `geminiDir` (the AGY data folder) is always refused.
  * `deniedDirs` (the protected app folders) follow the most specific match: a path inside an allowed root is allowed, unless a protected folder
  * that is inside that root also contains the path. A protected folder that contains the root itself does not block the root.
@@ -80,9 +80,12 @@ function collectPaths(value:unknown,keyIsPath:boolean,found:string[],depth=0):vo
   }
 }
 
-/** The path as an absolute Windows path. A relative path starts at the workspace. */
-function absolutePath(path:string,workspace:string):string {
-  return win32.resolve(workspace,path);
+/**
+ * True when the path has a drive letter or is a UNC path. AGY resolves a relative path against its own `cwd`, which is an empty folder
+ * that sends no permission request. A relative path in a request is therefore refused, and a path with no drive is relative.
+ */
+function isDriveOrUncPath(path:string):boolean {
+  return /^(?:[a-zA-Z]:[\\/]|[\\/]{2})/.test(path);
 }
 /** True when `target` is `root` or inside it. The compare is case-insensitive (Windows). */
 function isInside(root:string,target:string):boolean {
@@ -132,6 +135,7 @@ function protectedByPolicy(tools:AgentToolPolicy,workspace:string,target:string,
 /**
  * The path rule for a file tool. It fails closed:
  * - The request must name at least one path (a string under a key that has `path`, `file` or `dir` in its name).
+ * - Each path must be absolute (drive letter or UNC). A relative path is refused: it would start in the empty AGY `cwd`.
  * - Each path must be inside the job workspace or a folder that the job policy allows (project folders, linked folders, the workspace
  *   root, the attachment root). Write access needs a writable folder.
  * - A path inside the AGY gemini dir is always refused. A path inside a protected app folder is refused unless an allowed root that is
@@ -146,7 +150,8 @@ function pathVerdict(request:AcpPermissionRequest,tools:AgentToolPolicy,scope:Ag
   if(found.length===0) return refuse(`${reason}_no_path`);
   const roots=allowedRoots(tools,scope.workspace,write);
   for(const path of found) {
-    const target=absolutePath(path,scope.workspace);
+    if(!isDriveOrUncPath(path)) return refuse(`${reason}_relative_path`);
+    const target=win32.resolve(path);
     const access=pathAccess(roots,scope.deniedDirs,scope.geminiDir,target);
     if(access==='denied') return refuse(`${reason}_denied_dir`);
     if(access==='outside') return refuse(`${reason}_outside`);
@@ -230,7 +235,8 @@ async function realPathRefusal(request:AcpPermissionRequest,tools:AgentToolPolic
       try {realRoots.push(await agyRealPath(root));} catch {/* No access through this root. */}
     }
     for(const path of found) {
-      const target=await agyRealPath(absolutePath(path,scope.workspace));
+      if(!isDriveOrUncPath(path)) return `${reason}_relative_path`;
+      const target=await agyRealPath(win32.resolve(path));
       const access=pathAccess(realRoots,realDenied,realGemini,target);
       if(access==='denied') return `${reason}_denied_dir`;
       if(access==='outside') return `${reason}_outside`;
@@ -362,6 +368,58 @@ export function agySessionMeta(systemPrompt:string):Record<string,unknown> {
   return {antigravity:{systemPrompt:{append:systemPrompt}}};
 }
 
+/**
+ * The system prompt of an AGY run with tools: the given text, then one line with the absolute path of the chat work folder.
+ * AGY works in an empty `cwd`, so the work folder must be named in the prompt.
+ */
+export function agySystemPrompt(systemPrompt:string,workspace:string):string {
+  const line=`Your chat work folder is "${workspace}". Do all file work in this folder and use absolute paths. The current directory is empty and temporary.`;
+  return systemPrompt.trim()===''?line:`${systemPrompt}\n\n${line}`;
+}
+
+// ---- empty run folder ----
+
+export const AGY_CWD_DIRECTORY='agy-cwd';
+/** The parent of the empty run folders: `<userData>/agy-cwd`, next to the AGY data folder `<userData>/agy`. */
+export function agyCwdRoot(geminiDir:string):string {
+  return join(dirname(geminiDir),AGY_CWD_DIRECTORY);
+}
+const CWD_REMOVE_OPTIONS={recursive:true,force:true,maxRetries:5,retryDelay:100} as const;
+
+/**
+ * Makes the empty run folder `<root>/<runId>` and returns its path. AGY reads and writes every path inside its `cwd` without a permission
+ * request, so the `cwd` of a run is never the chat work folder. A leftover folder of the same name is emptied.
+ */
+export async function prepareAgyCwd(root:string,runId:string=randomUUID()):Promise<string> {
+  const directory=join(root,runId);
+  await rm(directory,CWD_REMOVE_OPTIONS);
+  await mkdir(directory,{recursive:true});
+  return directory;
+}
+/** Removes one run folder. Best effort: a folder that stays is removed by `cleanupAgyCwds` at the next start. */
+export async function removeAgyCwd(directory:string):Promise<void> {
+  await rm(directory,CWD_REMOVE_OPTIONS).catch(()=>undefined);
+}
+/**
+ * Removes the run folders of `<root>` that are older than `before` (default: now). Call it at app start, when no AGY process of this
+ * app runs. A folder that a run makes after `before` is kept. Returns the number of removed folders.
+ */
+export async function cleanupAgyCwds(root:string,options:{before?:number}={}):Promise<number> {
+  const before=options.before ?? Date.now();
+  let names:string[];
+  try {names=await readdir(root);} catch {return 0;}
+  let removed=0;
+  for(const name of names) {
+    const path=join(root,name);
+    try {
+      if((await stat(path)).mtimeMs>=before) continue;
+      await rm(path,CWD_REMOVE_OPTIONS);
+      removed+=1;
+    } catch {/* An entry that cannot be read or removed stays for the next cleanup. */}
+  }
+  return removed;
+}
+
 /** The AGY process, `initialize` or the session open did not finish in the start time limit. It has its own failure detail `agy_start_timeout`. */
 export class AgyStartTimeoutError extends AcpError {
   constructor() {super('ACP_TURN_TIMEOUT','The AGY process did not start in time');}
@@ -436,6 +494,8 @@ export class AgyRun {
     const flagged=(event:Extract<AgentEvent,{type:'failed'}>):AgentEvent=>({...event,hadToolActivity,hadEffectiveOutput});
     let created:AgyAcpClient|undefined;
     let terminal:AgentEvent|undefined;
+    /** The empty run folder: the process cwd and the session cwd. It is removed after the process closes. */
+    let runCwd:string|undefined;
     try {
       // A `break run` leaves the block with `terminal` set. A `return` here would skip the push after the finally block.
       run: {
@@ -454,12 +514,23 @@ export class AgyRun {
         break run;
       }
       if(this.cancelled) {terminal={type:'cancelled'};break run;}
+      try {
+        runCwd=await prepareAgyCwd(agyCwdRoot(geminiDir));
+      } catch {
+        terminal={type:'failed',code:'AGY_CWD_FAILED',message:'The AGY run folder could not be prepared.',retryable:false,detail:'agy_cwd_failed'};
+        break run;
+      }
+      // A cancel can arrive while the folder is made. Do not start the process then. The finally block removes the folder.
+      if(this.cancelled) {terminal={type:'cancelled'};break run;}
+      const cwd=runCwd;
+      // A judge run has no tools, so its system prompt does not name the work folder.
+      const systemPrompt=this.input.judge===true?this.input.systemPrompt:agySystemPrompt(this.input.systemPrompt,workspace);
       const startTimeoutMs=this.input.startTimeoutMs ?? AGY_START_TIMEOUT_MS;
       const opened=await withTimeout((async()=>{
-        await client.start({command:executable.file,args:[...executable.prefixArgs,...agyArguments(geminiDir)],cwd:workspace,
+        await client.start({command:executable.file,args:[...executable.prefixArgs,...agyArguments(geminiDir)],cwd,
           ...(this.input.parentEnv?{parentEnv:this.input.parentEnv}:{}),onExit:()=>this.exitedResolve()});
         await client.initialize();
-        return client.openSession({cwd:workspace,mcpServers,meta:agySessionMeta(this.input.systemPrompt),
+        return client.openSession({cwd,mcpServers,meta:agySessionMeta(systemPrompt),
           ...(request.resumeSessionId?{resumeSessionId:request.resumeSessionId}:{})});
       })(),startTimeoutMs);
       if(this.cancelled) {terminal={type:'cancelled'};break run;}
@@ -503,6 +574,7 @@ export class AgyRun {
       // The job MCP token ends with the ACP work, before the process is closed.
       this.revoke();
       await created?.close().catch(()=>undefined);
+      if(runCwd!==undefined) await removeAgyCwd(runCwd);
       this.exitedResolve();
     }
     if(terminal!==undefined) push(terminal);

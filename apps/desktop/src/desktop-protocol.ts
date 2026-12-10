@@ -3,7 +3,7 @@ import { ATTACHMENT_BLOCK_REASONS, SafeDiagnosticSchema, StoredAttachmentPageSch
 import { ConversationKeySchema, GeneratedPreviewSchema, MentionRangeSchema, MessageContentSchema, normalizeMentionRanges, SticonRangeSchema, StickerDescriptorSchema } from '@line-agent/contracts';
 
 const AttachmentBlockReasonSchema = z.enum(ATTACHMENT_BLOCK_REASONS);
-const AttachmentSchema = z.strictObject({ id: z.uuid(), kind: z.enum(['image', 'video', 'audio', 'file']), name: z.string(), mimeType: z.string(), sizeBytes: z.number().int().nonnegative(), status: z.string(), canRetryManually: z.boolean().optional(), blockReason: AttachmentBlockReasonSchema.optional(), previewKind: z.enum(['original_preview', 'thumbnail']).optional() });
+const AttachmentSchema = z.strictObject({ id: z.uuid(), kind: z.enum(['image', 'video', 'audio', 'file']), name: z.string(), mimeType: z.string(), sizeBytes: z.number().int().nonnegative(), status: z.string(), canRetryManually: z.boolean().optional(), blockReason: AttachmentBlockReasonSchema.optional(), previewKind: z.enum(['original_preview', 'thumbnail']).optional(), externalSource: z.boolean().optional() });
 export const MessageReactionSchema = z.strictObject({
   kind: z.enum(['NICE', 'LOVE', 'FUN', 'AMAZING', 'SAD', 'OMG', 'PAID']),
   productId: z.string().regex(/^[0-9a-f]{24}$/).optional(),

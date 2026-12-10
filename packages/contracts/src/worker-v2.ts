@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { DIAGNOSTIC_DETAIL_PATTERN, SafeDiagnosticSchema, SendDetailSchema } from './diagnostics.js';
-import { AccountModeSchema, isLinejsTransport, TalkConversationKeySchema, WritableConversationKeySchema, WorkerBindingSchema } from './account.js';
+import { AccountModeSchema, isLinejsTransport, TalkConversationKeySchema, ReplyConversationKeySchema, WorkerBindingSchema } from './account.js';
 import { JsonValueSchema } from './json.js';
 import { ArchiveInboundEnvelopeSchema, AttachmentResultSchema, TalkInboundEnvelopeSchema, OutgoingMentionSchema, OUTGOING_MENTIONS_MAX, outgoingMentionIdsIssue, outgoingMentionsIssue } from './line.js';
 import { lineServerErrorMessage, type LineServerErrorCode } from './line-server-error.js';
@@ -54,7 +54,14 @@ const AddFriendBasisSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('reciprocal') }),
   z.strictObject({ kind: z.literal('qrTicket'), ticket: TicketIdSchema }),
 ]);
-const Conversation = Bound.merge(WritableConversationKeySchema);
+const Conversation = Bound.merge(ReplyConversationKeySchema);
+/** The community chat (m...) of a thread: a thread command addresses the thread by chatId (thread MID) and the community by parentChatId. */
+const ParentChatMid = z.string().regex(/^m[0-9a-f]{32}$/);
+function threadParentIssue(command: { chatType: string; parentChatId?: string | undefined }, context: z.RefinementCtx): void {
+  if ((command.chatType === 'thread') !== (command.parentChatId !== undefined)) {
+    context.addIssue({ code: 'custom', path: ['parentChatId'], message: 'parentChatId is required for a thread and not allowed in another chat' });
+  }
+}
 /** A Talk-only conversation: notes and albums have no community form. */
 const TalkConversation = Bound.merge(TalkConversationKeySchema);
 const LoginAttempt = Bound.extend({ loginAttemptId: Id });
@@ -210,19 +217,24 @@ export const LineWorkerCommandSchema = z.discriminatedUnion('type', [
   Conversation.extend({ type: z.literal('cancelChatResourceRead'), requestId: Id.max(128) }),
   Conversation.extend({ type: z.literal('sendText'), requestId: Id, text: Id, replyToMessageId: Id.nullable(),
     mentions: z.array(OutgoingMentionSchema).max(OUTGOING_MENTIONS_MAX).optional(),
+    parentChatId: ParentChatMid.optional(),
     operationId: Id.optional(), attemptId: Id.optional(), effectPermit: Id.optional() }).superRefine((command, context) => {
+    threadParentIssue(command, context);
     const issue = command.mentions && command.mentions.length > 0
       ? outgoingMentionsIssue(command.text, command.mentions) ?? outgoingMentionIdsIssue(command.chatType, command.mentions) : null;
     if (issue) context.addIssue({ code: 'custom', path: ['mentions'], message: issue });
   }),
   Conversation.extend({ type: z.literal('manualSendText'), requestId: Id, text: Id, replyToMessageId: Id.nullable(),
     mentions: z.array(OutgoingMentionSchema).max(OUTGOING_MENTIONS_MAX).optional(),
+    parentChatId: ParentChatMid.optional(),
     operationId: Id.optional(), attemptId: Id.optional(), effectPermit: Id.optional() }).superRefine((command, context) => {
+    threadParentIssue(command, context);
     const issue = command.mentions && command.mentions.length > 0
       ? outgoingMentionsIssue(command.text, command.mentions) ?? outgoingMentionIdsIssue(command.chatType, command.mentions) : null;
     if (issue) context.addIssue({ code: 'custom', path: ['mentions'], message: issue });
   }),
-  Conversation.extend({ type: z.literal('sendMedia'), chatType: z.enum(['direct', 'group', 'community']), requestId: Id,
+  // A thread is accepted here only so that the worker can answer COMMUNITY_SEND_UNSUPPORTED: linejs has no thread media send.
+  Conversation.extend({ type: z.literal('sendMedia'), chatType: z.enum(['direct', 'group', 'community', 'thread']), requestId: Id,
     manualSend: z.literal(true).optional(),
     kind: z.enum(['image', 'file']), filePath: AbsoluteFilePathSchema,
     fileName: z.string().min(1).refine((value) => new TextEncoder().encode(value).length <= 180, 'fileName exceeds 180 bytes'),
@@ -230,19 +242,21 @@ export const LineWorkerCommandSchema = z.discriminatedUnion('type', [
     timeoutMs: z.number().int().min(1_000).max(300_000),
     operationId: Id, attemptId: Id, effectPermit: Id }).refine((command) =>
     command.kind !== 'image' || command.sizeBytes <= MEDIA_IMAGE_MAX_BYTES, 'image exceeds 20 MiB'),
-  Conversation.extend({ type: z.literal('reactMessage'), requestId: Id, messageId: Decimal,
-    reaction: z.enum(['NICE', 'AMAZING', 'FUN', 'LOVE', 'SAD', 'OMG', 'UNDO']) }),
-  Conversation.extend({ type: z.literal('unsendMessage'), requestId: Id, messageId: Decimal,
-    /** Community only (required there): the Square member MID (p...) that sent the message. The worker unsends only an own message, as SquareMessage.unsend does. */
+  Conversation.extend({ type: z.literal('reactMessage'), requestId: Id, messageId: Decimal, parentChatId: ParentChatMid.optional(),
+    reaction: z.enum(['NICE', 'AMAZING', 'FUN', 'LOVE', 'SAD', 'OMG', 'UNDO']) }).superRefine(threadParentIssue),
+  Conversation.extend({ type: z.literal('unsendMessage'), requestId: Id, messageId: Decimal, parentChatId: ParentChatMid.optional(),
+    /** Community and thread only (required there): the Square member MID (p...) that sent the message. The worker unsends only an own message, as SquareMessage.unsend does. */
     senderMid: z.string().regex(/^p[0-9a-f]{32}$/).optional() }).superRefine((command, context) => {
-    if ((command.chatType === 'community') !== (command.senderMid !== undefined)) context.addIssue({ code: 'custom', path: ['senderMid'], message: 'senderMid is required for a community and not allowed in another chat' });
+    threadParentIssue(command, context);
+    if ((command.chatType === 'community' || command.chatType === 'thread') !== (command.senderMid !== undefined)) context.addIssue({ code: 'custom', path: ['senderMid'], message: 'senderMid is required for a community or thread and not allowed in another chat' });
   }),
   Bound.extend({ type: z.literal('checkFriendRelation'), requestId: Id, targetMid: UserMid }),
   Bound.extend({ type: z.literal('readContactRelation'), requestId: Id, targetMid: UserMid }),
   Bound.extend({ type: z.literal('addFriendByMid'), requestId: Id, targetMid: UserMid, sourceChatMid: SourceChatMid.optional() }),
   Bound.extend({ type: z.literal('addFriendByBasis'), requestId: Id, targetMid: UserMid, basis: AddFriendBasisSchema, enabled: z.boolean() }),
   Bound.extend({ type: z.literal('generateOwnTicket'), requestId: Id }),
-  Conversation.extend({ type: z.literal('downloadAttachment'), requestId: Id, attemptToken: z.uuid(), messageId: Id, attachmentId: z.uuid(), externalAttachmentId: Id, kind: z.enum(['image', 'video', 'audio', 'file']), occurredAt: z.iso.datetime({ offset: true }), originalFileName: z.string(), senderId: Id.optional(), senderDisplayName: z.string().max(256).nullable().optional(), lineMessage: JsonValueSchema, maxBytes: z.number().int().positive(), timeoutMs: z.number().int().positive() }),
+  // A thread attachment is not downloaded: the chat type excludes thread.
+  Conversation.extend({ type: z.literal('downloadAttachment'), chatType: z.enum(['direct', 'group', 'room', 'community']), requestId: Id, attemptToken: z.uuid(), messageId: Id, attachmentId: z.uuid(), externalAttachmentId: Id, kind: z.enum(['image', 'video', 'audio', 'file']), occurredAt: z.iso.datetime({ offset: true }), originalFileName: z.string(), senderId: Id.optional(), senderDisplayName: z.string().max(256).nullable().optional(), lineMessage: JsonValueSchema, maxBytes: z.number().int().positive(), timeoutMs: z.number().int().positive() }),
   Bound.extend({ type: z.literal('cancelAttachmentDownload'), attachmentId: z.uuid(), attemptToken: z.uuid() }),
   Bound.extend({ type: z.literal('revokeControl') }),
   Bound.extend({ type: z.literal('stop') }),
@@ -296,6 +310,8 @@ export const LineWorkerEventSchema = z.union([
   Bound.extend({ type: z.literal('sendResult'), requestId: Id, status: z.enum(['sent', 'failed', 'unknown']), messageId: Id.nullable(), error: z.string().nullable(),
     /** Bounded failure detail (for example the media upload stage); see SendDetailSchema. */
     detail: SendDetailSchema.optional(),
+    /** HTTP status of the failed LINE call (100-599). Only a number: no text and no token. The watchdog counts 401 and 403. */
+    upstreamStatus: z.number().int().min(100).max(599).optional(),
     operationId: Id.optional(), attemptId: Id.optional() }),
   Conversation.extend({ type: z.literal('unsendResult'), requestId: Id, messageId: Decimal, status: z.enum(['unsent', 'failed', 'unknown']), error: z.string().nullable(),
     /** Bounded failure detail, same rule as sendResult.detail. */

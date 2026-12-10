@@ -21,7 +21,7 @@ describe('routeTrigger', () => {
     expect(hasOwnMention(envelope({ mentionIds: ['agent-mid'], mentionRanges: [] }), 'agent-mid')).toBe(false);
   });
   it('uses an actual UTF-16 Agent mention and command provider while preserving prompt text', () => {
-    expect(routeTrigger(envelope(), context)).toEqual({ type: 'prompt', provider: 'claude', prompt: 'fix this' });
+    expect(routeTrigger(envelope(), context)).toEqual({ type: 'prompt', provider: 'claude', prompt: 'fix this', providerPinned: true });
   });
   it('rejects forged mention ID without a valid span', () => {
     expect(routeTrigger(envelope({ mentionRanges: [] }), context)).toEqual({ type: 'ignore' });
@@ -35,7 +35,7 @@ describe('routeTrigger', () => {
   });
   it('lets a verified primary administrator mention Agent in a group with room activation off', () => {
     expect(routeTrigger(envelope(), { ...context, agentEnabled: false, senderIsPrimaryAdmin: true }))
-      .toEqual({ type: 'prompt', provider: 'claude', prompt: 'fix this' });
+      .toEqual({ type: 'prompt', provider: 'claude', prompt: 'fix this', providerPinned: true });
     expect(routeTrigger(envelope({ text: '@Agent /status' }),
       { ...context, agentEnabled: false, senderIsPrimaryAdmin: true })).toEqual({ type: 'status' });
   });
@@ -225,7 +225,7 @@ describe('bare /agent switch commands', () => {
     expect(routeTrigger(envelope({ text: '@Agent /agent claude', ...mention }), context)).toEqual({ type: 'agent_usage', provider: 'claude' });
     expect(routeTrigger(envelope({ text: '@Agent /agent default', ...mention }), context))
       .toEqual({ type: 'prompt', provider: 'codex', prompt: '/agent default' });
-    expect(routeTrigger(envelope({ text: '@Agent /agent claude fix this', ...mention }), context)).toEqual({ type: 'prompt', provider: 'claude', prompt: 'fix this' });
+    expect(routeTrigger(envelope({ text: '@Agent /agent claude fix this', ...mention }), context)).toEqual({ type: 'prompt', provider: 'claude', prompt: 'fix this', providerPinned: true });
   });
   it('direct chats: only a Primary Administrator switches, a whitelisted friend gets the hint', () => {
     const direct = envelope({ chatType: 'direct', text: '/agent claude', mentionIds: [], mentionRanges: [] });

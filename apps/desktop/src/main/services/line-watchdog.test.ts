@@ -101,6 +101,19 @@ describe('line watchdog', () => {
     h.watchdog.dispose();
   });
 
+  it('counts a failed send with upstream 401 as operation send: poll 403 then failed send 401 acts', async () => {
+    const h = harness();
+    h.watchdog.noteBound(binding('w1')); h.login();
+    h.denied('poll');
+    // The gateway reports the definite outcome first, then routes the event.
+    h.definiteSend();
+    h.watchdog.noteWorkerEvent('w1', { type: 'sendResult', accountId: 'acct', workerInstanceId: 'w1', status: 'failed', upstreamStatus: 401 });
+    await h.advance(0);
+    expect(h.restarts).toEqual(['w1']);
+    expect(h.log[0]).toEqual({ kind: 'restart', trigger: 'http_denied', instance: 'w1' });
+    h.watchdog.dispose();
+  });
+
   it('acts when the receive poll has no success for 5 min; a completed poll or a received batch re-arms the timer', async () => {
     const h = harness();
     h.watchdog.noteBound(binding('w1')); h.login();

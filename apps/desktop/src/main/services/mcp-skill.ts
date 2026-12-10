@@ -131,7 +131,7 @@ const clip = (value: string | null, max = 40): string => (value ?? '').replace(/
 /** The 「提問者：…」 line of a group or room job; null for other chats or when the asker has no name. */
 export function formatAskerLine(identity: JobIdentityView): string | null {
   const current = identity.current;
-  if (!current || (current.chatType !== 'group' && current.chatType !== 'room')) return null;
+  if (!current || (current.chatType !== 'group' && current.chatType !== 'room' && current.chatType !== 'community')) return null;
   const asker = clip(current.askerName ?? null);
   return asker ? `提問者：${asker}` : null;
 }
@@ -145,7 +145,7 @@ export function formatIdentityBlock(identity: JobIdentityView, options: { asker?
     : '管理員（主要管理者）：尚未連結主要管理者');
   if (identity.current) {
     lines.push(`目前對話：${clip(identity.current.title) || identity.current.chatId}（accountId=${identity.current.accountId}，chatType=${identity.current.chatType}，chatId=${identity.current.chatId}）${identity.current.isAdmin ? '；目前對話者就是管理員' : ''}`);
-    if (identity.current.chatType === 'group' || identity.current.chatType === 'room') {
+    if (identity.current.chatType === 'group' || identity.current.chatType === 'room' || identity.current.chatType === 'community') {
       const askerLine = options.asker === false ? null : formatAskerLine(identity);
       if (askerLine) lines.push(askerLine);
       lines.push(GROUP_MENTION_LINE);

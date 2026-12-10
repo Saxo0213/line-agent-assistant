@@ -1,4 +1,4 @@
-import { AGENT_WORKER_LIMIT_ERROR, AGENT_WORKER_QUEUE_KEY, type WritableConversationKey } from '@line-agent/contracts';
+import { AGENT_WORKER_LIMIT_ERROR, AGENT_WORKER_QUEUE_KEY, type ReplyConversationKey } from '@line-agent/contracts';
 import type { AgentJob, AgentJobStatusProjection, AgentQueueKey, AgentRepository, AgentWorker, AgentWorkerRepository } from '@line-agent/database';
 import type { AgentWorkerRunHooks } from './agent-service.js';
 
@@ -66,12 +66,12 @@ export class AgentWorkerService implements AgentWorkerRunHooks {
   }
 
   /** The workers of a chat, newest first. */
-  list(chat: WritableConversationKey): Promise<AgentWorker[]> {
+  list(chat: ReplyConversationKey): Promise<AgentWorker[]> {
     return this.options.workers.listByChat(chat);
   }
 
   /** Cancels one worker of the chat (row and job in one transaction), then stops its process. `not_found`: no such worker in this chat. */
-  async stop(chat: WritableConversationKey, workerId: string): Promise<StopWorkerResult> {
+  async stop(chat: ReplyConversationKey, workerId: string): Promise<StopWorkerResult> {
     const worker = await this.options.workers.get(workerId);
     if (!worker || worker.kind !== 'app_worker' || worker.accountId !== chat.accountId || worker.chatType !== chat.chatType || worker.chatId !== chat.chatId) {
       return { ok: false, code: 'not_found' };
@@ -95,7 +95,7 @@ export class AgentWorkerService implements AgentWorkerRunHooks {
   }
 
   /** Cancels every open worker of a chat (rows and jobs in one transaction), then stops their processes. */
-  async stopChatWorkers(chat: WritableConversationKey): Promise<void> {
+  async stopChatWorkers(chat: ReplyConversationKey): Promise<void> {
     const jobs = await this.options.agents.cancelWorkersOfChat(chat);
     for (const projection of jobs) this.options.publish(projection);
     if (jobs.length > 0) {

@@ -49,6 +49,8 @@ export interface MessagingDispatchDeps {
   /** The holder of the runtime settings. Only the write that the handler uses. */
   runtimeSettings: { set(key: 'addFriendBasisEnabled', value: boolean): void };
   canWriteLine: (accountId: string) => Promise<boolean>;
+  /** The Square member MID (p...) of this account in a community chat, or null. A community message is own when its sender is this MID. */
+  communityOwnMember?: (accountId: string, chatId: string) => Promise<string | null>;
   storeContactRelation: (accountId: string, mid: string, relation: ContactRelation,
     ipcAction: 'addFriendFromChat' | 'readChatMemberCard', requestId: string) => Promise<void>;
   /** The facade options object. Each member is called as a method of this object, as before. */
@@ -262,11 +264,11 @@ export async function handleMessagingRequest(request: MessagingRequest, deps: Me
   }
   if (request.type === 'sendManualMedia') {
     type ManualMediaAdmissionResult = { failure: { code: string; message: string } }
-      | { binding: Bound; chatType: 'direct' | 'group' };
+      | { binding: Bound; chatType: 'direct' | 'group' | 'community' };
     const admission: ManualMediaAdmissionResult = await supervisor.runLifecycle(async (): Promise<ManualMediaAdmissionResult> => {
       if (!await canWriteLine(request.accountId)) return { failure: { code: 'EXTERNAL_MONITOR_READ_ONLY', message: 'External monitoring is read-only.' } };
-      if (isLocalAgentRoom(request) || (request.chatType !== 'direct' && request.chatType !== 'group')) {
-        return { failure: { code: 'LINE_MEDIA_UNSUPPORTED_CHAT', message: 'Attachments can only be sent to direct and group chats.' } };
+      if (isLocalAgentRoom(request) || (request.chatType !== 'direct' && request.chatType !== 'group' && request.chatType !== 'community')) {
+        return { failure: { code: 'LINE_MEDIA_UNSUPPORTED_CHAT', message: 'Attachments can only be sent to direct, group and community chats.' } };
       }
       const account = await accounts.getAccount(request.accountId);
       if (!account?.ownMid || (account.productRole !== 'AGENT' && account.productRole !== 'PRIMARY_ADMIN') || account.mode === 'PAUSED') {
@@ -278,7 +280,7 @@ export async function handleMessagingRequest(request: MessagingRequest, deps: Me
       }
       if (!lineService().isAuthenticatedReady(current)) return { failure: { code: 'ACCOUNT_NOT_READY', message: 'LINE account has not completed native login and connection readiness.' } };
       if (request.files.length > 0 && !options.workers.sendMedia) return { failure: { code: 'LINE_MEDIA_UNAVAILABLE', message: 'LINE media sending is unavailable.' } };
-      return { binding: current, chatType: request.chatType as 'direct' | 'group' };
+      return { binding: current, chatType: request.chatType };
     });
     if ('failure' in admission) return failure(request.requestId, admission.failure.code, admission.failure.message);
     if (signal?.aborted) return failure(request.requestId, 'LINE_SEND_NOT_STARTED', 'LINE attachment send was cancelled before staging.');
@@ -286,6 +288,10 @@ export async function handleMessagingRequest(request: MessagingRequest, deps: Me
     try {
       staged = await stageManualMedia(request.files, undefined, signal);
       if (signal?.aborted) return failure(request.requestId, 'LINE_SEND_NOT_STARTED', 'LINE attachment send was cancelled before worker admission.');
+      // linejs sends an image to a community and has no community file send: refuse the whole request before the first item goes out.
+      if (admission.chatType === 'community' && staged.items.some((item) => item.kind !== 'image')) {
+        return failure(request.requestId, 'COMMUNITY_SEND_UNSUPPORTED', 'A community chat can receive images only.');
+      }
       for (const [itemIndex, item] of staged.items.entries()) {
         const result = await options.workers.sendMedia!({ accountId: request.accountId, workerInstanceId: admission.binding.workerInstanceId,
           controlEpoch: admission.binding.controlEpoch, chatType: admission.chatType, chatId: request.chatId, requestId: randomUUID(),
@@ -315,11 +321,12 @@ export async function handleMessagingRequest(request: MessagingRequest, deps: Me
     } finally { await staged?.cleanup().catch(() => undefined); }
   }
   if (request.type === 'unsendMessage') {
-    if (!['direct', 'group', 'room'].includes(request.chatType)) return failure(request.requestId, 'UNSEND_CHAT_UNSUPPORTED', 'This conversation does not support message unsend.');
-    const chatType = request.chatType as 'direct' | 'group' | 'room';
+    if (!['direct', 'group', 'room', 'community'].includes(request.chatType)) return failure(request.requestId, 'UNSEND_CHAT_UNSUPPORTED', 'This conversation does not support message unsend.');
+    const chatType = request.chatType as 'direct' | 'group' | 'room' | 'community';
     if (!options.workers.unsend) return failure(request.requestId, 'LINE_UNSEND_NOT_STARTED', 'LINE worker does not support message unsend.');
     let resultPromise: Promise<Extract<LineWorkerEvent, { type: 'unsendResult' }>> | undefined;
     let ownMid: string | undefined;
+    let ownSenderMid: string | undefined;
     const admissionFailure = await supervisor.runLifecycle(async () => {
       if (!await canWriteLine(request.accountId)) return { code: 'EXTERNAL_MONITOR_READ_ONLY', message: 'External monitoring is read-only.' };
       if (isLocalAgentRoom(request)) return { code: 'LOCAL_ROUTE_DENIED', message: 'This conversation is local only.' };
@@ -327,8 +334,11 @@ export async function handleMessagingRequest(request: MessagingRequest, deps: Me
       if (!account?.ownMid || (account.productRole !== 'AGENT' && account.productRole !== 'PRIMARY_ADMIN') || account.mode === 'PAUSED') {
         return { code: 'ACCOUNT_NOT_READY', message: 'LINE account is not ready to unsend messages.' };
       }
+      // In a community the sender of an own message is the own Square member MID, not the Talk MID.
+      const senderMid = chatType === 'community' ? await deps.communityOwnMember?.(request.accountId, request.chatId) ?? null : account.ownMid;
+      if (!senderMid) return { code: 'MESSAGE_NOT_ELIGIBLE', message: 'Only your own unrecalled messages can be unsent.' };
       const storedMessage = await messages.getMessage(request, request.messageId);
-      if (!storedMessage || storedMessage.senderId !== account.ownMid || storedMessage.content?.type === 'unsent' || storedMessage.sourceDeleted) {
+      if (!storedMessage || storedMessage.senderId !== senderMid || storedMessage.content?.type === 'unsent' || storedMessage.sourceDeleted) {
         return { code: 'MESSAGE_NOT_ELIGIBLE', message: 'Only your own unrecalled messages can be unsent.' };
       }
       const binding = await options.workers.binding(request.accountId);
@@ -336,13 +346,17 @@ export async function handleMessagingRequest(request: MessagingRequest, deps: Me
         return { code: 'ACCOUNT_NOT_ACTIVE', message: 'LINE worker is not ready to unsend messages.' };
       }
       if (!lineService().isAuthenticatedReady(binding)) return { code: 'ACCOUNT_NOT_READY', message: 'LINE account is not connected.' };
+      // The account authority check uses the Talk own MID. The message owner check uses the sender MID (the Square member MID in a community).
       ownMid = account.ownMid;
+      ownSenderMid = senderMid;
+      // The worker command needs the sender MID for a community and refuses it in another chat (worker-v2 schema).
       resultPromise = options.workers.unsend!({ type: 'unsendMessage', ...binding, accountId: request.accountId,
-        chatType, chatId: request.chatId, requestId: request.requestId, messageId: request.messageId });
+        chatType, chatId: request.chatId, requestId: request.requestId, messageId: request.messageId,
+        ...(chatType === 'community' ? { senderMid } : {}) });
       return null;
     });
     if (admissionFailure) return failure(request.requestId, admissionFailure.code, admissionFailure.message);
-    if (!resultPromise || !ownMid) return failure(request.requestId, 'LINE_UNSEND_NOT_STARTED', 'LINE account is not ready to unsend messages.');
+    if (!resultPromise || !ownMid || !ownSenderMid) return failure(request.requestId, 'LINE_UNSEND_NOT_STARTED', 'LINE account is not ready to unsend messages.');
     const result = await resultPromise;
     if (result.status !== 'unsent' && !isLineServerErrorCode(result.error)) recordSendFault(options.audit, { accountId: request.accountId,
       requestId: request.requestId, operation: 'unsendMessage' }, workerFault({ error: result.error, detail: result.detail }, result.status === 'failed' ? 'failed' : 'unknown'));
@@ -351,7 +365,7 @@ export async function handleMessagingRequest(request: MessagingRequest, deps: Me
       isLineServerErrorCode(result.error) ? result.error : undefined);
     if (result.status === 'unknown') return failure(request.requestId, 'LINE_UNSEND_OUTCOME_UNKNOWN', 'LINE unsend outcome is unknown.');
     try {
-      await messages.recordManualUnsend(request, request.messageId, ownMid);
+      await messages.recordManualUnsend(request, request.messageId, ownMid, ownSenderMid);
       return accepted(request.requestId);
     } catch (error) {
       options.audit?.failure(diagnosticFailure('unsendMessage', 'persist', error), { requestId });

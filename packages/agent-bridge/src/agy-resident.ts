@@ -1,7 +1,7 @@
 import type {AgentEvent,AgentRunRequest} from '@line-agent/contracts';
 import {AcpClient,AcpError} from './acp/index.js';
 import type {AcpHttpMcpServer} from './acp/index.js';
-import {AGY_START_TIMEOUT_MS,agyArguments,agyFailureEvent,agyMcpServerName,agyPermissionOption,agyPromptText,agyResolvedPermissionVerdict,agySessionMeta,readImages,toolEvents,withTimeout} from './agy.js';
+import {AGY_START_TIMEOUT_MS,agyArguments,agyCwdRoot,agyFailureEvent,agyMcpServerName,agyPermissionOption,agyPromptText,agyResolvedPermissionVerdict,agySessionMeta,agySystemPrompt,prepareAgyCwd,readImages,removeAgyCwd,toolEvents,withTimeout} from './agy.js';
 import type {AgyAcpClient,AgyPathScope} from './agy.js';
 import type {ResolvedExecutable} from './executable-resolver.js';
 import type {ResidentHost,ResidentSteerResult} from './resident.js';
@@ -40,17 +40,27 @@ export class AgyResidentProcess {
   sessionId:string|undefined;
   serverName:string|undefined;
   pathScope:AgyPathScope|undefined;
+  /** The empty run folder of the session (process cwd and session cwd). It is removed when the process has exited. */
+  cwd:string|undefined;
+  private finished=false;
   private closing:Promise<void>|undefined;
   private resolveExit:()=>void=()=>undefined;
   /** Settles when the AGY process has exited, or when it is closed. */
   readonly exited:Promise<void>=new Promise<void>(resolve=>{this.resolveExit=resolve;});
   constructor(readonly client:AgyAcpClient) {}
-  markExited():void {this.resolveExit();}
+  markExited():void {this.finished=true;this.resolveExit();}
+  /** True when the process has exited or was closed. */
+  get isFinished():boolean {return this.finished;}
+  /** Keep the run folder of this process. A process that has exited already gives the folder up at once. */
+  adoptCwd(directory:string):void {
+    this.cwd=directory;
+    if(this.finished) void removeAgyCwd(directory);
+  }
   /** Close the process. The call is safe to repeat. */
   cancel():Promise<void> {
     return this.closing??=(async()=>{
       try {await this.client.close();} catch {/* The process is gone. */}
-      this.resolveExit();
+      this.markExited();
     })();
   }
   /** Hold a new message of the running turn, in order. The running prompt is NOT cancelled. 'too_late' when no prompt of this job runs. */
@@ -158,7 +168,10 @@ export class AgyResidents {
         const created=new AgyResidentProcess((input.createClient??(()=>new AcpClient()))());
         this.processes.set(key,created);
         fresh=true;
-        void created.exited.then(()=>{if(this.processes.get(key)===created) this.processes.delete(key);});
+        void created.exited.then(async()=>{
+          if(this.processes.get(key)===created) this.processes.delete(key);
+          if(created.cwd!==undefined) await removeAgyCwd(created.cwd);
+        });
         return created;
       },{cwd:workspace});
       active=this.processes.get(key);
@@ -177,11 +190,28 @@ export class AgyResidents {
         resident.serverName=serverName;
         // The gemini dir and the protected folders of the app are never open to file tools.
         resident.pathScope={workspace,geminiDir:input.geminiDir,deniedDirs:[input.geminiDir,...(input.protectedDirectories ?? [])]};
+        // The cwd of the session is an empty folder of its own: AGY reads and writes inside its cwd with no permission request. A new
+        // folder is made for each process, also for `session/load` after an app restart (the old folder was removed with its process).
+        let cwd:string;
+        try {
+          cwd=await prepareAgyCwd(agyCwdRoot(input.geminiDir));
+        } catch {
+          host.reset(key);
+          terminal=fail('AGY_CWD_FAILED','The AGY run folder could not be prepared.',{detail:'agy_cwd_failed'});
+          break run;
+        }
+        resident.adoptCwd(cwd);
+        // A reset or a cancel can arrive while the folder is made. Do not start the process then. `adoptCwd` or the exit handler removes the folder.
+        if(resident.isFinished||input.cancelled()) {
+          host.reset(key);
+          terminal=input.cancelled()?{type:'cancelled'}:fail('CLI_EXIT','The agent CLI exited unsuccessfully.');
+          break run;
+        }
         const opened=await withTimeout((async()=>{
-          await client.start({command:input.executable.file,args:[...input.executable.prefixArgs,...agyArguments(input.geminiDir)],cwd:workspace,
+          await client.start({command:input.executable.file,args:[...input.executable.prefixArgs,...agyArguments(input.geminiDir)],cwd,
             ...(input.parentEnv?{parentEnv:input.parentEnv}:{}),onExit:()=>resident.markExited()});
           await client.initialize();
-          return client.openSession({cwd:workspace,mcpServers,meta:agySessionMeta(input.systemPrompt),
+          return client.openSession({cwd,mcpServers,meta:agySessionMeta(agySystemPrompt(input.systemPrompt,workspace)),
             ...(request.resumeSessionId?{resumeSessionId:request.resumeSessionId}:{})});
         })(),input.startTimeoutMs ?? AGY_START_TIMEOUT_MS);
         if(input.cancelled()) {host.reset(key);terminal={type:'cancelled'};break run;}

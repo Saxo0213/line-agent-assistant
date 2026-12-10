@@ -290,7 +290,8 @@ export interface TriggerContext {
 export type TriggerDecision =
   | { type: 'ignore' }
   /** `mentionOnly`: a group message that is only the Agent mention. The prompt is the fixed instruction; the caller adds the chat context. */
-  | { type: 'prompt'; provider: AgentProvider; prompt: string; mentionOnly?: true }
+  /** `providerPinned`: the provider came from a one-off `/agent <provider> <text>` prefix; the job prefers it (agent_jobs.provider_pinned). */
+  | { type: 'prompt'; provider: AgentProvider; prompt: string; mentionOnly?: true; providerPinned?: true }
   | { type: 'stop' | 'new' | 'status' }
   /** Primary Administrator's bare `/agent claude|codex|default`: set or clear this chat's Agent override. */
   | { type: 'agent_provider'; provider: AgentProvider | 'default' }
@@ -435,7 +436,7 @@ function routeNormalTrigger(envelope: InboundEnvelope, context: TriggerContext):
   const command = parseAgentPromptPrefix(text);
   const provider = command ? command.provider : context.defaultProvider;
   const prompt = (command ? command.prompt : text).trim();
-  return prompt ? { type: 'prompt', provider, prompt } : { type: 'ignore' };
+  return prompt ? { type: 'prompt', provider, prompt, ...(command ? { providerPinned: true as const } : {}) } : { type: 'ignore' };
 }
 
 /**

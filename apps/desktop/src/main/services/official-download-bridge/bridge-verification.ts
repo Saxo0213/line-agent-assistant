@@ -151,6 +151,11 @@ export function classifyBridgeIdentity(raw: unknown): BridgeVerification | null 
   return { result: 'identity_match', detail: 'identity_match' };
 }
 
+/** First bytes of a video: an MP4 file has `ftyp` at bytes 4 to 7. */
+export function isSupportedVideoHead(bytes: Uint8Array): boolean {
+  return [...'ftyp'].every((char, offset) => bytes[4 + offset] === char.charCodeAt(0));
+}
+
 /** First bytes of a photo: JPEG, PNG, GIF, WEBP or HEIF/HEIC. */
 export function isSupportedImageHead(bytes: Uint8Array): boolean {
   const at = (index: number): number => bytes[index] ?? -1;

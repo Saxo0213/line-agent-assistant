@@ -52,6 +52,11 @@ describe('resolveAgentMentions', () => {
   });
 
   it('requires word boundaries for ASCII names and skips e-mail addresses', () => {
+    const talk = { mid: `u${'1'.repeat(32)}`, name: 'Amy' };
+    const community = { mid: `p${'1'.repeat(32)}`, name: 'Amy' };
+    expect(resolveAgentMentions('@Amy', [community], SELF)).toEqual([]);
+    expect(resolveAgentMentions('@Amy', [talk], SELF, 'community')).toEqual([]);
+    expect(resolveAgentMentions('@Amy', [community], SELF, 'community')).toEqual([{ start: 0, end: 4, userId: community.mid }]);
     expect(resolveAgentMentions('@Amyx', [member(1, 'Amy')], SELF)).toEqual([]);
     expect(resolveAgentMentions('mail me at x@Amy.com', [member(1, 'Amy')], SELF)).toEqual([]);
     expect(resolveAgentMentions('@Amy.', [member(1, 'Amy')], SELF)).toHaveLength(1);

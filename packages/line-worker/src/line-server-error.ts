@@ -62,7 +62,7 @@ export function isLineServerRejection(error: unknown): error is LineServerReject
 }
 
 /** The only /SQ1 methods this worker calls: two reads and the community writes (send, unsend, react). Any other /SQ1 method is not decoded and is not called. */
-const SQUARE_METHODS = new Set(['fetchMyEvents', 'getSquareChat', 'sendMessage', 'unsendMessage', 'reactToMessage']);
+const SQUARE_METHODS = new Set(['fetchMyEvents', 'getSquareChat', 'sendMessage', 'sendSquareThreadMessage', 'unsendMessage', 'reactToMessage']);
 const SQUARE_ERROR_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
 
 /**

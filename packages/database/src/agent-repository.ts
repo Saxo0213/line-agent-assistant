@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { AGENT_ROOM_KEY, AGENT_SCHEDULE_QUEUE_KEY, AGENT_TASK_QUEUE_KEY, AGENT_WORKER_LIMITS, AGENT_WORKER_QUEUE_KEY, AgentProviderSchema, isAgentScheduleQueueKey, isAgentTaskQueueKey, isAgentWorkerQueueKey, type AgentEvent, type AgentStoredAttachment, type AgentCliProvider, type AgentProvider, type AgentRoomKey, type AgentScheduleQueueKey, type AgentTaskQueueKey, type AgentWorkerQueueKey, type AgentRunRequest, type WritableConversationKey, type ResumeSessionValidationResult } from '@line-agent/contracts';
+import { AGENT_ROOM_KEY, AGENT_SCHEDULE_QUEUE_KEY, AGENT_TASK_QUEUE_KEY, AGENT_WORKER_LIMITS, AGENT_WORKER_QUEUE_KEY, AgentProviderSchema, isAgentScheduleQueueKey, isAgentTaskQueueKey, isAgentWorkerQueueKey, type AgentEvent, type AgentStoredAttachment, type AgentCliProvider, type AgentProvider, type AgentRoomKey, type AgentScheduleQueueKey, type AgentTaskQueueKey, type AgentWorkerQueueKey, type AgentRunRequest, type ReplyConversationKey, type ResumeSessionValidationResult } from '@line-agent/contracts';
 import type { Pool, PoolClient } from 'pg';
 import { currentRoleAccountSql, toAccountRefs } from './account-ref.js';
 import { buildMemoryInjection } from './agent-memory-injection.js';
@@ -8,6 +8,7 @@ import { AgentMemoryRepository, type VectorMinMargin } from './agent-memory-repo
 import { agentSessionParams,agentSessionWhere, chatQueueLockKey, compareProviderLockOrder, ensureAgentSessionRow, lockAgentSession, PROVIDER_LOCK_ORDER, providerLockOrderSql } from './agent-sessions.js';
 import { insertCommandRecord, readCommandRecord } from './command-scopes.js';
 import { lockAndCheckAgentAuthorization } from './agent-authorization.js';
+import { resolveThreadParentChatId } from './agent-permissions.js';
 import { attachmentChainTail, failoverWaiting, listSettledAttachmentWaits, markAttachmentWaitsHandled, moveAttachmentWaits, registerAttachmentWaits, type SettledAttachmentWait } from './agent-attachment-waits.js';
 import { routeKeyFor } from './pending-turn-repository.js';
 import { AgentWorkerRepository } from './agent-worker-repository.js';
@@ -17,10 +18,10 @@ import { AgentWorkerRepository } from './agent-worker-repository.js';
  * account, so UI jobs and UI sessions are stored with NULL account/chat columns (migration 040); schedule jobs are stored the
  * same way with source_type 'schedule' (migration 072) and are told apart by their source type, never by the NULL columns.
  */
-export type AgentQueueKey = WritableConversationKey | AgentRoomKey | AgentScheduleQueueKey | AgentTaskQueueKey | AgentWorkerQueueKey;
+export type AgentQueueKey = ReplyConversationKey | AgentRoomKey | AgentScheduleQueueKey | AgentTaskQueueKey | AgentWorkerQueueKey;
 
 /** A provider session key. Scheduled runs never have one: every run starts a new provider session. */
-export type SessionKey = (WritableConversationKey | AgentRoomKey) & {
+export type SessionKey = (ReplyConversationKey | AgentRoomKey) & {
   provider: AgentProvider;
   sourceType?: 'line' | 'ui';
 };
@@ -71,8 +72,10 @@ interface AgentJobBase {
   retryOfJobId?: string | null;
   /** True for a group free-mode job (agent_jobs.free_mode). Absent otherwise. */
   freeMode?: boolean;
+  /** True when the provider came from a one-off `/agent <provider> <text>` prefix (agent_jobs.provider_pinned). Absent otherwise. */
+  providerPinned?: boolean;
 }
-export type AgentJob = AgentJobBase & ({ sourceType: 'line' } & WritableConversationKey | { sourceType: 'ui' } & AgentRoomKey | { sourceType: 'schedule' } & AgentScheduleQueueKey | { sourceType: 'task' } & AgentTaskQueueKey | { sourceType: 'worker' } & AgentWorkerQueueKey);
+export type AgentJob = AgentJobBase & ({ sourceType: 'line' } & ReplyConversationKey | { sourceType: 'ui' } & AgentRoomKey | { sourceType: 'schedule' } & AgentScheduleQueueKey | { sourceType: 'task' } & AgentTaskQueueKey | { sourceType: 'worker' } & AgentWorkerQueueKey);
 
 export type AgentJobStatusProjection = {
   jobId: string;
@@ -81,24 +84,24 @@ export type AgentJobStatusProjection = {
   revision: string;
   /** True for a group free-mode job (agent_jobs.free_mode). Absent otherwise. */
   freeMode?: boolean;
-} & ({ sourceType: 'line' } & WritableConversationKey | { sourceType: 'ui' } & AgentRoomKey | { sourceType: 'schedule' } & AgentScheduleQueueKey | { sourceType: 'task' } & AgentTaskQueueKey | { sourceType: 'worker' } & AgentWorkerQueueKey);
+} & ({ sourceType: 'line' } & ReplyConversationKey | { sourceType: 'ui' } & AgentRoomKey | { sourceType: 'schedule' } & AgentScheduleQueueKey | { sourceType: 'task' } & AgentTaskQueueKey | { sourceType: 'worker' } & AgentWorkerQueueKey);
 
 interface JobRow {
-  job_id: string; account_id: string | null; chat_type: WritableConversationKey['chatType'] | null; chat_id: string | null;
+  job_id: string; account_id: string | null; chat_type: ReplyConversationKey['chatType'] | null; chat_id: string | null;
   provider: AgentProvider; prompt: string; workspace_path: string; generation: number;
   status: AgentJob['status']; source_type: AgentJobSourceType; source_message_id: string | null;
   source_request_id: string | null; creation_epoch: string | null; attachments?: AgentStoredAttachment[] | null; task_id?: string | null;
-  turn_id?: string | null; retry_of_job_id?: string | null; free_mode?: boolean;
+  turn_id?: string | null; retry_of_job_id?: string | null; free_mode?: boolean; provider_pinned?: boolean;
 }
 
 interface StatusProjectionRow {
-  job_id: string; account_id: string | null; chat_type: WritableConversationKey['chatType'] | null; chat_id: string | null;
+  job_id: string; account_id: string | null; chat_type: ReplyConversationKey['chatType'] | null; chat_id: string | null;
   source_type: AgentJobSourceType; source_message_id: string | null; status: AgentJob['status']; revision: string; free_mode?: boolean;
 }
 
 /** The job's owner key: the chat for LINE jobs, the shared room for UI jobs (migration 040 CHECK keeps these in step). */
-function jobOwner(row: { source_type: AgentJobSourceType; account_id: string | null; chat_type: WritableConversationKey['chatType'] | null; chat_id: string | null }):
-  { sourceType: 'line' } & WritableConversationKey | { sourceType: 'ui' } & AgentRoomKey | { sourceType: 'schedule' } & AgentScheduleQueueKey | { sourceType: 'task' } & AgentTaskQueueKey | { sourceType: 'worker' } & AgentWorkerQueueKey {
+function jobOwner(row: { source_type: AgentJobSourceType; account_id: string | null; chat_type: ReplyConversationKey['chatType'] | null; chat_id: string | null }):
+  { sourceType: 'line' } & ReplyConversationKey | { sourceType: 'ui' } & AgentRoomKey | { sourceType: 'schedule' } & AgentScheduleQueueKey | { sourceType: 'task' } & AgentTaskQueueKey | { sourceType: 'worker' } & AgentWorkerQueueKey {
   if (row.source_type === 'schedule') return { sourceType: 'schedule', ...AGENT_SCHEDULE_QUEUE_KEY };
   if (row.source_type === 'task') return { sourceType: 'task', ...AGENT_TASK_QUEUE_KEY };
   // A worker job has its own queue and never maps to the UI room.
@@ -170,6 +173,7 @@ function toAgentJob(row: JobRow): AgentJob {
     taskId: row.task_id ?? null,
     ...(row.turn_id ? { turnId: row.turn_id } : {}), ...(row.retry_of_job_id ? { retryOfJobId: row.retry_of_job_id } : {}),
     ...(row.free_mode === true ? { freeMode: true } : {}),
+    ...(row.provider_pinned === true ? { providerPinned: true } : {}),
     ...(row.attachments && row.attachments.length > 0 ? { attachments: row.attachments } : {}) };
 }
 
@@ -209,7 +213,7 @@ export interface UiJobRequest {
 export const FREE_MODE_NO_REPLY = '[[NO_REPLY]]';
 
 const jobColumns = `job_id, account_id, chat_type, chat_id, provider, prompt, workspace_path, generation, status,
-  source_type, source_message_id, source_request_id, creation_epoch, attachments, task_id, turn_id, retry_of_job_id, free_mode`;
+  source_type, source_message_id, source_request_id, creation_epoch, attachments, task_id, turn_id, retry_of_job_id, free_mode, provider_pinned`;
 
 /**
  * How long a failed PROVIDER_RATE_LIMITED job counts as waiting for its retry timer (the rate-limit retry of 3 minutes plus a margin). The Turn end
@@ -285,7 +289,7 @@ export async function findSharedAdminChat(queryable: Queryable): Promise<SharedA
   return row ? { accountId: row.account_id, adminMid: row.admin_mid } : null;
 }
 
-const adminChatQueueKey = (chat: SharedAdminChat): WritableConversationKey => ({ accountId: chat.accountId, chatType: 'direct', chatId: chat.adminMid });
+const adminChatQueueKey = (chat: SharedAdminChat): ReplyConversationKey => ({ accountId: chat.accountId, chatType: 'direct', chatId: chat.adminMid });
 
 /** The provider session a room job reads and writes: the shared admin-direct LINE session, or the room's own UI session. */
 export interface RoomSessionTarget {
@@ -391,7 +395,7 @@ export interface DeliverySegment {
   lineMessageId: string | null;
 }
 
-export interface ClaimedLineDelivery extends DeliverySegment, WritableConversationKey {
+export interface ClaimedLineDelivery extends DeliverySegment, ReplyConversationKey {
   controlEpoch: number;
 }
 
@@ -537,7 +541,7 @@ export class AgentRepository {
       const row = (await this.pool.query<{ title: string | null }>(
         'SELECT title FROM conversations WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3', [job.accountId, job.chatType, job.chatId])).rows[0];
       // The asker's name is for group and room jobs only, where the Agent may need it to @-mention the person.
-      const askerName = job.jobId && (job.chatType === 'group' || job.chatType === 'room')
+      const askerName = job.jobId && (job.chatType === 'group' || job.chatType === 'room' || job.chatType === 'community' || job.chatType === 'thread')
         ? (await this.pool.query<{ name: string | null }>(
           `SELECT ${MEMBER_DISPLAY_NAME_SQL} AS name
            FROM agent_jobs j JOIN conversation_members cm ON cm.account_id = j.account_id AND cm.chat_type = j.chat_type
@@ -553,11 +557,36 @@ export class AgentRepository {
 
   /**
    * Group or room members the Agent may mention, named exactly as the free-mode history shows them (contact nickname, contact
-   * name, then the member row name), and the Agent account's own MID. Members without any name are left out.
+   * name, then the member row name), and the Agent account's own MID. Members without any name are left out. In a community the
+   * own MID is the own member MID (p...) of that community (community_own_members, found by conversations.native_metadata.communityId),
+   * never the Talk own MID.
    */
+  /** The community chat (m...) that holds a thread, or null when the thread is unknown. A thread send needs it. */
+  async resolveThreadParent(accountId: string, threadChatId: string): Promise<string | null> {
+    return resolveThreadParentChatId(this.pool, accountId, threadChatId);
+  }
+
   async listMentionCandidates(accountId: string, chatType: string, chatId: string): Promise<ChatMentionCandidates> {
+    if (chatType !== 'thread') return this.mentionRows(accountId, chatType, chatId);
+    // A thread: the members of its community chat and the senders seen in the thread, with the own member of that community.
+    // A thread without a stored parent has no candidates and no own member.
+    const parent = await resolveThreadParentChatId(this.pool, accountId, chatId);
+    if (parent === null) return { members: [], selfMid: null };
+    const community = await this.mentionRows(accountId, 'community', parent);
+    const inThread = await this.mentionRows(accountId, 'thread', chatId);
+    const members = new Map(community.members.map((member) => [member.mid, member]));
+    for (const member of inThread.members) if (!members.has(member.mid)) members.set(member.mid, member);
+    return { members: [...members.values()].filter((member) => member.mid !== community.selfMid), selfMid: community.selfMid };
+  }
+
+  private async mentionRows(accountId: string, chatType: string, chatId: string): Promise<ChatMentionCandidates> {
     const result = await this.pool.query<{ mid: string; name: string | null; own_mid: string | null }>(
-      `SELECT cm.member_id AS mid, ${MEMBER_DISPLAY_NAME_SQL} AS name, la.own_mid
+      `SELECT cm.member_id AS mid, ${MEMBER_DISPLAY_NAME_SQL} AS name,
+         CASE WHEN $2 = 'community' THEN (
+           SELECT o.own_member_mid FROM conversations oc
+           JOIN community_own_members o ON o.account_id = oc.account_id AND o.square_mid = oc.native_metadata->>'communityId'
+           WHERE oc.account_id = la.account_id AND oc.chat_type = $2 AND oc.chat_id = $3)
+         ELSE la.own_mid END AS own_mid
        FROM line_accounts la
        LEFT JOIN conversation_members cm ON cm.account_id = la.account_id AND cm.chat_type = $2 AND cm.chat_id = $3
        LEFT JOIN line_contacts lc ON lc.account_id = cm.account_id AND lc.mid = cm.member_id
@@ -655,7 +684,7 @@ export class AgentRepository {
     return { disposition: inserted.rowCount ? 'inserted' : 'duplicate', jobId: existing.job_id };
   }
 
-  async lookupSession(key: (WritableConversationKey | AgentRoomKey) & { provider: AgentProvider; sourceType?: 'line' | 'ui'; workspacePath: string }): Promise<{ externalSessionId: string; generation: number } | null> {
+  async lookupSession(key: (ReplyConversationKey | AgentRoomKey) & { provider: AgentProvider; sourceType?: 'line' | 'ui'; workspacePath: string }): Promise<{ externalSessionId: string; generation: number } | null> {
     const result = key.accountId === null
       ? await this.pool.query<{ external_session_id: string; generation: number }>(
         "SELECT external_session_id, generation FROM agent_sessions WHERE provider = $1 AND source_type = 'ui' AND external_session_id IS NOT NULL AND workspace_path = $2",
@@ -968,7 +997,7 @@ export class AgentRepository {
       // The origin is read without a lock first (it names the owner, provider and source); the job row lock comes last and the status is read again
       // under it. A shared room job takes the room queue lock and then the shared admin chat queue lock (the order of the room claim), so a `/new`
       // of that chat, which holds the chat queue lock and the provider session row and then waits for the job row, cannot cycle with this call.
-      const peek = (await client.query<{ source_type: AgentJobSourceType; account_id: string | null; chat_type: WritableConversationKey['chatType'] | null; chat_id: string | null;
+      const peek = (await client.query<{ source_type: AgentJobSourceType; account_id: string | null; chat_type: ReplyConversationKey['chatType'] | null; chat_id: string | null;
         provider: AgentProvider; account_source_id: string | null }>(
         'SELECT source_type, account_id, chat_type, chat_id, provider, account_source_id FROM agent_jobs WHERE job_id = $1', [input.originJobId])).rows[0];
       if (!peek) { await client.query('ROLLBACK'); return null; }
@@ -991,7 +1020,7 @@ export class AgentRepository {
       let generation: number | undefined;
       if (peek.source_type === 'line' || peek.source_type === 'ui') {
         const sessionKey: SessionKey = peek.source_type === 'line'
-          ? { ...(owner as WritableConversationKey), provider: peek.provider, sourceType: 'line' }
+          ? { ...(owner as ReplyConversationKey), provider: peek.provider, sourceType: 'line' }
           : (await resolveRoomSessionTarget(client, peek.provider)).key;
         await ensureSessionRow(client, sessionKey);
         const where = sessionRowWhere(sessionKey, 1);
@@ -1001,9 +1030,10 @@ export class AgentRepository {
         source_request_id: string | null; source_sender_id: string | null; creation_epoch: string | null; workspace_path: string; attachments: AgentStoredAttachment[] | null;
         free_mode: boolean; mcp_account_scope: string[] | null; account_source_id: string | null; direct_friend_grant_id: string | null;
         direct_friend_grant_version: string | null; room_agent_grant_id: string | null; room_agent_grant_version: string | null; task_id: string | null;
-        turn_id: string | null }>(
+        turn_id: string | null; provider_pinned: boolean }>(
         `SELECT job_id, provider, status, source_message_id, source_request_id, source_sender_id, creation_epoch, workspace_path, attachments,
-           free_mode, mcp_account_scope, account_source_id, direct_friend_grant_id, direct_friend_grant_version, room_agent_grant_id, room_agent_grant_version, task_id, turn_id
+           free_mode, mcp_account_scope, account_source_id, direct_friend_grant_id, direct_friend_grant_version, room_agent_grant_id, room_agent_grant_version, task_id, turn_id,
+           provider_pinned
          FROM agent_jobs WHERE job_id = $1 FOR UPDATE`, [input.originJobId])).rows[0];
       // The kinds 'attachment' (file follow-up) and 'worker' (worker report) follow the same rules: the end of a chain with an output.
       const chained = input.kind !== undefined;
@@ -1031,10 +1061,10 @@ export class AgentRepository {
             || authority.worker_binding_epoch === null || Number(authority.worker_binding_epoch) !== controlEpoch))) {
           await client.query('ROLLBACK'); return null;
         }
-        if (origin.direct_friend_grant_id && peek.chat_type === 'community') {
-          // A community job holds the id and version of a community_member_grants row, not of a whitelist grant.
+        if (origin.direct_friend_grant_id && (peek.chat_type === 'community' || peek.chat_type === 'thread')) {
+          // A community or thread job holds the id and version of a community_member_grants row, not of a whitelist grant.
           const stillGranted = origin.source_sender_id !== null && origin.direct_friend_grant_version !== null && peek.chat_id !== null
-            && await lockAndCheckAgentAuthorization(client, peek.account_id, 'community', peek.chat_id, origin.source_sender_id,
+            && await lockAndCheckAgentAuthorization(client, peek.account_id, peek.chat_type, peek.chat_id, origin.source_sender_id,
               { directGrantId: origin.direct_friend_grant_id, directGrantVersion: Number(origin.direct_friend_grant_version) });
           if (!stillGranted) { await client.query('ROLLBACK'); return null; }
         } else if (origin.direct_friend_grant_id) {
@@ -1056,13 +1086,13 @@ export class AgentRepository {
       const inserted = await client.query<StatusProjectionRow>(
         `INSERT INTO agent_jobs (job_id, account_id, chat_type, chat_id, provider, source_type, source_message_id, source_request_id, prompt,
            workspace_path, generation, status, creation_epoch, attachments, source_sender_id, direct_friend_grant_id, direct_friend_grant_version,
-           room_agent_grant_id, room_agent_grant_version, free_mode, retry_of_job_id, mcp_account_scope, account_source_id, task_id, turn_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'queued', $12, $13::jsonb, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+           room_agent_grant_id, room_agent_grant_version, free_mode, retry_of_job_id, mcp_account_scope, account_source_id, task_id, turn_id, provider_pinned)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'queued', $12, $13::jsonb, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
          RETURNING ${statusProjectionColumns}`,
         [newJobId, peek.account_id, peek.chat_type, peek.chat_id, origin.provider, peek.source_type, origin.source_message_id, requestId, input.prompt,
           origin.workspace_path, generation ?? 0, origin.creation_epoch, JSON.stringify(origin.attachments ?? []), origin.source_sender_id,
           origin.direct_friend_grant_id, origin.direct_friend_grant_version, origin.room_agent_grant_id, origin.room_agent_grant_version,
-          origin.free_mode, input.originJobId, origin.mcp_account_scope, origin.account_source_id, origin.task_id, origin.turn_id]);
+          origin.free_mode, input.originJobId, origin.mcp_account_scope, origin.account_source_id, origin.task_id, origin.turn_id, origin.provider_pinned]);
       if (input.attachmentWaits) {
         // The wait rows and the new job are one unit: a row that another caller handled meanwhile means no job.
         const ids = [...new Set(input.attachmentWaits.attachmentIds)];
@@ -1112,7 +1142,7 @@ export class AgentRepository {
         : await this.pool.query(
           `UPDATE agent_sessions SET external_session_id = NULL, updated_at = now()
            WHERE ${agentSessionWhere(1)} AND generation = $6 AND external_session_id = $7`,
-          [...agentSessionParams({ ...(key as WritableConversationKey & { provider: AgentProvider; sourceType?: 'line' | 'ui' }), accountId }), generation, expectedExternalSessionId],
+          [...agentSessionParams({ ...(key as ReplyConversationKey & { provider: AgentProvider; sourceType?: 'line' | 'ui' }), accountId }), generation, expectedExternalSessionId],
         );
     return (result.rowCount ?? 0) > 0;
   }
@@ -1266,7 +1296,7 @@ export class AgentRepository {
    * A retry (the route is marked) cancels and raises nothing: `already_applied` returns the recorded jobs, which the caller only stops physically.
    * `stale`: the route is not a current `/new` of this chat.
    */
-  async resetConversationForMessage(key: WritableConversationKey, messageId: string): Promise<{ result: 'applied' | 'already_applied' | 'stale'; cancelledJobIds: string[]; cancelledJobs: AgentJobStatusProjection[];
+  async resetConversationForMessage(key: ReplyConversationKey, messageId: string): Promise<{ result: 'applied' | 'already_applied' | 'stale'; cancelledJobIds: string[]; cancelledJobs: AgentJobStatusProjection[];
     /** True when the jobs are recorded with an applied command. False for a command from before the upgrade: the caller stops no resident process then. */
     recorded: boolean }> {
     const client = await this.pool.connect();
@@ -1488,6 +1518,7 @@ export class AgentRepository {
          AND f.source_type = 'line' AND f.free_mode = false
          AND f.account_id = lead.account_id AND f.chat_type = lead.chat_type AND f.chat_id = lead.chat_id
          AND f.provider = lead.provider AND f.generation = lead.generation
+         AND (NOT f.provider_pinned OR lead.provider_pinned)
          AND f.creation_epoch IS NOT DISTINCT FROM lead.creation_epoch
          AND f.source_sender_id = lead.source_sender_id
          AND f.created_at > lead.created_at AND f.queue_position > lead.queue_position
@@ -1536,7 +1567,7 @@ export class AgentRepository {
   }
 
   async listQueuedConversations(limit = 256): Promise<AgentQueueKey[]> {
-    const result = await this.pool.query<{ account_id: string | null; chat_type: WritableConversationKey['chatType'] | 'schedule' | 'task' | 'worker' | null; chat_id: string | null }>(
+    const result = await this.pool.query<{ account_id: string | null; chat_type: ReplyConversationKey['chatType'] | 'schedule' | 'task' | 'worker' | null; chat_id: string | null }>(
       queuedConversationDiscoverySql, [Math.max(1, Math.min(256, Math.floor(limit)))],
     );
     return result.rows.map((row): AgentQueueKey => {
@@ -1548,7 +1579,7 @@ export class AgentRepository {
   }
 
   /** True when the chat has a queued LINE job that is not folded into another job (a free-mode job does not count). Read only. */
-  async hasQueuedLineJobs(key: WritableConversationKey): Promise<boolean> {
+  async hasQueuedLineJobs(key: ReplyConversationKey): Promise<boolean> {
     const result = await this.pool.query<{ found: boolean }>(
       `SELECT EXISTS (SELECT 1 FROM agent_jobs
         WHERE account_id = $1 AND chat_type = $2 AND chat_id = $3 AND source_type = 'line'
@@ -1670,7 +1701,7 @@ export class AgentRepository {
     return job?.sourceType === queueKeySourceType(key) && job.accountId === key.accountId && (job.sourceType === 'schedule' || job.sourceType === 'task' || job.sourceType === 'worker' || job.chatType === key.chatType) && job.chatId === key.chatId ? job : null;
   }
 
-  async listLineJobStatus(key: WritableConversationKey, messageIds: readonly string[]): Promise<AgentJobStatusProjection[]> {
+  async listLineJobStatus(key: ReplyConversationKey, messageIds: readonly string[]): Promise<AgentJobStatusProjection[]> {
     if (messageIds.length > 225) throw new Error('Agent status lookup exceeds 225 message IDs');
     if (messageIds.length === 0) return [];
     const acquire = this.pool.connect();
@@ -1767,7 +1798,7 @@ export class AgentRepository {
    * It counts the rerun in restart_rerun_count. Returns true when the job is queued again.
    */
   async rerunInterruptedTurnJob(client: PoolClient, jobId: string, effectTools: readonly string[]): Promise<boolean> {
-    const job = (await client.query<{ account_id: string | null; chat_type: WritableConversationKey['chatType'] | null; chat_id: string | null;
+    const job = (await client.query<{ account_id: string | null; chat_type: ReplyConversationKey['chatType'] | null; chat_id: string | null;
       source_type: AgentJobSourceType; status: AgentJob['status']; turn_id: string | null; restart_rerun_count: number }>(
       'SELECT account_id, chat_type, chat_id, source_type, status, turn_id, restart_rerun_count FROM agent_jobs WHERE job_id = $1 FOR UPDATE', [jobId])).rows[0];
     if (!job || job.status !== 'interrupted' || job.source_type !== 'line' || !job.turn_id || job.restart_rerun_count > 0
@@ -1873,7 +1904,7 @@ export class AgentRepository {
    * in the order. A retry of an applied command returns the recorded job ids with `replay`; it cancels nothing, and the caller stops those jobs
    * physically and acknowledges. A direct chat with a Session is applied by ConversationService.stop.
    */
-  async applyChatStop(key: WritableConversationKey, messageId: string): Promise<{ jobIds: string[]; replay: boolean }> {
+  async applyChatStop(key: ReplyConversationKey, messageId: string): Promise<{ jobIds: string[]; replay: boolean }> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -1993,7 +2024,7 @@ export class AgentRepository {
    * Cancels all open workers of a LINE chat and their worker jobs in one transaction (queue lock of the chat first), with no other job change.
    * The UI stop of a job that the Session rules did not accept uses it. Returns the worker job projections that this call cancelled.
    */
-  async cancelWorkersOfChat(key: WritableConversationKey): Promise<AgentJobStatusProjection[]> {
+  async cancelWorkersOfChat(key: ReplyConversationKey): Promise<AgentJobStatusProjection[]> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -2009,7 +2040,7 @@ export class AgentRepository {
    * Cancels ONE open worker of a LINE chat and its worker job in one transaction (queue lock of the chat first). The worker row gets no report.
    * `cancelled` is false when the worker is not open or belongs to another chat. `jobs` are the worker job projections that this call cancelled.
    */
-  async cancelWorker(key: WritableConversationKey, workerId: string): Promise<{ cancelled: boolean; jobs: AgentJobStatusProjection[] }> {
+  async cancelWorker(key: ReplyConversationKey, workerId: string): Promise<{ cancelled: boolean; jobs: AgentJobStatusProjection[] }> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -2028,7 +2059,7 @@ export class AgentRepository {
    * of the workers get no report. The caller owns the transaction and holds the queue lock of the chat, so a start_worker insert cannot pass it.
    * Returns the projections of the worker jobs that this call cancelled (the physical stop uses them).
    */
-  private async cancelChatWorkers(db: Pool | PoolClient, key: { accountId: string; chatType: WritableConversationKey['chatType']; chatId: string }): Promise<AgentJobStatusProjection[]> {
+  private async cancelChatWorkers(db: Pool | PoolClient, key: { accountId: string; chatType: ReplyConversationKey['chatType']; chatId: string }): Promise<AgentJobStatusProjection[]> {
     const workers = await new AgentWorkerRepository(this.pool).cancelOpenByChat(db, key);
     const jobIds = workers.flatMap((worker) => worker.jobId === null ? [] : [worker.jobId]);
     if (jobIds.length === 0) return [];
@@ -2121,7 +2152,7 @@ export class AgentRepository {
         return false;
       }
       const job = await client.query<{
-        account_id: string; chat_type: WritableConversationKey['chatType']; chat_id: string; creation_epoch: string; source_type: 'line' | 'ui'; status: AgentJob['status'];
+        account_id: string; chat_type: ReplyConversationKey['chatType']; chat_id: string; creation_epoch: string; source_type: 'line' | 'ui'; status: AgentJob['status'];
       }>(
         `SELECT j.account_id, j.chat_type, j.chat_id, j.creation_epoch, j.source_type, j.status
          FROM agent_jobs j JOIN line_accounts a ON a.account_id = j.account_id JOIN account_control c ON c.singleton = true
@@ -2170,7 +2201,7 @@ export class AgentRepository {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const job = await client.query<{ account_id: string; chat_type: WritableConversationKey['chatType']; chat_id: string; creation_epoch: string; free_mode: boolean; source_type: string; status: string }>(
+      const job = await client.query<{ account_id: string; chat_type: ReplyConversationKey['chatType']; chat_id: string; creation_epoch: string; free_mode: boolean; source_type: string; status: string }>(
         `SELECT account_id, chat_type, chat_id, creation_epoch, free_mode, source_type, status FROM agent_jobs WHERE job_id = $1 FOR UPDATE`,
         [anchorJobId],
       );
@@ -2244,7 +2275,7 @@ export class AgentRepository {
         await client.query('COMMIT');
         return null;
       }
-      const result = await client.query<DeliveryRow & { account_id: string; chat_type: WritableConversationKey['chatType']; chat_id: string; creation_epoch: string }>(
+      const result = await client.query<DeliveryRow & { account_id: string; chat_type: ReplyConversationKey['chatType']; chat_id: string; creation_epoch: string }>(
         `UPDATE agent_deliveries d SET status = 'sending', updated_at = now()
          FROM agent_jobs j, line_accounts a, account_control c
          WHERE d.job_id = $1 AND d.part_index = $2 AND d.status = 'pending'

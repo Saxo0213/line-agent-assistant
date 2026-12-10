@@ -76,6 +76,26 @@ describe('native LINE destination type binding', () => {
     expect(legacy.message.chunks).toEqual(['ABCD', new Uint8Array([1])]);
   });
 
+  describe('community', () => {
+    const chatId = `m${'e'.repeat(32)}`;
+    const member = `p${'f'.repeat(32)}`;
+    const community: AttachmentDownloadIdentity = { accountId: 'a', chatType: 'community', chatId,
+      ownMid: '', messageId: '9', kind: 'file', externalAttachmentId: '9' };
+    const plain = { id: '9', from: member, to: chatId, toType: 4, contentType: 14, contentMetadata: { FILE_SIZE: '3' } };
+    it.each([4, 'SQUARE_CHAT'])('accepts a plain community file with toType %s and no u... own MID', (toType) => {
+      const parsed = validateAttachmentMessage({ ...plain, toType } as never, community, 1024);
+      expect(parsed.encrypted).toBe(false);
+      expect(parsed.oid).toBe('9');
+    });
+    it.each([
+      ['wrong toType', { toType: 0 }], ['no toType', { toType: undefined }], ['Talk sender', { from: `u${'a'.repeat(32)}` }],
+      ['other chat', { to: `m${'1'.repeat(32)}` }], ['DOWNLOAD_URL', { contentMetadata: { DOWNLOAD_URL: 'https://example.invalid/x' } }],
+      ['encrypted', { contentMetadata: { OID: 'OID_123', SID: 'emf' }, chunks: [{ encoding: 'base64', data: 'AQ==' }] }],
+    ])('refuses a community message with %s', (_name, change) => {
+      expect(() => validateAttachmentMessage({ ...plain, ...change } as never, community, 1024)).toThrow();
+    });
+  });
+
   it('counts legacy string chunks by UTF-8 bytes and rejects empty, oversized, and invalid mixed chunks', () => {
     const valid = { ...base, from: peerMid, to: ownMid, toType: 0 };
     expect(() => validateAttachmentMessage({ ...valid, chunks: ['鍵'.repeat(13)] } as never, direct, 4)).toThrow();

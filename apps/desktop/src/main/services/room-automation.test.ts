@@ -46,6 +46,14 @@ describe('room auto-reply', () => {
     expect(sent[0]).toMatchObject({ chatType: 'room', chatId: 'any-room', text: 'fallback' });
   });
 
+  it('replies in a community like in a group, and never in a direct chat', async () => {
+    const chatId = `m${'1'.repeat(32)}`;
+    await service.respond({ accountId, chatType: 'community', chatId, messageId: 'community-source' } as InboundEnvelope, 'hello there');
+    await service.respond({ accountId, chatType: 'direct', chatId: 'u-direct', messageId: 'direct-source' } as InboundEnvelope, 'hello there');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ chatType: 'community', chatId, text: 'Exact reply' });
+  });
+
   it('does not send a fixed reply when no account session is active', async () => {
     active = false;
     const envelope = { accountId, chatType: 'group', chatId: 'offline-room', messageId: 'offline-source' } as InboundEnvelope;

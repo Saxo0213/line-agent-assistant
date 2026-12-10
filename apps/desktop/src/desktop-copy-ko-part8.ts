@@ -88,6 +88,7 @@ export const KOREAN_DESKTOP_COPY_PART8 = {
   loadingSystemRecords: '시스템 기록 불러오는 중…',
   someRecordsAreTemporarilyUnavailable: '일부 기록을 일시적으로 사용할 수 없습니다.',
   video: '동영상',
+  externalVideoOfficialOnly: '공식 LINE에서만 재생할 수 있음',
   voice: '음성',
   file730: '파일',
   retrying: '다시 시도 중',

@@ -149,8 +149,8 @@ export class AgentJobEnvironmentService implements AgentJobEnvironment {
     const prepared = await this.prepareWorkspace(jobId, topLayer, resolved);
     const plan: AgentJobPlan = prepared.ok
       ? { ...prepared, requester: extensionsEligible(resolved.policy) ? 'admin' : 'member',
-        // Only a group or room job has the 「本輪發話者」 block.
-        ...(resolved.policy && (resolved.policy.chatType === 'group' || resolved.policy.chatType === 'room')
+        // Only a group, room, community or thread job has the 「本輪發話者」 block.
+        ...(resolved.policy && (resolved.policy.chatType === 'group' || resolved.policy.chatType === 'room' || resolved.policy.chatType === 'community' || resolved.policy.chatType === 'thread')
           ? { speaker: speakerCapabilities(resolved.policy, prepared.tools) } : {}) }
       : prepared;
     if (!plan.ok || !this.dependencies.resolveExtensions) return plan;

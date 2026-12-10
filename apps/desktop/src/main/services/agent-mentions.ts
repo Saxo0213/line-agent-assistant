@@ -3,7 +3,10 @@ import { OUTGOING_MENTIONS_MAX, type OutgoingMention } from '@line-agent/contrac
 /** A chat member the Agent may mention. `name` is the display name shown in the chat history (contact nickname, contact name, member name). */
 export interface MentionCandidate { mid: string; name: string }
 
-const USER_MID = /^u[0-9a-fA-F]{32}$/;
+/** A Talk user MID (u) for a Talk chat, a Square community member MID (p) for a community. */
+const TALK_MID = /^u[0-9a-fA-F]{32}$/;
+const COMMUNITY_MEMBER_MID = /^p[0-9a-fA-F]{32}$/;
+export const mentionMidPattern = (chatType: string): RegExp => chatType === 'community' || chatType === 'thread' ? COMMUNITY_MEMBER_MID : TALK_MID;
 const WORD_CHAR = /[A-Za-z0-9_]/;
 const FENCE = /(^|\n)```[^\n]*\n[\s\S]*?\n```(?=\n|$)/g;
 
@@ -24,8 +27,10 @@ function fencedRanges(text: string): Array<[number, number]> {
  * - An ASCII word character directly before `@` (an e-mail address) or directly after a name that ends in one (`@Amyx` for
  *   `Amy`) is not a mention. `@` inside fenced code blocks is ignored.
  */
-export function resolveAgentMentions(text: string, candidates: readonly MentionCandidate[], selfMid: string | null = null): OutgoingMention[] {
+export function resolveAgentMentions(text: string, candidates: readonly MentionCandidate[], selfMid: string | null = null,
+  chatType = 'group'): OutgoingMention[] {
   if (!text.includes('@') || candidates.length === 0) return [];
+  const USER_MID = mentionMidPattern(chatType);
   // The Agent's own name takes part in the longest-match contest (as a name that is never mentioned), so "@Bot Helper"
   // is not turned into a mention of a member called "Bot" when the Agent is "Bot Helper".
   const members = new Map<string, { name: string; length: number; mids: Set<string>; self: boolean }>();

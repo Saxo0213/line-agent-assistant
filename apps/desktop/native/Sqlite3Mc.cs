@@ -1510,6 +1510,157 @@ internal sealed partial class Sqlite3Mc : IDisposable {
     } finally { ClearAuthorizer(); }
   }
 
+  internal const int MaxFingerprintRows = 300000;
+  internal const int MaxChangedRowsPerRead = 50;
+
+  /// <summary>One official row in the fingerprint period: its id, chat, time and a 64-bit FNV-1a digest of
+  /// _rev, _status, _contentType, length(_text) and _contentMetadata. The metadata is only hashed, never kept.</summary>
+  internal struct MessageFingerprint {
+    internal string Id; internal string ChatId; internal long CreatedTime; internal ulong Fingerprint;
+  }
+
+  const ulong FnvOffset = 14695981039346656037UL;
+  const ulong FnvPrime = 1099511628211UL;
+
+  static ulong FnvByte(ulong hash, byte value) { return (hash ^ value) * FnvPrime; }
+
+  ulong FnvColumn(IntPtr statement, int index, ulong hash, byte[] buffer) {
+    int type = columnType(statement, index);
+    hash = FnvByte(hash, (byte)type);
+    if (type == 1 || type == 2) {
+      long bits = type == 1 ? columnInt64(statement, index) : BitConverter.DoubleToInt64Bits(columnDouble(statement, index));
+      for (int shift = 0; shift < 64; shift += 8) hash = FnvByte(hash, (byte)(bits >> shift));
+    } else if (type == 3 || type == 4) {
+      int length = columnBytes(statement, index);
+      IntPtr pointer = type == 3 ? columnText(statement, index) : columnBlob(statement, index);
+      if (length < 0 || (length > 0 && pointer == IntPtr.Zero)) throw new InvalidOperationException("DATABASE_READ_FAILED");
+      for (int offset = 0; offset < length; offset += buffer.Length) {
+        int count = Math.Min(buffer.Length, length - offset);
+        Marshal.Copy(IntPtr.Add(pointer, offset), buffer, 0, count);
+        for (int i = 0; i < count; i++) hash = FnvByte(hash, buffer[i]);
+      }
+    }
+    return FnvByte(hash, 0x1F);
+  }
+
+  internal const int MaxFingerprintChats = 20000;
+
+  /// <summary>Every _chat id (text ids only). Null when there are more than MaxFingerprintChats chats.</summary>
+  List<string> ReadFingerprintChatIds() {
+    SetReadAuthorizer(new Dictionary<string, string[]> { { "_chat", new string[] { "_id" } } });
+    try {
+      lastStage = "prepare";
+      IntPtr statement = PrepareStatement("SELECT _id FROM _chat WHERE typeof(_id)='text' ORDER BY _id COLLATE BINARY LIMIT 20001");
+      try {
+        List<string> ids = new List<string>();
+        int total = 0;
+        while (true) {
+          ThrowIfScanCancelled();
+          lastStage = "step";
+          int state = step(statement);
+          if (state == Done) break;
+          if (state != Row) {
+            if (scanProgressError != null) throw scanProgressError;
+            throw Failure("DATABASE_READ_FAILED", state);
+          }
+          if (++total > MaxFingerprintChats) return null;
+          int bytes = 0;
+          string id = Column(statement, 0, ref bytes, 4096) as string;
+          if (!String.IsNullOrEmpty(id) && id.Length <= 512) ids.Add(id);
+        }
+        return ids;
+      } finally { finalize(statement); }
+    } finally { ClearAuthorizer(); }
+  }
+
+  /// <summary>Reads one fingerprint per official row with _createdTime at or after sinceMs. It reads every _chat id and runs one
+  /// index seek per chat (_chatId = ? AND _createdTime >= ?) on the
+  /// _message__chatId__createdTime__contentType__status__hasUrlPreview__rev index, with one prepared statement. When it cannot
+  /// read (supported=false, an empty list), reason is "chat_cap" (more than MaxFingerprintChats chats), "row_cap" (more than
+  /// MaxFingerprintRows rows) or "schema_missing" (a column is missing). Other read failures throw.</summary>
+  internal List<MessageFingerprint> ReadMessageFingerprints(long sinceMs, out bool supported, out string reason) {
+    supported = false; reason = null;
+    List<MessageFingerprint> result = new List<MessageFingerprint>();
+    List<string> chatIds = ReadFingerprintChatIds();
+    if (chatIds == null) { reason = "chat_cap"; return result; }
+    if (chatIds.Count == 0) { supported = true; return result; }
+    SetReadAuthorizer(new Dictionary<string, string[]> { { "_message", new string[] { "_id", "_chatId", "_createdTime", "_rev", "_status", "_contentType", "_text", "_contentMetadata" } } });
+    try {
+      byte[] buffer = new byte[8192];
+      lastStage = "prepare";
+      IntPtr statement;
+      try {
+        statement = PrepareStatement("SELECT _id, _chatId, _createdTime, _rev, _status, _contentType, length(_text), _contentMetadata FROM _message WHERE _chatId = ? AND _createdTime >= ? AND _id IS NOT NULL");
+      } catch (InvalidOperationException error) {
+        if (!IsPrepareSchemaMiss(error)) throw;
+        reason = "schema_missing";
+        return new List<MessageFingerprint>();
+      }
+      try {
+        foreach (string chat in chatIds) {
+          lastStage = "reset"; reset(statement);
+          lastStage = "bind"; Bind(statement, 1, chat); Bind(statement, 2, sinceMs);
+          while (true) {
+            ThrowIfScanCancelled();
+            lastStage = "step";
+            int state = step(statement);
+            if (state == Done) break;
+            if (state != Row) {
+              if (scanProgressError != null) throw scanProgressError;
+              throw Failure("DATABASE_READ_FAILED", state);
+            }
+            if (result.Count >= MaxFingerprintRows) { reason = "row_cap"; return new List<MessageFingerprint>(); }
+            if (columnType(statement, 0) != 3 || columnType(statement, 1) != 3 || columnType(statement, 2) != 1) continue;
+            int bytes = 0;
+            string id = Column(statement, 0, ref bytes, 4096) as string, chatId = Column(statement, 1, ref bytes, 8192) as string;
+            if (String.IsNullOrEmpty(id) || id.Length > 512 || String.IsNullOrEmpty(chatId) || chatId.Length > 512) continue;
+            ulong hash = FnvOffset;
+            for (int column = 1; column <= 7; column++) hash = FnvColumn(statement, column, hash, buffer);
+            result.Add(new MessageFingerprint { Id = id, ChatId = chatId, CreatedTime = columnInt64(statement, 2), Fingerprint = hash });
+          }
+        }
+      } finally { finalize(statement); }
+      FlushScanProgress();
+      if (scanProgressError != null) throw scanProgressError;
+      supported = true;
+      return result;
+    } finally { ClearAuthorizer(); }
+  }
+
+  /// <summary>Reads full _message rows by id (at most 50), serialized like the account tail.</summary>
+  internal string[] ReadMessageRowsByIds(string[] ids) {
+    if (ids == null || ids.Length < 1 || ids.Length > MaxChangedRowsPerRead) throw new InvalidOperationException("SOURCE_TAIL_INVALID");
+    object[] values = new object[ids.Length + 1];
+    StringBuilder placeholders = new StringBuilder();
+    for (int i = 0; i < ids.Length; i++) {
+      if (String.IsNullOrEmpty(ids[i]) || ids[i].Length > 512) throw new InvalidOperationException("SOURCE_TAIL_INVALID");
+      placeholders.Append(i == 0 ? "?" : ",?"); values[i] = ids[i];
+    }
+    values[ids.Length] = (long)ids.Length;
+    SetReadAuthorizer(new Dictionary<string, string[]> { { "_message", NativeMessageColumnNames } });
+    try {
+      return ReadNativeMessageTailRows("SELECT * FROM _message WHERE _id IN (" + placeholders + ") ORDER BY _createdTime DESC, _id COLLATE BINARY DESC LIMIT ?", ids.Length, values);
+    } finally { ClearAuthorizer(); }
+  }
+
+  /// <summary>Lists (_createdTime, _id) of one chat for lowerExclusive &lt; _createdTime &lt;= upperInclusive, oldest first,
+  /// at most limit rows.</summary>
+  internal List<KeyValuePair<long, string>> ReadChatRangeKeys(string chatId, long lowerExclusive, long upperInclusive, int limit) {
+    List<KeyValuePair<long, string>> keys = new List<KeyValuePair<long, string>>();
+    if (String.IsNullOrEmpty(chatId) || chatId.Length > 512 || limit < 1 || limit > 5000) throw new InvalidOperationException("SOURCE_TAIL_INVALID");
+    SetReadAuthorizer(new Dictionary<string, string[]> { { "_message", new string[] { "_id", "_chatId", "_createdTime" } } });
+    try {
+      List<object[]> rows = QueryLimited("SELECT _createdTime, _id FROM _message WHERE _chatId = ? AND _createdTime > ? AND _createdTime <= ? AND _id IS NOT NULL ORDER BY _createdTime, _id COLLATE BINARY LIMIT ?",
+        2 * 1024 * 1024, chatId, lowerExclusive, upperInclusive, (long)limit);
+      foreach (object[] row in rows) {
+        string id = row.Length == 2 ? row[1] as string : null;
+        if (!(row[0] is long) || String.IsNullOrEmpty(id) || id.Length > 512) continue;
+        keys.Add(new KeyValuePair<long, string>((long)row[0], id));
+      }
+      return keys;
+    } finally { ClearAuthorizer(); }
+  }
+
   internal string[] ReadNativeCatalogPage(int pageNumber, string snapshotDigest, out bool hasMore, out string batchDigest) {
     hasMore = false; batchDigest = null;
     if (pageNumber < 1 || pageNumber > 10000 || String.IsNullOrEmpty(snapshotDigest) || snapshotDigest.Length != 64)
@@ -2499,7 +2650,7 @@ internal sealed partial class Sqlite3Mc : IDisposable {
       if (action == 19) return allowCatalogPragma && (Text(database) == "" || Text(database) == "main") && Text(arg1) == "table_info" &&
         String.Equals(Text(arg2), catalogPragmaTable, StringComparison.Ordinal) ? 0 : AuthorizerDeny;
       if (action == AuthorizerSelect) return 0;
-      if (action == AuthorizerFunction && (Text(arg2) == "instr" || Text(arg2) == "count" || Text(arg2) == "sum" || Text(arg2) == "typeof" || Text(arg2) == "substr" || Text(arg2) == "coalesce" || Text(arg2) == "case")) return 0;
+      if (action == AuthorizerFunction && (Text(arg2) == "instr" || Text(arg2) == "count" || Text(arg2) == "sum" || Text(arg2) == "typeof" || Text(arg2) == "length" || Text(arg2) == "substr" || Text(arg2) == "coalesce" || Text(arg2) == "case")) return 0;
       if (action == AuthorizerRead && Text(database) == "main") {
         string[] columns;
         Dictionary<string, string[]> allowed = readAuthorizerTables;

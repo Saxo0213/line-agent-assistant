@@ -1,10 +1,10 @@
-import {afterEach,beforeEach,describe,expect,it} from 'vitest';
-import {readFile} from 'node:fs/promises';
-import {join} from 'node:path';
+import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
+import {readdir,readFile} from 'node:fs/promises';
+import {basename,dirname,join} from 'node:path';
 import type {AgentEvent,AgentRunRequest} from '@line-agent/contracts';
 import {AcpError} from './acp/index.js';
 import type {AcpAgentInfo,AcpOpenSessionOptions,AcpPermissionRequest,AcpPromptOptions,AcpPromptResult,AcpStartOptions} from './acp/index.js';
-import {agyArguments,agyMcpServerName,agyPermissionOption,type AgyAcpClient} from './agy.js';
+import {agyArguments,agyCwdRoot,agyMcpServerName,agyPermissionOption,type AgyAcpClient} from './agy.js';
 import {agySteerPrompt} from './agy-resident.js';
 import {AgentCliBridge,type ResidentTurnOptions} from './index.js';
 import {LINEJS_MCP_TOOLS} from './mcp.js';
@@ -169,6 +169,56 @@ describe('Resident AGY',()=>{
     expect(bridge.residentInfos(()=>true)).toMatchObject([{turnsCompleted:2,capturedSessionId:'agy-session-1',currentJobId:undefined}]);
     await bridge.shutdown();
     expect(client.closed).toBeGreaterThan(0);
+  });
+  it('uses an empty run folder as the cwd for the whole session, names the work folder in the system prompt, and removes the folder when the process closes',async()=>{
+    const cwdRoot=agyCwdRoot(geminiOf());
+    let during:string[]|undefined;
+    const client=new FakeClient({prompts:[async(options)=>{
+      during=await readdir(client.start$?.cwd as string);
+      options.onText?.('x');
+      return {stopReason:'end_turn',text:'x'};
+    }]});
+    const bridge=bridgeWith([client]);
+    await collect(bridge.runResident(agyRequest('job-1'),turnOf()));
+    const cwd=client.start$?.cwd as string;
+    expect(cwd).not.toBe(root);
+    expect(dirname(cwd)).toBe(cwdRoot);
+    expect(client.sessions[0]?.cwd).toBe(cwd);
+    expect(during).toEqual([]);
+    const append=(client.sessions[0]?.meta as {antigravity:{systemPrompt:{append:string}}}).antigravity.systemPrompt.append;
+    expect(append).toContain(`Your chat work folder is "${root}".`);
+    // The folder lives as long as the session: a second turn does not make a new one.
+    await collect(bridge.runResident(agyRequest('job-2'),turnOf()));
+    expect(client.starts).toBe(1);
+    expect(await readdir(cwdRoot)).toEqual([basename(cwd)]);
+    await bridge.shutdown();
+    await vi.waitFor(async()=>expect(await readdir(cwdRoot)).toEqual([]));
+    // A new process after an app restart gets a new folder, also for session/load.
+    const loaded=new FakeClient({loaded:true});
+    const other=bridgeWith([loaded]);
+    await collect(other.runResident(agyRequest('job-3',{resumeSessionId:'old-session'}),turnOf()));
+    expect(loaded.sessions[0]?.cwd).not.toBe(cwd);
+    expect(loaded.sessions[0]?.cwd).toBe(loaded.start$?.cwd);
+    await other.shutdown();
+  });
+  it('does not start the process when the job is cancelled while the run folder is made, and removes the folder',async()=>{
+    const client=new FakeClient();
+    let bridge:AgentCliBridge|undefined;
+    let next=0;
+    bridge=new AgentCliBridge({enabled:true,workspaceRoots:[root],resolver,agyHomeDirectory:geminiOf(),agyProtectedDirectories:[join(root,'secrets')],
+      validateResumeSession:async()=>({status:'valid'}),agyClientFactory:()=>{
+        // The factory runs just before the folder is made: the cancel arrives while `prepareAgyCwd` is awaited.
+        next+=1;
+        setImmediate(()=>void bridge?.cancel('job-1'));
+        return client;
+      }});
+    const events=await collect(bridge.runResident(agyRequest('job-1'),turnOf()));
+    expect(next).toBe(1);
+    expect(events.at(-1)).toEqual({type:'cancelled'});
+    expect(client.starts).toBe(0);
+    expect(bridge.hasResident(turnOf().key)).toBe(false);
+    await vi.waitFor(async()=>expect(await readdir(agyCwdRoot(geminiOf()))).toEqual([]));
+    await bridge.shutdown();
   });
   it('loads the stored session with session/load on a new process, and fails with RESUME_NOT_FOUND when it does not load',async()=>{
     const ok=new FakeClient({loaded:true});

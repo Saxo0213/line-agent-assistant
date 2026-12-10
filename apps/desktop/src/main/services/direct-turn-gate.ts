@@ -1,4 +1,4 @@
-import type { WritableConversationKey } from '@line-agent/contracts';
+import type { ReplyConversationKey } from '@line-agent/contracts';
 
 /**
  * Quiet window of a direct chat when Jev is unavailable: the turn starts when no new message came for this long.
@@ -32,9 +32,9 @@ export interface TurnMessage { messageId: string; kind: string; hasJob: boolean 
 
 export interface DirectTurnGateControl {
   /** A message of a direct chat came. The queued jobs of the chat stay held until the person finished the turn. */
-  submit(key: WritableConversationKey, message: TurnMessage): void;
+  submit(key: ReplyConversationKey, message: TurnMessage): void;
   /** Ends the hold of the chat now (a slash command is never held). */
-  flush(key: WritableConversationKey): void;
+  flush(key: ReplyConversationKey): void;
 }
 
 /** What the gate tells the judge. `silenceSeconds` is the time since the last message of the person. `recheck` is true for a question that no new message caused. */
@@ -47,21 +47,21 @@ export interface DirectTurnGateOptions {
 
 export interface DirectTurnGateDeps {
   /** Asks if the person finished the turn, with the recent messages of the chat (all held messages included) and the silence time. Never throws. */
-  judge(key: WritableConversationKey, context: TurnJudgeContext): Promise<TurnVerdict | TurnJudgment>;
+  judge(key: ReplyConversationKey, context: TurnJudgeContext): Promise<TurnVerdict | TurnJudgment>;
   /** Holds the start of the queued jobs of the chat. One `release` follows each `hold`. */
-  hold(key: WritableConversationKey): void;
+  hold(key: ReplyConversationKey): void;
   /** Ends the hold. `foldQueued` is true when the queued jobs of the turn must run as one job. `stalled` is true when the person stopped in the middle (the job gets one system line). `turnMessageIds` are the held messages that have no job, in message order. */
-  release(key: WritableConversationKey, options: { foldQueued: boolean; stalled?: boolean; turnMessageIds?: readonly string[] }): void;
+  release(key: ReplyConversationKey, options: { foldQueued: boolean; stalled?: boolean; turnMessageIds?: readonly string[] }): void;
   /** One line per verdict for the main-process log. It has no message text, no MID and no chat id. */
   log?(line: string): void;
   /** Called (before `release`) with the messages of the turn that ended. It must be quick: it runs before the jobs start. */
-  onTurn?(key: WritableConversationKey, messages: readonly TurnMessage[]): void;
+  onTurn?(key: ReplyConversationKey, messages: readonly TurnMessage[]): void;
   /** Called with an error of `judge` or `onTurn`. The gate goes on. */
   onError?(error: unknown): void;
 }
 
 interface TurnState {
-  key: WritableConversationKey;
+  key: ReplyConversationKey;
   messages: TurnMessage[];
   firstAt: number;
   /** The last verdict that was not discarded; cleared by a new message. */
@@ -79,7 +79,7 @@ interface TurnState {
   released: boolean;
 }
 
-const keyText = (key: WritableConversationKey): string => JSON.stringify([key.accountId, key.chatType, key.chatId]);
+const keyText = (key: ReplyConversationKey): string => JSON.stringify([key.accountId, key.chatType, key.chatId]);
 
 /**
  * Turn gate of the direct chat. Before a chat job of a direct chat starts, the gate decides that the person finished the turn.
@@ -96,9 +96,9 @@ export class DirectTurnGate implements DirectTurnGateControl {
   }
 
   /** True while the chat has a held turn. */
-  isHeld(key: WritableConversationKey): boolean { return this.turns.has(keyText(key)); }
+  isHeld(key: ReplyConversationKey): boolean { return this.turns.has(keyText(key)); }
 
-  submit(key: WritableConversationKey, message: TurnMessage): void {
+  submit(key: ReplyConversationKey, message: TurnMessage): void {
     const id = keyText(key);
     let turn = this.turns.get(id);
     if (!turn) {
@@ -120,7 +120,7 @@ export class DirectTurnGate implements DirectTurnGateControl {
     this.ask(turn, false);
   }
 
-  flush(key: WritableConversationKey): void {
+  flush(key: ReplyConversationKey): void {
     const turn = this.turns.get(keyText(key));
     if (turn) this.finish(turn, false, false);
   }

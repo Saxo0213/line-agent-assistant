@@ -75,7 +75,7 @@ export const isChatDownloadFolderToolName = (value: unknown): value is ChatDownl
 /** The chat that a download folder tool acts on. All fields absent: the chat of the job itself. */
 const chatDownloadFolderTargetShape = {
   accountId: z.string().min(1).max(256).optional(),
-  chatType: z.enum(['direct', 'group', 'room']).optional(),
+  chatType: z.enum(['direct', 'group', 'room', 'community']).optional(),
   chatId: z.string().min(1).max(256).optional(),
 };
 const hasValidChatTarget = (value: { accountId?: string | undefined; chatType?: string | undefined; chatId?: string | undefined }) =>

@@ -143,6 +143,28 @@ database('todo repository', () => {
     expect(await capture('agent', 'm1')).toBe(1);
   });
 
+  it('a community has todos: a rule todo is stored and listed, and the admin-mention capture ignores a community', async () => {
+    const chatId = `m${'1'.repeat(32)}`;
+    const sender = `p${'2'.repeat(32)}`;
+    await pool.query("INSERT INTO conversations(account_id,chat_type,chat_id,title) VALUES ('agent','community',$1,'Community One')", [chatId]);
+    await message('agent', 'c-rule', { sender, chatType: 'community', chatId, mentions: [ADMIN] });
+    const scheduleId = (await pool.query<{ schedule_id: string }>(
+      `INSERT INTO agent_schedules (title, prompt, provider, recurrence_kind, recurrence) VALUES ('t','p','claude','daily','{"kind":"daily","time":"09:00"}') RETURNING schedule_id`)).rows[0]!.schedule_id;
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      expect(await captureRuleTodoSafely(client, { accountId: 'agent', chatType: 'community', chatId, messageId: 'c-rule', senderId: sender, text: 'follow up', kind: 'text',
+        scheduleId })).toBe(1);
+      await client.query('COMMIT');
+    } finally {
+      client.release();
+    }
+    expect((await pool.query("SELECT chat_type, source, sender_id FROM todos WHERE chat_id = $1", [chatId])).rows).toEqual([{ chat_type: 'community', source: 'rule', sender_id: sender }]);
+    // The automatic capture matches the Talk MID of the admin; a community sender is never mapped to a Talk MID.
+    expect(await capture('agent', 'c-rule', 'community', chatId)).toBe(0);
+    expect(await todos.add({ chat: { accountId: 'agent', chatType: 'community', chatId }, text: 'by hand', source: 'admin' })).toMatchObject({ created: true, todo: { chatType: 'community' } });
+  });
+
   it('never aborts the ingress transaction when a capture fails', async () => {
     await message('agent', 'boom', { sender: MEMBER, mentions: [ADMIN] });
     const client = await pool.connect();

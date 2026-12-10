@@ -15,7 +15,7 @@ import { SafeAttachmentError } from './attachment-error.js';
 import { validateAttachmentMessage, type AttachmentDownloadIdentity } from './attachment-download.js';
 import { isChatResourceFailure, isChatResourceUnsupported, safeChatResourceFailureDetails, type ChatResourceFailureKind, type ChatResourceResponseCode } from './chat-resource-error.js';
 import { isLineServerRejection, isLineSquareRejection } from './line-server-error.js';
-import { buildLoginFailureDetail, tagLoginStage } from './login-failure-detail.js';
+import { buildLoginFailureDetail, loginHttpStatus, tagLoginStage } from './login-failure-detail.js';
 import { flushTrafficLogSync } from './traffic-log.js';
 import type { AddFriendBasis } from './linejs-relation-add.js';
 import type { ContactRelation } from './linejs-contact-relation.js';
@@ -36,7 +36,7 @@ export type SquareSyncResult = Readonly<{ events: readonly unknown[]; syncToken:
 /** One `getSquareChat` read: the chat name, the community (s...) and this account's own member in it (p...). Each is null when LINE gave none. */
 export type SquareChatInfo = Readonly<{ title: string | null; squareMid: string | null; ownMemberMid: string | null }>;
 /** Chat types that a transport can write to. A transport that cannot write to a community refuses it explicitly. */
-type TransportConversation = { chatType: 'direct' | 'group' | 'room' | 'community'; chatId: string };
+type TransportConversation = { chatType: 'direct' | 'group' | 'room' | 'community' | 'thread'; chatId: string; parentChatId?: string };
 export type FriendRelation = 'friend' | 'not_friend' | 'unknown';
 export type FriendRelationDiagnostic = Readonly<{ status: FriendRelation; error: string | null; failureKind?: ChatResourceFailureKind;
   upstreamStatus?: number; upstreamCode?: ChatResourceResponseCode }>;
@@ -65,6 +65,15 @@ const SQUARE_EVENTS_MAX = 500;
 /** Title reads in one fetch step. Chats beyond it are asked in a later step that sees them again. */
 const SQUARE_TITLES_PER_STEP = 20;
 const SQUARE_SUSPEND_AFTER_REJECTIONS = 5;
+/**
+ * True when the chat MID fits the chat type. A thread MID has no fixed prefix, so a thread is checked by its community chat:
+ * `parentChatId` must be an m... MID (the schema already requires `parentChatId` for a thread).
+ */
+function chatMidMatchesType(command: Readonly<{ chatType: TransportConversation['chatType']; chatId: string; parentChatId?: string | undefined }>): boolean {
+  if (command.chatType === 'thread') return command.chatId.length > 0 && command.parentChatId?.startsWith('m') === true;
+  return command.chatId.startsWith({ direct: 'u', group: 'c', room: 'r', community: 'm' }[command.chatType]);
+}
+
 function safeFriendAddResult(result: FriendAddResult): FriendAddResult {
   if (result.status === 'added') return { status: 'added', error: null };
   if (result.status === 'failed' && typeof result.error === 'string' &&
@@ -124,7 +133,7 @@ export interface LineTransport {
   send(conversation: TransportConversation, text: string,
     replyToMessageId: string | null, lease: ControlLease, manual?: boolean, mentions?: readonly OutgoingMention[]): Promise<{ messageId: string }>;
   /** Optional: transports without media support leave it undefined and the loop denies the command. */
-  sendMedia?(conversation: { chatType: 'direct' | 'group' | 'community'; chatId: string },
+  sendMedia?(conversation: { chatType: 'direct' | 'group' | 'community' | 'thread'; chatId: string },
     media: Readonly<{ kind: 'image' | 'file'; bytes: Buffer; fileName: string }>, lease: ControlLease, manual?: boolean): Promise<{ messageId: string | null }>;
   react(conversation: TransportConversation, messageId: string,
     reaction: Extract<LineWorkerCommand, { type: 'reactMessage' }>['reaction'], lease: ControlLease): Promise<void>;
@@ -222,6 +231,11 @@ function squareRejectionFailure(error: unknown): { code: 'LINE_SQUARE_REJECTED';
   return { code: 'LINE_SQUARE_REJECTED', detail };
 }
 
+/** The HTTP status (100-599) of a failed send, or undefined. It reads only numbers, never text. Same extraction as the `error` event. */
+function sendUpstreamStatus(error: unknown): number | undefined {
+  try { return safeChatResourceFailureDetails(error).upstreamStatus ?? loginHttpStatus(error); } catch { return undefined; }
+}
+
 class MediaFileError extends Error {
   constructor(readonly code: 'FILE_CHANGED' | 'FILE_UNREADABLE') { super(code); }
 }
@@ -298,6 +312,10 @@ export class LineWorkerLoop {
   #squareRejections = 0;
   #squareSuspended = false;
   readonly #squareTitlesAsked = new Set<string>();
+  /** Own member MID of each community chat that was read in this worker session (used to mark own thread messages). */
+  readonly #squareOwnMembers = new Map<string, string>();
+  /** The answer of a chat read that happened before the title step of the same batch. */
+  readonly #squareReadAhead = new Map<string, SquareChatInfo>();
   // Counts only (no text): events seen, ignored, thread, duplicate and invalid items.
   readonly #squareCounts = { events: 0, ignored: 0, thread: 0, duplicate: 0, invalid: 0 };
   #sending = false;
@@ -1125,8 +1143,21 @@ export class LineWorkerLoop {
     this.#squareFailures = 0;
     this.#squareRejections = 0;
     if (result.events.length > SQUARE_EVENTS_MAX) throw new Error('square response exceeds bounded event limit');
-    const { envelopes, counts } = normalizeSquareEvents(result.events,
-      { accountId: this.#binding!.accountId, source: this.#squareHistoryChain ? 'history' : 'live' });
+    const normalizeContext = { accountId: this.#binding!.accountId, source: this.#squareHistoryChain ? 'history' as const : 'live' as const };
+    let { envelopes, counts } = normalizeSquareEvents(result.events, normalizeContext);
+    // LINE gives a thread message no own marker: the own member of the community chat of each thread decides. The members are read
+    // first, then the events are normalized again with them.
+    const threadParents = [...new Set(envelopes.flatMap((envelope) => envelope.parentChatId === undefined ? [] : [envelope.parentChatId]))];
+    // At most SQUARE_TITLES_PER_STEP chat reads in one step, these and the title reads together; a chat read once is not read again.
+    let reads = 0;
+    if (threadParents.length > 0) {
+      for (const parent of threadParents) {
+        if (reads >= SQUARE_TITLES_PER_STEP) break;
+        if (await this.#squareOwnMemberRead(parent, generation)) reads += 1;
+      }
+      if (generation !== this.#squareGeneration) return SQUARE_IDLE_MS;
+      ({ envelopes, counts } = normalizeSquareEvents(result.events, { ...normalizeContext, ownMemberOf: (chatId) => this.#squareOwnMembers.get(chatId) }));
+    }
     // The last page of the first-run chain is still old; later pages are live.
     if (result.continuationToken === null) this.#squareHistoryChain = false;
     // The batch of the fetch that reaches the end of the queue is still a startup batch; the next fetch is not.
@@ -1144,7 +1175,8 @@ export class LineWorkerLoop {
     // Nothing to store: same token and no message.
     if (envelopes.length === 0 && tokenAfter === tokenBefore) return delayMs;
     if (tokenAfter === null) throw new Error('square response has no sync token');
-    const titles = await this.#squareTitles(envelopes, generation);
+    // A thread has no chat title of its own: the read is of its community chat (title, community id, own member).
+    const titles = await this.#squareTitles(envelopes.map((envelope) => ({ chatId: envelope.parentChatId ?? envelope.chatId })), generation, reads);
     if (generation !== this.#squareGeneration) return SQUARE_IDLE_MS;
     const event = LineWorkerEventSchema.parse({ type: 'squareBatch', ...this.#identity(), batchId: randomUUID(), tokenBefore, tokenAfter,
       envelopes, ...(titles.length > 0 ? { titles } : {}), ...(startup ? { startup: true } : {}) });
@@ -1152,25 +1184,50 @@ export class LineWorkerLoop {
     await this.#emit(event);
     return delayMs;
   }
+  /**
+   * The own member MID of a community chat: from the cache, else one read of the chat (the same call as the title read). One read for
+   * each chat in a worker session, also when it fails or gives no own member (the chat then counts as asked, as in the title step).
+   * Returns true when this call made a read.
+   */
+  async #squareOwnMemberRead(chatId: string, generation: number): Promise<boolean> {
+    if (this.#squareOwnMembers.has(chatId) || this.#squareTitlesAsked.has(chatId) || this.#squareReadAhead.has(chatId)) return false;
+    const read = this.#transport.getSquareChatTitle?.bind(this.#transport);
+    if (!read) return false;
+    try {
+      const info = await read(chatId);
+      if (generation !== this.#squareGeneration) return true;
+      // The title step of the same batch uses this answer: one read for each chat.
+      this.#squareReadAhead.set(chatId, info);
+      if (typeof info.ownMemberMid === 'string' && /^p[0-9a-f]{32}$/.test(info.ownMemberMid)) this.#squareOwnMembers.set(chatId, info.ownMemberMid);
+    } catch {
+      // No own member: the thread message is not marked own, and the chat is not read again in this session.
+      this.#squareTitlesAsked.add(chatId);
+    }
+    return true;
+  }
   /** Chat names, at most one read per chat id in this worker session. A failed read gives no title; it does not stop the batch. */
-  async #squareTitles(envelopes: readonly Readonly<{ chatId: string }>[], generation: number):
+  async #squareTitles(envelopes: readonly Readonly<{ chatId: string }>[], generation: number, alreadyRead = 0):
     Promise<{ chatId: string; title?: string; squareMid?: string; ownMemberMid?: string }[]> {
     const titles: { chatId: string; title?: string; squareMid?: string; ownMemberMid?: string }[] = [];
     const read = this.#transport.getSquareChatTitle?.bind(this.#transport);
     if (!read) return titles;
-    let asked = 0;
+    let asked = alreadyRead;
     for (const { chatId } of envelopes) {
       if (this.#squareTitlesAsked.has(chatId)) continue;
-      if (asked >= SQUARE_TITLES_PER_STEP) break;
+      // An answer that the own member step read in this step costs no new read; it is counted in `alreadyRead`.
+      const ahead = this.#squareReadAhead.get(chatId);
+      if (ahead === undefined && asked >= SQUARE_TITLES_PER_STEP) break;
       this.#squareTitlesAsked.add(chatId);
-      asked += 1;
+      if (ahead === undefined) asked += 1;
+      this.#squareReadAhead.delete(chatId);
       try {
-        const info = await read(chatId);
+        const info = ahead ?? await read(chatId);
         if (generation !== this.#squareGeneration) return [];
         const clean = typeof info.title === 'string' ? info.title.replaceAll('\0', '�').trim().slice(0, 256) : '';
         // The ids are checked by the batch schema. A value of another shape is dropped here, so it cannot fail the batch.
         const squareMid = typeof info.squareMid === 'string' && /^s[0-9a-f]{32}$/.test(info.squareMid) ? info.squareMid : undefined;
         const ownMemberMid = typeof info.ownMemberMid === 'string' && /^p[0-9a-f]{32}$/.test(info.ownMemberMid) ? info.ownMemberMid : undefined;
+        if (ownMemberMid !== undefined) this.#squareOwnMembers.set(chatId, ownMemberMid);
         // A chat without a name still gives its community id and own member id.
         if (clean.length > 0 || squareMid !== undefined || ownMemberMid !== undefined) {
           titles.push({ chatId, ...(clean.length > 0 ? { title: clean } : {}), ...(squareMid === undefined ? {} : { squareMid }),
@@ -1285,7 +1342,7 @@ export class LineWorkerLoop {
   }
   async #history(command: Extract<LineWorkerCommand, { type: 'history' }>): Promise<void> {
     // A community has no history read: its messages arrive only through the Square event stream.
-    if (command.chatType === 'community') throw new EffectDeniedError('community history is not supported');
+    if (command.chatType === 'community' || command.chatType === 'thread') throw new EffectDeniedError('community history is not supported');
     const cursor = command.cursor === null ? null : decodeHistoryCursor(command.cursor);
     if (cursor && (cursor.accountId !== command.accountId || cursor.chatType !== command.chatType ||
       cursor.chatId !== command.chatId)) throw new Error('history cursor conversation mismatch');
@@ -1374,8 +1431,6 @@ export class LineWorkerLoop {
     let acquired = false;
     let stage: 'PREPARE' | 'LINE_DOWNLOAD' | 'STORE' = 'PREPARE';
     try {
-      // C1: a community attachment has no download path yet (C5). Refuse it before any LINE request.
-      if (command.chatType === 'community') throw new SafeAttachmentError('ATTACHMENT_EFFECT_DENIED');
       if (this.#connectionSuspended) throw new SafeAttachmentError(SUSPENDED);
       await this.#acquireDownload(controller.signal);
       acquired = true;
@@ -1515,7 +1570,8 @@ export class LineWorkerLoop {
         return;
       }
       if (owned && permit) this.#usedEffectPermits.add(permit);
-      const result = await this.#withTransportCall(() => this.#transport.send({ chatType: command.chatType, chatId: command.chatId },
+      const result = await this.#withTransportCall(() => this.#transport.send({ chatType: command.chatType, chatId: command.chatId,
+        ...(command.parentChatId === undefined ? {} : { parentChatId: command.parentChatId }) },
         command.text, command.replyToMessageId, identity, manual, ...('mentions' in command && command.mentions?.length ? [command.mentions] as const : [])));
       await this.#emit({ type: 'sendResult', ...identity, requestId: command.requestId,
         operationId: command.operationId, attemptId: command.attemptId,
@@ -1524,11 +1580,13 @@ export class LineWorkerLoop {
       const denied = error instanceof EffectDeniedError;
       const rejected = isLineServerRejection(error);
       const square = squareRejectionFailure(error);
+      const upstreamStatus = denied ? undefined : sendUpstreamStatus(error);
       await this.#emit({ type: 'sendResult', ...identity, requestId: command.requestId,
         operationId: command.operationId, attemptId: command.attemptId,
         status: denied || rejected || square ? 'failed' : 'unknown', messageId: null,
         error: denied ? 'SIDE_EFFECT_DENIED' : rejected ? error.code : square ? square.code : 'TRANSPORT_OUTCOME_UNKNOWN',
-        ...(!denied && !rejected && square ? { detail: square.detail } : {}) });
+        ...(!denied && !rejected && square ? { detail: square.detail } : {}),
+        ...(upstreamStatus === undefined ? {} : { upstreamStatus }) });
     } finally {
       this.#sending = false;
     }
@@ -1562,10 +1620,12 @@ export class LineWorkerLoop {
 
   async #sendMedia(command: Extract<LineWorkerCommand, { type: 'sendMedia' }>): Promise<void> {
     const identity = this.#identity();
-    const result = (status: 'sent' | 'failed' | 'unknown', messageId: string | null, error: string | null, detail?: string) =>
+    const result = (status: 'sent' | 'failed' | 'unknown', messageId: string | null, error: string | null, detail?: string,
+      upstreamStatus?: number) =>
       this.#emit({ type: 'sendResult', ...identity, requestId: command.requestId,
         operationId: command.operationId, attemptId: command.attemptId, status, messageId, error,
-        ...(detail === undefined ? {} : { detail }) });
+        ...(detail === undefined ? {} : { detail }),
+        ...(upstreamStatus === undefined ? {} : { upstreamStatus }) });
     const owned = this.#binding!.transportOwnerId !== undefined;
     const permit = command.effectPermit;
     const validEffectPermit = !owned || (command.transportOwnerId === identity.transportOwnerId &&
@@ -1578,6 +1638,11 @@ export class LineWorkerLoop {
     }
     // linejs has no community file send. Refuse it before the file is read and before any permit is used.
     if (command.chatType === 'community' && command.kind !== 'image') {
+      await result('failed', null, 'COMMUNITY_SEND_UNSUPPORTED');
+      return;
+    }
+    // linejs has no thread media send (neither image nor file). Same refusal, before the file is read and before any permit is used.
+    if (command.chatType === 'thread') {
       await result('failed', null, 'COMMUNITY_SEND_UNSUPPORTED');
       return;
     }
@@ -1621,13 +1686,13 @@ export class LineWorkerLoop {
         if ('value' in outcome) await result('sent', outcome.value.messageId, null);
         else if ('timeout' in outcome) await result('unknown', null, 'TRANSPORT_OUTCOME_UNKNOWN');
         else if (outcome.error instanceof EffectDeniedError) await result('failed', null, 'SIDE_EFFECT_DENIED', mediaFailureDetail(outcome.error));
-        else if (outcome.error instanceof MediaUploadFailedError) await result('failed', null, 'UPLOAD_FAILED', outcome.error.detail);
-        else if (isLineServerRejection(outcome.error)) await result('failed', null, outcome.error.code, mediaFailureDetail(outcome.error));
+        else if (outcome.error instanceof MediaUploadFailedError) await result('failed', null, 'UPLOAD_FAILED', outcome.error.detail, sendUpstreamStatus(outcome.error));
+        else if (isLineServerRejection(outcome.error)) await result('failed', null, outcome.error.code, mediaFailureDetail(outcome.error), sendUpstreamStatus(outcome.error));
         else if (squareRejectionFailure(outcome.error)) {
           const square = squareRejectionFailure(outcome.error)!;
-          await result('failed', null, square.code, square.detail);
+          await result('failed', null, square.code, square.detail, sendUpstreamStatus(outcome.error));
         }
-        else await result('unknown', null, 'TRANSPORT_OUTCOME_UNKNOWN');
+        else await result('unknown', null, 'TRANSPORT_OUTCOME_UNKNOWN', undefined, sendUpstreamStatus(outcome.error));
       } finally {
         if (timer !== undefined) clearTimeout(timer);
         await settled;
@@ -1641,12 +1706,12 @@ export class LineWorkerLoop {
     const identity = this.#identity();
     if (this.#binding!.mode !== 'ACTIVE_CONTROL' || this.#revoked || this.#authInvalidated
       || !await this.#validateLease(identity)) return;
-    const prefix = { direct: 'u', group: 'c', room: 'r', community: 'm' }[command.chatType];
-    if (!command.chatId.startsWith(prefix)) return;
-    // linejs has no community cancel-reaction method. UNDO is not sent to a community.
-    if (command.chatType === 'community' && command.reaction === 'UNDO') return;
-    await this.#withTransportCall(() => this.#transport.react({ chatType: command.chatType, chatId: command.chatId },
-      command.messageId, command.reaction, identity));
+    if (!chatMidMatchesType(command)) return;
+    // linejs has no community cancel-reaction method. UNDO is not sent to a community or a thread.
+    if ((command.chatType === 'community' || command.chatType === 'thread') && command.reaction === 'UNDO') return;
+    await this.#withTransportCall(() => this.#transport.react({ chatType: command.chatType, chatId: command.chatId,
+      ...(command.parentChatId === undefined ? {} : { parentChatId: command.parentChatId }) },
+    command.messageId, command.reaction, identity));
   }
 
   async #unsendMessage(command: Extract<LineWorkerCommand, { type: 'unsendMessage' }>): Promise<void> {
@@ -1661,8 +1726,7 @@ export class LineWorkerLoop {
       || this.#revoked || this.#authInvalidated || this.#credentialSwapPending || this.#transportQuarantined || this.#sending) {
       await failed('failed', 'SIDE_EFFECT_DENIED'); return;
     }
-    const prefix = { direct: 'u', group: 'c', room: 'r', community: 'm' }[command.chatType];
-    if (!command.chatId.startsWith(prefix)) { await failed('failed', 'SIDE_EFFECT_DENIED'); return; }
+    if (!chatMidMatchesType(command)) { await failed('failed', 'SIDE_EFFECT_DENIED'); return; }
     this.#sending = true;
     try {
       const leaseValid = await this.#validateLease(identity);
@@ -1670,8 +1734,9 @@ export class LineWorkerLoop {
         || !leaseValid || this.#credentialSwapPending || this.#transportQuarantined) {
         await failed('failed', 'SIDE_EFFECT_DENIED'); return;
       }
-      await this.#withTransportCall(() => this.#transport.unsend!({ chatType: command.chatType, chatId: command.chatId }, command.messageId, identity,
-        command.senderMid));
+      await this.#withTransportCall(() => this.#transport.unsend!({ chatType: command.chatType, chatId: command.chatId,
+        ...(command.parentChatId === undefined ? {} : { parentChatId: command.parentChatId }) }, command.messageId, identity,
+      command.senderMid));
       await this.#emit({ type: 'unsendResult', ...identity, chatType: command.chatType, chatId: command.chatId,
         requestId: command.requestId, messageId: command.messageId, status: 'unsent', error: null });
     } catch (error) {

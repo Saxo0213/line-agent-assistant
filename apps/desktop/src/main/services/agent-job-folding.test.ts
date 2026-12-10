@@ -34,7 +34,7 @@ database('agent job folding', () => {
     await pool.query("INSERT INTO agent_sessions (chat_type, chat_id, provider, source_type) VALUES ('direct',$1,'claude','line')", [chatId]);
     return chatId;
   }
-  async function job(chatId: string, input: { prompt: string; sender?: string; created: number; status?: string; completed?: number; provider?: string; generation?: number }): Promise<string> {
+  async function job(chatId: string, input: { prompt: string; sender?: string; created: number; status?: string; completed?: number; provider?: string; generation?: number; pinned?: boolean }): Promise<string> {
     const jobId = randomUUID();
     const messageId = `m-${jobId}`;
     await pool.query(
@@ -42,10 +42,10 @@ database('agent job folding', () => {
        VALUES ($1,$2,$3,$4,'direct',$5,'text',$6,'live',now(),'{}'::jsonb)`, [accountId, messageId, `ev-${messageId}`, chatId, input.sender ?? 'u1', input.prompt]);
     await pool.query(
       `INSERT INTO agent_jobs (job_id, account_id, chat_type, chat_id, provider, source_type, source_message_id, source_sender_id, prompt, workspace_path,
-         generation, creation_epoch, status, created_at, completed_at)
-       VALUES ($1,$2,'direct',$3,$4,'line',$5,$6,$7,'C:\\trusted',$8,$9,$10,$11,$12)`,
+         generation, creation_epoch, status, created_at, completed_at, provider_pinned)
+       VALUES ($1,$2,'direct',$3,$4,'line',$5,$6,$7,'C:\\trusted',$8,$9,$10,$11,$12,$13)`,
       [jobId, accountId, chatId, input.provider ?? 'claude', messageId, input.sender ?? 'u1', input.prompt, input.generation ?? 0, epoch,
-        input.status ?? 'queued', at(input.created), input.completed === undefined ? null : at(input.completed)]);
+        input.status ?? 'queued', at(input.created), input.completed === undefined ? null : at(input.completed), input.pinned ?? false]);
     return jobId;
   }
   const row = async (jobId: string) => (await pool.query('SELECT status, folded_into FROM agent_jobs WHERE job_id = $1', [jobId])).rows[0] as { status: string; folded_into: string | null };
@@ -78,6 +78,27 @@ database('agent job folding', () => {
     for (const other of [otherSender, otherProvider, otherGeneration]) expect((await row(other)).folded_into).toBeNull();
     // One turn runs at a time in a chat, and a folded row is never claimed.
     expect(await agents.claimNext(chatKey(chatId))).toBeNull();
+  });
+
+  it('does not fold a pinned follower into an unpinned lead, but folds it into a pinned lead', async () => {
+    const chatId = await chat();
+    await job(chatId, { prompt: 'earlier turn', created: 0, status: 'completed', completed: 10 });
+    const lead = await job(chatId, { prompt: 'lead', created: 5 });
+    const plain = await job(chatId, { prompt: 'plain', created: 6 });
+    const pinned = await job(chatId, { prompt: 'pinned', created: 7, pinned: true });
+    const claimed = await agents.claimNext(chatKey(chatId));
+    expect(claimed?.jobId).toBe(lead);
+    expect(claimed?.foldedJobs?.map((item) => item.jobId)).toEqual([plain]);
+    expect((await row(pinned)).folded_into).toBeNull();
+
+    const pinnedChat = await chat();
+    await job(pinnedChat, { prompt: 'earlier turn', created: 0, status: 'completed', completed: 10 });
+    const pinnedLead = await job(pinnedChat, { prompt: 'lead', created: 5, pinned: true });
+    const unpinnedFollower = await job(pinnedChat, { prompt: 'plain', created: 6 });
+    const pinnedFollower = await job(pinnedChat, { prompt: 'pinned', created: 7, pinned: true });
+    const claimedPinned = await agents.claimNext(chatKey(pinnedChat));
+    expect(claimedPinned?.jobId).toBe(pinnedLead);
+    expect(claimedPinned?.foldedJobs?.map((item) => item.jobId)).toEqual([unpinnedFollower, pinnedFollower]);
   });
 
   it('folds nothing for the owner, a job that did not wait for another turn', async () => {

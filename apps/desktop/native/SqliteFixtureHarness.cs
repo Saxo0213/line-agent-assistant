@@ -204,6 +204,30 @@ internal static class SqliteFixtureHarness {
               || unreadRows[1].Key != "fixture-group" || unreadRows[1].Value != 1200) throw new InvalidOperationException("UNREAD_COUNTS_MISMATCH");
           string[] tailRows = reader.ReadMessageTail(50, true, false, "1002", "m-unknown");
           if (tailRows.Length < classifiedPage.Length) throw new InvalidOperationException("TAIL_ROW_COUNT_MISMATCH");
+          // Fingerprint reads: one fingerprint per row, stable between reads, none at or after a later since-bound.
+          bool fingerprintSupported;
+          string fingerprintReason;
+          System.Diagnostics.Stopwatch fingerprintTimer = System.Diagnostics.Stopwatch.StartNew();
+          System.Collections.Generic.List<Sqlite3Mc.MessageFingerprint> fingerprints = reader.ReadMessageFingerprints(0, out fingerprintSupported, out fingerprintReason);
+          fingerprintTimer.Stop();
+          if (!fingerprintSupported || fingerprints.Count < classifiedPage.Length || fingerprintTimer.ElapsedMilliseconds > 5000)
+            throw new InvalidOperationException("FINGERPRINT_READ_MISMATCH");
+          System.Collections.Generic.List<Sqlite3Mc.MessageFingerprint> fingerprintsAgain = reader.ReadMessageFingerprints(0, out fingerprintSupported, out fingerprintReason);
+          if (fingerprintsAgain.Count != fingerprints.Count) throw new InvalidOperationException("FINGERPRINT_COUNT_UNSTABLE");
+          for (int i = 0; i < fingerprints.Count; i++) {
+            if (fingerprints[i].Id != fingerprintsAgain[i].Id || fingerprints[i].Fingerprint != fingerprintsAgain[i].Fingerprint)
+              throw new InvalidOperationException("FINGERPRINT_VALUE_UNSTABLE");
+          }
+          if (reader.ReadMessageFingerprints(2000, out fingerprintSupported, out fingerprintReason).Count != 0 || !fingerprintSupported)
+            throw new InvalidOperationException("FINGERPRINT_SINCE_BOUND_MISMATCH");
+          string[] changedRows = reader.ReadMessageRowsByIds(new string[] { fingerprints[0].Id });
+          if (changedRows.Length != 1 || !changedRows[0].Contains("\"nativeMessageId\":" + "\"" + fingerprints[0].Id + "\""))
+            throw new InvalidOperationException("CHANGED_ROW_READ_MISMATCH");
+          int rangeExpected = 0;
+          foreach (string tailRow in tailRows) if (tailRow.Contains("\"nativeConversationId\":\"fixture-chat\"")) rangeExpected++;
+          System.Collections.Generic.List<System.Collections.Generic.KeyValuePair<long, string>> rangeKeys = reader.ReadChatRangeKeys("fixture-chat", 0, 1002, 100);
+          if (rangeKeys.Count == 0 || rangeKeys.Count != rangeExpected) throw new InvalidOperationException("PRESENCE_RANGE_ROW_COUNT_MISMATCH");
+          if (reader.ReadChatRangeKeys("fixture-chat", 1002, 2000, 100).Count != 0) throw new InvalidOperationException("PRESENCE_RANGE_BOUND_MISMATCH");
           if (!ContainsRow(tailRows, "m-community", "\"mentionRanges\":[{\"start\":4,\"end\":6,\"userId\":\"fixture-target\"},{\"start\":7,\"end\":11,\"userId\":\"@all\"}]")) throw new InvalidOperationException("TAIL_MENTION_RANGE_MISMATCH");
           foreach (string row in classifiedPage) {
             string id = ExtractMessageId(row);

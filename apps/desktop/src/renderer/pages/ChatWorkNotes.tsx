@@ -21,7 +21,7 @@ const utf8Bytes = (value: string) => new TextEncoder().encode(value).length;
  * The 筆記 button of the chat header and its window: the current work note (editable), the versions (view, restore) and a conflict notice.
  * The parent gives it a `key` of the route, so a chat change starts a new instance.
  */
-export function ChatWorkNotes({ api, route }: { api: DesktopApi; route: ConversationKey & { chatType: 'direct' | 'group' | 'room' } }) {
+export function ChatWorkNotes({ api, route }: { api: DesktopApi; route: ConversationKey & { chatType: 'direct' | 'group' | 'room' | 'community' } }) {
   const locale = useDesktopLocale();
   const copy = COPY[locale];
   const currentRouteId = routeId(route);

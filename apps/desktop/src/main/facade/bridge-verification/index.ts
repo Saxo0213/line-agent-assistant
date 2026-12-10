@@ -41,7 +41,7 @@ export function createBridgeVerification(deps: BridgeVerificationDeps) {
     const empty = { match: 0, mismatch: 0, notInStore: 0, nativeIncomplete: 0, storeIncomplete: 0 };
     const own: BridgeVerificationCounts = counts ?? { image: empty, file: empty, video: empty, audio: empty };
     const kindSummary = (kind: BridgeKind) => ({ ...own[kind], threshold: bridgeGateThreshold(kind), open: isBridgeGateOpen(kind, own) });
-    return { image: kindSummary('image'), file: kindSummary('file') };
+    return { image: kindSummary('image'), file: kindSummary('file'), video: kindSummary('video') };
   };
   const refreshBridgeVerification = async (accountId: string): Promise<void> => {
     if (isClosing())return;

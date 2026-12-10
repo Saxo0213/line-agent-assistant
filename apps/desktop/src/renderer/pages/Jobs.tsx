@@ -1,7 +1,7 @@
 import { generatedMessageText, useDesktopLocale, useDesktopText, useExtraText, useSafeErrorText } from '../desktop-i18n.js';
 import React, { useEffect, useRef, useState } from 'react';
 import { Search } from 'lucide-react';
-import type { AgentJobSearchQuery, AgentJobSummary, AgentProvider, TalkConversationKey } from '@line-agent/contracts';
+import type { AgentJobSearchQuery, AgentJobSummary, AgentProvider, WritableConversationKey } from '@line-agent/contracts';
 import { PROVIDER_OPTIONS, providerLabel } from '../providerLabel.js';
 import type { DesktopApi } from '../../preload/api.js';
 import { toWritableConversationKey } from '../writableChatRoute.js';
@@ -13,7 +13,7 @@ import { AGENT_SCHEDULE_PROMPT_PREFIX } from '@line-agent/contracts';
 const scheduleTitleOf = (prompt: string): string => (prompt.split('\n', 1)[0] ?? '').replace(AGENT_SCHEDULE_PROMPT_PREFIX, '').trim();
 
 /** null: a shared Agent room job (no account); a key: a LINE job; undefined: a route that cannot be operated on. */
-function jobWritableKey(job: AgentJobSummary): TalkConversationKey | null | undefined {
+function jobWritableKey(job: AgentJobSummary): WritableConversationKey | null | undefined {
   if (job.accountId === null || job.chatType === null || job.chatId === null) return null;
   return toWritableConversationKey({ accountId: job.accountId, chatType: job.chatType, chatId: job.chatId }) ?? undefined;
 }

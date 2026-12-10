@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { diagnosticFailure, toolApprovalMode, type ResumeSessionValidationResult, type SafeDiagnostic } from '@line-agent/contracts';
 import { runSegments, SegmentJobState, type SegmentPlanPort, type SegmentRunnerDeps } from './codex-segments.js';
-import { AGENT_ROOM_KEY, AGENT_SCHEDULE_QUEUE_KEY, AGENT_TASK_QUEUE_KEY, AGENT_WORKER_LIMITS, AGENT_WORKER_QUEUE_KEY, isAgentScheduleQueueKey, isAgentTaskQueueKey, isAgentWorkerQueueKey, type AgentTaskStatus, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN, AgentProviderSchema, type AgentAttachmentUpload, type AgentEvent, type AgentProvider, type AgentRunRequest, type WritableConversationKey } from '@line-agent/contracts';
+import { AGENT_ROOM_KEY, AGENT_SCHEDULE_QUEUE_KEY, AGENT_TASK_QUEUE_KEY, AGENT_WORKER_LIMITS, AGENT_WORKER_QUEUE_KEY, isAgentScheduleQueueKey, isAgentTaskQueueKey, isAgentWorkerQueueKey, type AgentTaskStatus, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN, AgentProviderSchema, type AgentAttachmentUpload, type AgentEvent, type AgentProvider, type AgentRunRequest, type ReplyConversationKey } from '@line-agent/contracts';
 import { fileDownloadedPrompt } from './attachment-follow-up.js';
 import { AgentAttachmentError, DEFAULT_ATTACHMENT_PROMPT, attachmentPromptSection, removeJobAttachments, resolveStoredAttachments, storeAttachments, validateUploads, type ResolvedAttachment } from './agent-attachments.js';
 import { projectFolderPromptSection } from './project-folder-prompt.js';
@@ -440,7 +440,7 @@ export interface ScheduleSubmission {
 export type AgentReaction = 'NICE' | 'AMAZING' | 'FUN' | 'LOVE' | 'SAD' | 'OMG' | 'UNDO';
 /** Display phase a reaction reports; provider-neutral. `queued` and a queued job's `cancelled` have no active execution. */
 export type AgentReactionPhase = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
-export type AgentReactionSink = (jobId: string, key: WritableConversationKey, messageId: string,
+export type AgentReactionSink = (jobId: string, key: ReplyConversationKey, messageId: string,
   reaction: AgentReaction, phase: AgentReactionPhase) => Promise<void>;
 
 interface ActiveExecution {
@@ -1006,7 +1006,7 @@ export class AgentService {
    * Called after LINE ingest durably committed new jobs. A freshly queued LINE job gets one AMAZING reaction.
    * Duplicates never reach here (no new row), UI jobs have no LINE message, and a failure never affects the enqueue.
    */
-  noteQueued(projection: { jobId: string; accountId: string; chatType: WritableConversationKey['chatType']; chatId: string;
+  noteQueued(projection: { jobId: string; accountId: string; chatType: ReplyConversationKey['chatType']; chatId: string;
     sourceMessageId: string | null; status: AgentJobStatusProjection['status']; freeMode?: boolean }): void {
     if (projection.status !== 'queued' || !projection.sourceMessageId || !LINE_MESSAGE_ID.test(projection.sourceMessageId)) return;
     // The free-mode value is the one of the committed job row (the claim reads the same column). A free-mode job never enters the marker.
@@ -1034,7 +1034,7 @@ export class AgentService {
    * database does not hold as queued (a job that a cancel path never told the marker about, or a folded job). This is safe because one pump
    * serves a chat, so no other job of the chat is claimed while this job ends.
    */
-  private async finishStatus(key: WritableConversationKey, jobId: string, outcome: StatusOutcome): Promise<void> {
+  private async finishStatus(key: ReplyConversationKey, jobId: string, outcome: StatusOutcome): Promise<void> {
     let dbQueued = false;
     let authoritative = false;
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -1447,7 +1447,7 @@ export class AgentService {
         { accountId: job.accountId, chatId: job.chatId });
       for (const message of messages) segment.sourceTexts.set(message.messageId, message.fullText);
       // The job accepted the messages: they become candidates for the status message now, before any await.
-      if (this.executions.get(jobId)?.statusChat) this.statusMarker.takeIn({ accountId: job.accountId, chatType: job.chatType as WritableConversationKey['chatType'], chatId: job.chatId }, jobId, messages.map((message) => message.messageId));
+      if (this.executions.get(jobId)?.statusChat) this.statusMarker.takeIn({ accountId: job.accountId, chatType: job.chatType as ReplyConversationKey['chatType'], chatId: job.chatId }, jobId, messages.map((message) => message.messageId));
       // The messages join the Turn now (state in_turn, supplied messages, job prompt, absorbed_version). A failure is a diagnostic: the points exist.
       try {
         const ref = this.turnRef({ jobId, sourceType: job.sourceType, turnId: job.turnId ?? null, accountId: job.accountId, chatId: job.chatId });
@@ -1662,7 +1662,7 @@ export class AgentService {
     if (!live || !messageIds) return;
     // The Agent read the messages: they become candidates for the status message now, before any await.
     const echoed = this.executions.get(job.jobId);
-    if (echoed?.statusChat) this.statusMarker.takeIn(echoed.key as WritableConversationKey, job.jobId, messageIds);
+    if (echoed?.statusChat) this.statusMarker.takeIn(echoed.key as ReplyConversationKey, job.jobId, messageIds);
     // The next segment of the job answers the steer: it goes before the queued progress segments of the chat.
     interim.answerNext = true;
     // The absorbed message is the subject of this segment and of the later sends of the job (the first message of the steer).
@@ -1885,8 +1885,8 @@ export class AgentService {
           // The job ends here without a pump: its followers leave the queue and the job ends as interrupted in the marker (the same
           // free-mode and message rule as the claim below).
           if (this.isStatusJob(job)) {
-            for (const folded of job.foldedJobs ?? []) this.statusMarker.fold(key as WritableConversationKey, folded.jobId, job.jobId);
-            await this.finishStatus(key as WritableConversationKey, job.jobId, 'interrupted').catch(() => undefined);
+            for (const folded of job.foldedJobs ?? []) this.statusMarker.fold(key as ReplyConversationKey, folded.jobId, job.jobId);
+            await this.finishStatus(key as ReplyConversationKey, job.jobId, 'interrupted').catch(() => undefined);
           }
           this.activeJobs.delete(id);
           this.completeJob(job.jobId);
@@ -1911,7 +1911,7 @@ export class AgentService {
       // The claim takes in the messages of the job BEFORE any preparation (an early failure then has the newest message): the folded followers
       // leave the queue, the job starts, and its messages become candidates for the status message. The chat shows NICE.
       if (execution.statusChat) {
-        const chatKey = key as WritableConversationKey;
+        const chatKey = key as ReplyConversationKey;
         for (const folded of foldedJobs) this.statusMarker.fold(chatKey, folded.jobId, job.jobId);
         this.statusMarker.start(chatKey, job.jobId, [job.sourceMessageId, ...foldedJobs.map((folded) => folded.sourceMessageId),
           ...(this.turnMessagesByJob.get(job.jobId) ?? [])]);
@@ -2180,7 +2180,7 @@ export class AgentService {
         // The 「本輪發話者」 block of a group or room job: built for each run from the tool policy of this run, in the run request only.
         // File and command access come from the final provider configuration of this run (provider, sandbox, allowed tools), not from the policy alone.
         const speakerBlockOf = (identity: JobIdentityView | null, mcp: boolean): string | null => {
-          if (job.sourceType !== 'line' || (job.chatType !== 'group' && job.chatType !== 'room') || !plan.requester || !plan.speaker) return null;
+          if (job.sourceType !== 'line' || (job.chatType !== 'group' && job.chatType !== 'room' && job.chatType !== 'community' && job.chatType !== 'thread') || !plan.requester || !plan.speaker) return null;
           const access = effectiveRunAccess(job.provider, request, { mcp, codexPermissionHook: this.bridge.hasCodexPermissionHook?.() ?? false });
           // The extra MCP servers that the final provider configuration of this run contains (the same plan as --mcp-config or -c overrides).
           const extensionServers = extensionServerNames(job.provider, request.extensions);
@@ -2552,7 +2552,7 @@ ${scheduleContext}` : request.prompt;
           // The Turn messages of the new generation become candidates for the status message.
           if (execution.statusChat && typeof this.agents.listJobMessageIds === 'function') {
             const turnIds = await this.agents.listJobMessageIds(job.jobId).catch(() => [] as string[]);
-            this.statusMarker.takeIn(key as WritableConversationKey, job.jobId, turnIds);
+            this.statusMarker.takeIn(key as ReplyConversationKey, job.jobId, turnIds);
           }
           return true;
         };
@@ -2898,7 +2898,7 @@ ${scheduleContext}` : request.prompt;
         if (this.executions.size === 0) this.stopScheduler();
         else this.scheduleScheduler();
         // The end of the status of the chat is decided here, at the end of the pump: the reply was sent and a follow-up or failover job is queued.
-        if (execution.statusChat) await this.finishStatus(key as WritableConversationKey, job.jobId, execution.outcome ?? 'completed').catch(() => undefined);
+        if (execution.statusChat) await this.finishStatus(key as ReplyConversationKey, job.jobId, execution.outcome ?? 'completed').catch(() => undefined);
         // The owned provider process has exited before run() finishes; keep the
         // global slot until any deadline-triggered cancellation confirms exit.
         this.activeJobs.delete(id);
@@ -2966,7 +2966,7 @@ ${scheduleContext}` : request.prompt;
       }
       if (execution.statusChat && this.onReaction && now >= execution.nextHeartbeatAt) {
         execution.nextHeartbeatAt = now + this.statusRotationIntervalMs;
-        const chatKey = execution.key as WritableConversationKey;
+        const chatKey = execution.key as ReplyConversationKey;
         // One reaction of the chat at a time: a rotation step is skipped while an earlier reaction of the chat is not sent yet.
         if (!this.statusMarker.isBusy(chatKey)) {
           execution.heartbeatPhase = (execution.heartbeatPhase + 1) % HEARTBEAT_REACTIONS.length;

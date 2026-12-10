@@ -215,6 +215,8 @@ export interface ExternalDirectPollInput {
   tailObservations: ExternalObservation[];
   /** Complete round-tail key range plus every source row id in it; source-deleted detection runs only when present. */
   tailWindow?: ExternalTailWindow;
+  /** At most 4 presence windows (one chat's current source row ids in a time range); source-deleted detection for that chat and range only. */
+  presenceWindows?: ExternalPresenceWindow[];
   /** LINE's own per-chat unread counts (counts above zero only). When present, this account's conversations mirror it. */
   unreadCounts?: { entries: [string, number][] };
   /** True only after the first complete monitor polling round; startup catch-up pages remain archive-only. */
@@ -326,9 +328,18 @@ export interface ExternalTailWindow {
   lower: ExternalTailCursor | null;
   ids: string[];
 }
+export interface ExternalPresenceWindow {
+  chatId: string;
+  upper: ExternalTailCursor;
+  /** Exclusive lower time bound in epoch milliseconds. */
+  lowerTime: string;
+  ids: string[];
+}
 
 export interface ExternalDirectPollResult extends ExternalBatchResult {
   tailRepaired: number;
+  /** Diagnostic count only: rows the presence windows found missing but the mass-missing guard left unmarked. */
+  presenceGuardedMissing?: number;
   /** Conversations whose unread_count changed to mirror LINE. */
   unreadChanged: number;
   /** Newly committed monitor receipts, returned after the same transaction commits the checkpoint. */
@@ -1459,8 +1470,10 @@ export class ExternalMonitorRepository {
     if (!Array.isArray(input.forwardObservations) || input.forwardObservations.length > MAX_OBSERVATIONS) {
       throw new Error('External forward page exceeds limit');
     }
-    if (!Array.isArray(input.tailObservations) || input.tailObservations.length > 50) throw new Error('External live tail exceeds limit');
+    if (!Array.isArray(input.tailObservations) || input.tailObservations.length > MAX_TAIL_OBSERVATIONS) throw new Error('External live tail exceeds limit');
     const tailWindow = input.tailWindow === undefined ? undefined : normalizeTailWindow(input.tailWindow);
+    const presenceWindows = input.presenceWindows === undefined ? undefined : normalizePresenceWindows(input.presenceWindows);
+    if (presenceWindows !== undefined && tailWindow === undefined) throw new Error('External presence windows require a tail window');
     const forward = input.forwardObservations.map(normalizeObservation);
     const forwardingText=new Map(input.forwardObservations.map((observation)=>[observation.observationId,
       redactSensitiveText(observation.text??'').text]));
@@ -1476,6 +1489,7 @@ export class ExternalMonitorRepository {
       cursor: input.cursor, forwardObservations: forward, tailObservations: tail,
       ...(input.dispatchEligible === true ? { dispatchEligible: true } : {}),
       ...(tailWindow === undefined ? {} : { tailWindow }),
+      ...(presenceWindows === undefined ? {} : { presenceWindows }),
       ...(unreadEntries === undefined ? {} : { unreadCounts: unreadEntries }) });
     if (Buffer.byteLength(payloadJson, 'utf8') > MAX_BATCH_BYTES) throw new Error('External observation batch exceeds limit');
     const payloadDigest = digest(payloadJson);
@@ -1704,6 +1718,13 @@ export class ExternalMonitorRepository {
         if (marks.length > 0) await ensureBatchReceipt();
         for (const row of marks) changed.set(stableJson([row.chatType, row.chatId, row.messageId]), row);
       }
+      let presenceGuardedMissing = 0;
+      for (const window of presenceWindows ?? []) {
+        const presence = await reconcilePresenceWindow(client, input, window, tail, forward);
+        presenceGuardedMissing += presence.guardedMissing;
+        if (presence.marks.length > 0) await ensureBatchReceipt();
+        for (const row of presence.marks) changed.set(stableJson([row.chatType, row.chatId, row.messageId]), row);
+      }
 
       const updatedNames = await upsertCommunityMemberNames(client, input.accountId, nameCandidates, input.sourceId);
       const updatedMentions = await updateExternalMentionRanges(client, input.accountId, nameCandidates);
@@ -1733,7 +1754,8 @@ export class ExternalMonitorRepository {
       }
 
       const result: ExternalDirectPollResult = { staged: forward.length, projected, conflicts, replayed: false,
-        changedMessages: [...changed.values()], tailRepaired, unreadChanged, dispatchReceipts };
+        changedMessages: [...changed.values()], tailRepaired, unreadChanged, dispatchReceipts,
+        ...(presenceGuardedMissing > 0 ? { presenceGuardedMissing } : {}) };
       if (receiptWritten) await client.query('UPDATE external_source_batches SET result=$4::jsonb WHERE source_id=$1 AND generation=$2 AND batch_id=$3',
         [input.sourceId, input.generation, input.batchId, JSON.stringify(result)]);
       return result;
@@ -1756,6 +1778,69 @@ export class ExternalMonitorRepository {
 }
 
 const MAX_TAIL_IDS = 50;
+const MAX_TAIL_OBSERVATIONS = 100;
+const MAX_PRESENCE_MISSING = 20;
+const MAX_PRESENCE_WINDOWS = 4;
+const MAX_PRESENCE_IDS = 500;
+function normalizePresenceWindows(value: ExternalPresenceWindow[]): ExternalPresenceWindow[] {
+  if (!Array.isArray(value) || value.length > MAX_PRESENCE_WINDOWS) throw new Error('Invalid external presence windows');
+  return value.map((window) => {
+    if (!isPlainRecord(window) || typeof window.chatId !== 'string' || !window.chatId || window.chatId.length > 512
+      || typeof window.lowerTime !== 'string' || !/^\d{1,16}$/.test(window.lowerTime)
+      || !Array.isArray(window.ids) || window.ids.length > MAX_PRESENCE_IDS
+      || window.ids.some((id) => typeof id !== 'string' || !id || id.length > 512) || new Set(window.ids).size !== window.ids.length) {
+      throw new Error('Invalid external presence window');
+    }
+    return { chatId: window.chatId, upper: normalizeTailCursor(window.upper), lowerTime: window.lowerTime, ids: [...window.ids] };
+  });
+}
+
+/**
+ * Marks messages of one chat whose original row is missing from a presence window (deleted at the source). Same rule as
+ * reconcileSourceDeletions, limited to that chat and to the window's time range (lowerTime exclusive). Marks nothing when more than
+ * MAX_PRESENCE_MISSING rows are missing. A window without ids is valid: every stored row in its range is missing.
+ */
+async function reconcilePresenceWindow(client: PoolClient, input: ExternalDirectPollInput, window: ExternalPresenceWindow,
+  tail: readonly ExternalObservation[], forward: readonly ExternalObservation[]): Promise<{ marks: ExternalChangedMessage[]; guardedMissing: number }> {
+  const present = [...window.ids.map((id) => `official-line-db:${id}`), ...tail.map((row) => row.observationId),
+    ...forward.map((row) => row.observationId)];
+  const changed: ExternalChangedMessage[] = [];
+  // Rows of this window that are visible again lose their mark (same rule as reconcileSourceDeletions for tail rows).
+  if (window.ids.length > 0) {
+    const cleared = await client.query<{ chat_type: ChatType; chat_id: string; message_id: string }>(
+      `UPDATE messages SET raw=raw - 'sourceDeleted' WHERE account_id=$1 AND raw ? 'sourceDeleted' AND message_id IN (
+         SELECT p.message_id FROM message_source_provenance p
+         WHERE p.account_id=$1 AND p.source_id=$2 AND p.generation=$3 AND p.observation_id = ANY($4::text[]))
+       RETURNING chat_type,chat_id,message_id`,
+      [input.accountId, input.sourceId, input.generation, window.ids.map((id) => `official-line-db:${id}`)]);
+    for (const row of cleared.rows) changed.push({ chatType: row.chat_type, chatId: row.chat_id, messageId: row.message_id });
+  }
+  const epochMs = "round(extract(epoch from date_trunc('milliseconds', m.occurred_at))::numeric * 1000)::bigint";
+  // The plain chat_id and occurred_at bounds let messages_chronology_idx (account_id, chat_type, chat_id, occurred_at) narrow the scan;
+  // the monitor writes the native chat id as chat_id. The epoch-millisecond checks keep the exact boundaries.
+  const missing = await client.query<{ chat_type: ChatType; chat_id: string; message_id: string }>(
+    `SELECT m.chat_type,m.chat_id,m.message_id FROM messages m
+     WHERE m.account_id=$1 AND m.chat_type = ANY($8::text[]) AND m.chat_id=$7
+      AND m.occurred_at >= to_timestamp(($6::bigint + 1) / 1000.0) AND m.occurred_at < to_timestamp(($5::bigint + 1) / 1000.0)
+      AND NOT (m.raw ? 'sourceDeleted') AND m.message_id IN (
+       SELECT p.message_id FROM message_source_provenance p
+       JOIN external_source_observations o ON o.source_id=p.source_id AND o.generation=p.generation AND o.observation_id=p.observation_id
+        AND o.normalized_payload->>'nativeConversationId'=$7
+       WHERE p.account_id=$1 AND p.source_id=$2 AND p.generation=$3 AND p.observation_id LIKE 'official-line-db:%'
+        AND NOT (p.observation_id = ANY($4::text[])))
+      AND ${epochMs} <= $5::bigint AND ${epochMs} > $6::bigint
+     ORDER BY m.occurred_at DESC,m.message_id DESC LIMIT ${MAX_PRESENCE_IDS} FOR UPDATE OF m`,
+    [input.accountId, input.sourceId, input.generation, present, window.upper.createdTime, window.lowerTime, window.chatId,
+      ['direct', 'group', 'room', 'community', 'thread']]);
+  if (missing.rows.length === 0) return { marks: changed, guardedMissing: 0 };
+  if (missing.rows.length > MAX_PRESENCE_MISSING) return { marks: changed, guardedMissing: missing.rows.length };
+  await client.query(`UPDATE messages SET raw=COALESCE(raw,'{}'::jsonb) || jsonb_build_object('sourceDeleted',
+    jsonb_build_object('detectedAt',$3::text)) WHERE account_id=$1 AND message_id=ANY($2::text[])`,
+  [input.accountId, missing.rows.map((row) => row.message_id), new Date().toISOString()]);
+  for (const row of missing.rows) changed.push({ chatType: row.chat_type, chatId: row.chat_id, messageId: row.message_id });
+  return { marks: changed, guardedMissing: 0 };
+}
+
 function normalizeTailCursor(value: unknown): ExternalTailCursor {
   if (!isPlainRecord(value) || typeof value.createdTime !== 'string' || !/^\d{1,16}$/.test(value.createdTime)
     || typeof value.id !== 'string' || !value.id || value.id.length > 512) throw new Error('Invalid external tail window cursor');

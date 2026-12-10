@@ -8,6 +8,7 @@ import { MessageRepository } from './message-repository.js';
 import { AgentRepository } from './agent-repository.js';
 import { FREE_MODE_MEMBER_ID, resolveJobPolicy } from './agent-permissions.js';
 import { RoomFreeModeRepository, type FreeModeKey } from './room-free-mode-repository.js';
+import { SettingsRepository } from './settings-repository.js';
 
 const database = process.env.TEST_DATABASE_URL ? describe : describe.skip;
 const ACCOUNT = 'acc';
@@ -121,5 +122,57 @@ database('Group free mode repository (real database)', () => {
     expect(await repo.enqueueJob({ key: KEY, sourceMessageId: messageIds[2]!, provider: 'claude', prompt: 'x', workspacePath: 'C:\w' })).toBeNull();
     await repo.deactivate(KEY);
     expect(await repo.enqueueJob({ key: KEY, sourceMessageId: messageIds[2]!, provider: 'claude', prompt: 'x', workspacePath: 'C:\w' })).toBeNull();
+  });
+
+  it('gives a thread job under the free-mode window of its community chat, with the thread key', async () => {
+    const community = `m${'1'.repeat(32)}`;
+    const communityKey: FreeModeKey = { accountId: ACCOUNT, chatType: 'community', chatId: community };
+    const threadKey = { accountId: ACCOUNT, chatType: 'thread' as const, chatId: 'thread-free-1' };
+    await pool.query(
+      `INSERT INTO conversations (account_id, chat_type, chat_id, title, native_metadata) VALUES
+         ($1, 'community', $2, 'Community', '{"midType":null,"parentChatId":null,"communityId":"s1"}'::jsonb),
+         ($1, 'thread', $3, '', jsonb_build_object('midType', null, 'parentChatId', $2::text, 'communityId', 's1'))`, [ACCOUNT, community, threadKey.chatId]);
+    const messageId = `m-${randomUUID()}`;
+    await pool.query(
+      `INSERT INTO messages (account_id, message_id, event_id, chat_id, chat_type, sender_id, kind, text_content, ingestion_source, occurred_at, raw)
+       VALUES ($1, $2, $3, $4, 'thread', $5, 'text', 'hi', 'live', now(), '{}'::jsonb)`, [ACCOUNT, messageId, `ev-${messageId}`, threadKey.chatId, `p${'a'.repeat(32)}`]);
+    const input = { key: threadKey, sourceMessageId: messageId, provider: 'claude' as const, prompt: 'x', workspacePath: 'C:\w' };
+    // No window on the community chat: no job.
+    expect(await repo.enqueueJob(input)).toBeNull();
+    await repo.activate(communityKey, 'mid-admin', new Date(Date.now() + 60_000), 'all');
+    const job = await repo.enqueueJob(input);
+    expect(job).not.toBeNull();
+    const stored = await pool.query('SELECT chat_type, chat_id, free_mode FROM agent_jobs WHERE job_id = $1', [job!.jobId]);
+    expect(stored.rows[0]).toEqual({ chat_type: 'thread', chat_id: threadKey.chatId, free_mode: true });
+    // The window ends: the thread job is refused again.
+    await repo.deactivate(communityKey);
+    expect(await repo.enqueueJob({ ...input, sourceMessageId: messageIds[2]! })).toBeNull();
+  });
+
+  it('reads the chat settings of a thread from its community chat, and names the community chat in the policy of a thread job', async () => {
+    const community = `m${'1'.repeat(32)}`;
+    const threadKey = { accountId: ACCOUNT, chatType: 'thread' as const, chatId: 'thread-free-1' };
+    const settings = new SettingsRepository(pool);
+    const communityKey = { accountId: ACCOUNT, chatType: 'community' as const, chatId: community };
+    await settings.setConversationAgent({ ...communityKey, enabled: true, provider: 'codex' });
+    await settings.setConversationPersona(communityKey, { description: 'calm', liveliness: 'quiet' });
+    await settings.setConversationClaudeModel(communityKey, 'sonnet');
+    expect(await settings.getConversationAgent(threadKey)).toEqual({ enabled: true, provider: 'codex' });
+    expect(await settings.getConversationPersona(threadKey)).toEqual({ description: 'calm', liveliness: 'quiet' });
+    expect(await settings.getConversationClaudeModel(threadKey)).toBe('sonnet');
+    // A thread without a stored community chat keeps its own key: no settings.
+    expect(await settings.getConversationAgent({ ...threadKey, chatId: 'unknown-thread' })).toBeNull();
+    // The policy of a thread job names the community chat (chat folder, rules, extensions and project folders read it).
+    const jobId = randomUUID();
+    const sourceId = `m-${randomUUID()}`;
+    await pool.query(
+      `INSERT INTO messages (account_id, message_id, event_id, chat_id, chat_type, sender_id, kind, text_content, ingestion_source, occurred_at, raw)
+       VALUES ($1, $2, $3, $4, 'thread', $5, 'text', 'hi', 'live', now(), '{}'::jsonb)`, [ACCOUNT, sourceId, `ev-${sourceId}`, threadKey.chatId, `p${'a'.repeat(32)}`]);
+    await pool.query(
+      `INSERT INTO agent_jobs(job_id, account_id, chat_type, chat_id, provider, source_type, source_message_id, source_sender_id, prompt,
+         workspace_path, generation, creation_epoch, status, free_mode)
+       SELECT $1, $2, 'thread', $3, 'claude', 'line', $4, $5, 'x', 'C:\\w', 0, c.control_epoch, 'queued', true FROM account_control c WHERE c.singleton = true`,
+      [jobId, ACCOUNT, threadKey.chatId, sourceId, FREE_MODE_MEMBER_ID]);
+    expect(await resolveJobPolicy(pool, jobId)).toMatchObject({ accountId: ACCOUNT, chatType: 'community', chatId: community });
   });
 });

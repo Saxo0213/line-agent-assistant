@@ -37,6 +37,14 @@ export class AgentPermissionError extends Error {
 }
 
 /** Who a job acts as. Derived only from the durable job row, never from tool arguments or prompt text. */
+/** The community chat (m...) that holds a thread, from the thread conversation row, or null when the thread is unknown. */
+export async function resolveThreadParentChatId(queryable: Queryable, accountId: string, threadChatId: string): Promise<string | null> {
+  const result = await queryable.query<{ parent_chat_id: string | null }>(
+    `SELECT native_metadata->>'parentChatId' AS parent_chat_id FROM conversations
+     WHERE account_id = $1 AND chat_type = 'thread' AND chat_id = $2`, [accountId, threadChatId]);
+  return result.rows[0]?.parent_chat_id ?? null;
+}
+
 export type JobPrincipal =
   | { kind: 'operator' }
   /** A task run: the operator's own authority, unattended (no interactive approval). */
@@ -56,8 +64,15 @@ export function allPermissions(effect: AgentPermissionEffect): EffectivePermissi
  * Operator and admin never reach this function; callers short-circuit them to ALLOW.
  */
 export async function resolveUserPermissions(queryable: Queryable, accountId: string, senderMid: string,
-  chat?: { chatType: ConversationKey['chatType']; chatId: string }): Promise<EffectivePermissions> {
-  const rows = await queryable.query<{ subject_kind: 'EVERYONE' | 'USER'; permission: string; effect: AgentPermissionEffect; chat_type: string | null }>(
+  requestedChat?: { chatType: ConversationKey['chatType']; chatId: string }): Promise<EffectivePermissions> {
+  // A thread has the chat rules of the community chat that holds it (conversations.native_metadata.parentChatId).
+  // A thread without a stored parent has no chat rule: the rules of the user and of everyone still apply.
+  let chat = requestedChat;
+  if (requestedChat?.chatType === 'thread') {
+    const parent = await resolveThreadParentChatId(queryable, accountId, requestedChat.chatId);
+    chat = parent === null ? undefined : { chatType: 'community', chatId: parent };
+  }
+  const rows =await queryable.query<{ subject_kind: 'EVERYONE' | 'USER'; permission: string; effect: AgentPermissionEffect; chat_type: string | null }>(
     `SELECT subject_kind, permission, effect, chat_type FROM agent_permission_rules
      WHERE ${currentRoleAccountSql('$1', 'AGENT')} AND (
        (subject_kind = 'EVERYONE' AND chat_type IS NULL)
@@ -100,7 +115,8 @@ function groupAdminExistsSql(account: string, chatType: string, chatId: string, 
 /** True when the member is an ACTIVE group admin of this group or room and an ACTIVE AGENT_USE grant covers the chat for the member. */
 export async function isGroupAdmin(queryable: Queryable, accountId: string, chatType: ConversationKey['chatType'], chatId: string, memberMid: string): Promise<boolean> {
   // A community has no group admin rows. The member that the Primary Admin marked as himself (role PRIMARY_ADMIN of an ACTIVE grant) is its admin.
-  if (chatType === 'community') return (await resolveCommunityActor(queryable, accountId, chatId, memberMid))?.role === 'PRIMARY_ADMIN';
+  // A thread has the admin of its community.
+  if (chatType === 'community' || chatType === 'thread') return (await resolveCommunityActor(queryable, accountId, chatId, memberMid))?.role === 'PRIMARY_ADMIN';
   if (chatType !== 'group' && chatType !== 'room') return false;
   const result = await queryable.query<{ ok: boolean }>(
     `SELECT ${groupAdminExistsSql('$1', '$2', '$3', '$4')} AS ok`, [accountId, chatType, chatId, memberMid]);
@@ -132,7 +148,7 @@ export async function findPrimaryAdminUser(queryable: Queryable, accountId: stri
      JOIN line_accounts a ON a.account_id = m.account_id AND a.product_role = 'AGENT'
      JOIN community_member_grants g ON g.account_id = m.account_id AND g.square_mid = c.native_metadata->>'communityId'
        AND g.member_mid = m.sender_id AND g.role = 'PRIMARY_ADMIN' AND g.status = 'ACTIVE'
-     WHERE m.account_id = $1 AND m.message_id = $2 AND m.chat_type = 'community'`,
+     WHERE m.account_id = $1 AND m.message_id = $2 AND m.chat_type IN ('community', 'thread')`,
     [accountId, messageId],
   );
   return community.rows[0]?.member_mid ?? null;
@@ -159,7 +175,7 @@ export async function isFreeModePrimaryAdminTrigger(queryable: Queryable, jobId:
 async function findPrimaryAdminSender(queryable: Queryable, accountId: string, senderMid: string,
   chat?: { chatType: ConversationKey['chatType']; chatId: string }): Promise<string | null> {
   // A community sender is a Square member: only the PRIMARY_ADMIN mark of its ACTIVE grant in this community counts.
-  if (chat?.chatType === 'community') {
+  if (chat?.chatType === 'community' || chat?.chatType === 'thread') {
     return (await resolveCommunityActor(queryable, accountId, chat.chatId, senderMid))?.role === 'PRIMARY_ADMIN' ? senderMid : null;
   }
   const result = await queryable.query<{ user_id: string }>(
@@ -240,9 +256,17 @@ export async function resolveJobPolicy(queryable: Queryable, jobId: string): Pro
     }
   }
   const permissions = await resolvePrincipalPermissions(queryable, job.account_id, principal, { chatType: job.chat_type, chatId: job.chat_id });
-  const linkedChats = principal.kind === 'user' ? await resolveLinkedChats(queryable, job.account_id, principal.senderMid) : [];
+  // A community or thread job has no folder links (a community member is never a whitelisted Talk user).
+  const linkedChats = principal.kind === 'user' && job.chat_type !== 'community' && job.chat_type !== 'thread' ? await resolveLinkedChats(queryable, job.account_id, principal.senderMid) : [];
   const groupAdmin = principal.kind === 'user' && !job.free_mode
     && await isGroupAdmin(queryable, job.account_id, job.chat_type, job.chat_id, principal.senderMid);
+  // A thread job reads every chat setting (chat folder, rules, MCP extensions, project folders) from its community chat: the policy
+  // names that chat. The permissions above were resolved with the thread key, which resolveUserPermissions maps to the same chat.
+  if (job.chat_type === 'thread') {
+    const parent = await resolveThreadParentChatId(queryable, job.account_id, job.chat_id);
+    if (parent === null) return null;
+    return { principal, accountId: job.account_id, chatType: 'community', chatId: parent, permissions, linkedChats, groupAdmin };
+  }
   return { principal, accountId: job.account_id, chatType: job.chat_type, chatId: job.chat_id, permissions, linkedChats, groupAdmin };
 }
 
@@ -286,7 +310,7 @@ export function normalizeAllowlistValue(kind: 'tool' | 'bash_command', raw: stri
   return value;
 }
 
-export type ChatFolderChatType = 'direct' | 'group' | 'room';
+export type ChatFolderChatType = 'direct' | 'group' | 'room' | 'community';
 export interface ChatFolderRow {
   folderId: string;
   accountId: string;
@@ -409,9 +433,7 @@ export class AgentPermissionRepository {
       [accountId],
     );
     const rules = await this.pool.query<{ subject_kind: 'EVERYONE' | 'USER'; subject_mid: string | null; chat_type: ChatFolderChatType | null; chat_id: string | null; permission: string; effect: AgentPermissionEffect; version: string }>(
-      `SELECT subject_kind, subject_mid, chat_type, chat_id, permission, effect, version FROM agent_permission_rules
-       WHERE chat_type IS DISTINCT FROM 'community'
-       ORDER BY rule_id`);
+      'SELECT subject_kind, subject_mid, chat_type, chat_id, permission, effect, version FROM agent_permission_rules ORDER BY rule_id');
     const defaults = await this.getGlobalDefaults();
     // The folders of the Agent role (the account is the current Agent). The titles come from the conversations of this account.
     const folderRef = await activeAccountRef(this.pool, accountId);
@@ -420,12 +442,12 @@ export class AgentPermissionRepository {
        JOIN conversations c ON c.account_id = $1 AND c.chat_type = f.chat_type AND c.chat_id = f.chat_id
        ${CHAT_CONTACT_JOIN}
        WHERE f.account_ref = $2 ORDER BY f.created_at, f.folder_id`, [accountId, folderRef]);
-    // Every group/room of the Agent account, plus the 1:1 chats of friends whose whitelist grant covers the whole account.
+    // Every group, room and community of the Agent account, plus the 1:1 chats of friends whose whitelist grant covers the whole account.
     const chats = await this.pool.query<{ chat_type: ChatFolderChatType; chat_id: string; title: string }>(
       `SELECT c.chat_type, c.chat_id, ${CHAT_TITLE_SQL} AS title FROM conversations c
        ${CHAT_CONTACT_JOIN}
        WHERE c.account_id = $1 AND (
-         c.chat_type IN ('group', 'room')
+         c.chat_type IN ('group', 'room', 'community')
          OR (c.chat_type = 'direct' AND EXISTS (
             SELECT 1 FROM line_friend_whitelist_grants g
             WHERE g.target_mid = c.chat_id AND g.capability = 'AGENT_USE'
@@ -452,8 +474,8 @@ export class AgentPermissionRepository {
   }
 
   /**
-   * The per-member rules of one community chat. getState leaves them out (its view has no community chat type); the `/權限` dialogue
-   * of a community target reads them here. The rows have the shape of getState rules.
+   * The per-member rules of one community chat. getState also returns them; the `/權限` dialogue of a community target reads
+   * only the rules of one chat here. The rows have the shape of getState rules.
    */
   async getCommunityRules(chatId: string): Promise<Array<{ mid: string; permission: AgentPermissionId; effect: AgentPermissionEffect; version: number }>> {
     const rows = await this.pool.query<{ subject_mid: string; permission: string; effect: AgentPermissionEffect; version: string }>(
@@ -671,7 +693,7 @@ export class AgentPermissionRepository {
       const folderRef = await activeAccountRef(client, input.accountId);
       const folder = folderRef === null ? undefined : (await client.query<{ chat_type: ChatFolderChatType }>(
         'SELECT chat_type FROM chat_folders WHERE folder_id = $1 AND account_ref = $2', [input.folderId, folderRef])).rows[0];
-      if (!folder || folder.chat_type === 'direct') {
+      if (!folder || folder.chat_type === 'direct' || folder.chat_type === 'community') {
         throw new AgentPermissionError('INVALID_LINK', 'Only existing group or room folders can be linked.');
       }
       const whitelisted = await client.query(
@@ -730,8 +752,8 @@ export class AgentPermissionRepository {
    * (a former Agent) gets INVALID_CHAT.
    */
   async ensureChatFolder(accountId: string, chatType: string, chatId: string, createdBy: string): Promise<ChatFolderRow> {
-    if (chatType !== 'direct' && chatType !== 'group' && chatType !== 'room') {
-      throw new AgentPermissionError('INVALID_CHAT', 'Only direct, group and room chats have folders.');
+    if (chatType !== 'direct' && chatType !== 'group' && chatType !== 'room' && chatType !== 'community') {
+      throw new AgentPermissionError('INVALID_CHAT', 'Only direct, group, room and community chats have folders.');
     }
     const ref = await activeAccountRef(this.pool, accountId);
     if (ref === null) throw new AgentPermissionError('INVALID_CHAT', 'The account has no chat folders.');
@@ -753,7 +775,7 @@ export class AgentPermissionRepository {
 
   /** The folder of the account reference of `accountId` for the chat, with the title from the conversation of `accountId`. */
   private async ownChatFolder(accountId: string, chatType: string, chatId: string): Promise<ChatFolderRow | null> {
-    if (chatType !== 'direct' && chatType !== 'group' && chatType !== 'room') return null;
+    if (chatType !== 'direct' && chatType !== 'group' && chatType !== 'room' && chatType !== 'community') return null;
     const ref = await activeAccountRef(this.pool, accountId);
     if (ref === null) return null;
     const row = (await this.pool.query<{ folder_id: string; title: string }>(

@@ -111,6 +111,9 @@ describe('identity block', () => {
     expect(group).toContain(GROUP_MENTION_LINE);
     expect(formatIdentityBlock({ agent, admin, current: { ...current, chatType: 'room' } })).toContain(GROUP_MENTION_LINE);
     expect(formatIdentityBlock({ agent, admin, current: { ...current, chatType: 'room' } })).not.toContain('提問者');
+    const community = formatIdentityBlock({ agent, admin, current: { ...current, chatType: 'community', askerName: '小明' } });
+    expect(community).toContain('提問者：小明');
+    expect(community).toContain(GROUP_MENTION_LINE);
     const direct = formatIdentityBlock({ agent, admin, current: { ...current, chatType: 'direct', askerName: '小明' } });
     expect(direct).not.toContain('提問者');
     expect(direct).not.toContain(GROUP_MENTION_LINE);

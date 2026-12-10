@@ -86,7 +86,7 @@ export function createAgentScheduleTargetResolver(deps: {
         'SELECT account_id,own_mid,product_role,mode FROM line_accounts WHERE account_id=ANY($1::text[])',
         [[...sources.map((source)=>source.accountId),...(target ? [target.accountId] : [])]])).rows;
       const destination=target ? accounts.find((account)=>account.account_id===target.accountId) : undefined;
-      if(target && (destination?.product_role!=='AGENT'||destination.mode==='PAUSED'||target.chatType==='room')) throw invalid(target);
+      if(target && (destination?.product_role!=='AGENT'||destination.mode==='PAUSED'||target.chatType==='room'||target.chatType==='community')) throw invalid(target);
       for(const source of sources) {
         const account=accounts.find((candidate)=>candidate.account_id===source.accountId);
         if(!account||!['AGENT','PRIMARY_ADMIN'].includes(account.product_role)||account.mode==='PAUSED') throw invalid(source);

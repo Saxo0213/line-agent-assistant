@@ -227,7 +227,7 @@ export function AgentWhitelistPermissions({ api, accountId, fixedChat, notWhitel
   const activeMid = fixedDirect ? fixedChat!.chatId : subjectMid;
   const users = view?.subjects.filter((s): s is Extract<typeof s, { kind: 'USER' }> => s.kind === 'USER') ?? [];
   const rules = view?.rules ?? [];
-  const groupChats = (view?.eligibleChats ?? []).filter((chat) => chat.chatType === 'group' || chat.chatType === 'room');
+  const groupChats = (view?.eligibleChats ?? []).filter((chat): chat is typeof chat & { chatType: 'group' | 'room' } => chat.chatType === 'group' || chat.chatType === 'room');
   const selectedGroup: { chatType: WhitelistFixedChat['chatType']; chatId: string } | undefined = fixedChat && !fixedDirect
     ? { chatType: fixedChat.chatType, chatId: fixedChat.chatId }
     : groupChats.find((chat) => `${chat.chatType}:${chat.chatId}` === groupKey) ?? groupChats[0];

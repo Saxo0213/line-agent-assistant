@@ -14,10 +14,10 @@ import {
  */
 const CHAT_FOLDER_TARGET_JSON_PROPERTIES = {
   accountId: { type: 'string', description: 'LINE account of the chat. Give it with `chatType` and `chatId`. In the Agent room, it is required when you name a chat. A job from LINE uses its own account.' },
-  chatType: { type: 'string', enum: ['direct', 'group', 'room'], description: 'Chat type. Give it with `chatId`. To use the chat of this job, omit both (not possible in the Agent room).' },
+  chatType: { type: 'string', enum: ['direct', 'group', 'room', 'community'], description: 'Chat type. Give it with `chatId`. To use the chat of this job, omit both (not possible in the Agent room).' },
   chatId: { type: 'string', minLength: 1, maxLength: 256, description: 'Take `chatId` from `list_targets`. Give it with `chatType`.' },
 } as const;
-const CHAT_FOLDER_TARGET_GUIDANCE = ' The default chat is the chat of this job. An admin job can name another chat of the same account with `chatType` and `chatId` (and `accountId` in the Agent room). Valid chats: direct, group and room chats. The fixed attachment location does not change. A download folder is an extra place that receives copies of new attachments.';
+const CHAT_FOLDER_TARGET_GUIDANCE = ' The default chat is the chat of this job. An admin job can name another chat of the same account with `chatType` and `chatId` (and `accountId` in the Agent room). Valid chats: direct, group, room and community chats. The fixed attachment location does not change. A download folder is an extra place that receives copies of new attachments.';
 const CHAT_FOLDER_ERROR_GUIDANCE = ' When the call fails: tell the admin the real `error.code`. Codes: NOT_ABSOLUTE, NOT_DIRECTORY, REPARSE_POINT, PROTECTED_FOLDER, OTHER_CHAT_FOLDER, ACCESS_DENIED, UNREACHABLE, DUPLICATE_FOLDER, LIMIT_REACHED, NOT_FOUND, FAILED, INVALID_FOLDER, FIXED_FOLDER, TARGET_REQUIRED, CHAT_NOT_FOUND, ACCOUNT_MISMATCH, INVALID_INPUT.';
 export const LIST_CHAT_DOWNLOAD_FOLDERS_TOOL_DEFINITION = {
   name: LIST_CHAT_DOWNLOAD_FOLDERS_TOOL_NAME,

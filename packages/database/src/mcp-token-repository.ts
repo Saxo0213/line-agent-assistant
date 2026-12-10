@@ -544,7 +544,8 @@ export class McpTokenRepository {
         scope: accountWide
           ? { kind: 'account', accountId: job.account_id }
           : { kind: 'chat', accountId: job.account_id, chatType: job.chat_type, chatId: job.chat_id,
-              linkedChats: await resolveLinkedChats(client, job.account_id, sender!.sender_id) },
+              // A community job has no folder links (a community member is never a whitelisted Talk user).
+              linkedChats: job.chat_type === 'community' || job.chat_type === 'thread' ? [] : await resolveLinkedChats(client, job.account_id, sender!.sender_id) },
         permissions,
         history: { allowed: false, shared: null },
         // Whitelisted user: the grant was rechecked above in this transaction.
@@ -651,13 +652,13 @@ export class McpTokenRepository {
       if (!parts) return null;
       const work = (await client.query<{ account_id: string; chat_type: string; chat_id: string }>(
         'SELECT account_id, chat_type, chat_id FROM agent_schedule_forward_work WHERE schedule_id = $1 AND work_id = $2', [parts[1], parts[2]])).rows[0];
-      if (!work || (work.chat_type !== 'group' && work.chat_type !== 'room')) return null;
+      if (!work || (work.chat_type !== 'group' && work.chat_type !== 'room' && work.chat_type !== 'community')) return null;
       return { chat: { accountId: work.account_id, chatType: work.chat_type, chatId: work.chat_id }, scheduleId: parts[1]! };
     }
     if (principalId.startsWith(TASK_PRINCIPAL_PREFIX)) return null;
     const own = (await client.query<{ account_id: string; chat_type: string; chat_id: string }>(
       "SELECT account_id, chat_type, chat_id FROM agent_jobs WHERE job_id = $1 AND source_type = 'line'", [context.jobId])).rows[0];
-    if (!own || (own.chat_type !== 'group' && own.chat_type !== 'room')) return null;
+    if (!own || (own.chat_type !== 'group' && own.chat_type !== 'room' && own.chat_type !== 'community')) return null;
     return { chat: { accountId: own.account_id, chatType: own.chat_type, chatId: own.chat_id }, scheduleId: null };
   }
 
@@ -688,7 +689,7 @@ export class McpTokenRepository {
     const row = (await client.query<{ account_id: string; chat_type: ConversationKey['chatType']; chat_id: string; free_mode: boolean;
       source_type: string; source_message_id: string | null; source_sender_id: string | null }>(
       'SELECT account_id, chat_type, chat_id, free_mode, source_type, source_message_id, source_sender_id FROM agent_jobs WHERE job_id = $1', [context.jobId])).rows[0];
-    if (!row || (row.chat_type !== 'group' && row.chat_type !== 'room')) return null;
+    if (!row || (row.chat_type !== 'group' && row.chat_type !== 'room' && row.chat_type !== 'community')) return null;
     const chat: ConversationKey = { accountId: row.account_id, chatType: row.chat_type, chatId: row.chat_id };
     if (principalId.startsWith('internal:primary_admin:')) return chat;
     if (row.source_type !== 'line' || row.free_mode) return null;
@@ -1096,7 +1097,7 @@ export class McpTokenRepository {
         } else {
           const own = (await client.query<{ account_id: string; chat_type: ConversationKey['chatType']; chat_id: string }>(
             "SELECT account_id, chat_type, chat_id FROM agent_jobs WHERE job_id = $1 AND source_type = 'line'", [input.context.jobId])).rows[0];
-          if (!own || (own.chat_type !== 'direct' && own.chat_type !== 'group' && own.chat_type !== 'room')) {
+          if (!own || (own.chat_type !== 'direct' && own.chat_type !== 'group' && own.chat_type !== 'room' && own.chat_type !== 'community')) {
             return refuse('PERMISSION_DENIED', 'This Agent job does not have permission to use this tool.');
           }
           const ownChat: ChatNotesChat = { accountId: own.account_id, chatType: own.chat_type, chatId: own.chat_id };

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { LineWorkerCommand, LineWorkerEvent, OutgoingMention, WorkerBinding } from '@line-agent/contracts';
 import { diagnosticFailure, OUTGOING_MENTIONS_MAX, type SafeDiagnostic } from '@line-agent/contracts';
 import type { AgentJob, ChatMentionCandidates, ClaimedLineDelivery, DeliverySegment, ChatTailMessage } from '@line-agent/database';
-import { resolveAgentMentions } from './agent-mentions.js';
+import { mentionMidPattern, resolveAgentMentions } from './agent-mentions.js';
 import { ChatSendQueue } from './chat-send-queue.js';
 
 /** The key of the send queue of one chat. */
@@ -19,7 +19,6 @@ const SHUTDOWN_DRAIN_MS = 5000;
 const MAX_TEXT_UNITS = 5000;
 /** The number of newest chat messages that the mention continuity check reads. */
 const CHAT_TAIL_LIMIT = 50;
-const USER_MID = /^u[0-9a-fA-F]{32}$/;
 
 /** The first line of each part that begins at a length cut. The label and its line break count in the limit. */
 export const CONTINUATION_LABEL = '【接續】\n';
@@ -78,6 +77,8 @@ interface DeliveryRepository {
    * before a crash still leaves the marker that the restart rerun check reads. AgentRepository provides it.
    */
   markJobSendTried?(jobId: string): Promise<void>;
+  /** The community chat (m...) of a thread, or null when the thread is unknown. Needed for every send to a thread. */
+  resolveThreadParent?(accountId: string, threadChatId: string): Promise<string | null>;
   /** Group members the Agent may mention (names as shown in the chat history) and the Agent's own MID. */
   listMentionCandidates?(accountId: string, chatType: string, chatId: string): Promise<ChatMentionCandidates>;
   /** The newest messages of the chat, newest first. The mention continuity check reads them. */
@@ -290,11 +291,19 @@ export class DeliveryService {
         const planned = await this.mentionsFor(claimed.accountId, claimed.chatType, claimed.chatId, text, segment.partIndex === 0 ? jobId : null);
         text = planned.text;
         const mentions = planned.mentions;
+        // A thread send needs the community chat of the thread. Without it nothing is sent.
+        const parent = await this.threadParentFor(claimed.accountId, claimed.chatType, claimed.chatId);
+        if (parent === 'missing') {
+          this.reportFailure('execute', undefined, 'failed', { jobId, accountId: claimed.accountId, requestId, workerInstanceId: fresh.workerInstanceId });
+          await this.repository.markDeliveryUnknown(jobId, segment.partIndex);
+          return 'next';
+        }
         try {
           const sendStartedAt = Date.now();
           const result = await this.worker.send({ type: 'sendText', accountId: claimed.accountId,
             chatType: claimed.chatType, chatId: claimed.chatId, workerInstanceId: fresh.workerInstanceId,
             controlEpoch: fresh.controlEpoch, requestId, text, replyToMessageId: replyTo,
+            ...(parent === null ? {} : { parentChatId: parent }),
             ...(mentions.length > 0 ? { mentions } : {}) }, this.controller.signal);
           if (result.requestId === requestId && result.accountId === claimed.accountId
             && result.workerInstanceId === fresh.workerInstanceId && result.controlEpoch === fresh.controlEpoch
@@ -378,6 +387,8 @@ export class DeliveryService {
         try { sendText = await this.redactText(text, job.workspacePath); } catch (error) { this.reportFailure('execute', error, 'failed', { accountId: job.accountId }); }
       }
       const planned = await this.mentionsFor(job.accountId, job.chatType, job.chatId, sendText, firstOfRun ? jobId : null);
+      const parent = await this.threadParentFor(job.accountId, job.chatType, job.chatId);
+      if (parent === 'missing') { this.reportFailure('execute', undefined, 'failed', { jobId }); return 'failed'; }
       const requestId = randomUUID();
       // The job may have ended while the text was prepared: check again just before the send.
       if (this.stopping || (await this.repository.getJob(jobId))?.status !== 'running') return 'failed';
@@ -387,6 +398,7 @@ export class DeliveryService {
         const sendStartedAt = Date.now();
         const result = await this.worker.send({ type: 'sendText', accountId: job.accountId, chatType: job.chatType, chatId: job.chatId,
           workerInstanceId: binding.workerInstanceId, controlEpoch: binding.controlEpoch, requestId, text: planned.text, replyToMessageId: replyTo,
+          ...(parent === null ? {} : { parentChatId: parent }),
           ...(planned.mentions.length > 0 ? { mentions: planned.mentions } : {}) }, this.controller.signal);
         if (result.requestId === requestId && result.accountId === job.accountId && result.workerInstanceId === binding.workerInstanceId
           && result.controlEpoch === binding.controlEpoch && result.status === 'sent' && result.messageId) {
@@ -408,14 +420,23 @@ export class DeliveryService {
    * it never blocks or fails the delivery. One-to-one chats never mention. The mentions are derived from the segment text at
    * send time, so a segment is claimed and sent at most once and needs no stored copy.
    */
+  /**
+   * The community chat for a send: null for any chat that is not a thread (no field is sent), the community chat of a thread, or
+   * 'missing' when a thread has no stored community chat (or the lookup fails): that send does not start.
+   */
+  private async threadParentFor(accountId: string, chatType: string, chatId: string): Promise<string | null | 'missing'> {
+    if (chatType !== 'thread') return null;
+    try { return await this.repository.resolveThreadParent?.(accountId, chatId) ?? 'missing'; } catch { return 'missing'; }
+  }
+
   private async mentionsFor(accountId: string, chatType: string, chatId: string, text: string, replyJobId: string | null): Promise<{ text: string; mentions: OutgoingMention[]; addressee: string | null }> {
     const plain = { text, mentions: [] as OutgoingMention[], addressee: null as string | null };
-    if ((chatType !== 'group' && chatType !== 'room') || !this.repository.listMentionCandidates) return plain;
+    if ((chatType !== 'group' && chatType !== 'room' && chatType !== 'community' && chatType !== 'thread') || !this.repository.listMentionCandidates) return plain;
     const wantsSender = replyJobId !== null && !!this.repository.getJobSender;
     if (!wantsSender && !text.includes('@')) return plain;
     try {
       const { members, selfMid } = await this.repository.listMentionCandidates(accountId, chatType, chatId);
-      const resolved = resolveAgentMentions(text, members, selfMid);
+      const resolved = resolveAgentMentions(text, members, selfMid, chatType);
       // The addressee is the person of the mention that the Agent wrote at the start of the segment.
       const lead = resolved.find((mention) => mention.start === 0);
       if (lead) {
@@ -434,7 +455,7 @@ export class DeliveryService {
       let senderMid: string | null = null;
       try { senderMid = await this.repository.getJobSender!(replyJobId!); } catch (error) { this.reportFailure('execute', error, 'failed', { accountId }); }
       const name = members.find((member) => member.mid === senderMid)?.name.trim();
-      if (!senderMid || !name || senderMid === selfMid || !USER_MID.test(senderMid) || resolved.some((mention) => mention.userId === senderMid)) {
+      if (!senderMid || !name || senderMid === selfMid || !mentionMidPattern(chatType).test(senderMid) || resolved.some((mention) => mention.userId === senderMid)) {
         return { text, mentions: resolved, addressee: null };
       }
       const prefix = `@${name} `;

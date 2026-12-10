@@ -101,7 +101,7 @@ describe('LineService community batch', () => {
     expect(h.diagnostics).toEqual([expect.objectContaining({ operation: 'ackSquareBatch', detail: 'square_batch:store_failed' })]);
   });
 
-  it('marks a new community attachment as not available', async () => {
+  it('sets no block reason on a new community attachment (the attachment service downloads it)', async () => {
     const h = harness();
     h.getAttachmentBySource.mockResolvedValue({ attachmentId: 'att-1' });
     const event = squareBatch();
@@ -109,7 +109,7 @@ describe('LineService community batch', () => {
       attachments: [{ id: 'ext-1', kind: 'image', name: 'a.jpg', mimeType: 'image/jpeg', sizeBytes: 1 }] } as never];
     await h.service.bind(binding);
     await h.service.handleWorkerEvent('w1', event);
-    expect(h.setAttachmentBlockReason).toHaveBeenCalledWith('att-1', 'COMMUNITY_DOWNLOAD_UNSUPPORTED');
+    expect(h.setAttachmentBlockReason).not.toHaveBeenCalled();
     expect(h.commands).toMatchObject([{ type: 'ackSquareBatch' }]);
   });
 
@@ -131,7 +131,9 @@ describe('LineService community routing (C2)', () => {
   const grant = { squareMid: `s${'c'.repeat(32)}`, memberMid, role: 'MEMBER' as const, level: 'AGENT_USE' as const, grantId: 'g1', version: 3 };
   const inSession = () => new Date(Date.now() + 1000).toISOString();
 
-  function routing(actor: { role: 'MEMBER' | 'PRIMARY_ADMIN' } | null, freeMode?: ConstructorParameters<typeof LineService>[18]) {
+  /** `tail[n]` is the constructor argument that follows freeMode by n + 1: 0 projectFolders, 8 chatRules, 17 extensionCommands. */
+  function routing(actor: { role: 'MEMBER' | 'PRIMARY_ADMIN' } | null, freeMode?: ConstructorParameters<typeof LineService>[18],
+    extra: { roomControl?: unknown; memoryCommand?: unknown; tail?: Record<number, unknown> } = {}) {
     const commands: LineWorkerCommand[] = [];
     const decisions: unknown[][] = [];
     const recordBatchRoutes = vi.fn(async () => undefined);
@@ -154,9 +156,9 @@ describe('LineService community routing (C2)', () => {
     const kick = vi.fn();
     const stopChat = vi.fn(async () => true);
     const workspace = { async inspect() { return { status: 'available' as const, version: 1, path: 'C:\work' }; } };
-    const none = Array.from({ length: 19 }, () => undefined);
+    const none = Array.from({ length: 19 }, (_, index) => extra.tail?.[index] as never);
     const service = new LineService(accounts as never, messages as never, settings as never, { async send(command) { commands.push(command); } },
-      { kick, stopChat, async resetChat() {} } as never, undefined, undefined, undefined, undefined, workspace, undefined, undefined,
+      { kick, stopChat, async resetChat() {}, ...(extra.memoryCommand ? { memoryCommand: extra.memoryCommand } : {}) } as never, undefined, undefined, undefined, undefined, workspace, extra.roomControl as never, undefined,
       undefined, undefined, undefined, undefined, 'en', undefined, freeMode, ...none,
       { resolveCommunityActor, resolveOwnMember } as never);
     return { service, commands, decisions, messages, kick, recordBatchRoutes, applyPendingRouteAction, resolveCommunityActor, stopChat };
@@ -235,11 +237,166 @@ describe('LineService community routing (C2)', () => {
     expect(h.recordBatchRoutes).not.toHaveBeenCalled();
   });
 
+  const communityKey = { accountId: 'a', chatType: 'community', chatId };
+  const sendTexts = (commands: LineWorkerCommand[]) => commands.filter((command) => command.type === 'sendText');
+
+  it('runs /folder and /擴充 of the PRIMARY_ADMIN member for the community key, and gives them no job', async () => {
+    const projectFolders = { handleCommand: vi.fn(async () => undefined) };
+    const extensionCommands = { handleCommand: vi.fn(async () => undefined), classify: vi.fn(() => null), enqueue: vi.fn(), clearTicket: vi.fn(() => null), hasDialogue: vi.fn(() => false) };
+    const h = routing({ role: 'PRIMARY_ADMIN' }, undefined, { tail: { 0: projectFolders, 17: extensionCommands } });
+    await h.service.bind(binding);
+    await h.service.handleWorkerEvent('w1', message({}, '/folder', null));
+    await h.service.handleWorkerEvent('w1', message({ messageId: 'sm2' }, '/擴充', null));
+    await vi.waitFor(() => expect(projectFolders.handleCommand).toHaveBeenCalledWith(communityKey, memberMid, expect.objectContaining({ type: 'folder', action: 'list' })));
+    await vi.waitFor(() => expect(extensionCommands.handleCommand).toHaveBeenCalledWith(communityKey, memberMid, expect.objectContaining({ type: 'extension' })));
+    expect(h.decisions.flat().every((decision) => (decision as { eligible: boolean }).eligible === false)).toBe(true);
+    expect(h.kick).not.toHaveBeenCalled();
+  });
+
+  it('does not run /folder for a MEMBER grant', async () => {
+    const projectFolders = { handleCommand: vi.fn(async () => undefined) };
+    const h = routing({ role: 'MEMBER' }, undefined, { tail: { 0: projectFolders } });
+    await h.service.bind(binding);
+    await h.service.handleWorkerEvent('w1', message({}, '/folder', null));
+    expect(projectFolders.handleCommand).not.toHaveBeenCalled();
+  });
+
+  it('runs /rules, the help and an unknown command for the PRIMARY_ADMIN member, each as a sendText of the community', async () => {
+    const chatRules = { execute: vi.fn(async () => 'rules text') };
+    const h = routing({ role: 'PRIMARY_ADMIN' }, undefined, { tail: { 8: chatRules } });
+    await h.service.bind(binding);
+    for (const [id, text] of [['sm1', '@A /rules'], ['sm2', '@A /help'], ['sm3', '@A /zzz']] as const) {
+      await h.service.handleWorkerEvent('w1', message({ messageId: id }, text));
+    }
+    await vi.waitFor(() => expect(sendTexts(h.commands)).toHaveLength(3));
+    expect(chatRules.execute).toHaveBeenCalledWith(communityKey, expect.objectContaining({ type: 'rules', action: 'show' }), 'en');
+    expect(sendTexts(h.commands).every((command) => command.type === 'sendText' && command.chatType === 'community' && command.chatId === chatId)).toBe(true);
+    expect(sendTexts(h.commands).map((command) => command.type === 'sendText' && command.replyToMessageId).sort()).toEqual(['sm1', 'sm2', 'sm3']);
+    expect(h.kick).not.toHaveBeenCalled();
+  });
+
+  it('keeps /待辦 and /記憶 as plain prompts for the PRIMARY_ADMIN member, and /help for a MEMBER grant', async () => {
+    const todoCommands = { execute: vi.fn(async () => 'todo text') };
+    const memoryCommand = vi.fn(async () => 'memory text');
+    const admin = routing({ role: 'PRIMARY_ADMIN' }, undefined, { memoryCommand, tail: { 13: todoCommands } });
+    await admin.service.bind(binding);
+    await admin.service.handleWorkerEvent('w1', message({}, '@A /待辦'));
+    await admin.service.handleWorkerEvent('w1', message({ messageId: 'sm2' }, '@A /記憶'));
+    // /待辦 is a plain prompt. /記憶 is not a known group command: the group admin gets the unknown-command reply, as in a group.
+    expect(admin.decisions[0]).toEqual([expect.objectContaining({ eligible: true, prompt: '/待辦' })]);
+    expect(admin.decisions[1]).toEqual([{ eligible: false, action: 'ignore' }]);
+    await vi.waitFor(() => expect(sendTexts(admin.commands)).toHaveLength(1));
+    expect(todoCommands.execute).not.toHaveBeenCalled();
+    expect(memoryCommand).not.toHaveBeenCalled();
+    const member = routing({ role: 'MEMBER' });
+    await member.service.bind(binding);
+    await member.service.handleWorkerEvent('w1', message({}, '@A /help'));
+    expect(member.decisions[0]).toEqual([expect.objectContaining({ eligible: true, prompt: '/help' })]);
+    expect(sendTexts(member.commands)).toEqual([]);
+  });
+
+  it('keeps a number reply of the /擴充 dialogue out of the job and queues its ticket', async () => {
+    const ticket = { kind: 'reply', pendingId: 1, serverIds: [] };
+    const extensionCommands = { handleCommand: vi.fn(), classify: vi.fn(() => ticket), enqueue: vi.fn(), clearTicket: vi.fn(() => null), hasDialogue: vi.fn(() => true) };
+    const h = routing({ role: 'PRIMARY_ADMIN' }, undefined, { tail: { 17: extensionCommands } });
+    await h.service.bind(binding);
+    await h.service.handleWorkerEvent('w1', message({}, '1', null));
+    expect(extensionCommands.classify).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'sm1' }), true, expect.any(Set));
+    expect(extensionCommands.enqueue).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'sm1' }), ticket);
+    expect(h.decisions[0]).toEqual([{ eligible: false, action: 'ignore' }]);
+    expect(h.kick).not.toHaveBeenCalled();
+  });
+
+  it('runs the auto-reply rules for a mention by a member without a grant, and gives a member with a grant a job instead', async () => {
+    const respond = vi.fn(async () => undefined);
+    const none = routing(null, undefined, { roomControl: { respond } });
+    await none.service.bind(binding);
+    await none.service.handleWorkerEvent('w1', message({}, '@A hello'));
+    await vi.waitFor(() => expect(respond).toHaveBeenCalledTimes(1));
+    expect(respond).toHaveBeenCalledWith(expect.objectContaining({ chatType: 'community', chatId, messageId: 'sm1' }), 'hello');
+    expect(none.kick).not.toHaveBeenCalled();
+    // A message without the own mention gets no auto-reply.
+    await none.service.handleWorkerEvent('w1', message({ messageId: 'sm2' }, 'hello', null));
+    expect(respond).toHaveBeenCalledTimes(1);
+    const granted = routing({ role: 'MEMBER' }, undefined, { roomControl: { respond } });
+    await granted.service.bind(binding);
+    await granted.service.handleWorkerEvent('w1', message({}, '@A hello'));
+    expect(granted.kick).toHaveBeenCalled();
+    expect(respond).toHaveBeenCalledTimes(1);
+  });
+
   it('gives no job for an own message', async () => {
     const h = routing({ role: 'MEMBER' });
     await h.service.bind(binding);
     await h.service.handleWorkerEvent('w1', message({ raw: { square: { eventType: 'RECEIVE_MESSAGE', own: true } } }));
     expect(h.decisions[0]).toEqual([{ eligible: false, action: 'ignore' }]);
     expect(h.kick).not.toHaveBeenCalled();
+  });
+
+  describe('thread (C4)', () => {
+    const threadId = 'thread-mid-1';
+    const thread = (text = '@A hello', over: Record<string, unknown> = {}) =>
+      message({ chatType: 'thread', chatId: threadId, parentChatId: chatId, ...over }, text);
+
+    it('gives a job under the thread key and reads the own member of the community chat', async () => {
+      const h = routing({ role: 'MEMBER' });
+      await h.service.bind(binding);
+      await h.service.handleWorkerEvent('w1', thread());
+      expect(h.decisions[0]).toEqual([expect.objectContaining({ eligible: true, prompt: 'hello' })]);
+      expect(h.kick).toHaveBeenCalledWith({ accountId: 'a', chatType: 'thread', chatId: threadId });
+    });
+
+    it('gives no job to a thread message of a member without an ACTIVE grant', async () => {
+      const h = routing(null);
+      await h.service.bind(binding);
+      await h.service.handleWorkerEvent('w1', thread());
+      expect(h.decisions[0]).toEqual([{ eligible: false, action: 'ignore' }]);
+      expect(h.kick).not.toHaveBeenCalled();
+    });
+
+    it('gives no job for a thread message of the own member (event 54 has no own marker)', async () => {
+      const h = routing({ role: 'MEMBER' });
+      await h.service.bind(binding);
+      await h.service.handleWorkerEvent('w1', thread('@A hello', { senderId: ownMember }));
+      expect(h.decisions[0]).toEqual([{ eligible: false, action: 'ignore' }]);
+      expect(h.kick).not.toHaveBeenCalled();
+    });
+
+    it.each(['/folder', '/stop', '/new', '/status', '/help', '/unknown_cmd'])('gives no job, no action and no reply for %s in a thread', async (command) => {
+      const h = routing({ role: 'PRIMARY_ADMIN' });
+      await h.service.bind(binding);
+      await h.service.handleWorkerEvent('w1', thread(`@A ${command}`));
+      expect(h.decisions[0]).toEqual([{ eligible: false, action: 'ignore' }]);
+      expect(h.kick).not.toHaveBeenCalled();
+      expect(h.applyPendingRouteAction).not.toHaveBeenCalled();
+      expect(h.stopChat).not.toHaveBeenCalled();
+      expect(h.commands.filter((item) => item.type === 'sendText')).toEqual([]);
+    });
+
+    it('gives a thread message no auto-reply, for a member without a grant', async () => {
+      const respond = vi.fn(async () => undefined);
+      const h = routing(null, undefined, { roomControl: { respond } });
+      await h.service.bind(binding);
+      await h.service.handleWorkerEvent('w1', thread('@A hello'));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(respond).not.toHaveBeenCalled();
+      expect(h.kick).not.toHaveBeenCalled();
+    });
+
+    it('refuses a system text to a thread with a code', async () => {
+      const h = routing({ role: 'MEMBER' });
+      await h.service.bind(binding);
+      const send = (h.service as unknown as { sendChatText(binding: unknown, key: unknown, text: string, reply: string): Promise<void> }).sendChatText.bind(h.service);
+      await expect(send({ ...binding }, { accountId: 'a', chatType: 'thread', chatId: threadId }, 'x', 'sm1')).rejects.toMatchObject({ code: 'THREAD_SYSTEM_TEXT_REFUSED' });
+      expect(h.commands.filter((item) => item.type === 'sendText')).toEqual([]);
+    });
+
+    it('gives no job for a thread message without the parent community chat', async () => {
+      const h = routing({ role: 'MEMBER' });
+      await h.service.bind(binding);
+      await h.service.handleWorkerEvent('w1', thread('@A hello', { parentChatId: undefined }));
+      expect(h.decisions[0]).toEqual([{ eligible: false, action: 'ignore' }]);
+      expect(h.kick).not.toHaveBeenCalled();
+    });
   });
 });

@@ -515,6 +515,50 @@ describe('FreeModeService', () => {
       expect(h.sent).toEqual(['自由模式已結束']);
     });
   });
+
+  describe('thread of a community (C4)', () => {
+    const COMMUNITY: FreeModeKey = { accountId: 'acc', chatType: 'community', chatId: `m${'1'.repeat(32)}` };
+    const THREAD = { accountId: 'acc', chatType: 'thread' as const, chatId: 'thread-mid-1' };
+    const threadMessage = (id: string, text: string, parentChatId = COMMUNITY.chatId): InboundEnvelope => ({
+      ...message(id, `p${'a'.repeat(32)}`, text), chatType: 'thread', chatId: THREAD.chatId, parentChatId });
+    const on = (h: ReturnType<typeof harness>, audience: FreeModeAudience = 'whitelist') =>
+      h.service.handleCommand(COMMUNITY, 'admin', { type: 'free', action: 'on', minutes: 60, audience });
+
+    it('takes the enable state and the audience from the community chat, and replies with a job for the thread key', async () => {
+      const h = harness(); await on(h, 'all');
+      expect(h.service.isActive(THREAD as never)).toBe(false); // no thread state until a thread message arrives
+      h.service.addMessage(threadMessage('t1', 'hello thread'));
+      expect(h.service.isActive(THREAD as never)).toBe(true);
+      expect(h.service.audience(THREAD as never)).toBe('all');
+      await vi.advanceTimersByTimeAsync(3_100);
+      expect(h.store.enqueueJob).toHaveBeenCalledTimes(1);
+      expect(h.store.enqueueJob.mock.calls[0]![0]).toMatchObject({ key: THREAD, sourceMessageId: 't1' });
+      expect(h.kick).toHaveBeenCalledWith(THREAD);
+      // The thread has its own batch: the community chat judge never sees it.
+      expect(h.judgeInputs[0]!.key).toEqual(THREAD);
+    });
+
+    it('collects nothing while the community chat is off, or for a thread without a community chat', async () => {
+      const h = harness();
+      h.service.addMessage(threadMessage('t1', 'x'));
+      await vi.advanceTimersByTimeAsync(3_100);
+      expect(h.store.enqueueJob).not.toHaveBeenCalled();
+      await on(h);
+      h.service.addMessage({ ...threadMessage('t2', 'y'), parentChatId: undefined } as InboundEnvelope);
+      await vi.advanceTimersByTimeAsync(3_100);
+      expect(h.store.enqueueJob).not.toHaveBeenCalled();
+    });
+
+    it('ends the thread window with the community window, and sends no system notice to the thread', async () => {
+      const h = harness(); await on(h);
+      h.service.addMessage(threadMessage('t1', 'hello'));
+      await h.service.handleCommand(COMMUNITY, 'admin', { type: 'free', action: 'off' });
+      expect(h.service.isActive(THREAD as never)).toBe(false);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(h.store.enqueueJob).not.toHaveBeenCalled();
+      expect(h.sendSystemText.mock.calls.every(([input]) => (input as unknown as { target: { chatType: string } }).target.chatType === 'community')).toBe(true);
+    });
+  });
 });
 
 describe('composeFreeModePrompt', () => {

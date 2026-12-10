@@ -294,10 +294,10 @@ export class AgentLineSendService implements AgentLineSendHandler {
 
   /** Runs inside the short MCP transaction: principal is already verified; checks the Agent account, target, caps and sources. */
   async authorize(client: Queryable, input: AuthorizeInput): Promise<AuthorizeOutcome> {
-    // community and thread are well-formed chat types the Agent may read but never write. They are refused before the account
-    // and the chat type are resolved, and they write no agent_line_sends row.
+    // A thread is a well-formed chat type that the Agent may read but never write. It is refused before the account
+    // and the chat type are resolved, and it writes no agent_line_sends row. A community is a send target like a group.
     const raw = input.rawInput as { chatType?: unknown; items?: unknown } | null;
-    if (raw && typeof raw === 'object' && (raw.chatType === 'community' || raw.chatType === 'thread')) {
+    if (raw && typeof raw === 'object' && raw.chatType === 'thread') {
       const count = Array.isArray(raw.items) ? Math.min(SEND_ITEMS_MAX, Math.max(1, raw.items.length)) : 1;
       return { kind: 'rejected', output: failedAt(count, 0, 'send_target_invalid') };
     }
@@ -388,6 +388,10 @@ export class AgentLineSendService implements AgentLineSendHandler {
         : await this.planItem(client, item, index, workspacePath, input.accountScope, redactText);
       if ('code' in outcome) return reject(index, outcome.code);
       if (outcome.kind === 'media' && target.chatType === 'room') return reject(index, 'send_media_unsupported_chat');
+      // linejs sends an image to a community and has no community file send (the worker answers COMMUNITY_SEND_UNSUPPORTED for a file).
+      // A workspace item has its final kind only after prepare() (real path, extension); prepare() checks it again.
+      if (outcome.kind === 'media' && target.chatType === 'community' && (outcome.source.type === 'stored'
+        ? outcome.mediaKind === 'file' : !IMAGE_EXTENSIONS.has(path.extname(outcome.source.path).toLowerCase()))) return reject(index, 'send_media_unsupported_chat');
       planned.push(outcome);
     }
     // All checks passed: create or renew the session. The tag goes in front of the first text item (or one tag-only text).
@@ -508,6 +512,8 @@ export class AgentLineSendService implements AgentLineSendHandler {
           name = path.basename(real);
           mediaKind = IMAGE_EXTENSIONS.has(path.extname(real).toLowerCase()) ? 'image' : 'file';
         }
+        // linejs has no community file send: only an image goes to a community.
+        if (plan.chatType === 'community' && mediaKind === 'file') return { ok: false, index: item.index, code: 'send_media_unsupported_chat' };
         const info = await stat(absolutePath);
         if (!info.isFile() || info.size < 1) return { ok: false, index: item.index, code: unavailable };
         if (item.source.type === 'stored' && info.size !== item.source.sizeBytes) return { ok: false, index: item.index, code: unavailable };
@@ -815,6 +821,8 @@ export class AgentLineSendService implements AgentLineSendHandler {
       if (!matches) return { source: 'local', outcome: 'unknown', code: 'result_mismatch' };
       if (result.status === 'sent') {
         sentMessageId = result.messageId ?? null;
+        // LINE returns no message id for an image sent to a community (SquareChat.sendImage); that result is a sent message.
+        if (!result.messageId && plan.chatType === 'community' && item.kind === 'media') return 'sent';
         return result.messageId ? 'sent' : { source: 'local', outcome: 'unknown', code: 'no_message_id' };
       }
       return workerFault(result, result.status === 'failed' ? 'failed' : 'unknown');

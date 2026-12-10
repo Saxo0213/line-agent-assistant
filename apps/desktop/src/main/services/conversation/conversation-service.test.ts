@@ -679,6 +679,13 @@ database('ConversationService (real database)', () => {
     await h.send('h1', 'text', 'use claude please', { providerOverride: 'claude' });
     await waitFor(async () => (await jobsOf(h.chatId)).length === 1);
     expect((await jobsOf(h.chatId))[0].provider).toBe('claude');
+    // A one-off `/agent <provider>` override pins the provider of the job; a Turn without an override does not.
+    const pinned = async (chatId: string) => (await pool.query('SELECT provider_pinned FROM agent_jobs WHERE account_id = $1 AND chat_id = $2', [ACCOUNT, chatId])).rows;
+    expect(await pinned(h.chatId)).toEqual([{ provider_pinned: true }]);
+    const plain = harness();
+    await plain.send('p1', 'text', 'no override');
+    await waitFor(async () => (await jobsOf(plain.chatId)).length === 1);
+    expect(await pinned(plain.chatId)).toEqual([{ provider_pinned: false }]);
   });
 
   it('appends the turnContext text after a blank line in RESPOND and when a message joins the queued Turn', async () => {

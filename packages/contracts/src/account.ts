@@ -12,6 +12,16 @@ export function isWritableChatType(value: ChatType): value is WritableChatType {
   return WritableChatTypeSchema.safeParse(value).success;
 }
 
+/**
+ * Chats that the Agent reply path can address: every writable chat and a community thread. A thread gets only the replies of its own
+ * Agent job. No renderer IPC request, no manual send and no send_to_target uses this type: those keep WritableChatTypeSchema.
+ */
+export const ReplyChatTypeSchema = z.enum(['direct', 'group', 'room', 'community', 'thread']);
+export type ReplyChatType = z.infer<typeof ReplyChatTypeSchema>;
+export function isReplyChatType(value: ChatType): value is ReplyChatType {
+  return ReplyChatTypeSchema.safeParse(value).success;
+}
+
 /** Backward-compatible names for archive/read callers. */
 export const ArchiveChatTypeSchema = ChatTypeSchema;
 export type ArchiveChatType = ChatType;
@@ -37,6 +47,14 @@ export const WritableConversationKeySchema = z.strictObject({
   chatId: IdSchema,
 });
 export type WritableConversationKey = z.infer<typeof WritableConversationKeySchema>;
+
+/** The key of an Agent reply: a writable key or a thread key (chatId is the thread MID). Only the worker and delivery path use it. */
+export const ReplyConversationKeySchema = z.strictObject({
+  accountId: IdSchema,
+  chatType: ReplyChatTypeSchema,
+  chatId: IdSchema,
+});
+export type ReplyConversationKey = z.infer<typeof ReplyConversationKeySchema>;
 
 /**
  * Talk conversations only (direct, group, room). IPC requests of Talk-only actions use this key, so a community key fails

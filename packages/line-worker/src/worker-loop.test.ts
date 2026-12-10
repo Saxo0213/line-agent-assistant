@@ -10,7 +10,7 @@ import { SafeAttachmentError } from './attachment-error.js';
 import { isPrimaryAttachmentRelativePath } from './attachment-store.js';
 import { InternalError } from '@evex/linejs/base';
 import { ChatResourceFailure } from './chat-resource-error.js';
-import { LineWorkerEventSchema } from '@line-agent/contracts';
+import { LineWorkerCommandSchema, LineWorkerEventSchema } from '@line-agent/contracts';
 import { LineServerRejection, LineSquareRejection } from './line-server-error.js';
 
 const binding = { accountId: 'account-A', workerInstanceId: 'worker-1', controlEpoch: 7 };
@@ -377,6 +377,37 @@ describe('one-account worker loop', () => {
     expect(state.transport.sendCalls).toMatchObject([{ text: 'hi @小明', manual: false, mentions: [mention] }, { text: 'hi' }]);
     expect(state.transport.sendCalls[1]).not.toHaveProperty('mentions');
     expect(state.events.filter((event) => event.type === 'sendResult')).toMatchObject([{ status: 'sent' }, { status: 'sent' }]);
+  });
+
+  it('passes the community chat of a thread to the transport for send, react and unsend', async () => {
+    const state = setup('ACTIVE_CONTROL');
+    await state.init;
+    await authenticate(state.worker);
+    const parentChatId = `m${'1'.repeat(32)}`;
+    const thread = { chatType: 'thread' as const, chatId: 'thread-mid-1', parentChatId };
+    const mention = { start: 0, end: 3, userId: `p${'a'.repeat(32)}` };
+    await state.worker.handle({ type: 'sendText', ...binding, ...thread, requestId: 'thread-send', text: '@Al hi', replyToMessageId: '5', mentions: [mention] });
+    await state.worker.handle({ type: 'reactMessage', ...binding, ...thread, requestId: 'thread-react', messageId: '9', reaction: 'NICE' });
+    await state.worker.handle({ type: 'unsendMessage', ...binding, ...thread, requestId: 'thread-unsend', messageId: '9', senderMid: `p${'2'.repeat(32)}` });
+    expect(state.transport.sendCalls).toMatchObject([{ ...thread, text: '@Al hi', replyToMessageId: '5', mentions: [mention] }]);
+    expect(state.transport.reactCalls).toMatchObject([{ ...thread, messageId: '9', reaction: 'NICE' }]);
+    expect(state.transport.unsendCalls).toMatchObject([{ ...thread, messageId: '9' }]);
+    expect(state.events).toContainEqual(expect.objectContaining({ type: 'sendResult', requestId: 'thread-send', status: 'sent' }));
+    expect(state.events).toContainEqual(expect.objectContaining({ type: 'unsendResult', requestId: 'thread-unsend', status: 'unsent' }));
+  });
+
+  it('needs the community chat for a thread command, the sender for a thread unsend and refuses a Talk mention MID', () => {
+    const parentChatId = `m${'1'.repeat(32)}`;
+    const send = { type: 'sendText', ...binding, chatType: 'thread', chatId: 'thread-mid-1', requestId: 'r', text: 'hi', replyToMessageId: null };
+    expect(LineWorkerCommandSchema.safeParse(send).success).toBe(false);
+    expect(LineWorkerCommandSchema.safeParse({ ...send, parentChatId }).success).toBe(true);
+    expect(LineWorkerCommandSchema.safeParse({ ...send, chatType: 'community', chatId: parentChatId, parentChatId }).success).toBe(false);
+    expect(LineWorkerCommandSchema.safeParse({ ...send, parentChatId, text: '@Al', mentions: [{ start: 0, end: 3, userId: `u${'a'.repeat(32)}` }] }).success).toBe(false);
+    const unsend = { type: 'unsendMessage', ...binding, chatType: 'thread', chatId: 'thread-mid-1', parentChatId, requestId: 'r', messageId: '9' };
+    expect(LineWorkerCommandSchema.safeParse(unsend).success).toBe(false);
+    expect(LineWorkerCommandSchema.safeParse({ ...unsend, senderMid: `p${'2'.repeat(32)}` }).success).toBe(true);
+    const download = { type: 'downloadAttachment', ...binding, chatType: 'thread', chatId: 'thread-mid-1', requestId: 'r' };
+    expect(LineWorkerCommandSchema.safeParse(download).success).toBe(false);
   });
 
   it('emits fixed Talk codes for rejected sends and unsends without retrying or exposing server text', async () => {

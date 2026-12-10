@@ -1,10 +1,11 @@
-import { isTalkChatType, type ConversationKey, type TalkConversationKey } from '@line-agent/contracts';
+import { WritableChatTypeSchema, type ConversationKey, type WritableConversationKey } from '@line-agent/contracts';
 
 /**
- * Return the same native route only for a Talk chat (direct, group, room). A community has no input box, folder settings or
- * job actions yet (C3), so it gives null.
+ * Return the same native route only for a chat that the app can write to or act on: direct, group, room and community.
+ * A thread has no input box, folder settings or job actions yet (C4), so it gives null.
  */
-export function toWritableConversationKey(key: ConversationKey): TalkConversationKey | null {
-  if (!isTalkChatType(key.chatType)) return null;
-  return { accountId: key.accountId, chatType: key.chatType, chatId: key.chatId };
+export function toWritableConversationKey(key: ConversationKey): WritableConversationKey | null {
+  const chatType = WritableChatTypeSchema.safeParse(key.chatType);
+  if (!chatType.success) return null;
+  return { accountId: key.accountId, chatType: chatType.data, chatId: key.chatId };
 }

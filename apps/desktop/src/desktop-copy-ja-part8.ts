@@ -87,6 +87,7 @@ export const JAPANESE_DESKTOP_COPY_PART8: Partial<Record<keyof typeof ENGLISH_DE
   loadingSystemRecords: 'システム記録を読み込み中…',
   someRecordsAreTemporarilyUnavailable: '一部の記録を一時的に利用できません。',
   video: '動画',
+  externalVideoOfficialOnly: '公式 LINE でのみ再生できます',
   voice: '音声',
   file730: 'ファイル',
   retrying: '再試行中',

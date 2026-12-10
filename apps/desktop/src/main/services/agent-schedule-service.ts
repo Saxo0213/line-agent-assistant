@@ -432,7 +432,7 @@ export class AgentScheduleService {
 
   private async resolveSendTarget(target: AgentScheduleSendTarget): Promise<AgentScheduleSendTarget> {
     const resolved = this.options.targets ? (await this.options.targets.resolve([target], 'delivery'))[0]! : target;
-    if (resolved.chatType !== 'direct' && resolved.chatType !== 'group' && resolved.chatType !== 'room') {
+    if (resolved.chatType !== 'direct' && resolved.chatType !== 'group' && resolved.chatType !== 'room' && resolved.chatType !== 'community') {
       throw new AgentScheduleError('SCHEDULE_INVALID_TARGET', `Unknown or unavailable chat: ${resolved.chatType}/${resolved.chatId}`);
     }
     return { ...resolved, chatType: resolved.chatType };

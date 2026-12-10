@@ -13,7 +13,7 @@ export type { ProductRole };
 export type ParsedAccountRef = { kind: 'role'; role: ProductRole } | { kind: 'account'; accountId: string };
 
 /** Chat types that the Agent can write to. Same list as SEND_CHAT_TYPES in message-repository.ts. */
-const SEND_CHAT_TYPES: readonly string[] = ['direct', 'group', 'room'];
+const SEND_CHAT_TYPES: readonly string[] = ['direct', 'group', 'room', 'community'];
 const LOCAL_AGENT_ROOM_ID = '__local_agent_room__';
 
 /** Split a reference into a role or a raw account id. Reuses the role parser of managed-mcp-scopes.ts. */

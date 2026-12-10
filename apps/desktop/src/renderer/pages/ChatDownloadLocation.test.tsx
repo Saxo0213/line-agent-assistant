@@ -76,8 +76,25 @@ describe('ChatDownloadLocation', () => {
   });
 
   it('hides the gear for a chat type that cannot receive attachments', () => {
-    wrap({}, { accountId: 'acct-1', chatType: 'community', chatId: 'c' });
+    wrap({}, { accountId: 'acct-1', chatType: 'thread', chatId: 't' });
     expect(screen.queryByRole('button', { name: '聊天室設定' })).toBeNull();
+  });
+
+  it('shows the gear of a community and its member grants in the permissions tab', async () => {
+    const chatId = `m${'1'.repeat(32)}`;
+    const api = {
+      listChatExtraFolders: vi.fn(async () => ({ defaultFolder: null, folders: [], waitingClassification: 0, decisions: [] })),
+      listCommunityMembers: vi.fn(async () => ({ type: 'listCommunityMembers', requestId: 'r', ok: true, squareMid: `s${'2'.repeat(32)}`,
+        members: [{ memberMid: `p${'a'.repeat(32)}`, nickname: '小明', grant: null }] })),
+    };
+    render(
+      <LocaleProvider value={{ status: 'loaded', effectiveLocale: 'zh-TW', preference: 'zh-TW', busy: false, error: null, retry() {}, retryRestart() {}, setPreference() {} }}>
+        <ChatDownloadLocation api={api as unknown as DesktopApi} route={{ accountId: 'acct-1', chatType: 'community', chatId }} accessFolders />
+      </LocaleProvider>);
+    fireEvent.click(screen.getByRole('button', { name: '聊天室設定' }));
+    fireEvent.click(screen.getByRole('tab', { name: '權限設定' }));
+    expect(await screen.findByText('小明')).toBeTruthy();
+    expect(api.listCommunityMembers).toHaveBeenCalledWith('acct-1', chatId);
   });
 
   it('switches between the download folders tab and the Agent access folders tab', async () => {
@@ -163,6 +180,8 @@ describe('ChatDownloadLocation', () => {
   it('shows the capability rows of a group member in the permissions tab', async () => {
     const api = {
       listChatExtraFolders: vi.fn(async () => ({ defaultFolder: null, folders: [], waitingClassification: 0, decisions: [] })),
+      // The group list starts from the group members (20256441): the member read must answer.
+      listConversationMembers: vi.fn(async () => ({ members: [{ mid: 'u1', name: '小明' }] })),
       getAgentPermissions: vi.fn(async () => ({
         catalog: AGENT_PERMISSIONS.map((entry) => ({ ...entry })), defaults: [], rules: [], links: [], folders: [], groupAdmins: [], workspaceRoot: null,
         subjects: [{ kind: 'USER' as const, mid: 'u1', displayName: '小明', grantScope: 'CHAT' as const, chatScopes: [{ chatType: 'group' as const, chatId: 'group-1' }] }],

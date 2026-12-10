@@ -75,9 +75,9 @@ export class ChromeForeignCursorError extends Error {
   constructor() { super('cursor belongs to another LINE transport'); this.name = 'ChromeForeignCursorError'; }
 }
 
-function assertConversation(conversation: { chatType: 'direct' | 'group' | 'room' | 'community'; chatId: string }): void {
-  // CHROMEOS is Talk only: it has no Square transport, so a community is refused here before any request.
-  if (conversation.chatType === 'community') throw new EffectDeniedError('community is not supported by this transport');
+function assertConversation(conversation: { chatType: 'direct' | 'group' | 'room' | 'community' | 'thread'; chatId: string }): void {
+  // CHROMEOS is Talk only: it has no Square transport, so a community or a thread is refused here before any request.
+  if (conversation.chatType === 'community' || conversation.chatType === 'thread') throw new EffectDeniedError('community is not supported by this transport');
   const prefix = { direct: 'u', group: 'c', room: 'r' }[conversation.chatType];
   if (!conversation.chatId.startsWith(prefix)) throw new EffectDeniedError('conversation type/MID mismatch');
 }
@@ -648,6 +648,8 @@ export class ChromeAdapter implements LineTransport {
 
   async download(_kind: 'image' | 'video' | 'audio' | 'file', _messageId: string, _externalAttachmentId: string,
     lineMessage: JsonValue, options: Readonly<{ signal: AbortSignal; maxBytes: number; identity: AttachmentDownloadIdentity }>): Promise<DownloadedAttachment> {
+    // CHROMEOS is Talk only. A community download is the linejs Square OBS path, so it is refused here before any request.
+    if (options.identity.chatType === 'community') throw new SafeAttachmentError('ATTACHMENT_EFFECT_DENIED');
     if (this.#revoked || !this.#state.accessToken) throw new EffectDeniedError('OBS download requires login');
     const context = this.#readContext();
     try {

@@ -78,7 +78,7 @@ export const chatFolderHandler: InternalStagedToolHandler<NonNullable<McpService
       }
       // Whitelisted user: only the chat of the job. Any explicit target that is not that chat is refused and audited.
       const ownType = job?.chat_type;
-      const own: WritableConversationKey | null = job?.account_id && job.chat_id && (ownType === 'direct' || ownType === 'group' || ownType === 'room')
+      const own: WritableConversationKey | null = job?.account_id && job.chat_id && (ownType === 'direct' || ownType === 'group' || ownType === 'room' || ownType === 'community')
         ? { accountId: job.account_id, chatType: ownType, chatId: job.chat_id } : null;
       if (!own) return { data: { kind: 'error', code: 'TARGET_NOT_ALLOWED', message: 'This job has no chat of its own.' }, resultCount: 0, refused: 'SCOPE_DENIED' as const };
       const explicit = chatType !== undefined || chatId !== undefined || accountId !== undefined;
@@ -98,7 +98,7 @@ export const chatFolderHandler: InternalStagedToolHandler<NonNullable<McpService
       key = { accountId: account, chatType, chatId };
     } else {
       const ownType = job?.chat_type;
-      const own: WritableConversationKey | null = job?.account_id && job.chat_id && (ownType === 'direct' || ownType === 'group' || ownType === 'room')
+      const own: WritableConversationKey | null = job?.account_id && job.chat_id && (ownType === 'direct' || ownType === 'group' || ownType === 'room' || ownType === 'community')
         ? { accountId: job.account_id, chatType: ownType, chatId: job.chat_id } : null;
       if (!own) return { data: { kind: 'error', code: 'TARGET_REQUIRED', message: 'This job has no chat of its own. Give accountId, chatType and chatId.' }, resultCount: 0 };
       key = own;

@@ -13,13 +13,13 @@ const HISTORY_TYPES: readonly HistoryType[] = ['all', 'done', 'dismissed', 'arch
 const RANGE_HOURS: Record<Exclude<Range, 'custom'>, number> = { '24h': 24, '72h': 72, '7d': 168 };
 const chatKey = (chatType: string, chatId: string): string => JSON.stringify([chatType, chatId]);
 
-/** The groups and rooms that a todo can be added to: one entry for each chat, the Agent account first. */
+/** The groups, rooms and communities that a todo can be added to: one entry for each chat, the Agent account first. */
 export function todoChatOptions(accounts: readonly AppSnapshot['accounts'][number][], conversations: readonly AppSnapshot['conversations'][number][]):
-  Array<{ key: string; accountId: string; chatType: 'group' | 'room'; chatId: string; title: string }> {
+  Array<{ key: string; accountId: string; chatType: 'group' | 'room' | 'community'; chatId: string; title: string }> {
   const rank = (accountId: string) => (accounts.find((account) => account.accountId === accountId)?.productRole === 'AGENT' ? 0 : 1);
-  const chosen = new Map<string, { accountId: string; chatType: 'group' | 'room'; chatId: string; title: string }>();
+  const chosen = new Map<string, { accountId: string; chatType: 'group' | 'room' | 'community'; chatId: string; title: string }>();
   for (const conversation of [...conversations].sort((left, right) => rank(left.accountId) - rank(right.accountId))) {
-    if (conversation.localOnly || (conversation.chatType !== 'group' && conversation.chatType !== 'room')) continue;
+    if (conversation.localOnly || (conversation.chatType !== 'group' && conversation.chatType !== 'room' && conversation.chatType !== 'community')) continue;
     const key = chatKey(conversation.chatType, conversation.chatId);
     if (!chosen.has(key)) chosen.set(key, { accountId: conversation.accountId, chatType: conversation.chatType, chatId: conversation.chatId, title: conversation.title ?? '' });
   }
@@ -69,7 +69,7 @@ export function Todos({ api, accounts, conversations, headingRef, revision, onCo
     const since = range === 'custom'
       ? (customSince && !Number.isNaN(Date.parse(customSince)) ? new Date(customSince).toISOString() : undefined)
       : new Date(Date.now() - RANGE_HOURS[range] * 3_600_000).toISOString();
-    const [chatType, chatId] = chat ? JSON.parse(chat) as ['group' | 'room', string] : [];
+    const [chatType, chatId] = chat ? JSON.parse(chat) as ['group' | 'room' | 'community', string] : [];
     const status: NonNullable<TodoListFilter['status']> = tab === 'open' ? 'open' : historyType === 'all' ? 'history' : historyType;
     return { status, ...(since ? { since } : {}), ...(chatType && chatId ? { chat: { chatType, chatId } } : {}), ...(chat && sender ? { sender } : {}) };
     // `revision` makes the time window move on when a new message arrives.

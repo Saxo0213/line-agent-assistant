@@ -132,7 +132,7 @@ export function createDirectMonitorRunner(deps: DirectMonitorDeps): (input: Dire
         diagnosticPhase = 'first_poll_callback_ack';
         const signal = callbackSignal ?? input.signal;
         if (signal.aborted) throw new Error('Direct LINE monitoring cancelled.');
-        if (page.rows.length > 100 || page.tailRows.length > 50 || (page.rows.length > 0 && !page.lastCursor)) {
+        if (page.rows.length > 100 || page.tailRows.length > 100 || (page.rows.length > 0 && !page.lastCursor)) {
           throw new Error('Direct LINE source page is malformed.');
         }
         const fence = await repository(() => externalMonitor.readBatchFence({ accountId: input.accountId, sourceId: input.sourceId,
@@ -141,6 +141,11 @@ export function createDirectMonitorRunner(deps: DirectMonitorDeps): (input: Dire
           throw new Error('Direct LINE source checkpoint or authority changed.');
         }
         if (signal.aborted) throw new Error('Direct LINE monitoring cancelled.');
+        // Count-only diagnostic, sent by the bridge once per state change (reason code only, never ids or content).
+        if (page.fingerprintStatus !== undefined && page.fingerprintStatus !== 'ok') {
+          options.audit?.failure({ operation: 'native_reader', stage: 'read', category: 'unsupported', recovery: 'none', outcome: 'failed',
+            detail: `fingerprint_${page.fingerprintStatus}` }, { accountId: input.accountId, background: true });
+        }
         const nextCursor = page.rows.length ? page.lastCursor! : importCursor(checkpoint);
         const poll: ExternalDirectPollInput = { accountId: input.accountId, sourceId: input.sourceId,
           generation: input.generation, expectedModeRevision: input.modeRevision,
@@ -149,6 +154,8 @@ export function createDirectMonitorRunner(deps: DirectMonitorDeps): (input: Dire
           tailObservations: page.tailRows.map(toExternalObservation),
           ...(page.tailWindow === undefined ? {} : { tailWindow: { upper: page.tailWindow.upper, lower: page.tailWindow.lower,
             ids: [...page.tailWindow.ids] } }),
+          ...(page.presenceWindows === undefined ? {} : { presenceWindows: page.presenceWindows.map((window) => ({ chatId: window.chatId,
+            upper: window.upper, lowerTime: window.lowerTime, ids: [...window.ids] })) }),
           ...(page.unreadCounts === undefined ? {} : { unreadCounts: { entries: page.unreadCounts.entries.map(([id, n]): [string, number] => [id, n]) } }),
           dispatchEligible: firstMonitorRoundComplete,
           signal };

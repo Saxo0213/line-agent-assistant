@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { win32 } from 'node:path';
 import type { ProjectFolderEntry, ProjectFolderErrorCode, TalkConversationKey } from '@line-agent/contracts';
-import { type ProjectFolderMode, type ProjectFolderRepository } from '@line-agent/database';
+import { type ProjectFolderKey, type ProjectFolderMode, type ProjectFolderRepository } from '@line-agent/database';
 import type { SystemTextInput, SystemTextResult } from './agent-line-send-service.js';
 import { systemPrefixed } from './line-prompts.js';
 import { validateProjectFolderPath, type ProjectPathPolicy, type ProjectPathReason } from './project-folder-path.js';
@@ -99,8 +99,8 @@ export class ProjectFolderService {
    * or no longer allowed is left out and audited; the job itself never fails because of it.
    */
   async resolveMounts(chat: { accountId: string; chatType: string; chatId: string }): Promise<ProjectFolderMount[]> {
-    if (chat.chatType !== 'direct' && chat.chatType !== 'group' && chat.chatType !== 'room') return [];
-    const key: TalkConversationKey = { accountId: chat.accountId, chatType: chat.chatType, chatId: chat.chatId };
+    if (chat.chatType !== 'direct' && chat.chatType !== 'group' && chat.chatType !== 'room' && chat.chatType !== 'community') return [];
+    const key: ProjectFolderKey = { accountId: chat.accountId, chatType: chat.chatType, chatId: chat.chatId };
     const rows = await this.options.store.list(key);
     const mounts: ProjectFolderMount[] = [];
     for (const row of rows) {
@@ -113,7 +113,7 @@ export class ProjectFolderService {
   }
 
   /** Settings → 資料夾: the folders of one chat. */
-  async listFolders(key: TalkConversationKey): Promise<ProjectFolderEntry[]> {
+  async listFolders(key: ProjectFolderKey): Promise<ProjectFolderEntry[]> {
     return (await this.options.store.list(key)).map((row) => ({ path: row.path, mode: row.mode }));
   }
 
@@ -121,7 +121,7 @@ export class ProjectFolderService {
    * Settings → 資料夾: binds a folder, or changes the mode of a bound one. Same path check as `/folder`.
    * It writes the row and the audit row only; it never sends a LINE message.
    */
-  async bindFromSettings(key: TalkConversationKey, path: string, mode: ProjectFolderMode): Promise<{ status: 'created' | 'updated' | 'unchanged'; folder: ProjectFolderEntry }> {
+  async bindFromSettings(key: ProjectFolderKey, path: string, mode: ProjectFolderMode): Promise<{ status: 'created' | 'updated' | 'unchanged'; folder: ProjectFolderEntry }> {
     const check = await validateProjectFolderPath(path, this.options.policy);
     if (!check.ok) throw new ProjectFolderUiError(REASON_CODE[check.reason], REASON_TEXT[check.reason]);
     const result = await this.options.store.bind(key, check.path, mode, PROJECT_FOLDER_UI_ACTOR);
@@ -129,7 +129,7 @@ export class ProjectFolderService {
   }
 
   /** Settings → 資料夾: removes the binding only. The folder on disk is not touched. Resolves to false when the path was not bound. */
-  async unbindFromSettings(key: TalkConversationKey, path: string): Promise<boolean> {
+  async unbindFromSettings(key: ProjectFolderKey, path: string): Promise<boolean> {
     return this.options.store.unbind(key, path, PROJECT_FOLDER_UI_ACTOR);
   }
 

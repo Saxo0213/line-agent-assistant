@@ -5,7 +5,7 @@ import { projectFoldersTextFor, type ProjectFoldersCopyKey } from '../../desktop
 import { useDesktopLocale } from '../desktop-i18n.js';
 import { useDialog } from './AgentExtensionsSettings.js';
 
-export type OwnedChatType = 'direct' | 'group' | 'room';
+export type OwnedChatType = 'direct' | 'group' | 'room' | 'community';
 export type ProjectFolderRoute = { accountId: string; chatType: OwnedChatType; chatId: string };
 type Message = { kind: 'notice' | 'error'; text: string };
 

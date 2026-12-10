@@ -252,7 +252,7 @@ database('send tools end to end (real database, fake worker)', () => {
     }
   });
 
-  it('lists the send tools for the desktop operator and the Primary Admin job, and finds targets without communities', async () => {
+  it('lists the send tools for the desktop operator and the Primary Admin job, and finds targets including communities', async () => {
     const h = harness();
     try {
       for (const job of [await uiJob(), await adminJob()]) {
@@ -261,7 +261,7 @@ database('send tools end to end (real database, fake worker)', () => {
         const before = await auditCount('list_send_targets', 'TOOL_CALLED');
         const { result } = await call('list_send_targets', { query: 'team' });
         expect(result?.isError).toBe(false);
-        expect(result?.structuredContent?.targets?.map((target) => `${target.chatType}:${target.chatId}`)).toEqual(['group:g-team']);
+        expect(result?.structuredContent?.targets?.map((target) => `${target.chatType}:${target.chatId}`)).toEqual(['community:c-1', 'group:g-team']);
         expect(result?.structuredContent?.targets?.[0]?.no).toBe(1);
         expect(await auditCount('list_send_targets', 'TOOL_CALLED')).toBe(before + 1);
         expect((await call('list_send_targets', { query: '' })).response.httpStatus).toBe(400);
@@ -345,13 +345,27 @@ database('send tools end to end (real database, fake worker)', () => {
     }
   });
 
-  it('refuses community and unknown targets, an escaping path and the per-job cap', async () => {
+  it('sends text to a community and refuses a community file', async () => {
+    const h = harness();
+    try {
+      const { call } = h.open(await uiJob());
+      sent.length = 0;
+      const text = await call('send_to_target', { chatType: 'community', chatId: 'c-1', items: [{ type: 'text', text: 'x' }] });
+      expect(text.result?.structuredContent?.results).toEqual([{ index: 0, status: 'sent' }]);
+      expect(sent).toEqual([{ chatType: 'community', chatId: 'c-1', text: 'x' }]);
+      const file = await call('send_to_target', { chatType: 'community', chatId: 'c-1', items: [{ type: 'file', path: 'a.txt' }] });
+      expect(file.result?.structuredContent?.results?.[0]).toMatchObject({ status: 'failed', code: 'send_media_unsupported_chat' });
+      expect(sent).toHaveLength(1);
+    } finally { await h.close(); }
+  });
+
+  it('refuses thread and unknown targets, an escaping path and the per-job cap', async () => {
     const h = harness();
     try {
       const job = await uiJob();
       const { call } = h.open(job);
       sent.length = 0;
-      const community = await call('send_to_target', { chatType: 'community', chatId: 'c-1', items: [{ type: 'text', text: 'x' }] });
+      const community = await call('send_to_target', { chatType: 'thread', chatId: 'c-1', items: [{ type: 'text', text: 'x' }] });
       expect(community.result?.structuredContent?.results).toEqual([{ index: 0, status: 'failed', code: 'send_target_invalid' }]);
       const unknown = await call('send_to_target', { chatType: 'group', chatId: 'g-missing', items: [{ type: 'text', text: 'x' }] });
       expect(unknown.result?.structuredContent?.results?.[0]).toMatchObject({ status: 'failed', code: 'send_target_invalid' });

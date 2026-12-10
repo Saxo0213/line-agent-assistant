@@ -136,6 +136,12 @@ const headerNames = (request: Recorded): string[] => request.headers.map(([name]
 // -- send -------------------------------------------------------------------------------------------------------------
 
 describe('ChromeAdapter.send', () => {
+  it('refuses a thread before any request', async () => {
+    const { adapter, server } = await build();
+    await expect(adapter.send({ chatType: 'thread', chatId: 'thread-mid-1' } as never, 'x', null, lease)).rejects.toThrow('community is not supported by this transport');
+    expect(server.bodies(tp('sendMessage'))).toEqual([]);
+  });
+
   it('sends a sealed text with the exact message, reqSeq and header set, and returns the message id', async () => {
     const { adapter, server, sealer } = await build();
     server.on(tp('sendMessage'), sent('12345678901234567890'));
@@ -642,6 +648,15 @@ describe('ChromeAdapter.download', () => {
     for await (const part of source) parts.push(Buffer.from(part));
     return Buffer.concat(parts);
   };
+
+  it('refuses a community download before any request', async () => {
+    const { adapter, server } = await stage();
+    const community = { ...identity, chatType: 'community' as const, chatId: `m${'a'.repeat(32)}` };
+    const failure = await adapter.download('image', '900', OID, lineMessage() as never, options({ identity: community })).catch((e: unknown) => e);
+    expect(failure).toMatchObject({ code: 'ATTACHMENT_EFFECT_DENIED' });
+    expect(server.to(PATH)).toEqual([]);
+    expect(server.bodies(tp('acquireEncryptedAccessToken'))).toEqual([]);
+  });
 
   it('fetches the sealed object with the encrypted token and X-Talk-Meta, then decrypts it', async () => {
     const { adapter, server, sealer } = await stage();

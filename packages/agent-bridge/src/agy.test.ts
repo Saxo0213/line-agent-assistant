@@ -1,10 +1,10 @@
 import {afterEach,beforeEach,describe,expect,it} from 'vitest';
 import {mkdir,readdir,readFile,stat,symlink,utimes,writeFile} from 'node:fs/promises';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import type {AgentEvent,AgentRunRequest,AgentToolPolicy} from '@line-agent/contracts';
 import {AcpError} from './acp/index.js';
 import type {AcpAgentInfo,AcpOpenSessionOptions,AcpPermissionRequest,AcpPromptOptions,AcpPromptResult,AcpStartOptions} from './acp/index.js';
-import {AgyRun,agyArguments,agyFailureEvent,agyMcpServerName,agyPermissionOption,agyPermissionVerdict,agyPromptText,agyRealPath,agyResolvedPermissionVerdict,parseAgyUsageOutput,cleanupAgyConversations,writeAgySettings,type AgyAcpClient,type AgyRunInput} from './agy.js';
+import {AgyRun,agyArguments,agyCwdRoot,agySystemPrompt,cleanupAgyCwds,agyFailureEvent,agyMcpServerName,agyPermissionOption,agyPermissionVerdict,agyPromptText,agyRealPath,agyResolvedPermissionVerdict,parseAgyUsageOutput,cleanupAgyConversations,writeAgySettings,type AgyAcpClient,type AgyRunInput} from './agy.js';
 import {AgentCliBridge} from './index.js';
 import {WindowsExecutableResolver} from './executable-resolver.js';
 import type {ProcessRunner} from './process-runner.js';
@@ -80,7 +80,10 @@ describe('AGY permission mapping',()=>{
   it('F3: allows a file tool only for paths inside the workspace',()=>{
     for(const kind of ['read','search','edit','delete','move']) {
       expect(decide(fileTool(kind,join(root,'sub','a.txt')))).toBe('allow');
-      expect(decide(fileTool(kind,'sub\\a.txt'))).toBe('allow');
+      // A relative path would start in the empty AGY cwd, so it is refused (never resolved against the work folder).
+      expect(decide(fileTool(kind,'sub\\a.txt'))).toBe('deny');
+      expect(decide(fileTool(kind,'a.txt'))).toBe('deny');
+      expect(decide(fileTool(kind,'\\sub\\a.txt'))).toBe('deny');
       expect(decide(fileTool(kind,join(root,'sub','a.txt').toUpperCase()))).toBe('allow');
       expect(decide(fileTool(kind,join(root,'..','other','a.txt')))).toBe('deny');
       expect(decide(fileTool(kind,'..\\other\\a.txt'))).toBe('deny');
@@ -282,19 +285,77 @@ describe('AgyRun',()=>{
     const events=await collect(run.events());
     expect(client.start$?.command).toBe('C:\\agy\\agy.exe');
     expect(client.start$?.args).toEqual(agyArguments(geminiOf()));
-    expect(client.start$?.cwd).toBe(root);
+    // The cwd is an empty run folder under `<userData>/agy-cwd`, never the chat work folder.
+    const cwd=client.start$?.cwd as string;
+    expect(cwd).not.toBe(root);
+    expect(dirname(cwd)).toBe(agyCwdRoot(geminiOf()));
+    expect(client.session$?.cwd).toBe(cwd);
     // The token is only in the session MCP header: never in the arguments or the environment of the child.
     expect(JSON.stringify(client.start$)).not.toContain(TOKEN);
-    expect(client.session$?.cwd).toBe(root);
     expect(client.session$?.resumeSessionId).toBeUndefined();
     expect(client.session$?.mcpServers).toEqual([{type:'http',name:agyMcpServerName(['t1','t2']),url:'http://127.0.0.1:4455/mcp',headers:[{name:'Authorization',value:`Bearer ${TOKEN}`}]}]);
-    expect(client.session$?.meta).toEqual({antigravity:{systemPrompt:{append:'SYSTEM RULE'}}});
+    expect(client.session$?.meta).toEqual({antigravity:{systemPrompt:{append:agySystemPrompt('SYSTEM RULE',root)}}});
+    expect(agySystemPrompt('SYSTEM RULE',root)).toContain(`Your chat work folder is "${root}".`);
     expect(client.prompt$?.text).toBe('Hello');
     expect(events[0]).toEqual({type:'started',externalSessionId:'agy-session-1',workspacePath:root});
     expect(events.filter(event=>event.type==='text_delta').map(event=>(event as {text:string}).text).join('')).toBe('Hello world');
     expect(events.at(-1)).toEqual({type:'completed',finalText:'Hello world'});
     expect(ended).toEqual(['end']);
     expect(client.closed).toBeGreaterThan(0);
+  });
+  it('runs in an empty run folder that exists during the run and is removed after it (also after a failure and a judge run)',async()=>{
+    let during:string[]|undefined;
+    const client=new FakeClient({prompt:async(options)=>{
+      during=await readdir(client.start$?.cwd as string);
+      options.onText?.('x');
+      return {stopReason:'end_turn',text:'x'};
+    }});
+    await collect(makeRun(client).run.events());
+    expect(during).toEqual([]);
+    expect(await readdir(agyCwdRoot(geminiOf()))).toEqual([]);
+    const judgeClient=new FakeClient();
+    await collect(makeRun(judgeClient,{judge:true,systemPrompt:'JUDGE'}).run.events());
+    expect(judgeClient.start$?.cwd).not.toBe(root);
+    expect(judgeClient.session$?.cwd).toBe(judgeClient.start$?.cwd);
+    // A judge run has no tools: its system prompt is not changed.
+    expect(judgeClient.session$?.meta).toEqual({antigravity:{systemPrompt:{append:'JUDGE'}}});
+    expect(await readdir(agyCwdRoot(geminiOf()))).toEqual([]);
+    const failing=new FakeClient({prompt:async()=>{throw new AcpError('ACP_PROCESS_EXITED','gone');}});
+    await collect(makeRun(failing).run.events());
+    expect(await readdir(agyCwdRoot(geminiOf()))).toEqual([]);
+  });
+  it('does not start the process when the run is cancelled while the run folder is made, and removes the folder',async()=>{
+    const client=new FakeClient();
+    let run:AgyRun|undefined;
+    const made=makeRun(client,{createClient:()=>{
+      // The factory runs just before the folder is made: the cancel arrives while `prepareAgyCwd` is awaited.
+      setImmediate(()=>void run?.cancel());
+      return client;
+    }});
+    run=made.run;
+    const events=await collect(run.events());
+    expect(events.at(-1)).toEqual({type:'cancelled'});
+    expect(client.start$).toBeUndefined();
+    expect(made.ended).toEqual(['end']);
+    expect(await readdir(agyCwdRoot(geminiOf()))).toEqual([]);
+  });
+  it('uses a new run folder for a resumed session and for each run',async()=>{
+    const first=new FakeClient({loaded:true});
+    const second=new FakeClient({loaded:true});
+    await collect(makeRun(first,{},{resumeSessionId:'old-session'}).run.events());
+    await collect(makeRun(second,{},{resumeSessionId:'old-session'}).run.events());
+    expect(first.session$?.cwd).not.toBe(second.session$?.cwd);
+    expect(first.session$?.cwd).not.toBe(root);
+  });
+  it('removes only the run folders that are older than the start of the app',async()=>{
+    const cwdRoot=agyCwdRoot(geminiOf());
+    await mkdir(join(cwdRoot,'old'),{recursive:true});
+    await writeFile(join(cwdRoot,'old','a.txt'),'x');
+    await utimes(join(cwdRoot,'old'),new Date(1000),new Date(1000));
+    await mkdir(join(cwdRoot,'new'),{recursive:true});
+    expect(await cleanupAgyCwds(cwdRoot,{before:Date.now()-60_000})).toBe(1);
+    expect(await readdir(cwdRoot)).toEqual(['new']);
+    expect(await cleanupAgyCwds(join(root,'missing'))).toBe(0);
   });
   it('resumes a stored session and reports RESUME_NOT_FOUND when the session does not load',async()=>{
     const ok=new FakeClient({loaded:true});

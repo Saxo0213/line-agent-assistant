@@ -70,6 +70,16 @@ describe('worker sendMedia', () => {
     expect(events.at(-1)).toMatchObject({ status: 'sent', error: null });
   });
 
+  it('refuses media to a thread (image and file) with COMMUNITY_SEND_UNSUPPORTED before any transport call or permit use', async () => {
+    const { worker, transport, events, command } = await setup();
+    const thread = { ...command, chatType: 'thread' as const, chatId: 'thread-mid-1' };
+    await worker.handle(thread);
+    expect(events.at(-1)).toMatchObject({ type: 'sendResult', status: 'failed', error: 'COMMUNITY_SEND_UNSUPPORTED', messageId: null });
+    await worker.handle({ ...thread, kind: 'file', fileName: 'a.txt', requestId: 'media-2' });
+    expect(events.at(-1)).toMatchObject({ status: 'failed', error: 'COMMUNITY_SEND_UNSUPPORTED' });
+    expect(transport.sendMediaCalls).toHaveLength(0);
+  });
+
   it('maps a Square rejection of a community send to failed LINE_SQUARE_REJECTED with the upstream name and number in the detail', async () => {
     const { worker, transport, events, command } = await setup();
     const community = { ...command, chatType: 'community' as const, chatId: `m${'1'.repeat(32)}` };

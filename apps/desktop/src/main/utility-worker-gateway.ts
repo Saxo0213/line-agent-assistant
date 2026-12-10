@@ -1063,6 +1063,7 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
         type: manual ? 'manualSendText' : 'sendText', accountId: command.accountId,
         workerInstanceId: command.workerInstanceId, controlEpoch: command.controlEpoch,
         chatType: command.chatType, chatId: command.chatId, requestId: command.requestId,
+        ...(command.parentChatId === undefined ? {} : { parentChatId: command.parentChatId }),
         text: command.text, replyToMessageId: command.replyToMessageId,
         ...(command.mentions?.length ? { mentions: command.mentions } : {}),
         ...ownerFields(state.binding), operationId: command.requestId, attemptId: randomUUID(), effectPermit: randomUUID(),
@@ -1256,7 +1257,9 @@ export function createUtilityWorkerGateway(options: { spawn(binding: Bound): Chi
       if (state.unsends.has(command.requestId)) throw new Error('Duplicate worker unsend request ID');
       return new Promise((resolve, reject) => {
         const wire = LineWorkerCommandSchema.parse({ ...workerBindingFields(state.binding), type: 'unsendMessage',
-          requestId: command.requestId, chatType: command.chatType, chatId: command.chatId, messageId: command.messageId });
+          requestId: command.requestId, chatType: command.chatType, chatId: command.chatId, messageId: command.messageId,
+          ...(command.parentChatId === undefined ? {} : { parentChatId: command.parentChatId }),
+          ...(command.senderMid === undefined ? {} : { senderMid: command.senderMid }) });
         const pending: Pending<Extract<LineWorkerEvent, { type: 'unsendResult' }>> = { command: wire, resolve, reject };
         const abort = () => { if (!pending.started && state.unsends.delete(command.requestId)) { if (pending.timer) clearTimeout(pending.timer); reject(new Error('Worker unsend cancelled')); } };
         if (signal?.aborted) { reject(new Error('Worker unsend cancelled')); return; }

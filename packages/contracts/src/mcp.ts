@@ -580,7 +580,7 @@ export const SEND_ITEMS_PER_JOB_MAX = 30;
 export const SEND_IMAGE_MAX_BYTES = 20 * 1024 * 1024;
 export const SEND_FILE_MAX_BYTES = 100 * 1024 * 1024;
 
-export const SendChatTypeSchema = z.enum(['direct', 'group', 'room']);
+export const SendChatTypeSchema = z.enum(['direct', 'group', 'room', 'community']);
 export type SendChatType = z.infer<typeof SendChatTypeSchema>;
 
 export const SendErrorCodeSchema = z.enum([

@@ -46,6 +46,10 @@ export interface WatchdogEvent {
   state?: string;
   message?: string | null;
   diagnostic?: { operation?: string | undefined; upstreamStatus?: number | undefined } | undefined;
+  /** Send outcome of a `sendResult` event: 'sent', 'failed' or 'unknown'. */
+  status?: string | undefined;
+  /** HTTP status of a failed send (`sendResult` event). */
+  upstreamStatus?: number | undefined;
 }
 
 export interface LineWatchdogDeps<B extends WatchdogBinding> {
@@ -247,9 +251,15 @@ export function createLineWatchdog<B extends WatchdogBinding>(deps: LineWatchdog
         if (state.pollTimer !== undefined) armPoll(binding, state);
         return;
       }
-      const status = event.diagnostic?.upstreamStatus;
-      if (event.type === 'error' && (status === 401 || status === 403)) {
-        const operation = event.diagnostic?.operation ?? 'unknown';
+      // A failed send reports its LINE HTTP status in `sendResult.upstreamStatus`. It counts as the operation 'send'.
+      const sendDenied = event.type === 'sendResult' && event.status !== 'sent';
+      const status = event.type === 'sendResult' ? event.upstreamStatus : event.diagnostic?.upstreamStatus;
+      // A send that LINE accepted, or refused without 401/403, is a definite answer: it clears the denied operation.
+      if (event.type === 'sendResult' && (event.status === 'sent' || (event.status === 'failed' && status !== 401 && status !== 403))) {
+        state.lastDeniedOperation = undefined;
+      }
+      if ((event.type === 'error' || sendDenied) && (status === 401 || status === 403)) {
+        const operation = sendDenied ? 'send' : event.diagnostic?.operation ?? 'unknown';
         const previous = state.lastDeniedOperation;
         state.lastDeniedOperation = operation;
         if (previous !== undefined && previous !== operation) run(() => trigger(binding, 'http_denied'));
@@ -259,7 +269,9 @@ export function createLineWatchdog<B extends WatchdogBinding>(deps: LineWatchdog
       if (disposed) return;
       const state = accounts.get(report.accountId);
       if (!state || state.instance !== report.workerInstanceId) return;
-      if (report.outcome === 'definite') { resetCounters(state); return; }
+      // A definite send outcome clears only the unknown counter. `noteWorkerEvent` handles lastDeniedOperation for the same
+      // `sendResult` (it runs after this call), so a failed send with 401/403 can pair with the earlier denied operation.
+      if (report.outcome === 'definite') { state.unknownSends = 0; return; }
       state.unknownSends += 1;
       const current = bindings.get(report.accountId);
       if (state.unknownSends >= 2 && current) run(() => trigger(current, 'send_unknown'));

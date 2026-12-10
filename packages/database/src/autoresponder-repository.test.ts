@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Pool } from 'pg';
+import { DEFAULT_AUTORESPONDER_FALLBACK } from '@line-agent/contracts';
 import { createTestDatabase } from './test-database.js';
 import { AutoResponderRepository } from './autoresponder-repository.js';
 
@@ -35,7 +36,7 @@ database('account autoresponder settings', () => {
   });
 
   it('initializes one shared default when no legacy Agent config exists', async () => {
-    const initial = { version: 0, displayName: 'Agent', fallback: '我不知道你在說甚麼', rules: [] };
+    const initial = { version: 0, displayName: 'Agent', fallback: DEFAULT_AUTORESPONDER_FALLBACK, rules: [] };
     expect(await repository.get()).toEqual(initial);
     expect(await repository.get()).toEqual(initial);
     expect(await pool.query("SELECT key FROM app_settings WHERE key='auto_responder_settings'")).toMatchObject({ rowCount: 1 });

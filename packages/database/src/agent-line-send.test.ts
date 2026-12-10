@@ -76,13 +76,14 @@ database('Agent LINE send persistence (real database)', () => {
       await expect(pool.query('TRUNCATE agent_line_sends')).rejects.toThrow(/append-only/);
     });
 
-    it('rejects community, thread, a bad error_code, a bad kind/status and a negative size', async () => {
-      await expect(row({ chatType: 'community' })).rejects.toThrow();
+    it('accepts community and skipped (migrations 173 and 163), rejects thread, a bad error_code, a bad kind/status and a negative size', async () => {
+      await expect(row({ chatType: 'community' })).resolves.toBeTruthy();
+      await expect(row({ status: 'skipped' })).resolves.toBeTruthy();
       await expect(row({ chatType: 'thread' })).rejects.toThrow();
       await expect(row({ code: 'Bad-Code' })).rejects.toThrow();
       await expect(row({ code: 'x'.repeat(65) })).rejects.toThrow();
       await expect(row({ kind: 'sticker' })).rejects.toThrow();
-      await expect(row({ status: 'skipped' })).rejects.toThrow();
+      await expect(row({ status: 'cancelled' })).rejects.toThrow();
       await expect(row({ bytes: -1 })).rejects.toThrow();
       await expect(row({ code: 'send_failed', status: 'failed' })).resolves.toBeTruthy();
     });

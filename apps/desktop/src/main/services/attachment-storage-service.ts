@@ -495,6 +495,8 @@ export class AttachmentStorageService {
   }
 
   private async copyClaim(job: AttachmentStorageJob,signal: AbortSignal): Promise<void> {
+    // A thread attachment is never downloaded or copied (the download command excludes thread).
+    if((job.chatType as string)==='thread')throw Object.assign(new Error('THREAD_UNSUPPORTED'),{code:'THREAD_UNSUPPORTED'});
     const key: WritableConversationKey={accountId:job.accountId,chatType:job.chatType,chatId:job.chatId};
     const attachment=await this.options.messages.getAttachment(job.attachmentId);
     if(signal.aborted)throw new Error('COPY_CANCELLED');

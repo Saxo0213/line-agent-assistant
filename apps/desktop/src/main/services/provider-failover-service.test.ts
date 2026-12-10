@@ -34,6 +34,21 @@ describe('ProviderFailoverService', () => {
     expect(await used.routeFor({ job: lineJob, sessionKey, sessionGeneration: 1, excluded: [] })).toEqual({ kind: 'use', provider: 'claude', sourceId: 'claude' });
   });
 
+  it('a pinned LINE job prefers its own provider; an unpinned LINE job follows the chat preference', async () => {
+    const codexJob: FailoverJobView = { ...lineJob, provider: 'codex' };
+    const s = service({ chatProvider: 'claude' });
+    expect(await s.routeFor({ job: { ...codexJob, providerPinned: true }, sessionKey, sessionGeneration: 1, excluded: [] }))
+      .toEqual({ kind: 'switch_required', provider: 'codex', sourceId: 'codex' });
+    expect(await s.routeFor({ job: codexJob, sessionKey, sessionGeneration: 1, excluded: [] }))
+      .toEqual({ kind: 'switch_required', provider: 'claude', sourceId: 'claude' });
+  });
+
+  it('a pinned job still fails over to another provider when its own provider has no source left', async () => {
+    const decision = await service({ chatProvider: 'claude' }).routeFor(
+      { job: { ...lineJob, provider: 'codex', providerPinned: true }, sessionKey, sessionGeneration: 1, excluded: ['codex'] });
+    expect(decision).toEqual({ kind: 'switch_required', provider: 'claude', sourceId: 'claude' });
+  });
+
   it('skips an excluded source (CliTalkAgent route_session_excluding)', async () => {
     const decision = await service({}).routeFor({ job: lineJob, sessionKey, sessionGeneration: 1, excluded: ['claude'] });
     expect(decision).toEqual({ kind: 'switch_required', provider: 'claude', sourceId: MANAGED });

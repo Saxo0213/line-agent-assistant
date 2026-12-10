@@ -23,6 +23,7 @@ const ERROR_MESSAGES: Readonly<Record<CommunityGrantError['code'], string>> = {
   NOT_AGENT_ACCOUNT: '只有 Agent 帳號可以設定社群成員授權。',
   NOT_A_COMMUNITY: '找不到這個社群聊天。',
   NOT_A_MEMBER: '這個成員不在此社群聊天的成員清單中。',
+  OWN_MEMBER: 'Agent 帳號自己的成員不能授權。',
 };
 
 const view = (grant: CommunityMemberGrant) => ({ role: grant.role, level: grant.level, status: grant.status, version: grant.version, updatedAt: grant.updatedAt });

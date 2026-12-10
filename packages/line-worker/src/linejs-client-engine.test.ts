@@ -303,6 +303,78 @@ describe('linejs client engine', () => {
         expect(spies.reactToMessage).toHaveBeenCalledOnce();
       });
 
+      describe('thread', () => {
+        const THREAD = 'thread-mid-1';
+        const thread = { chatType: 'thread' as const, chatId: THREAD, parentChatId: SQUARE_CHAT };
+        async function threadSpy() {
+          const { SquareService } = await import(new URL('../../../node_modules/@evex/linejs/base/service/square/mod.js', import.meta.url).href) as {
+            SquareService: { prototype: Record<string, (...args: any[]) => Promise<unknown>> };
+          };
+          return vi.spyOn(SquareService.prototype, 'sendSquareThreadMessage').mockResolvedValue({ createdThreadMessage: { message: { id: '8001' } } });
+        }
+
+        it('sends through base square.sendSquareThreadMessage with the thread MID, a reply and a p... mention', async () => {
+          const send = await threadSpy();
+          const spies = await squareSpies();
+          const { instance } = engine(() => profileReply());
+          const result = await instance.send(thread, 'hi @x', '4001', lease, false, [{ start: 3, end: 5, userId: MEMBER }]);
+          expect(result).toEqual({ messageId: '8001' });
+          expect(send).toHaveBeenCalledOnce();
+          const request = send.mock.calls[0]![0].request;
+          expect(request).toMatchObject({ chatMid: SQUARE_CHAT, threadMid: THREAD, threadMessage: { message: { to: SQUARE_CHAT, text: 'hi @x',
+            contentType: 'NONE', toType: 'SQUARE_THREAD', relatedMessageId: '4001', messageRelationType: 'REPLY',
+            contentMetadata: { MENTION: JSON.stringify({ MENTIONEES: [{ S: '3', E: '5', M: MEMBER }] }) } } } });
+          // A Talk user MID is not a thread mention; the community send call is never used for a thread.
+          await expect(instance.send(thread, 'hi @x', null, lease, false, [{ start: 3, end: 5, userId: PEER }])).rejects.toBeInstanceOf(EffectDeniedError);
+          expect(send).toHaveBeenCalledOnce();
+          expect(spies.sendMessage).not.toHaveBeenCalled();
+        });
+
+        it('treats a thread send reply without a message id as an error with a code', async () => {
+          const send = await threadSpy();
+          send.mockResolvedValue({});
+          await squareSpies();
+          const { instance } = engine(() => profileReply());
+          await expect(instance.send(thread, 'x', null, lease)).rejects.toMatchObject({ code: 'THREAD_SEND_NO_MESSAGE_ID' });
+        });
+
+        it('unsends and reacts with the thread MID, checks the own member of the community chat, and refuses UNDO', async () => {
+          const spies = await squareSpies();
+          const { instance } = engine(() => profileReply());
+          await instance.unsend(thread, '7001', lease, MEMBER);
+          expect(spies.unsendMessage.mock.calls[0]![0]).toEqual({ messageId: '7001', squareChatMid: SQUARE_CHAT, threadMid: THREAD });
+          expect(spies.getSquareChat.mock.calls[0]![0]).toEqual({ squareChatMid: SQUARE_CHAT });
+          await expect(instance.unsend(thread, '7002', lease, `p${'9'.repeat(32)}`)).rejects.toBeInstanceOf(EffectDeniedError);
+          await expect(instance.unsend(thread, '7002', lease)).rejects.toBeInstanceOf(EffectDeniedError);
+          expect(spies.unsendMessage).toHaveBeenCalledOnce();
+          await instance.react(thread, '7001', 'NICE', lease);
+          expect(spies.reactToMessage.mock.calls[0]![0]).toEqual({ request: { reqSeq: 0, squareChatMid: SQUARE_CHAT, threadMid: THREAD,
+            messageId: '7001', reactionType: 2 } });
+          await expect(instance.react(thread, '7001', 'UNDO', lease)).rejects.toBeInstanceOf(EffectDeniedError);
+          expect(spies.reactToMessage).toHaveBeenCalledOnce();
+        });
+
+        it('refuses thread media and thread history, and refuses a thread without a community chat', async () => {
+          const spies = await squareSpies();
+          const { instance } = engine(() => profileReply());
+          await expect(instance.sendMedia(thread, { kind: 'image', bytes: Buffer.from('a'), fileName: 'a.png' }, lease)).rejects.toBeInstanceOf(EffectDeniedError);
+          await expect(instance.history(thread, null, 10)).rejects.toBeInstanceOf(EffectDeniedError);
+          await expect(instance.send({ chatType: 'thread', chatId: THREAD, parentChatId: GROUP }, 'x', null, lease)).rejects.toBeInstanceOf(EffectDeniedError);
+          await expect(instance.send({ chatType: 'thread', chatId: THREAD }, 'x', null, lease)).rejects.toBeInstanceOf(EffectDeniedError);
+          expect(spies.uploadObjTalk).not.toHaveBeenCalled();
+        });
+
+        it('denies a thread write in a read-only mode', async () => {
+          const send = await threadSpy();
+          const spies = await squareSpies();
+          const monitor = engine(() => profileReply(), { mode: 'MONITOR_ONLY' }).instance;
+          await expect(monitor.send(thread, 'x', null, lease)).rejects.toBeInstanceOf(EffectDeniedError);
+          await expect(monitor.react(thread, '7001', 'NICE', lease)).rejects.toBeInstanceOf(EffectDeniedError);
+          expect(send).not.toHaveBeenCalled();
+          expect(spies.reactToMessage).not.toHaveBeenCalled();
+        });
+      });
+
       it('uploads an image through SquareChat.sendImage, refuses a file, and refuses a mismatched chat id', async () => {
         const spies = await squareSpies();
         const { instance } = engine(() => profileReply());
@@ -749,6 +821,49 @@ describe('linejs client engine', () => {
     expect(received).toEqual([1, 2, 3]);
     expect(e2ee).toHaveBeenCalledOnce();
     expect(plain).not.toHaveBeenCalled();
+    instance.revoke();
+  });
+
+  it('downloads a community file through the OBS square call only, with no Talk getData and no E2EE call', async () => {
+    const { LinejsFullClient } = await import('./linejs-client-full.js');
+    const square = vi.spyOn(LinejsFullClient.prototype, 'squareDownloadMessageData')
+      .mockResolvedValue(new File([new Uint8Array([7, 8])], 'ignored.bin'));
+    const e2ee = vi.spyOn(LinejsFullClient.prototype, 'downloadE2eeMessageFile').mockResolvedValue(null);
+    const plain = vi.spyOn(LinejsFullClient.prototype, 'downloadMessageData').mockResolvedValue(new Blob([]));
+    const { instance } = engine(() => profileReply());
+    await instance.loginToken(TOKEN);
+    const chatId = `m${'c'.repeat(32)}`;
+    const identity = { accountId: 'account-A', chatType: 'community' as const, chatId, ownMid: OWN, messageId: '200', kind: 'file' as const,
+      externalAttachmentId: '200' };
+    const message = { id: '200', from: `p${'d'.repeat(32)}`, to: chatId, toType: 4, contentType: 14, contentMetadata: { FILE_SIZE: '2' } };
+    const result = await instance.download('file', '200', '200', message as never, { signal: new AbortController().signal, maxBytes: 1024, identity });
+    expect(result.name).toBeNull();
+    const received: number[] = [];
+    for await (const chunk of result.source) received.push(...chunk);
+    expect(received).toEqual([7, 8]);
+    expect(square).toHaveBeenCalledOnce();
+    expect(square.mock.calls[0]![0]).toBe('200');
+    expect(e2ee).not.toHaveBeenCalled();
+    expect(plain).not.toHaveBeenCalled();
+    instance.revoke();
+  });
+
+  it('passes only messageId and isSquare:true to linejs obs.downloadMessageData for a community file', async () => {
+    const { LineObs } = await import(new URL('../../../node_modules/@evex/linejs/base/obs/mod.js', import.meta.url).href) as {
+      LineObs: { prototype: { downloadMessageData: (options: unknown) => Promise<File> } };
+    };
+    const obs = vi.spyOn(LineObs.prototype, 'downloadMessageData').mockResolvedValue(new File([new Uint8Array([9])], 'x.bin'));
+    const { instance, calls } = engine(() => profileReply());
+    await instance.loginToken(TOKEN);
+    const callsBefore = calls.length;
+    const chatId = `m${'c'.repeat(32)}`;
+    const identity = { accountId: 'account-A', chatType: 'community' as const, chatId, ownMid: OWN, messageId: '201', kind: 'file' as const,
+      externalAttachmentId: '201' };
+    const message = { id: '201', from: `p${'d'.repeat(32)}`, to: chatId, toType: 4, contentType: 14, contentMetadata: { FILE_SIZE: '1' } };
+    await instance.download('file', '201', '201', message as never, { signal: new AbortController().signal, maxBytes: 1024, identity });
+    expect(obs).toHaveBeenCalledOnce();
+    expect(obs.mock.calls[0]![0]).toStrictEqual({ messageId: '201', isSquare: true });
+    expect(calls.length).toBe(callsBefore);
     instance.revoke();
   });
 

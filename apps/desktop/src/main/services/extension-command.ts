@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { AgentExtensionsError } from '@line-agent/database';
-import type { LineWorkerEvent, WritableConversationKey } from '@line-agent/contracts';
+import type { LineWorkerEvent, ReplyConversationKey } from '@line-agent/contracts';
 import { EXTENSION_COMMAND_PRINCIPAL, type SystemTextInput, type SystemTextResult } from './agent-line-send-service.js';
 import { systemPrefixed } from './line-prompts.js';
 import { asciiText, EXPIRED_NOTICE_MS, isDone, isNumbersOnly, parseSelection, PENDING_TTL_MS } from './permission-command.js';
@@ -94,8 +94,8 @@ export type ExtensionTicket =
   /** A numbers-only reply shortly after the dialogue expired: answered with the expiry notice. */
   | { kind: 'expired'; pendingId: number };
 type Work =
-  | { type: 'command'; key: WritableConversationKey; actor: string; command: ExtensionCommand; settle: () => void }
-  | { type: 'ticket'; key: WritableConversationKey; actor: string; envelope: Envelope; ticket: ExtensionTicket; settle: () => void };
+  | { type: 'command'; key: ReplyConversationKey; actor: string; command: ExtensionCommand; settle: () => void }
+  | { type: 'ticket'; key: ReplyConversationKey; actor: string; envelope: Envelope; ticket: ExtensionTicket; settle: () => void };
 
 const PENDING_LIMIT = 64;
 const CHAT_QUEUE_LIMIT = 4;
@@ -173,13 +173,13 @@ export class ExtensionCommandService {
   }
 
   /** Runs `/擴充` in the order of the chat. The promise settles when the command finished or was dropped. */
-  handleCommand(key: WritableConversationKey, actor: string, command: ExtensionCommand): Promise<void> {
+  handleCommand(key: ReplyConversationKey, actor: string, command: ExtensionCommand): Promise<void> {
     return new Promise((settle) => { if (!this.push({ type: 'command', key, actor, command, settle })) settle(); });
   }
 
   /** Queues the dialogue effect of an admitted message. Synchronous; never sends or waits. */
   enqueue(envelope: Envelope, ticket: ExtensionTicket): void {
-    const key: WritableConversationKey = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
+    const key: ReplyConversationKey = { accountId: envelope.accountId, chatType: envelope.chatType, chatId: envelope.chatId };
     this.push({ type: 'ticket', key, actor: envelope.senderId, envelope, ticket, settle: () => undefined });
   }
 
@@ -249,12 +249,12 @@ export class ExtensionCommandService {
     }
   }
 
-  private async list(key: WritableConversationKey): Promise<Array<{ id: string; name: string; loaded: boolean }>> {
+  private async list(key: ReplyConversationKey): Promise<Array<{ id: string; name: string; loaded: boolean }>> {
     return (await this.options.store.chatServers(key)).filter((row) => isChatEligible(row.name));
   }
 
   /** `/擴充`, `/擴充 off`, `/擴充 <n…>`: the command changes the bindings by the current list, then opens the dialogue. */
-  private async command(key: WritableConversationKey, actor: string, command: ExtensionCommand): Promise<void> {
+  private async command(key: ReplyConversationKey, actor: string, command: ExtensionCommand): Promise<void> {
     const store = this.options.store;
     if (command.action === 'off') {
       if (this.closed) return;
@@ -276,7 +276,7 @@ export class ExtensionCommandService {
   }
 
   /** A claimed reply. `serverIds` is the list that the reply refers to, so a changed server list never toggles the wrong server. */
-  private async answer(key: WritableConversationKey, actor: string, text: string,
+  private async answer(key: ReplyConversationKey, actor: string, text: string,
     ticket: Extract<ExtensionTicket, { kind: 'reply' }>): Promise<void> {
     const id = chatKey(key);
     const pending = this.pending.get(id);
@@ -314,7 +314,7 @@ export class ExtensionCommandService {
    * and `armed`, and sets the new `serverIds` and expiry, so later replies (of this batch or of a batch routed during the send)
    * still apply. A confirmed send sets the expiry again; a failed send leaves the entry as it is, and it expires by its time.
    */
-  private async open(key: WritableConversationKey, prefix: string, existing?: Pending): Promise<void> {
+  private async open(key: ReplyConversationKey, prefix: string, existing?: Pending): Promise<void> {
     // A new entry accepts only messages sent from now on; a refresh entry keeps its own `openedAt`.
     const openedAt = this.now();
     const id = chatKey(key);
@@ -341,10 +341,10 @@ export class ExtensionCommandService {
   }
 
   /** True only for a confirmed `sent` result. */
-  private async notify(key: WritableConversationKey, text: string): Promise<boolean> {
+  private async notify(key: ReplyConversationKey, text: string): Promise<boolean> {
     if (this.closed) return false;
-    // C2: the /擴充 command is not open in a community until C2 sets its permissions and send targets.
-    if (key.chatType === 'community') return false;
+    // `/擴充` is not a thread command (no system text goes to a thread).
+    if (key.chatType === 'thread') return false;
     try {
       const result = await this.options.sendSystemText({ runId: randomUUID(), principalId: EXTENSION_COMMAND_PRINCIPAL,
         target: { accountId: key.accountId, chatType: key.chatType, chatId: key.chatId }, text: systemPrefixed(this.options.locale ?? 'en', text),

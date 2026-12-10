@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { WritableConversationKeySchema } from './account.js';
+import { ReplyConversationKeySchema } from './account.js';
 import { AgentToolPolicySchema } from './agent-permissions.js';
 import { AgentRunExtensionsSchema } from './agent-extensions.js';
 
@@ -18,7 +18,7 @@ export const AgentCliProviderSchema = z.enum(['codex', 'claude']);
 export type AgentCliProvider = z.infer<typeof AgentCliProviderSchema>;
 
 export const AgentSourceSchema = z.discriminatedUnion('type', [
-  WritableConversationKeySchema.extend({ type: z.literal('line'), messageId: IdSchema }),
+  ReplyConversationKeySchema.extend({ type: z.literal('line'), messageId: IdSchema }),
   /** UI work belongs to the one shared Agent room, which has no LINE account. */
   z.strictObject({ type: z.literal('ui'), requestId: IdSchema }),
   /** A scheduled run: its own queue and a brand-new provider session; it never touches the room's or a chat's session. */
@@ -141,7 +141,7 @@ export const AgentSessionSchema = z.strictObject({
   sessionId: IdSchema,
   provider: AgentProviderSchema,
   source: z.discriminatedUnion('type', [
-    WritableConversationKeySchema.extend({ type: z.literal('line') }),
+    ReplyConversationKeySchema.extend({ type: z.literal('line') }),
     z.strictObject({ type: z.literal('ui') }),
   ]),
   externalSessionId: IdSchema,

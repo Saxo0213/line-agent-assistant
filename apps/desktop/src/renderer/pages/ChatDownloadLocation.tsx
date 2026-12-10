@@ -1,11 +1,12 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
-import { CHAT_EXTRA_FOLDER_DESCRIPTION_MAX, CHAT_EXTRA_FOLDER_LIMIT, type ChatExtraFolder, type ChatExtraFolderResult, type ChatExtraFolderStatus, type ConversationKey, type TalkConversationKey } from '@line-agent/contracts';
+import { CHAT_EXTRA_FOLDER_DESCRIPTION_MAX, CHAT_EXTRA_FOLDER_LIMIT, type ChatExtraFolder, type ChatExtraFolderResult, type ChatExtraFolderStatus, type ConversationKey, type WritableConversationKey } from '@line-agent/contracts';
 import type { DesktopApi } from '../../preload/api.js';
 import { useDesktopLocale } from '../desktop-i18n.js';
 import { projectFoldersTextFor, type ProjectFoldersCopyKey } from '../../desktop-project-folders-copy.js';
 import { ProjectFoldersPanel } from './ProjectFoldersPanel.js';
 import { AgentWhitelistPermissions } from './AgentWhitelistPermissions.js';
+import { CommunityMembers } from './CommunityMembers.js';
 
 const REFRESH_MS = 5_000;
 const COPY = {
@@ -91,7 +92,7 @@ export const downloadFoldersText = (locale: keyof typeof COPY) => ({ heading: CO
 type Copy = (typeof COPY)[keyof typeof COPY];
 type Notice = { kind: 'info' | 'error'; text: string } | null;
 const routeId = (key: ConversationKey) => JSON.stringify([key.accountId, key.chatType, key.chatId]);
-const isWritable = (key: ConversationKey): key is TalkConversationKey => key.chatType === 'direct' || key.chatType === 'group' || key.chatType === 'room';
+const isWritable = (key: ConversationKey): key is WritableConversationKey => key.chatType === 'direct' || key.chatType === 'group' || key.chatType === 'room' || key.chatType === 'community';
 const baseName = (root: string) => root.split(/[\\/]+/).filter(Boolean).pop() ?? root;
 const fill = (template: string, values: Record<string, number>) => template.replace(/\{(\w+)\}/g, (_, name: string) => String(values[name] ?? ''));
 
@@ -106,7 +107,7 @@ export function ChatDownloadLocation({ api, route, accessFolders = false }: { ap
 
 type FolderTab = 'download' | 'access' | 'permissions';
 
-function FolderSettingsDialog({ api, route, accessFolders }: { api: DesktopApi; route: TalkConversationKey; accessFolders: boolean }) {
+function FolderSettingsDialog({ api, route, accessFolders }: { api: DesktopApi; route: WritableConversationKey; accessFolders: boolean }) {
   const locale = useDesktopLocale();
   const copy = COPY[locale];
   const accessText = (key: ProjectFoldersCopyKey) => projectFoldersTextFor(locale, key);
@@ -169,8 +170,10 @@ function FolderSettingsDialog({ api, route, accessFolders }: { api: DesktopApi; 
                 <p className="muted">{accessText('note')}</p>
                 <ProjectFoldersPanel api={api} route={{ accountId: route.accountId, chatType: route.chatType, chatId: route.chatId }} /></div>
               : <div id="folder-settings-panel-permissions" role="tabpanel" aria-labelledby="folder-settings-tab-permissions" className="download-location-tab">
-                <p className="muted">{copy.permissionsMeaning}</p>
-                <AgentWhitelistPermissions api={api} accountId={route.accountId} fixedChat={{ chatType: route.chatType, chatId: route.chatId }} notWhitelistedText={copy.notWhitelisted} /></div>}
+                {route.chatType === 'community'
+                  ? <CommunityMembers api={api} accountId={route.accountId} chatId={route.chatId} />
+                  : <><p className="muted">{copy.permissionsMeaning}</p>
+                    <AgentWhitelistPermissions api={api} accountId={route.accountId} fixedChat={{ chatType: route.chatType, chatId: route.chatId }} notWhitelistedText={copy.notWhitelisted} /></>}</div>}
         </div>
       </section>
     </div>}
@@ -213,7 +216,7 @@ function ClassifiedRow({ folder, copy, busy, confirming, onSaveDescription, onOp
  * The body of the download-folder setting of one chat: fixed location, default folder, classification folders, counts and decisions.
  * The gear dialog and Settings → 資料夾 both render it. It loads when it mounts and when the chat changes.
  */
-export function ChatDownloadLocationPanel({ api, route }: { api: DesktopApi; route: TalkConversationKey }) {
+export function ChatDownloadLocationPanel({ api, route }: { api: DesktopApi; route: WritableConversationKey }) {
   const locale = useDesktopLocale();
   const copy = COPY[locale];
   const currentRouteId = routeId(route);

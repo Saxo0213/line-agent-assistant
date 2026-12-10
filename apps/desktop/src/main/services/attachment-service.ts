@@ -147,6 +147,8 @@ export class AttachmentService {
   private readonly recoveredMatch = new Set<string>();
   private readonly waiters = new Map<string, { promise: Promise<boolean>; resolve(value: boolean): void }>();
   private readonly inFlight = new Map<string, Promise<boolean>>();
+  /** Attachments whose latest cache run was skipped because a bridge download was in flight. */
+  private readonly cacheSkippedByBridge = new Set<string>();
   private readonly localRecoveries = new Map<string, Promise<LocalRecoveryResult>>();
   private readonly controllers = new Map<string, AbortController>();
   private dispatcher: Promise<void> | null = null;
@@ -231,6 +233,7 @@ export class AttachmentService {
         return;
       }
       job.state = 'running';
+      this.cacheSkippedByBridge.delete(job.attachmentId);
       let result: LocalCacheResultCode | null = null;
       try { result = await this.runOfficialCacheCollect(job.attachmentId, job.sweepIndex); } catch { result = null; }
       this.cacheJobs.delete(job.attachmentId);
@@ -290,12 +293,25 @@ export class AttachmentService {
     return false;
   }
 
+  /**
+   * True when the last cache run of this attachment ended with null only because a bridge download of it was in flight.
+   * The call clears the mark. It does not change `collectFromOfficialCache`.
+   */
+  takeCacheSkippedByBridgeDownload(attachmentId: string): boolean {
+    return this.cacheSkippedByBridge.delete(attachmentId);
+  }
+
   private async runOfficialCacheCollect(attachmentId: string, sweepIndex: SweepIndex | undefined): Promise<LocalCacheResultCode | null> {
     const cache = this.officialCache;
     if (!cache || this.closed) return null;
     // A cache run never overlaps a bridge download of the same attachment. Every bridge download runs inside `inFlight`.
     // No await comes before this check. After it, a new bridge download waits for this job (`runBridgeDownload`).
-    if (this.inFlight.has(attachmentId)) return null;
+    if (this.inFlight.has(attachmentId)) {
+      // The caller can ask `takeCacheSkippedByBridgeDownload` to tell this null from the other null results.
+      if (this.cacheSkippedByBridge.size >= 500) { const oldest = this.cacheSkippedByBridge.values().next().value; if (oldest !== undefined) this.cacheSkippedByBridge.delete(oldest); }
+      this.cacheSkippedByBridge.add(attachmentId);
+      return null;
+    }
     let identity: import('@line-agent/contracts').DiagnosticIdentity | undefined;
     try {
       const attachment = await this.messages.getAttachment(attachmentId);
@@ -847,7 +863,8 @@ export class AttachmentService {
     const detail = (chain && !chain.includes(code) ? `${code}.${chain}` : chain || code).replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 160);
     const category: SafeDiagnostic['category'] = code === 'BRIDGE_NOT_LOGGED_IN' ? 'authentication_required'
       : code === 'CDP_TIMEOUT' ? 'timeout' : code === 'DOWNLOAD_ABORTED' ? 'cancelled'
-        : code === 'CDP_CLOSED' ? 'unavailable' : code === 'BRIDGE_SIZE_MISMATCH' ? 'invalid_response' : 'transport_failed';
+        : code === 'CDP_CLOSED' ? 'unavailable'
+          : code === 'BRIDGE_SIZE_MISMATCH' || code === 'BRIDGE_IMAGE_FORMAT_INVALID' || code === 'BRIDGE_VIDEO_FORMAT_INVALID' ? 'invalid_response' : 'transport_failed';
     const status = failure?.httpStatus ?? undefined;
     return { operation: 'attachment', stage: 'download', category, outcome: 'failed', detail,
       recovery: category === 'authentication_required' ? 'relogin' : category === 'cancelled' ? 'none' : 'retry',
@@ -955,16 +972,10 @@ export class AttachmentService {
       && (attachment.status === 'queued' || attachment.status === 'failed') && !this.externalSourceExpired(attachment)) {
       await this.recordBlock(attachment, 'EXTERNAL_SOURCE_DOWNLOAD_UNAVAILABLE');
     }
-    // A community message of a logged-in account is archive only. No worker call, no claim, no retry. The row keeps the reason.
-    // The reason is a row value only: it is not an account-level worker reason, so it does not go to the account audit.
-    if (!signal.aborted && attachment && !attachment.externalSource && attachment.chatType === 'community' && attachment.status === 'queued') {
-      try {
-        if (await this.messages.setAttachmentBlockReason(attachment.attachmentId, 'COMMUNITY_DOWNLOAD_UNSUPPORTED')) this.notifyChanged(attachment.attachmentId);
-      } catch { /* A reason write must not change attachment handling. */ }
-      return false;
-    }
+    // A community row downloads like a Talk row (C5). A row that holds the old COMMUNITY_DOWNLOAD_UNSUPPORTED reason is claimed
+    // again, and the claim clears the reason. A thread row has no download.
     if (signal.aborted || !attachment || attachment.status === 'ready' || attachment.status === 'downloading'
-      || !isTalkChatType(attachment.chatType)
+      || (!isTalkChatType(attachment.chatType) && attachment.chatType !== 'community')
       || attachment.externalSource
       || (!manual && attachment.status === 'expired')
       || (manual && attachment.status !== 'expired' && !(attachment.status === 'failed'

@@ -37,7 +37,7 @@ export interface EffectivePersona extends AgentPersona {
 export async function resolveEffectivePersona(settings: PersonaSettingsReader,
   chat: { accountId: string; chatType: string; chatId: string }): Promise<EffectivePersona> {
   const global = await readGlobalPersona(settings);
-  const grouped = chat.chatType === 'group' || chat.chatType === 'room';
+  const grouped = chat.chatType === 'group' || chat.chatType === 'room' || chat.chatType === 'community' || chat.chatType === 'thread';
   const override = grouped && settings.getConversationPersona
     ? await settings.getConversationPersona(chat as ConversationKey) : null;
   return {

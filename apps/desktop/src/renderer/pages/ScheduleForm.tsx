@@ -37,8 +37,12 @@ const TASKS = [['custom', 'taskCustom', 'taskHintCustom'], ['summary', 'taskSumm
 const SCHEDULE_KINDS = [['program', 'kindProgram', 'kindHintProgram'], ['agent', 'kindAgent', 'kindHintAgent']] as const satisfies ReadonlyArray<readonly [ScheduleKind, ScheduleCopyKey, ScheduleCopyKey]>;
 
 
-/** The pickers hand out read targets; the delivery picker only ever lists direct, group and room chats. */
-const toSendTarget = (target: AgentScheduleTarget): AgentScheduleSendTarget => ({ ...target, chatType: target.chatType === 'group' || target.chatType === 'room' ? target.chatType : 'direct' });
+/** The pickers hand out read targets; the delivery picker lists direct, group, room and community chats. A community stays a community. Any other type (a thread) gives null: it never becomes a direct chat. */
+const toSendTarget = (target: AgentScheduleTarget): AgentScheduleSendTarget | null => {
+  const chatType = target.chatType;
+  if (chatType !== 'direct' && chatType !== 'group' && chatType !== 'room' && chatType !== 'community') return null;
+  return { ...target, chatType };
+};
 
 export type ScheduleFormResult = { ok: true } | { ok: false; message: string };
 
@@ -120,7 +124,8 @@ export function ScheduleForm({ api, schedule, defaultProvider, providers, accoun
     if (form.agentTarget) return;
     void api.listAgentScheduleTargets('', 20, 'delivery').then((items) => {
       const admin = items.find((item) => item.role === 'primary_admin');
-      if (admin) setForm((current) => current.agentTarget ? current : { ...current, agentTarget: toSendTarget(admin) });
+      const adminTarget = admin ? toSendTarget(admin) : null;
+      if (adminTarget) setForm((current) => current.agentTarget ? current : { ...current, agentTarget: adminTarget });
     }, () => undefined);
   }
 

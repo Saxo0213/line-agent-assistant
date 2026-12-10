@@ -7,7 +7,7 @@ import path from 'node:path';
 import { lstat, realpath } from 'node:fs/promises';
 import os from 'node:os';
 import type { Readable, Writable } from 'node:stream';
-import { FRAME_LIMITS, FrameDecoder, encodeFrame, validateFrameEnvelope, type DirectMonitorPage, type DirectTailWindow, type DirectUnreadCounts, type ImportCatalogPage, type ImportCursor, type ImportDirectoryPage,
+import { DIRECT_FINGERPRINT_STATUSES, FRAME_LIMITS, FrameDecoder, encodeFrame, validateFrameEnvelope, type DirectMonitorPage, type DirectFingerprintStatus, type DirectPresenceWindow, type DirectTailWindow, type DirectUnreadCounts, type ImportCatalogPage, type ImportCursor, type ImportDirectoryPage,
   type ImportProgress, type ImportRow, type ImportSnapshotCompletion, type ImportSnapshotMetadata, type ImportSnapshotPage,
   parseThumbKey, type OfficialIdentity, type ProtocolFrame } from './protocol.js';
 import { verifyJsExternalReaderResources } from './resources.js';
@@ -882,19 +882,26 @@ export class JsExternalReaderController {
             const pageRowsValid = Array.isArray(pageFrame.rows) && pageFrame.rows.every(isImportRow);
             const tailRowsValid = Array.isArray(pageFrame.tailRows) && pageFrame.tailRows.every(isImportRow);
             if (!validateFrameEnvelope(pageFrame, { requestId: input.requestId, expectedSequence: outSeq++,
-                  allowedKeys: ['pageNumber', 'batchDigest', 'rows', 'tailRows', 'lastCursor', 'hasMore', 'tailWindow', 'unreadCounts'] }) ||
+                  allowedKeys: ['pageNumber', 'batchDigest', 'rows', 'tailRows', 'lastCursor', 'hasMore', 'tailWindow', 'presenceWindows', 'fingerprintStatus', 'unreadCounts'] }) ||
                 pageFrame.type !== 'page' || pageFrame.pageNumber !== pageNumber + 1 || !isDigest(pageFrame.batchDigest) ||
                 !Array.isArray(pageFrame.rows) || pageFrame.rows.length > 100 || !Array.isArray(pageFrame.tailRows) ||
-                pageFrame.tailRows.length > 50 || typeof pageFrame.hasMore !== 'boolean' ||
+                pageFrame.tailRows.length > 100 || typeof pageFrame.hasMore !== 'boolean' ||
                 !pageRowsValid || !tailRowsValid) throw new Error('reader_page_invalid');
             const lastCursor = parseCursor(pageFrame.lastCursor);
             if (pageFrame.rows.length > 0 && !lastCursor) throw new Error('reader_cursor_invalid');
             const tailWindow = pageFrame.tailWindow === undefined ? undefined : parseTailWindow(pageFrame.tailWindow);
+            const presenceWindows = pageFrame.presenceWindows === undefined ? undefined : parsePresenceWindows(pageFrame.presenceWindows);
+            if (presenceWindows !== undefined && tailWindow === undefined) throw new Error('reader_page_invalid');
+            const fingerprintStatus = pageFrame.fingerprintStatus;
+            if (fingerprintStatus !== undefined && (tailWindow === undefined
+              || !(DIRECT_FINGERPRINT_STATUSES as readonly unknown[]).includes(fingerprintStatus))) throw new Error('reader_page_invalid');
             const unreadCounts = pageFrame.unreadCounts === undefined ? undefined : parseUnreadCounts(pageFrame.unreadCounts);
             if (unreadCounts !== undefined && pageFrame.hasMore) throw new Error('reader_page_invalid');
             const page: DirectMonitorPage = { pageNumber: pageNumber + 1, batchDigest: String(pageFrame.batchDigest),
               rows: pageFrame.rows as ImportRow[], tailRows: pageFrame.tailRows as ImportRow[], lastCursor,
               hasMore: pageFrame.hasMore, ...(tailWindow === undefined ? {} : { tailWindow }),
+              ...(presenceWindows === undefined ? {} : { presenceWindows }),
+              ...(fingerprintStatus === undefined ? {} : { fingerprintStatus: fingerprintStatus as DirectFingerprintStatus }),
               ...(unreadCounts === undefined ? {} : { unreadCounts }) };
             const committedCursor = await invokeConsumer((callbackSignal) => input.onPage(page, callbackSignal), signal, trackSettlement, 120_000);
             if (committedCursor !== null && (!committedCursor || typeof committedCursor.createdTime !== 'string' || typeof committedCursor.id !== 'string')) {
@@ -1241,6 +1248,21 @@ function parseTailWindow(value: unknown): DirectTailWindow {
   }
   return { upper: parseTailCursor(window.upper), lower: window.lower === null ? null : parseTailCursor(window.lower),
     complete: true, ids: window.ids as string[] };
+}
+function parsePresenceWindows(value: unknown): DirectPresenceWindow[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 4) throw new Error('reader_page_invalid');
+  return value.map((entry): DirectPresenceWindow => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('reader_page_invalid');
+    const window = entry as Record<string, unknown>;
+    const keys = Object.keys(window).sort().join(',');
+    if (keys !== 'chatId,ids,lowerTime,upper' || typeof window.chatId !== 'string' || !window.chatId || window.chatId.length > 512
+      || typeof window.lowerTime !== 'string' || !/^\d{1,16}$/.test(window.lowerTime)
+      || !Array.isArray(window.ids) || window.ids.length > 500
+      || window.ids.some((id) => typeof id !== 'string' || !id || id.length > 512) || new Set(window.ids).size !== window.ids.length) {
+      throw new Error('reader_page_invalid');
+    }
+    return { chatId: window.chatId, upper: parseTailCursor(window.upper), lowerTime: window.lowerTime, ids: window.ids as string[] };
+  });
 }
 function parseUnreadCounts(value: unknown): DirectUnreadCounts {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('reader_page_invalid');

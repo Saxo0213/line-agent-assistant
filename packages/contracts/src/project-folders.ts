@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 /** Chat types that can own project folders (the same set as the /folder command). */
-export const ProjectFolderChatTypeSchema = z.enum(['direct', 'group', 'room']);
+export const ProjectFolderChatTypeSchema = z.enum(['direct', 'group', 'room', 'community']);
 export const ProjectFolderModeSchema = z.enum(['READ', 'READ_WRITE']);
 export type ProjectFolderMode = z.infer<typeof ProjectFolderModeSchema>;
 

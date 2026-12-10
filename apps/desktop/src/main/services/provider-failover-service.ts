@@ -25,6 +25,8 @@ export interface FailoverJobView {
   chatType: string | null;
   chatId: string | null;
   provider: AgentProvider;
+  /** The provider came from a one-off `/agent <provider> <text>` prefix (agent_jobs.provider_pinned). */
+  providerPinned?: boolean;
 }
 
 export interface ProviderFailoverDependencies {
@@ -57,10 +59,12 @@ export class ProviderFailoverService {
   }
 
   /**
-   * The preferred provider. A LINE job follows its chat (the /agent choice, else the global default), like the enqueue.
+   * The preferred provider. A LINE job from a one-off `/agent <provider> <text>` prefix (pinned) prefers that provider.
+   * Any other LINE job follows its chat (the /agent choice, else the global default), like the enqueue.
    * A room or scheduled job has its provider fixed by its submission, so the job keeps it.
    */
   private async preferredProvider(job: FailoverJobView): Promise<AgentProvider> {
+    if (job.providerPinned === true) return job.provider;
     if (job.sourceType === 'line' && job.accountId && job.chatType && job.chatId) {
       const conversation = await this.dependencies.settings.getConversationAgent(
         { accountId: job.accountId, chatType: job.chatType as 'direct' | 'group' | 'room', chatId: job.chatId });

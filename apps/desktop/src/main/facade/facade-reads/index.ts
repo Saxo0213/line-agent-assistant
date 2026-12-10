@@ -89,8 +89,8 @@ export function createFacadeReads(deps: FacadeReadsDeps): Pick<DesktopServiceFac
       if (target.type === 'attachment') {
         const item = await messages.getAttachment(target.attachmentId);
         if (!item || item.accountId !== target.accountId || item.chatType !== target.chatType || item.chatId !== target.chatId
-          || item.kind !== 'image') return serve(null);
-        // A not-ready image gets its preview file from the preview service, or nothing when it has none.
+          || (item.kind !== 'image' && !(item.kind === 'video' && item.status !== 'ready'))) return serve(null);
+        // A not-ready image or video gets its preview file from the preview service, or nothing when it has none. A ready video gets nothing.
         return serve(lineMedia().attachmentSource(target.attachmentId, target));
       }
       if (target.type === 'albumPhoto') return serve(lineMedia().albumPhotoSource(target.albumId, target.photoId, target));
@@ -137,7 +137,7 @@ export function createFacadeReads(deps: FacadeReadsDeps): Pick<DesktopServiceFac
         reply_account_picture_path: string | null;
         reply_text: string | null; reply_kind: string | null;
         sender_picture_path: string | null; account_picture_path: string | null;
-        attachments: Array<{ id: string; kind: 'image' | 'video' | 'audio' | 'file'; name: string; mimeType: string | null; sizeBytes: number | null; status: string; canRetryManually: boolean; blockReason?: string | null; previewKind?: string | null }>;
+        attachments: Array<{ id: string; kind: 'image' | 'video' | 'audio' | 'file'; name: string; mimeType: string | null; sizeBytes: number | null; status: string; canRetryManually: boolean; blockReason?: string | null; previewKind?: string | null; externalSource?: boolean }>;
       }>(`SELECT m.message_id,m.reply_to_message_id,m.sender_id,la.own_mid,
           ${ownMessageSql('m', 'la')} AS is_own,
           ${SENDER_NAME_SQL} resolved_sender_name,
@@ -155,7 +155,9 @@ export function createFacadeReads(deps: FacadeReadsDeps): Pick<DesktopServiceFac
                 AND NOT EXISTS (SELECT 1 FROM message_source_provenance p WHERE p.account_id=a.account_id
                   AND p.message_id=a.message_id AND p.origin='EXTERNAL_MONITOR') THEN 'queued' ELSE a.status END,
             'blockReason',CASE WHEN a.status='queued' AND a.error = ANY($6::text[]) THEN a.error END,
-            'previewKind',CASE WHEN a.status <> 'ready' AND a.kind = 'image' THEN (SELECT s.source_kind FROM external_attachment_sources s
+            'externalSource',EXISTS (SELECT 1 FROM message_source_provenance p WHERE p.account_id=a.account_id
+                AND p.message_id=a.message_id AND p.origin='EXTERNAL_MONITOR'),
+            'previewKind',CASE WHEN a.status <> 'ready' AND a.kind IN ('image','video') THEN (SELECT s.source_kind FROM external_attachment_sources s
                 WHERE s.attachment_id = a.attachment_id AND s.source_status = 'thumb_ready' AND s.thumbnail_relative_path IS NOT NULL
                   AND s.source_kind IN ('original_preview','thumbnail')) END,
             'canRetryManually',(la.status='connected' AND (m.occurred_at >= now() - interval '7 days' OR NOT EXISTS (SELECT 1 FROM message_source_provenance p
@@ -165,7 +167,7 @@ export function createFacadeReads(deps: FacadeReadsDeps): Pick<DesktopServiceFac
                   AND p.message_id=a.message_id AND p.origin='EXTERNAL_MONITOR')))
                 OR (a.status='queued' AND EXISTS (SELECT 1 FROM message_source_provenance p WHERE p.account_id=a.account_id
                   AND p.message_id=a.message_id AND p.origin='EXTERNAL_MONITOR'))))
-              OR (a.status IN ('queued','failed') AND a.kind IN ('image','file') AND a.chat_type IN ('direct','group','room')
+              OR (a.status IN ('queued','failed') AND a.kind IN ('image','video','file') AND a.chat_type IN ('direct','group','room')
              AND m.occurred_at >= now() - interval '7 days' AND EXISTS (SELECT 1 FROM message_source_provenance p
                WHERE p.account_id=a.account_id AND p.message_id=a.message_id AND p.origin='EXTERNAL_MONITOR'))))
             FILTER (WHERE a.attachment_id IS NOT NULL),'[]'::jsonb) attachments
@@ -250,6 +252,7 @@ export function createFacadeReads(deps: FacadeReadsDeps): Pick<DesktopServiceFac
         attachments: (detail?.attachments ?? []).map((attachment) => ({ id: attachment.id, kind: attachment.kind, name: attachment.name,
           mimeType: attachment.mimeType ?? 'application/octet-stream', sizeBytes: Number(attachment.sizeBytes ?? 0), status: attachment.status,
           canRetryManually: attachment.canRetryManually,
+          ...(attachment.externalSource === true ? { externalSource: true } : {}),
           ...(attachment.previewKind === 'original_preview' || attachment.previewKind === 'thumbnail' ? { previewKind: attachment.previewKind } : {}),
           ...(isAttachmentBlockReason(attachment.blockReason) ? { blockReason: attachment.blockReason } : {}) })) }); });
       return { messages: timeline, olderCursor: page.nextCursor };

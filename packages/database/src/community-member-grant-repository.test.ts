@@ -111,4 +111,16 @@ database('community member grants on PostgreSQL (migration 174)', () => {
     expect(await check(grant.version)).toBe(false);
     expect(await check(regranted.version)).toBe(true);
   });
+
+  it('leaves the own member of the Agent out of the list and refuses a grant for it', async () => {
+    const ownMember = `p${'c'.repeat(32)}`;
+    await pool.query(`INSERT INTO conversation_members(account_id, chat_type, chat_id, member_id, display_name)
+      VALUES ($1, 'community', $2, $3, 'Agent itself')`, [accountId, chatId, ownMember]);
+    await pool.query('INSERT INTO community_own_members(account_id, square_mid, own_member_mid) VALUES ($1, $2, $3)', [accountId, squareMid, ownMember]);
+    const listed = await repo.listMembers(accountId, chatId);
+    expect(listed?.members.map((member) => member.memberMid)).not.toContain(ownMember);
+    expect(listed?.members.map((member) => member.memberMid)).toContain(memberA);
+    await expect(set(ownMember, 'MEMBER', 'ACTIVE')).rejects.toMatchObject({ code: 'OWN_MEMBER' });
+    await expect(set(ownMember, 'PRIMARY_ADMIN', 'ACTIVE')).rejects.toMatchObject({ code: 'OWN_MEMBER' });
+  });
 });

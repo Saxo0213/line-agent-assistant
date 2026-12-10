@@ -30,9 +30,9 @@ database('schedule targets (real database)', () => {
   });
   afterAll(async () => { await service.stop(); await close?.(); });
 
-  it('lists delivery chats as the send lookup does: no Agent room, community or other account', async () => {
+  it('lists delivery chats as the send lookup does: a community, no Agent room, no other account', async () => {
     const all = await service.listTargets(undefined, 50, 'delivery');
-    expect(all.map((t) => `${t.chatType}:${t.chatId}`).sort()).toEqual(['direct:u-alice', 'group:g-team']);
+    expect(all.map((t) => `${t.chatType}:${t.chatId}`).sort()).toEqual(['community:c-1', 'direct:u-alice', 'group:g-team']);
     expect(all.every((t) => t.accountId === 'acc-agent')).toBe(true);
     expect((await service.listTargets('team', 50, 'delivery')).map((t) => t.chatId)).toEqual(['g-team']);
   });

@@ -1,4 +1,4 @@
-import type { WritableConversationKey } from '@line-agent/contracts';
+import type { ReplyConversationKey } from '@line-agent/contracts';
 import type { AgentReaction, AgentReactionPhase, AgentReactionSink } from './agent-service.js';
 
 /** Messages kept for each account in the lane of waiting reactions. */
@@ -30,12 +30,12 @@ interface ChatState {
   failed: boolean;
 }
 
-interface JobState { chat: string; key: WritableConversationKey; newest: string | null }
+interface JobState { chat: string; key: ReplyConversationKey; newest: string | null }
 
 interface Entry {
   chat: string;
   jobId: string;
-  key: WritableConversationKey;
+  key: ReplyConversationKey;
   messageId: string;
   reaction: AgentReaction;
   phase: AgentReactionPhase;
@@ -43,7 +43,7 @@ interface Entry {
 
 interface Lane { active: boolean; current: string | null; queue: Entry[] }
 
-const chatIdentity = (key: WritableConversationKey): string => JSON.stringify([key.accountId, key.chatType, key.chatId]);
+const chatIdentity = (key: ReplyConversationKey): string => JSON.stringify([key.accountId, key.chatType, key.chatId]);
 
 /** The numerically largest valid LINE message id of the list, or null. */
 function newestOf(ids: ReadonlyArray<string | null | undefined>): string | null {
@@ -71,13 +71,13 @@ export class ChatStatusMarker {
   constructor(private readonly sink: AgentReactionSink | undefined) {}
 
   /** The change counter of the chat; a decision that awaited the database compares it before and after. */
-  version(key: WritableConversationKey): number { return this.chats.get(chatIdentity(key))?.version ?? 0; }
+  version(key: ReplyConversationKey): number { return this.chats.get(chatIdentity(key))?.version ?? 0; }
 
   /**
    * A job was queued. Its messages are taken in. The chat shows AMAZING when no job of the chat runs. A job that ended is ignored (a late call).
    * A retry of a job does not call this: the retried job enters the marker at its claim (`start`).
    */
-  enqueue(key: WritableConversationKey, jobId: string, messageIds: ReadonlyArray<string | null | undefined>): void {
+  enqueue(key: ReplyConversationKey, jobId: string, messageIds: ReadonlyArray<string | null | undefined>): void {
     if (!this.sink || this.ended.has(jobId)) return;
     const state = this.stateOf(key);
     state.queued.add(jobId);
@@ -91,7 +91,7 @@ export class ChatStatusMarker {
    * A job was claimed. Its messages are taken in, then the chat shows NICE. The database claimed the job, so this call is authoritative:
    * it ignores `ended` and removes the job id from it (a retry claims the same job id again).
    */
-  start(key: WritableConversationKey, jobId: string, messageIds: ReadonlyArray<string | null | undefined>): void {
+  start(key: ReplyConversationKey, jobId: string, messageIds: ReadonlyArray<string | null | undefined>): void {
     if (!this.sink) return;
     this.ended.delete(jobId);
     const state = this.stateOf(key);
@@ -104,7 +104,7 @@ export class ChatStatusMarker {
   }
 
   /** A queued job was folded into the lead: it leaves the queue and the lead takes its newest message. */
-  fold(key: WritableConversationKey, followerJobId: string, leadJobId: string): void {
+  fold(key: ReplyConversationKey, followerJobId: string, leadJobId: string): void {
     if (!this.sink) return;
     const state = this.chats.get(chatIdentity(key));
     const follower = this.jobs.get(followerJobId);
@@ -128,14 +128,14 @@ export class ChatStatusMarker {
   }
 
   /** The chat of a job that is queued in the marker (not running); null for any other job. A cancel path uses it to end a queued job. */
-  queuedKeyOf(jobId: string): WritableConversationKey | null {
+  queuedKeyOf(jobId: string): ReplyConversationKey | null {
     const info = this.jobs.get(jobId);
     if (!info || this.chats.get(info.chat)?.running === jobId) return null;
     return info.key;
   }
 
   /** A queued or running job took in messages (segment INSERT, steer echo, REPLAN). A job that ended changes nothing. */
-  takeIn(key: WritableConversationKey, jobId: string, messageIds: ReadonlyArray<string | null | undefined>): void {
+  takeIn(key: ReplyConversationKey, jobId: string, messageIds: ReadonlyArray<string | null | undefined>): void {
     if (!this.sink || !this.jobs.has(jobId)) return;
     const state = this.chats.get(chatIdentity(key));
     if (state) this.take(key, state, jobId, messageIds);
@@ -146,7 +146,7 @@ export class ChatStatusMarker {
    * job (in memory, or `dbQueued`) gives AMAZING; otherwise the end status goes out (a failure clears the status message with UNDO when it is
    * not the SAD message).
    */
-  end(key: WritableConversationKey, jobId: string, outcome: StatusOutcome, dbQueued: boolean, dbAuthoritative = false): void {
+  end(key: ReplyConversationKey, jobId: string, outcome: StatusOutcome, dbQueued: boolean, dbAuthoritative = false): void {
     if (!this.sink) return;
     this.endNow(jobId, outcome, dbQueued, dbAuthoritative);
   }
@@ -184,14 +184,14 @@ export class ChatStatusMarker {
   }
 
   /** One step of the rotation of the running job: the status message shows the reaction. */
-  rotate(key: WritableConversationKey, jobId: string, reaction: AgentReaction): void {
+  rotate(key: ReplyConversationKey, jobId: string, reaction: AgentReaction): void {
     if (!this.sink) return;
     const state = this.chats.get(chatIdentity(key));
     if (state && state.running === jobId) this.setStatus(key, state, jobId, reaction, 'running');
   }
 
   /** True while a reaction of the chat is in flight or waits in the lane. */
-  isBusy(key: WritableConversationKey): boolean {
+  isBusy(key: ReplyConversationKey): boolean {
     const id = chatIdentity(key);
     const lane = this.lanes.get(key.accountId);
     return !!lane && (lane.current === id || lane.queue.some((entry) => entry.chat === id));
@@ -213,7 +213,7 @@ export class ChatStatusMarker {
     }
   }
 
-  private stateOf(key: WritableConversationKey): ChatState {
+  private stateOf(key: ReplyConversationKey): ChatState {
     const id = chatIdentity(key);
     let state = this.chats.get(id);
     if (!state) {
@@ -223,7 +223,7 @@ export class ChatStatusMarker {
     return state;
   }
 
-  private jobOf(key: WritableConversationKey, jobId: string): JobState {
+  private jobOf(key: ReplyConversationKey, jobId: string): JobState {
     let job = this.jobs.get(jobId);
     if (!job) { job = { chat: chatIdentity(key), key, newest: null }; this.jobs.set(jobId, job); }
     return job;
@@ -233,7 +233,7 @@ export class ChatStatusMarker {
    * The messages become candidates for the status message. Only the numerically largest valid LINE message id counts, and only when it is
    * larger than the current status message. A move clears the old message (UNDO) and shows the current status on the new one.
    */
-  private take(key: WritableConversationKey, state: ChatState, jobId: string, messageIds: ReadonlyArray<string | null | undefined>): void {
+  private take(key: ReplyConversationKey, state: ChatState, jobId: string, messageIds: ReadonlyArray<string | null | undefined>): void {
     const newest = newestOf(messageIds);
     if (newest === null) return;
     const job = this.jobOf(key, jobId);
@@ -255,7 +255,7 @@ export class ChatStatusMarker {
   }
 
   /** The status of the chat changed. An end phase leaves the chat without a status. The same reaction is not sent twice. */
-  private setStatus(key: WritableConversationKey, state: ChatState, jobId: string, reaction: AgentReaction, phase: AgentReactionPhase): void {
+  private setStatus(key: ReplyConversationKey, state: ChatState, jobId: string, reaction: AgentReaction, phase: AgentReactionPhase): void {
     const isEnd = phase !== 'queued' && phase !== 'running';
     state.last = isEnd ? null : reaction;
     state.lastPhase = isEnd ? null : phase;
@@ -271,7 +271,7 @@ export class ChatStatusMarker {
   private push(entry: Entry): void {
     if (!this.sink) return;
     // A community gets no status reaction: linejs has no cancel-reaction method for Square, so a shown reaction could not be cleared.
-    if (entry.key.chatType === 'community') return;
+    if (entry.key.chatType === 'community' || entry.key.chatType === 'thread') return;
     const slot = entry.key.accountId;
     let lane = this.lanes.get(slot);
     if (!lane) { lane = { active: false, current: null, queue: [] }; this.lanes.set(slot, lane); }

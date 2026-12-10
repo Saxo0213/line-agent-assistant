@@ -41,7 +41,7 @@ const READ_TARGET_JSON_SCHEMA = {
 
 const SEND_TARGET_JSON_SCHEMA = {
   type: 'object', additionalProperties: false, required: ['accountId', 'chatType', 'chatId'],
-  properties: { accountId: { type: 'string' }, chatType: { type: 'string', enum: ['direct', 'group', 'room'] }, chatId: { type: 'string' }, title: { type: 'string', maxLength: 200 } },
+  properties: { accountId: { type: 'string' }, chatType: { type: 'string', enum: ['direct', 'group', 'room', 'community'] }, chatId: { type: 'string' }, title: { type: 'string', maxLength: 200 } },
 } as const;
 const NUMBER_OPS_JSON = [...AGENT_SCHEDULE_NUMBER_OPS];
 const TEXT_VALUE_JSON = { oneOf: [{ type: 'string', minLength: 1, maxLength: 256 }, { type: 'array', minItems: 1, maxItems: 100, items: { type: 'string', minLength: 1, maxLength: 256 } }] } as const;

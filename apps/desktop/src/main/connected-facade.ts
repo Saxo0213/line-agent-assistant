@@ -1408,9 +1408,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       return current ? { workerInstanceId: current.workerInstanceId, controlEpoch: current.controlEpoch } : null;
     } },
     sendNotice: async (job, text) => {
-      if (job.sourceType !== 'line') return;
-      // C2: a notice to a community is not sent until C2 opens community send targets.
-      if (job.chatType === 'community') return;
+      // A thread only gets the replies of its own job: no system notice goes to a thread.
+      if (job.sourceType !== 'line' || job.chatType === 'thread') return;
       const noticeBinding = await validateJobNotice(job.jobId);
       if (!noticeBinding) return;
       await agentLineSend.sendSystemText({ runId: randomUUID(), target: { accountId: job.accountId, chatType: job.chatType, chatId: job.chatId }, text: systemPrefixed(options.locale ?? 'en', text),
@@ -1926,7 +1925,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     log: (line) => console.info(line),
     hold: (key) => agentService.holdQueue(key),
     release: (key, releaseOptions) => agentService.releaseQueue(key, releaseOptions),
-    onTurn: (key, turnMessages) => taskChatLink.settleTurn(key, turnMessages),
+    // The turn gate holds direct chats only; a thread key never reaches it.
+    onTurn: (key, turnMessages) => { if (key.chatType !== 'thread') taskChatLink.settleTurn(key as typeof key & { chatType: Exclude<typeof key.chatType, 'thread'> }, turnMessages); },
     onError: (error) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); } });
   startupCleanup.add(() => directTurnGate.dispose());
   // New LINE jobs that a transaction committed (the ingest path and the conversation RESPOND): publish the status for the UI and show AMAZING once.
@@ -2166,9 +2166,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         todoJudge.kick();
       }, { operation: 'line_ingest', identity: { ...(changes[0] ? { accountId: changes[0].key.accountId } : {}), background: true } }).catch(() => undefined);
     }, options.locale ?? 'en', (diagnostic) => options.audit?.failure(diagnostic), freeMode, projectFolders,
-    // C2: a system text to a community is refused until C2 opens community send targets.
-    (input) => input.target.chatType === 'community'
-      ? Promise.resolve<SystemTextResult>({ status: 'failed', code: 'send_target_invalid' })
+    // A thread only gets the replies of its own job: a system text to a thread is refused.
+    (input) => input.target.chatType === 'thread' ? Promise.resolve({ status: 'failed' as const, code: 'send_target_invalid' as const })
       : agentLineSend.sendSystemText({ ...input, target: { ...input.target, chatType: input.target.chatType } }),
     async (snapshot) => providerQuota.saveSnapshot({ sourceId: snapshot.sourceId ?? snapshot.provider, requestedAt: snapshot.requestedAt,
       fetchedAt: snapshot.fetchedAt, stale: snapshot.stale, snapshot }), providerQuotaService,
@@ -2440,8 +2439,10 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   });
   if (unsubscribeModeChange) startupCleanup.add(unsubscribeModeChange);
 
-  const { queueNewExternalAttachments, collectNewExternalAttachmentsLocally, sweepRecoveredExternalAttachments, queueBridgeIdentityProof } =
+  const { queueNewExternalAttachments, collectNewExternalAttachmentsLocally, sweepRecoveredExternalAttachments, queueBridgeIdentityProof,
+    dispose: disposeExternalAttachments } =
     createExternalAttachments({ options, runtime, attachmentService, downloadBridge: () => downloadBridge });
+  startupCleanup.add(disposeExternalAttachments);
 
   const { beginExternalImport, resumeExternalMonitorOnStartup } = createExternalMonitorRun({
     options, runtime, accounts, externalMonitor, supervisor, loginAttempts, externalImportProgress, failure, accepted, track,
@@ -2519,6 +2520,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
       }
       if (isMessagingRequest(request)) return await handleMessagingRequest(request, {
         signal, supervisor, accounts, messages, settings, runtimeSettings, canWriteLine, storeContactRelation, options, accepted, failure,
+        communityOwnMember: async (accountId, chatId) => (await communityGrants.resolveOwnMember(accountId, chatId))?.ownMemberMid ?? null,
         publishSnapshot: () => publishSnapshot,
         lineService: () => lineService,
         attachmentService: () => attachmentService,
@@ -2723,7 +2725,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
         await runtime.drainInFlight();
         collect(await owners);
         // The users of both objects ended (ingress, attachment service, download bridge, tracked in-flight work, bridge count refreshes). Only timers remain; clear them once.
-        collect(await Promise.allSettled([bridgeVerification.clearTimers, adminPairings.dispose.bind(adminPairings)].map((cleanup) => Promise.resolve().then(cleanup))));
+        collect(await Promise.allSettled([bridgeVerification.clearTimers, adminPairings.dispose.bind(adminPairings), disposeExternalAttachments].map((cleanup) => Promise.resolve().then(cleanup))));
         // AgentService is stopped: the distill saves in progress end before the pool closes.
         await sessionDistill.drain();
         await turnReview.drain();

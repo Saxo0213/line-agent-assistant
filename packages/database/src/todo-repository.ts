@@ -166,7 +166,7 @@ export function captureTodoSafely(client: Queryable, source: TodoCaptureSource):
 /** A todo of a matching `todo` action of a forwarding rule. A direct chat has no todos. */
 export function captureRuleTodoSafely(client: Queryable, input: { accountId: string; chatType: string; chatId: string; messageId: string; senderId: string;
   text: string; kind: string; scheduleId: string }): Promise<number> {
-  if (input.chatType !== 'group' && input.chatType !== 'room') return Promise.resolve(0);
+  if (input.chatType !== 'group' && input.chatType !== 'room' && input.chatType !== 'community') return Promise.resolve(0);
   const chatType = input.chatType;
   return underSavepoint(client, async () => (await insertTodo(client, { accountId: input.accountId, chatType, chatId: input.chatId, sourceMessageId: input.messageId,
     senderId: input.senderId, source: 'rule', text: todoText(input.text, input.kind), scheduleId: input.scheduleId })) ? 1 : 0);

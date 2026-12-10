@@ -33,8 +33,10 @@ export type TimelineMessage = {
   /** Set when the message was edited at LINE (edit marker or a stored earlier version); `versions` are the earlier texts, oldest first. */
   edited?: { editedAt: string | null; versions: Array<{ text: string; until: string }> } | null | undefined;
   attachments: { id: string; kind: 'image' | 'video' | 'audio' | 'file'; name: string; mimeType: string; sizeBytes: number; status: string; canRetryManually?: boolean | undefined; blockReason?: AttachmentBlockReason | undefined;
-    /** Set for a not-ready image that has a preview file. The file itself is read by Main only. */
-    previewKind?: 'original_preview' | 'thumbnail' | undefined }[];
+    /** Set for a not-ready image or video that has a preview file. The file itself is read by Main only. */
+    previewKind?: 'original_preview' | 'thumbnail' | undefined;
+    /** True when the attachment comes from the External Monitor (the official LINE app holds the original). */
+    externalSource?: boolean | undefined }[];
 };
 export type MessagePage = { messages: TimelineMessage[]; olderCursor: string | null };
 export type AttachmentState = { attachmentId: string; messageId: string; kind: TimelineMessage['attachments'][number]['kind'];

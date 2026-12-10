@@ -65,7 +65,7 @@ describe('bounded exact attachment state reads', () => {
     const projection = "CASE WHEN a.status='queued' AND a.error = ANY($6::text[]) THEN a.error END AS block_reason";
     expect(select).toContain(projection);
     // The preview_kind projection tests thumbnail_relative_path only as a NULL condition; it never selects the path.
-    const previewKind = /CASE WHEN a\.status <> 'ready' AND a\.kind = 'image' THEN \(SELECT s\.source_kind FROM external_attachment_sources s\s+WHERE s\.attachment_id = a\.attachment_id AND s\.source_status = 'thumb_ready' AND s\.thumbnail_relative_path IS NOT NULL\s+AND s\.source_kind IN \('original_preview','thumbnail'\)\) END AS preview_kind/;
+    const previewKind = /CASE WHEN a\.status <> 'ready' AND a\.kind IN \('image','video'\) THEN \(SELECT s\.source_kind FROM external_attachment_sources s\s+WHERE s\.attachment_id = a\.attachment_id AND s\.source_status = 'thumb_ready' AND s\.thumbnail_relative_path IS NOT NULL\s+AND s\.source_kind IN \('original_preview','thumbnail'\)\) END AS preview_kind/;
     expect(select).toMatch(previewKind);
     expect(select.replace(projection, '').replace(previewKind, '')).not.toMatch(/relative_path|sha256|error|secret/i);
     expect(statements).toEqual(['BEGIN READ ONLY', "SET LOCAL statement_timeout = '2000ms'", select, 'COMMIT']);
@@ -217,6 +217,33 @@ database('043 conversation title placeholder cleanup', () => {
 
       const conversationList = await new MessageRepository(pool).listConversationTargets({ accountIds: [accountId] });
       expect(conversationList.find((row) => row.chatId === 'placeholder-direct')?.conversationTitle).toBe('Peer LINE name');
+    } finally {
+      await database.close();
+    }
+  });
+});
+
+database('community members for the @ mention list', () => {
+  it('lists the Square members by display name without the own member, and finds a community as a send target', async () => {
+    const database = await createTestDatabase();
+    try {
+      const { pool } = database;
+      const accountId = `community-members-${randomUUID()}`;
+      const chatId = `m${'1'.repeat(32)}`;
+      const squareMid = `s${'2'.repeat(32)}`;
+      const own = `p${'a'.repeat(32)}`;
+      const other = `p${'b'.repeat(32)}`;
+      await pool.query('INSERT INTO line_accounts(account_id) VALUES ($1)', [accountId]);
+      await pool.query(`INSERT INTO conversations(account_id,chat_type,chat_id,title,native_metadata) VALUES ($1,'community',$2,'Team Square',$3::jsonb)`,
+        [accountId, chatId, JSON.stringify({ midType: null, parentChatId: null, communityId: squareMid })]);
+      await pool.query(`INSERT INTO community_own_members(account_id,square_mid,own_member_mid) VALUES ($1,$2,$3)`, [accountId, squareMid, own]);
+      await pool.query(`INSERT INTO conversation_members(account_id,chat_type,chat_id,member_id,display_name) VALUES
+        ($1,'community',$2,$3,'Agent'),($1,'community',$2,$4,'Bob')`, [accountId, chatId, own, other]);
+      const repository = new MessageRepository(pool);
+      expect(await repository.listConversationMembers({ accountId, chatType: 'community', chatId })).toEqual([{ mid: other, name: 'Bob' }]);
+      expect(await repository.getSendTarget(accountId, 'community', chatId)).toEqual({ accountId, chatType: 'community', chatId });
+      expect(await repository.getSendTarget(accountId, 'thread', chatId)).toBeNull();
+      expect((await repository.listSendTargets({ accountId, query: 'Square' })).map((row) => row.chatType)).toEqual(['community']);
     } finally {
       await database.close();
     }

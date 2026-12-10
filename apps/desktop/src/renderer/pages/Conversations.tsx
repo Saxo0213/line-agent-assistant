@@ -6,7 +6,7 @@ import { providerLabel } from '../providerLabel.js';
 import { MessageReactions } from './MessageReactions.js';
 import { MessageReactionPicker } from './MessageReactionPicker.js';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { AGENT_ATTACHMENT_LIMITS, type AgentAttachmentUpload, type OutgoingMention, type AppSnapshot, type ConversationSummary, type LineAccountSummary, type ConversationKey } from '@line-agent/contracts';
+import { AGENT_ATTACHMENT_LIMITS, isTalkChatType, type AgentAttachmentUpload, type OutgoingMention, type AppSnapshot, type ConversationSummary, type LineAccountSummary, type ConversationKey } from '@line-agent/contracts';
 import type { DesktopApi } from '../../preload/api.js';
 import type { TimelineMessage } from '../../main/service-facade.js';
 import { ComposerStatus, useComposerStatus, type ComposerMessage } from './ComposerStatus.js';
@@ -38,6 +38,7 @@ import { AvatarWithTypeBadge } from '../ChatTypeIcon.js';
 import { toWritableConversationKey } from '../writableChatRoute.js';
 import { addManualSendFeedback, MANUAL_SEND_FEEDBACK_LIMIT, type ManualSendFeedback } from '../manual-send-feedback.js';
 import { FileAttachmentCard, externalAttachmentView } from '../FileAttachmentCard.js';
+import { ExternalVideoTile, externalVideoOnly } from '../ExternalVideoTile.js';
 import { ConversationSortMenu, DEFAULT_SORT, type SortState } from './ConversationSortMenu.js';
 import { useFriends } from '../useFriends.js';
 import { MessageReadReceipt } from './MessageReadReceipt.js';
@@ -446,8 +447,8 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
   const routeFiles = manualFiles[routeKey] ?? [];
   const canAttachMedia = !!writableRoute && route?.chatType !== 'room';
   const canSendLine = !!writableRoute && !!account && account.canSendManually === true && account.status === 'connected' && coreReady;
-  // The @ mention list: members of a group or room only. The own MID is not in the list (Main leaves it out).
-  const mentionable = canSendLine && (route?.chatType === 'group' || route?.chatType === 'room');
+  // The @ mention list: members of a group, a room or a community. The own MID is not in the list (Main leaves it out).
+  const mentionable = canSendLine && (route?.chatType === 'group' || route?.chatType === 'room' || route?.chatType === 'community');
   const routeMentions = mentionRecords[routeKey] ?? [];
   const mentionCandidates = mentionMenu !== null && mentionable && mentionMembers?.routeKey === routeKey
     ? filterMentionMembers(mentionMembers.members, mentionMenu.query) : [];
@@ -514,6 +515,8 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
     let problem: string | null = null;
     const accepted: Array<{ id: string; file: File }> = [];
     for (const file of incoming) {
+      // linejs sends only an image to a community. Main checks the bytes again and answers COMMUNITY_SEND_UNSUPPORTED.
+      if (route?.chatType === 'community' && !file.type.startsWith('image/')) { problem = desktopText('communityMediaImagesOnly'); continue; }
       if (count >= AGENT_ATTACHMENT_LIMITS.maxFiles) { problem = desktopText('upToArg0Files', { arg0: AGENT_ATTACHMENT_LIMITS.maxFiles }); continue; }
       if (file.size < 1 || file.size > AGENT_ATTACHMENT_LIMITS.maxFileBytes) { problem = desktopText('maximumArg0MbPerFile', { arg0: 20 }); continue; }
       if (total + file.size > AGENT_ATTACHMENT_LIMITS.maxTotalBytes) { problem = desktopText('maximumArg0MbInAttachments', { arg0: 50 }); continue; }
@@ -1066,6 +1069,10 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
     const mentionArgument: [typeof sendMentions] | [] = sendMentions.length > 0 ? [sendMentions] : [];
     if (!text && submittedFiles.length === 0) return;
     if (!canSendLine) return;
+    // Refuse a non-image file in a community before anything is sent, so the text does not go out alone.
+    if (route?.chatType === 'community' && submittedFiles.some((item) => !item.file.type.startsWith('image/'))) {
+      setComposerError(desktopText('communityMediaImagesOnly')); return;
+    }
     const capturedRoute = writableRoute;
     const capturedReplyId = reply?.messageId ?? null;
     const submittedReplyRevision = replyRevision.current;
@@ -1113,7 +1120,7 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
         if (!result.ok) {
           const notStarted = result.type === 'error' && ['LINE_SEND_NOT_STARTED', 'LINE_MEDIA_BUSY', 'LINE_MEDIA_UNAVAILABLE',
             'LINE_MEDIA_UNSUPPORTED_CHAT', 'ACCOUNT_NOT_READY', 'ACCOUNT_NOT_ACTIVE', 'EXTERNAL_MONITOR_READ_ONLY',
-            'MANUAL_MEDIA_INVALID', 'MANUAL_MEDIA_LIMIT', 'MANUAL_MEDIA_STAGE_FAILED', 'SERVICE_CLOSING'].includes(result.code);
+            'MANUAL_MEDIA_INVALID', 'MANUAL_MEDIA_LIMIT', 'MANUAL_MEDIA_STAGE_FAILED', 'SERVICE_CLOSING', 'COMMUNITY_SEND_UNSUPPORTED'].includes(result.code);
           if (currentRoute.current === routeKey) setComposerError(notStarted
             ? safeErrorTextFor(locale, result, desktopText('mediaWasNotSentTryAgain'))
             : desktopText('deliveryCouldNotBeConfirmedCheckLineBeforeRetrying'));
@@ -1222,7 +1229,7 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
           const peerName = conversation!.title || conversationFallbackTitle(route.chatType);
           return <button type="button" className="profile-entry profile-entry-header" {...{ [PROFILE_ENTRY_ATTRIBUTE]: '' }} aria-label={desktopText('profileOpenArg0', { arg0: peerName })}
             onClick={() => setProfileTarget({ mid: route.chatId, name: peerName, avatarEnabled: conversation!.avatarAvailable === true, avatarTarget: { type: 'conversation', accountId: route.accountId, chatType: route.chatType, chatId: route.chatId } })}>{headerAvatar}</button>;
-        })()}<h2>{conversation!.title || conversationFallbackTitle(route.chatType)}</h2></div><div className="chat-header-meta">{typeof api.getChatWorkNotes === 'function' && conversation!.localOnly !== true && (route.chatType === 'direct' || route.chatType === 'group' || route.chatType === 'room')
+        })()}<h2>{conversation!.title || conversationFallbackTitle(route.chatType)}</h2></div><div className="chat-header-meta">{typeof api.getChatWorkNotes === 'function' && conversation!.localOnly !== true && (route.chatType === 'direct' || route.chatType === 'group' || route.chatType === 'room' || route.chatType === 'community')
           && <ChatWorkNotes key={`${routeKey}:notes`} api={api} route={{ ...route, chatType: route.chatType }} />}<ChatStoredFiles key={`${routeKey}:stored`} api={api} route={route} /><ChatResources key={`${routeKey}:resources:${account.mode}:${account.status}`} api={api as DesktopApi & ChatResourceApi} route={route} accountStatus={account.status} accountMode={account.mode} /><ChatDownloadLocation key={`${routeKey}:download`} api={api} route={route} accessFolders={account.productRole === 'AGENT' && conversation!.localOnly !== true} /></div></header>
         {profileEnabled && profileTarget && <ProfilePopup key={`${routeKey}:${profileTarget.mid}`} api={api} route={route} target={profileTarget} basisEnabled={snapshot.addFriendBasisEnabled === true} onClose={closeProfile} />}
         <div className="timeline-frame">
@@ -1333,11 +1340,14 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
                 </div>}
                 {(!message.deleted || recalledOriginal) && message.attachments.filter((attachment) => !message.deleted || attachment.status === 'ready').map((attachment) => <div className={`attachment-wrap${attachment.status === 'ready' ? ' ready' : ''}`} key={attachment.id}>
                   {attachment.kind === 'image' && attachment.status === 'ready' && <LineMediaImage api={api} enabled attachment={{ key: route, attachmentId: attachment.id }} revision={`${attachment.status}:${attachment.sizeBytes}`} fallback={desktopText('imagePreviewUnavailable')} className="inline-attachment-image" alt={attachment.name || desktopText('imageAttachment')} />}
-                  {attachment.kind === 'image' && attachment.status !== 'ready' && attachment.previewKind && <span className="attachment-preview-wrap">
+                  {(attachment.kind === 'image' || (attachment.kind === 'video' && !externalVideoOnly(attachment, route?.chatType))) && attachment.status !== 'ready' && attachment.previewKind && <span className="attachment-preview-wrap">
                     <LineMediaImage api={api} enabled attachment={{ key: route, attachmentId: attachment.id }} revision={`${attachment.status}:${attachment.sizeBytes}:${attachment.previewKind}`} fallback={desktopText('imagePreviewUnavailable')} className="inline-attachment-image" alt={attachment.name || desktopText('imageAttachment')} />
                     <span className="attachment-preview-badge">{desktopText(attachment.previewKind === 'thumbnail' ? 'attachmentThumbnailLabel' : 'attachmentPreviewLabel')}</span>
                   </span>}
-                  {attachment.kind === 'image' && attachment.status === 'ready'
+                  {externalVideoOnly(attachment, route?.chatType)
+                    ? <ExternalVideoTile api={api} routeKey={route} attachment={attachment}
+                      durationMs={message.content?.type === 'media' ? message.content.durationMs : null} />
+                    : attachment.kind === 'image' && attachment.status === 'ready'
                     ? null
                     : <FileAttachmentCard attachment={(() => { const view = externalAttachmentView(attachment, route?.chatType ?? '', account.downloadBridge);
                       return { ...attachment, status: view.status, blockReason: view.blockReason, durationMs: message.content?.type === 'media' ? message.content.durationMs : null, canRetryManually: view.canRetryManually === true && writableRoute !== null }; })()} accountConnected={account.status === 'connected' || externalAttachmentView(attachment, route?.chatType ?? '', account.downloadBridge).bridgeDownload} api={api}
@@ -1357,7 +1367,7 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
                 </div>
                 <div className="message-meta-bottom">
                   <div className="message-meta"><time className="message-time" dateTime={message.occurredAt}>{formatMessageTime(message.occurredAt)}</time></div>
-                  {canSendLine && !isEvent && !message.deleted && writableRoute && typeof api.reactMessage === 'function' && <MessageReactionPicker api={api} route={writableRoute} message={message} />}
+                  {canSendLine && !isEvent && !message.deleted && writableRoute && isTalkChatType(writableRoute.chatType) && typeof api.reactMessage === 'function' && <MessageReactionPicker api={api} route={{ accountId: writableRoute.accountId, chatType: writableRoute.chatType, chatId: writableRoute.chatId }} message={message} />}
                 </div>
               </div>
               {message.reactions && message.reactions.length > 0 && <MessageReactions api={api} message={message} />}
@@ -1394,7 +1404,7 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
           </ul>}
           <textarea id="line-draft" ref={draftBox} className={fileDragActive ? 'composer-drop-active' : undefined} aria-label={desktopText('lineMessage')} value={lineDraft} {...(mentionMenu !== null && mentionable ? { 'aria-controls': 'mention-list', 'aria-autocomplete': 'list' as const } : {})} onChange={(event) => changeDraft(event.target.value, event.target.selectionStart)} onBlur={() => setMentionMenu(null)} onKeyDown={(event) => { if (handleMentionKey(event)) return; if (event.ctrlKey && event.key === 'Enter') { event.preventDefault(); void submit(); } }} onDragOver={(event) => { if (!canAttachMedia || !Array.from(event.dataTransfer.types).includes('Files')) return; event.preventDefault(); setFileDragActive(true); }} onDragLeave={() => setFileDragActive(false)} onDrop={(event) => { if (!canAttachMedia) return; event.preventDefault(); setFileDragActive(false); addManualFiles(Array.from(event.dataTransfer.files)); }} placeholder={desktopText('enterAMessageToSendToLine')} />
           {routeFiles.length > 0 && <ul className="manual-media-chips" aria-label={desktopText('pendingAttachments')}>{routeFiles.map(({ id: fileId, file }) => <li key={fileId}><span aria-hidden="true">{file.type.startsWith('image/') ? '▧' : '▤'}</span><span title={file.name}>{file.name}</span><small>{new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(file.size / (1024 * 1024))} MB</small><button type="button" aria-label={desktopText('removeArg0', { arg0: file.name })} disabled={sending} onClick={() => removeManualFile(fileId)}>×</button></li>)}</ul>}
-          <div className="composer-actions"><span className="composer-actions-hint">{desktopText('ctrlEnterToSendEnterForANewLine')}</span><ComposerStatus message={composerStatus ?? accountComposerStatus(account, coreReady, locale)} onDismiss={clearComposerStatus} />{showCoreWarning && <span className="health bad" role="status">{desktopText('coreFeaturesNeedAttention')}</span>}{route?.chatType === 'room' && <span className="muted" role="status">{desktopText('mediaSendingRequiresDirectOrGroupChat')}</span>}<input ref={manualFileInput} className="sr-only" type="file" multiple data-testid="line-media-file-input" aria-label={desktopText('attachFiles')} onChange={(event) => { addManualFiles(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = ''; }} /><button type="button" className="attach-button" aria-label={desktopText('attachFiles')} title={canAttachMedia ? desktopText('attachFiles') : desktopText('mediaSendingRequiresDirectOrGroupChat')} disabled={!canSendLine || !canAttachMedia || sending} onClick={() => manualFileInput.current?.click()}><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21.4 11.6l-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5" /></svg></button><button className="primary" disabled={!canSendLine || (!lineDraft.trim() && routeFiles.length === 0) || sending} onClick={() => void submit()}>{sending ? desktopText('sending') : desktopText('sendToLine')}</button></div>
+          <div className="composer-actions"><span className="composer-actions-hint">{desktopText('ctrlEnterToSendEnterForANewLine')}</span><ComposerStatus message={composerStatus ?? accountComposerStatus(account, coreReady, locale)} onDismiss={clearComposerStatus} />{showCoreWarning && <span className="health bad" role="status">{desktopText('coreFeaturesNeedAttention')}</span>}{route?.chatType === 'room' && <span className="muted" role="status">{desktopText('mediaSendingRequiresDirectOrGroupChat')}</span>}{route?.chatType === 'community' && <span className="muted" role="status">{desktopText('communityMediaImagesOnly')}</span>}<input ref={manualFileInput} className="sr-only" type="file" multiple data-testid="line-media-file-input" aria-label={desktopText('attachFiles')} onChange={(event) => { addManualFiles(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = ''; }} /><button type="button" className="attach-button" aria-label={desktopText('attachFiles')} title={route?.chatType === 'community' ? desktopText('communityMediaImagesOnly') : canAttachMedia ? desktopText('attachFiles') : desktopText('mediaSendingRequiresDirectOrGroupChat')} disabled={!canSendLine || !canAttachMedia || sending} onClick={() => manualFileInput.current?.click()}><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21.4 11.6l-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5" /></svg></button><button className="primary" disabled={!canSendLine || (!lineDraft.trim() && routeFiles.length === 0) || sending} onClick={() => void submit()}>{sending ? desktopText('sending') : desktopText('sendToLine')}</button></div>
         </div> : <div className={`composer route-${account.mode}`}><div className="composer-actions"><ComposerStatus message={composerStatus ?? accountComposerStatus(account, coreReady, locale)} onDismiss={clearComposerStatus} />{showCoreWarning && <span className="health bad" role="status">{desktopText('coreFeaturesNeedAttention')}</span>}</div></div>}
       </> : <div className="empty-screen"><h2>{desktopText('selectAChat')}</h2><p>{desktopText('messagesAppearHereAfterAnAccountLogsIn')}</p></div>}
     </section>

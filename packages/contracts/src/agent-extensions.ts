@@ -192,7 +192,7 @@ export const AgentMcpImportResultSchema = z.strictObject({
 });
 export type AgentMcpImportResult = z.infer<typeof AgentMcpImportResultSchema>;
 
-export const AgentMcpChatTypeSchema = z.enum(['direct', 'group', 'room']);
+export const AgentMcpChatTypeSchema = z.enum(['direct', 'group', 'room', 'community']);
 export type AgentMcpChatType = z.infer<typeof AgentMcpChatTypeSchema>;
 
 /** One chat that an MCP server is bound to. `name` is only for display and is never stored. */
