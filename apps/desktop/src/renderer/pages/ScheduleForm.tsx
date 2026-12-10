@@ -6,12 +6,13 @@ import { scheduleTextFor, type ScheduleCopyKey } from '../../desktop-schedule-co
 import { ChatCombobox, KeywordInput, type Text } from './ScheduleFields.js';
 import {
   AGENT_SCHEDULE_KEYWORDS_MAX, AGENT_SCHEDULE_KEYWORD_MAX, AGENT_SCHEDULE_MAX_TARGETS, AGENT_SCHEDULE_MESSAGE_MAX, AGENT_SCHEDULE_PROMPT_MAX, AGENT_SCHEDULE_TITLE_MAX,
+  AGENT_SCHEDULE_RESIDENT_RESTART_MAX_HOURS, AGENT_SCHEDULE_RESIDENT_RESTART_MIN_HOURS, canBeResident,
   buildPreviewInput, buildScheduleInput, defaultFormState, formStateFromSchedule, formUsesLlm, isProgramTask, previewNextFire, recurrenceFromForm, shortWall, targetKeyOf, taskChangePatch,
   type FormError, type FormErrors, type RecurrenceKind, type ScheduleAccountRoles, type ScheduleFormState,
 } from '../scheduleForm.js';
-import { AGENT_ROOM_ID, AGENT_SCHEDULE_DEFAULT_TIMEZONE, AGENT_SCHEDULE_JITTER_MAX_MINUTES, AGENT_SCHEDULE_MENTION_MEMBERS_MAX, type AgentScheduleCreateInput } from '@line-agent/contracts';
+import { AGENT_ROOM_ID, AGENT_SCHEDULE_DEFAULT_TIMEZONE, AGENT_SCHEDULE_JITTER_MAX_MINUTES, AGENT_SCHEDULE_MENTION_MEMBERS_MAX, AGENT_SCHEDULE_RESIDENT_RESTART_DEFAULT_HOURS, type AgentScheduleCreateInput } from '@line-agent/contracts';
 import { readAgentProvider } from '../agentProviderMemory.js';
-import { KIND_TASKS, kindOfTask, type ScheduleKind } from '../scheduleRules.js';
+import { KIND_TASKS, hasLlmRule, kindOfTask, type ScheduleKind } from '../scheduleRules.js';
 import { ScheduleRulesEditor } from './ScheduleRulesEditor.js';
 import { NewMessagesPreview } from './ScheduleNewMessagesPreview.js';
 import { ScheduleForwardSender } from './ScheduleForwardSender.js';
@@ -70,9 +71,17 @@ export function ScheduleForm({ api, schedule, defaultProvider, providers, accoun
   const dialogRef = useRef<HTMLElement>(null);
   const [initialJson] = useState(() => JSON.stringify(form));
   const [failTick, setFailTick] = useState(0);
-  const ids = { messageText: useId(), title: useId(), prompt: useId(), focus: useId(), time: useId(), once: useId(), minutes: useId(), anchor: useId(), cron: useId(), lookback: useId(), provider: useId(), jitter: useId(), heading: useId(), enabled: useId(), agentPrompt: useId() };
-  const errorIds = { messageText: useId(), title: useId(), prompt: useId(), targets: useId(), keywords: useId(), rules: useId(), focus: useId(), recurrence: useId(), window: useId(), delivery: useId(), mention: useId(), actions: useId(), agentPrompt: useId(), agentTarget: useId() };
-  const set = (patch: Partial<ScheduleFormState>) => { setForm((current) => ({ ...current, ...patch })); setServerError(''); };
+  const ids = { messageText: useId(), title: useId(), prompt: useId(), focus: useId(), time: useId(), once: useId(), minutes: useId(), anchor: useId(), cron: useId(), lookback: useId(), provider: useId(), jitter: useId(), heading: useId(), enabled: useId(), agentPrompt: useId(), residentHours: useId() };
+  const errorIds = { messageText: useId(), title: useId(), prompt: useId(), targets: useId(), keywords: useId(), rules: useId(), focus: useId(), recurrence: useId(), window: useId(), delivery: useId(), mention: useId(), actions: useId(), agentPrompt: useId(), agentTarget: useId(), residentHours: useId() };
+  // A new_messages form that loses its last llm rule hides the resident fields and clears them.
+  const set = (patch: Partial<ScheduleFormState>) => {
+    setForm((current) => {
+      const merged = { ...current, ...patch };
+      return merged.taskType === 'new_messages' && !hasLlmRule(merged.newMessages)
+        ? { ...merged, resident: false, residentHours: String(AGENT_SCHEDULE_RESIDENT_RESTART_DEFAULT_HOURS) } : merged;
+    });
+    setServerError('');
+  };
 
   useEffect(() => { titleRef.current?.focus(); }, []);
   // After a failed submit the first invalid field takes focus.
@@ -326,6 +335,20 @@ export function ScheduleForm({ api, schedule, defaultProvider, providers, accoun
           <span className="schedule-label" id={ids.enabled}>{text('fieldEnabled')}</span>
           <button type="button" role="switch" aria-checked={form.enabled} aria-labelledby={ids.enabled} className="schedule-switch" onClick={() => set({ enabled: !form.enabled })}><span className="schedule-switch-thumb" /></button>
         </div>
+
+        {canBeResident(form) && <div className="schedule-field">
+          <label className="schedule-check"><input type="checkbox" name="resident" checked={form.resident} onChange={(event) => set({ resident: event.target.checked })} />{text('fieldResident')}</label>
+          {form.resident && <div className="schedule-line">
+            <label htmlFor={ids.residentHours} className="schedule-label">{text('fieldResidentHours')}</label>
+            <div className="schedule-inputs">
+              <input name="resident-hours" autoComplete="off" id={ids.residentHours} type="number" className="schedule-number" inputMode="numeric"
+                min={AGENT_SCHEDULE_RESIDENT_RESTART_MIN_HOURS} max={AGENT_SCHEDULE_RESIDENT_RESTART_MAX_HOURS} value={form.residentHours}
+                onChange={(event) => set({ residentHours: event.target.value })} {...invalid('residentHours', errorIds.residentHours)} />
+            </div>
+          </div>}
+          {err('residentHours', errorIds.residentHours)}
+          <p className="schedule-hint">{text('hintResident')}</p>
+        </div>}
 
         {history}
         </div>

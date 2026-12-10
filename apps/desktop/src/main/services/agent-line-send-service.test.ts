@@ -35,7 +35,7 @@ class FakeRepository {
   getSendTarget = vi.fn(async (accountId: string, chatType: string, chatId: string) =>
     this.chats.has(`${chatType}:${chatId}`) && accountId === ACCOUNT && chatId !== '__local_agent_room__'
       ? { accountId, chatType: chatType as 'direct' | 'group' | 'room', chatId } : null);
-  /** Mirrors the repository rule: an existing chat, or a direct user MID that is a friend or a group member and not refused. */
+  /** Mirrors the repository rule: an existing chat, or a direct user MID that is a friend and not refused. A group member is no friend. */
   refusedMids = new Set<string>();
   friendMids = new Set<string>();
   sharedGroupMids = new Set<string>();
@@ -43,7 +43,7 @@ class FakeRepository {
     const existing = await this.getSendTarget(accountId, chatType, chatId);
     if (existing) return { ...existing, newDirect: false };
     if (chatType !== 'direct' || !/^u[0-9a-f]{32}$/.test(chatId) || this.refusedMids.has(chatId)) return null;
-    if (!this.friendMids.has(chatId) && !this.sharedGroupMids.has(chatId)) return null;
+    if (!this.friendMids.has(chatId)) return null;
     return { accountId, chatType: 'direct' as const, chatId, newDirect: true };
   });
   ensureDirectConversation = vi.fn(async (_accountId: string, chatId: string) => { this.chats.add(`direct:${chatId}`); });
@@ -160,7 +160,7 @@ afterEach(async () => {
 
 describe('direct send to a user MID without a conversation', () => {
   const newMid = `u${'a'.repeat(32)}`;
-  it('plans the send to a friend or a group member, and creates the row only after the first sent item', async () => {
+  it('plans the send to a friend, and creates the row only after the first sent item', async () => {
     repo.friendMids.add(newMid);
     const outcome = await authorize([{ type: 'text', text: 'hello' }], { chatId: newMid });
     expect(outcome.kind).toBe('plan');
@@ -169,12 +169,13 @@ describe('direct send to a user MID without a conversation', () => {
     expect(worker.sent.map((entry) => entry.chatType)).toEqual(['direct', 'direct']);
     expect(repo.chats.has(`direct:${newMid}`)).toBe(true);
   });
-  it('plans the send to a member of a group or room', async () => {
+  it('refuses a member of a group or room that is not a friend with not_friend', async () => {
     repo.sharedGroupMids.add(newMid);
-    expect((await authorize([{ type: 'text', text: 'hello' }], { chatId: newMid })).kind).toBe('plan');
+    expect(codes(await submit([{ type: 'text', text: 'hello' }], { chatId: newMid }))).toEqual(['not_friend']);
+    expect(worker.sent).toHaveLength(0);
   });
   it('refuses a stranger MID', async () => {
-    expect(codes(await submit([{ type: 'text', text: 'x' }], { chatId: newMid }))).toEqual(['send_target_invalid']);
+    expect(codes(await submit([{ type: 'text', text: 'x' }], { chatId: newMid }))).toEqual(['not_friend']);
     expect(worker.sent).toHaveLength(0);
   });
   it('writes no row when the first item is not sent', async () => {
@@ -185,9 +186,9 @@ describe('direct send to a user MID without a conversation', () => {
     expect(repo.chats.has(`direct:${newMid}`)).toBe(false);
   });
   it('refuses a refused MID and a group id without a row', async () => {
-    repo.sharedGroupMids.add(newMid);
+    repo.friendMids.add(newMid);
     repo.refusedMids.add(newMid);
-    expect(codes(await submit([{ type: 'text', text: 'x' }], { chatId: newMid }))).toEqual(['send_target_invalid']);
+    expect(codes(await submit([{ type: 'text', text: 'x' }], { chatId: newMid }))).toEqual(['not_friend']);
     expect(codes(await submit([{ type: 'text', text: 'x' }], { chatType: 'group', chatId: `c${'b'.repeat(32)}` }))).toEqual(['send_target_invalid']);
     expect(worker.sent).toHaveLength(0);
   });

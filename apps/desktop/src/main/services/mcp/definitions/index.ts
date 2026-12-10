@@ -14,3 +14,4 @@ export * from './files.js';
 export * from './codex.js';
 export * from './permission-prompt.js';
 export * from './acp-bot.js';
+export * from './mcp-extension.js';

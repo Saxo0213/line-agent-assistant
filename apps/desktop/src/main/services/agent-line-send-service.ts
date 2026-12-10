@@ -200,8 +200,13 @@ type SkipCode = 'skipped_after_failure' | 'skipped_cancelled' | 'skipped_stoppin
 interface QueueEntry { call: CallState; item: ReadyItem; resolve(result: McpSendResult): void }
 
 const skipped = (index: number): McpSendResult => ({ index, status: 'skipped' });
+/** Result text for `not_friend`: the Agent asks the person to add the Agent account as a friend and sends no second time. */
+const NOT_FRIEND_MESSAGE = 'This user is not a friend of the Agent account, so the message was not sent. Reply to the person: 請對方先加 Agent 為好友. Do not try to send to this user again.';
+const USER_MID_PATTERN = /^u[0-9a-f]{32}$/;
 const failedAt = (count: number, index: number, code: SendErrorCode): McpSendToTargetOutput => ({
-  results: Array.from({ length: count }, (_, position) => position === index ? { index: position, status: 'failed' as const, code } : skipped(position)),
+  results: Array.from({ length: count }, (_, position) => position === index
+    ? { index: position, status: 'failed' as const, code, ...(code === 'not_friend' ? { message: NOT_FRIEND_MESSAGE } : {}) }
+    : skipped(position)),
 });
 const utf8Length = (value: string): number => Buffer.byteLength(value, 'utf8');
 
@@ -350,7 +355,8 @@ export class AgentLineSendService implements AgentLineSendHandler {
       if (memberFolders.length === 0) return reject(0, 'send_not_permitted');
     }
     const target = await messages.getAgentSendTarget(accountId, chatType, chatId, client);
-    if (!target) return reject(0, 'send_target_invalid');
+    // A direct user MID without a chat that is not a friend (a group or room member, a stranger, a blocked contact, the own MID) gets `not_friend`.
+    if (!target) return reject(0, chatType === 'direct' && USER_MID_PATTERN.test(chatId) ? 'not_friend' : 'send_target_invalid');
     // `session` is valid for an external MCP call to a direct chat: the Primary Admin (tagged) or a contact (docs/design/external-session-contact-reply.md).
     const sessionInput = parsed.data.session;
     let contactSession = false;
@@ -848,6 +854,18 @@ export class AgentLineSendService implements AgentLineSendHandler {
           { source: 'local', outcome: 'failed', code: 'session_write_failed' });
       }
     };
+    /**
+     * A target that was a new direct chat at authorization (no conversation row) is checked again just before the worker send: it needs a
+     * row now (an earlier item of the call may have made it) or a friend contact. A failed read counts as no.
+     */
+    const targetStillAllowed = async (): Promise<boolean> => {
+      if (!plan.createDirectConversation) return true;
+      return await this.options.messages.getAgentSendTarget(plan.accountId, 'direct', plan.chatId).catch(() => null) !== null;
+    };
+    const refuseNotFriend = async (): Promise<McpSendResult> => {
+      await record('denied', 'not_friend');
+      return { index, status: 'failed', code: 'not_friend', message: NOT_FRIEND_MESSAGE };
+    };
     const operation = item.kind === 'text' ? 'sendText' as const : 'sendMedia' as const;
     const outcomeResult = async (fault: SendFault, requestId: string): Promise<McpSendResult> => {
       const code: SendErrorCode = fault.outcome === 'failed' ? 'send_failed' : 'send_unknown';
@@ -876,6 +894,7 @@ export class AgentLineSendService implements AgentLineSendHandler {
             await record('denied','send_line_unavailable'); return skipped(index);
           }
         }
+        if (sentParts === 0 && !await targetStillAllowed()) return refuseNotFriend();
         const requestId = randomUUID();
         let outcome: 'sent' | SendFault;
         try {
@@ -923,6 +942,7 @@ export class AgentLineSendService implements AgentLineSendHandler {
       } finally { await held.close(); }
     }
     if(call.validateBeforeSend && !await call.validateBeforeSend(binding).catch(()=>false)) return unavailable(false);
+    if (!await targetStillAllowed()) return refuseNotFriend();
     const requestId = randomUUID();
     let outcome: 'sent' | SendFault;
     try {

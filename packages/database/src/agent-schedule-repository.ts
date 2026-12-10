@@ -2,8 +2,11 @@ import type { Pool, PoolClient } from 'pg';
 import {
   AGENT_SCHEDULE_JITTER_MAX_MINUTES,
   AGENT_SCHEDULE_MAX_ENABLED,
+  AGENT_SCHEDULE_MAX_RESIDENT,
   AGENT_SCHEDULE_REQUEST_PREFIX,
+  AGENT_SCHEDULE_RESIDENT_RESTART_DEFAULT_HOURS,
   agentScheduleShapeError,
+  clearIneligibleResident,
   nextFireAfter,
   scheduleExecutionKind,
   scheduleTargetKey,
@@ -23,7 +26,7 @@ import {
 
 import { toAccountRefs } from './account-ref.js';
 
-export type AgentScheduleErrorCode = 'SCHEDULE_NOT_FOUND' | 'SCHEDULE_LIMIT' | 'SCHEDULE_NO_FUTURE_TIME' | 'SCHEDULE_INVALID' | 'SCHEDULE_INVALID_TARGET';
+export type AgentScheduleErrorCode = 'SCHEDULE_NOT_FOUND' | 'SCHEDULE_LIMIT' | 'SCHEDULE_RESIDENT_LIMIT' | 'SCHEDULE_NO_FUTURE_TIME' | 'SCHEDULE_INVALID' | 'SCHEDULE_INVALID_TARGET';
 
 /** Message of an external update or delete that names a schedule created in the app. */
 const APP_SCHEDULE_MESSAGE = 'This schedule was created in the app. The external client can change only the schedules it created.';
@@ -146,10 +149,11 @@ interface ScheduleRow {
   external_account_scope: string[] | null;
   enabled: boolean; jitter_minutes: number; next_fire_at: Date | null; next_nominal_at: Date | null; last_fire_at: Date | null; last_outcome: AgentScheduleRunOutcome | null;
   created_at: Date; updated_at: Date;
+  resident: boolean; resident_restart_hours: number | null;
 }
 interface RunRow { run_id: string; schedule_id: string; scheduled_for: Date; outcome: AgentScheduleRunOutcome; job_id: string | null; reply_preview: string | null; created_at: Date; forwarding?:AgentScheduleRun['forwarding'] }
 
-const COLUMNS = `schedule_id, title, prompt, provider, recurrence, timezone, targets, task, task_window, delivery, enabled, jitter_minutes, next_fire_at, next_nominal_at, last_fire_at, last_outcome, created_at, updated_at, external_account_scope`;
+const COLUMNS = `schedule_id, title, prompt, provider, recurrence, timezone, targets, task, task_window, delivery, enabled, jitter_minutes, next_fire_at, next_nominal_at, last_fire_at, last_outcome, created_at, updated_at, external_account_scope, resident, resident_restart_hours`;
 
 /**
  * Runs that move the since_last_run window forward. Every task counts 'submitted'. A new_messages task also counts the outcomes of a run
@@ -167,6 +171,7 @@ const toSchedule = (row: ScheduleRow): AgentSchedule => ({
   execution: scheduleExecutionKind(row.task), mayUseLlm: scheduleMayUseLlm(row.task), nextFireAt: row.next_fire_at ? iso(row.next_fire_at) : null,
   lastFireAt: row.last_fire_at ? iso(row.last_fire_at) : null, lastOutcome: row.last_outcome,
   createdAt: iso(row.created_at), updatedAt: iso(row.updated_at),
+  resident: row.resident, residentRestartHours: row.resident_restart_hours,
 });
 const toRun = (row: RunRow): AgentScheduleRun => ({
   runId: row.run_id, scheduleId: row.schedule_id, scheduledFor: iso(row.scheduled_for), outcome: row.outcome,
@@ -243,22 +248,35 @@ export class AgentScheduleRepository {
     }
   }
 
+  /** At most AGENT_SCHEDULE_MAX_RESIDENT enabled resident schedules; the same advisory lock as the enabled count serializes the check. */
+  private async assertResidentRoom(client: PoolClient, excludeScheduleId: string | null): Promise<void> {
+    await client.query('SELECT pg_advisory_xact_lock($1)', [SCHEDULE_LIMIT_LOCK]);
+    const count = await client.query<{ count: string }>(
+      'SELECT count(*) AS count FROM agent_schedules WHERE enabled AND resident AND ($1::uuid IS NULL OR schedule_id <> $1)', [excludeScheduleId]);
+    if (Number(count.rows[0]!.count) >= AGENT_SCHEDULE_MAX_RESIDENT) {
+      throw new AgentScheduleError('SCHEDULE_RESIDENT_LIMIT', `At most ${AGENT_SCHEDULE_MAX_RESIDENT} resident schedules can be enabled at once.`);
+    }
+  }
+
   async create(rawInput: AgentScheduleCreateInput, now: Date = new Date(), externalAccountScope: readonly string[] | null = null): Promise<AgentSchedule> {
     const invalid = agentScheduleShapeError(rawInput);
     if (invalid) throw new AgentScheduleError('SCHEDULE_INVALID', invalid);
+    const resident = rawInput.resident === true;
+    const residentRestartHours = resident ? rawInput.residentRestartHours ?? AGENT_SCHEDULE_RESIDENT_RESTART_DEFAULT_HOURS : null;
     const next = rawInput.enabled ? planNextFire(rawInput.recurrence, rawInput.timezone, now, rawInput.jitterMinutes, () => this.random()) : null;
     if (rawInput.enabled && next === null && rawInput.recurrence.kind !== 'message') throw new AgentScheduleError('SCHEDULE_NO_FUTURE_TIME', 'The schedule has no future fire time.');
     return this.transaction(async (client) => {
       if (externalAccountScope !== null) await this.assertExternalAccountAuthority(client, externalAccountScope);
       if (rawInput.enabled) await this.assertEnabledRoom(client, null);
+      if (rawInput.enabled && resident) await this.assertResidentRoom(client, null);
       // Store account references, never live account ids.
       const input = await withAccountRefs(client, rawInput);
       const result = await client.query<ScheduleRow>(
-        `INSERT INTO agent_schedules (title, prompt, provider, recurrence_kind, recurrence, timezone, targets, task, task_window, delivery, enabled, next_fire_at, next_nominal_at, jitter_minutes, external_account_scope)
-         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7::jsonb, $8::jsonb, $9::jsonb, $10::jsonb, $11, $12, $13, $14, $15) RETURNING ${COLUMNS}`,
+        `INSERT INTO agent_schedules (title, prompt, provider, recurrence_kind, recurrence, timezone, targets, task, task_window, delivery, enabled, next_fire_at, next_nominal_at, jitter_minutes, external_account_scope, resident, resident_restart_hours)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7::jsonb, $8::jsonb, $9::jsonb, $10::jsonb, $11, $12, $13, $14, $15, $16, $17) RETURNING ${COLUMNS}`,
         [input.title, input.prompt, input.provider, input.recurrence.kind, JSON.stringify(input.recurrence), input.timezone,
           JSON.stringify(input.targets), JSON.stringify(input.task), JSON.stringify(input.window), JSON.stringify(input.delivery), input.enabled, next?.fireAt ?? null, next?.nominal ?? null, input.jitterMinutes,
-          externalAccountScope === null ? null : await scopeRefs(client, externalAccountScope)]);
+          externalAccountScope === null ? null : await scopeRefs(client, externalAccountScope), resident, residentRestartHours]);
       return toSchedule(result.rows[0]!);
     });
   }
@@ -274,16 +292,23 @@ export class AgentScheduleRepository {
   private async updateRow(client: PoolClient, scheduleId: string, rawPatch: AgentScheduleUpdatePatch, now: Date,
     rawExternalAccountScope: readonly string[] | null, current: ScheduleRow): Promise<AgentSchedule> {
     // The stored row holds account references. A patch can hold live account ids; they become references first.
-    const patch = await withAccountRefs(client, rawPatch);
+    // A patch that does not name `resident` and makes the stored resident option not eligible (Codex, a program task, `once`) clears the option.
+    const patch = await withAccountRefs(client, clearIneligibleResident(
+      { provider: current.provider, task: current.task, recurrence: current.recurrence, resident: current.resident }, rawPatch));
     const externalAccountScope = rawExternalAccountScope === null ? null : await scopeRefs(client, rawExternalAccountScope);
     const recurrence = patch.recurrence ?? current.recurrence;
+    // The resident option is checked on the merged row. A patch without the two fields keeps the stored values (the MCP tools never set them).
+    const resident = patch.resident ?? current.resident;
+    const residentRestartHours = resident ? patch.residentRestartHours ?? current.resident_restart_hours ?? AGENT_SCHEDULE_RESIDENT_RESTART_DEFAULT_HOURS : null;
     const invalid = agentScheduleShapeError({ prompt: patch.prompt ?? current.prompt, targets: patch.targets ?? current.targets,
-      task: patch.task ?? current.task, delivery: patch.delivery ?? current.delivery, recurrence });
+      task: patch.task ?? current.task, delivery: patch.delivery ?? current.delivery, recurrence,
+      provider: patch.provider ?? current.provider, resident, residentRestartHours: resident ? residentRestartHours : patch.residentRestartHours ?? null });
     if (invalid) throw new AgentScheduleError('SCHEDULE_INVALID', invalid);
     const timezone = patch.timezone ?? current.timezone;
     const enabled = patch.enabled ?? current.enabled;
     const jitterMinutes = patch.jitterMinutes ?? current.jitter_minutes;
     if (enabled && !current.enabled) await this.assertEnabledRoom(client, scheduleId);
+    if (enabled && resident && !(current.enabled && current.resident)) await this.assertResidentRoom(client, scheduleId);
     const retime = patch.recurrence !== undefined || patch.timezone !== undefined || jitterMinutes !== current.jitter_minutes || (enabled && !current.enabled) || (enabled && current.next_fire_at === null);
     let next: { nominal: Date | null; fireAt: Date | null } | null = enabled ? { nominal: current.next_nominal_at ?? current.next_fire_at, fireAt: current.next_fire_at } : null;
     if (enabled && retime) {
@@ -294,13 +319,14 @@ export class AgentScheduleRepository {
       `UPDATE agent_schedules SET title = $2, prompt = $3, provider = $4, recurrence_kind = $5, recurrence = $6::jsonb, timezone = $7,
          targets = $8::jsonb, task = $9::jsonb, task_window = $10::jsonb, delivery = $11::jsonb,
          enabled = $12, next_fire_at = $13, next_nominal_at = $14, jitter_minutes = $15, external_account_scope = $16,
+         resident = $17, resident_restart_hours = $18,
          rule_revision = rule_revision + 1, receipt_baseline_at = clock_timestamp(),
          updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
        WHERE schedule_id = $1 RETURNING ${COLUMNS}`,
       [scheduleId, patch.title ?? current.title, patch.prompt ?? current.prompt, patch.provider ?? current.provider, recurrence.kind,
         JSON.stringify(recurrence), timezone, JSON.stringify(patch.targets ?? current.targets), JSON.stringify(patch.task ?? current.task),
         JSON.stringify(patch.window ?? current.task_window), JSON.stringify(patch.delivery ?? current.delivery), enabled, next?.fireAt ?? null, next?.nominal ?? null, jitterMinutes,
-        externalAccountScope === null ? null : [...new Set(externalAccountScope)]]);
+        externalAccountScope === null ? null : [...new Set(externalAccountScope)], resident, residentRestartHours]);
     return toSchedule(result.rows[0]!);
   }
 

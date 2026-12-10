@@ -62,7 +62,7 @@ database('Agent extensions service (real database, fixture config files)', () =>
 
   it('resolves decrypted servers for an eligible run, honours enabled and keeps secrets on edits', async () => {
     const files = (await service.state()).servers.find((server) => server.name === 'files')!;
-    const saved = await service.save({ id: files.id, name: 'files', transport: 'stdio', command: 'npx', args: ['-y', 's'], env: { API_KEY: '' }, headers: {}, enabled: true, providers: ['claude'] });
+    const saved = await service.save({ id: files.id, name: 'files', transport: 'stdio', command: 'npx', args: ['-y', 's'], env: { API_KEY: '' }, headers: {}, auth: 'headers', enabled: true, providers: ['claude'] });
     expect(saved.env).toEqual({ API_KEY: '********' });
     const resolved = await service.resolveForRun();
     expect(resolved?.servers.find((server) => server.name === 'files')).toMatchObject({ env: { API_KEY: 'sk-from-claude' }, providers: ['claude'] });
@@ -71,7 +71,7 @@ database('Agent extensions service (real database, fixture config files)', () =>
   });
 
   it('reports repository errors as service errors', async () => {
-    await expect(service.save({ name: 'remote', transport: 'http', args: [], env: {}, url: 'https://x.example', headers: {}, enabled: true, providers: ['claude'] }))
+    await expect(service.save({ name: 'remote', transport: 'http', args: [], env: {}, url: 'https://x.example', headers: {}, auth: 'headers', enabled: true, providers: ['claude'] }))
       .rejects.toBeInstanceOf(AgentExtensionsServiceError);
     await expect(service.delete('8f1b6f5e-6b0a-4c3a-9d49-2c2f5c9f9f10')).rejects.toMatchObject({ code: 'NOT_FOUND' });
   });

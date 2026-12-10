@@ -8,6 +8,7 @@ import { TODO_LIST_TOOL_NAME, TODO_TOOL_NAMES } from './todos.js';
 import { REPLY_PLAN_TOOL_NAMES } from './reply-plan.js';
 import { AGENT_MEMORY_TOOL_NAMES } from './agent-memory.js';
 import { AGENT_WORKER_TOOL_NAMES } from './agent-worker.js';
+import { AGENT_MCP_EXTENSION_TOOL_NAMES } from './agent-extensions.js';
 import { SendDetailSchema } from './diagnostics.js';
 import { ACP_BOT_TOOL_NAMES } from './acp-bot.js';
 import { EXTERNAL_SESSION_TOOL_NAMES, ExternalSessionInputSchema, FORWARD_TO_SESSION_TOOL_NAME } from './external-session.js';
@@ -464,7 +465,7 @@ export interface SaveMessageAttachmentOutput {
 }
 export const McpInternalToolNameSchema = z.enum([
   ...McpToolNameSchema.options, CODEX_ASSIST_TOOL_NAME, DELETE_FILES_TOOL_NAME, SAVE_MESSAGE_ATTACHMENT_TOOL_NAME, AGENT_ROOM_HISTORY_TOOL_NAME, LIST_SEND_TARGETS_TOOL_NAME, SEND_TO_TARGET_TOOL_NAME, READ_MESSAGE_ATTACHMENT_TOOL_NAME,
-  GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, GET_CHAT_RULES_TOOL_NAME, SET_CHAT_RULES_TOOL_NAME, ...CHAT_NOTES_TOOL_NAMES, ...TODO_TOOL_NAMES, ...SCHEDULE_TOOL_NAMES, ...AGENT_TASK_TOOL_NAMES, ...CHAT_DOWNLOAD_FOLDER_TOOL_NAMES, ...EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME, ...REPLY_PLAN_TOOL_NAMES, ...AGENT_MEMORY_TOOL_NAMES, ...AGENT_WORKER_TOOL_NAMES, ...ACP_BOT_TOOL_NAMES,
+  GET_SUMMARY_GUIDE_TOOL_NAME, SET_SUMMARY_GUIDE_TOOL_NAME, GET_CHAT_RULES_TOOL_NAME, SET_CHAT_RULES_TOOL_NAME, ...CHAT_NOTES_TOOL_NAMES, ...TODO_TOOL_NAMES, ...SCHEDULE_TOOL_NAMES, ...AGENT_TASK_TOOL_NAMES, ...CHAT_DOWNLOAD_FOLDER_TOOL_NAMES, ...EXTERNAL_SESSION_TOOL_NAMES, FORWARD_TO_SESSION_TOOL_NAME, ...REPLY_PLAN_TOOL_NAMES, ...AGENT_MEMORY_TOOL_NAMES, ...AGENT_WORKER_TOOL_NAMES, ...ACP_BOT_TOOL_NAMES, ...AGENT_MCP_EXTENSION_TOOL_NAMES,
 ]);
 export type McpInternalToolName = z.infer<typeof McpInternalToolNameSchema>;
 
@@ -477,7 +478,7 @@ export type McpInternalToolName = z.infer<typeof McpInternalToolNameSchema>;
 export const MCP_READ_ONLY_INTERNAL_TOOL_NAMES: readonly McpInternalToolName[] = [
   ...McpToolNameSchema.options, 'query_agent_room_history', 'list_send_targets', 'read_message_attachment', 'get_summary_guide', 'get_chat_rules',
   'get_chat_notes', 'todo_list', 'list_schedules', 'task_list', 'task_get', 'task_events', 'list_chat_download_folders', 'search_memory', 'search_skills',
-  'wait_for_admin_reply', 'list_admin_replies', 'reply_plan', 'reply_item_skip', 'list_workers', 'get_acp_bot_registration',
+  'wait_for_admin_reply', 'list_admin_replies', 'reply_plan', 'reply_item_skip', 'list_workers', 'get_acp_bot_registration', 'list_mcp_servers',
 ];
 export const MCP_OUTSIDE_EFFECT_TOOL_NAMES: readonly McpInternalToolName[] =
   McpInternalToolNameSchema.options.filter((name) => !MCP_READ_ONLY_INTERNAL_TOOL_NAMES.includes(name));
@@ -588,6 +589,8 @@ export const SendErrorCodeSchema = z.enum([
   'send_source_unavailable', 'send_kind_unsupported', 'send_attachment_unavailable', 'send_file_invalid',
   'send_too_large', 'send_media_unsupported_chat', 'send_limit_exceeded',
   'send_failed', 'send_unknown',
+  /** A direct user MID without a chat that is not a friend of the Agent account (also a group or room member, a blocked contact and the own MID). */
+  'not_friend',
 ]);
 export const SEND_ERROR_CODES = SendErrorCodeSchema.options;
 export type SendErrorCode = z.infer<typeof SendErrorCodeSchema>;
@@ -643,6 +646,8 @@ export const McpSendResultSchema = z.strictObject({
   code: SendErrorCodeSchema.optional(),
   /** Real cause of a failed or unknown item (worker code, upload stage, error class, number, gateway code). Bounded and secret-free. */
   detail: SendDetailSchema.optional(),
+  /** Instruction for the Agent. Present for `not_friend` only. */
+  message: z.string().min(1).max(300).optional(),
 });
 export type McpSendResult = z.infer<typeof McpSendResultSchema>;
 

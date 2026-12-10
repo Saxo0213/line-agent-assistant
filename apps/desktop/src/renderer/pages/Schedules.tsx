@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AGENT_SCHEDULE_DEFAULT_TIMEZONE, AGENT_SCHEDULE_MAX_ENABLED, scheduleForwardActions, type AgentProvider, type AgentSchedule,type AgentScheduleCreateInput, type AgentScheduleRun, type AgentScheduleRunOutcome, type ProviderStatus } from '@line-agent/contracts';
+import { AGENT_SCHEDULE_DEFAULT_TIMEZONE, AGENT_SCHEDULE_MAX_ENABLED, AGENT_SCHEDULE_MAX_RESIDENT, scheduleForwardActions, type AgentProvider, type AgentSchedule,type AgentScheduleCreateInput, type AgentScheduleRun, type AgentScheduleRunOutcome, type ProviderStatus } from '@line-agent/contracts';
 import type { DesktopApi } from '../../preload/api.js';
 import { useDesktopLocale } from '../desktop-i18n.js';
 import { scheduleTextFor, type ScheduleCopyKey } from '../../desktop-schedule-copy.js';
@@ -15,7 +15,7 @@ const TASK_KEYS = { message_forward:'taskForward',custom: 'taskCustom', summary:
 const EXECUTION_KEYS = { program: 'kindProgram', agent: 'kindAgent' } as const satisfies Record<AgentSchedule['execution'], ScheduleCopyKey>;
 const DAY_KEYS = ['day0', 'day1', 'day2', 'day3', 'day4', 'day5', 'day6'] as const;
 const ERROR_KEYS: Record<string, ScheduleCopyKey> = {
-  SCHEDULE_LIMIT: 'errLimit', SCHEDULE_NO_FUTURE_TIME: 'errNoFutureTime', SCHEDULE_NOT_FOUND: 'errNotFound', SCHEDULE_INVALID: 'errInvalid', SCHEDULE_INVALID_TARGET: 'errInvalidTarget',
+  SCHEDULE_LIMIT: 'errLimit', SCHEDULE_RESIDENT_LIMIT: 'errResidentLimit', SCHEDULE_NO_FUTURE_TIME: 'errNoFutureTime', SCHEDULE_NOT_FOUND: 'errNotFound', SCHEDULE_INVALID: 'errInvalid', SCHEDULE_INVALID_TARGET: 'errInvalidTarget',
 };
 /** Safe error codes of a mention Agent job that did not run (schedule_forward_work.agent_error). */
 const AGENT_ERROR_KEYS: Record<string, ScheduleCopyKey> = {
@@ -153,7 +153,7 @@ export function Schedules({ api, defaultProvider, providers, accounts, headingRe
   const errorMessage = (result: Result, fallback: ScheduleCopyKey): string => {
     if (result.type !== 'error') return '';
     const key = ERROR_KEYS[result.code];
-    return key ? text(key, { arg0: AGENT_SCHEDULE_MAX_ENABLED }) : text(fallback);
+    return key ? text(key, { arg0: key === 'errResidentLimit' ? AGENT_SCHEDULE_MAX_RESIDENT : AGENT_SCHEDULE_MAX_ENABLED }) : text(fallback);
   };
 
   async function save(input: AgentScheduleCreateInput): Promise<ScheduleFormResult> {
@@ -246,6 +246,7 @@ export function Schedules({ api, defaultProvider, providers, accounts, headingRe
         <span className="badge">{text(TASK_KEYS[schedule.task.type])}</span>
         <span className="badge">{text(EXECUTION_KEYS[schedule.execution])}</span>
         {schedule.execution === 'program' && schedule.mayUseLlm && <span className="badge">{text('llmBadge')}</span>}
+        {schedule.resident && <span className="badge">{text('tagResident')}</span>}
         {forwardRule.tags.map((tag) => <span key={tag} className="badge">{tag}</span>)}
       </div>
       {forwardRule.condition && <div className="schedule-sub-line" title={forwardRule.condition}>{forwardRule.condition}</div>}

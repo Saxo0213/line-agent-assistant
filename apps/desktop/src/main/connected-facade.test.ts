@@ -1844,6 +1844,10 @@ database('connected facade account login semantics', () => {
     }
     if (accountIds[0] && accountIds[1]) await pool.query(`INSERT INTO account_administrators(chat_type,chat_id,user_id,role)
       VALUES ('direct',$1,$2,'PRIMARY_ADMIN')`, [`admin-chat-${accountIds[0]}`, `own-${accountIds[1]}`]);
+    // A manual send needs a conversation row (or a friend): the chats that the send tests use have one.
+    for (const accountId of accountIds) await pool.query(
+      "INSERT INTO conversations(account_id,chat_type,chat_id,title) VALUES ($1,'direct','chat-a',''),($1,'direct','media-chat',''),($1,'direct',$2,'') ON CONFLICT DO NOTHING",
+      [accountId, `admin-chat-${accountIds[0]}`]);
   }
 
   async function accountModes() {

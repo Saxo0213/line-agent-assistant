@@ -140,10 +140,10 @@ function claudeHookSettings(request:AgentRunRequest,tools:readonly string[],hook
  * Resident arguments. Same order as CliTalkAgent `build_stream_json_claude_args` (adapters.rs): the stream-json head,
  * `--setting-sources`, the system prompt, `--resume`, `--model`, then the LINE tool arguments.
  */
-export function claudeResidentArguments(request:AgentRunRequest,options:{systemPrompt?:string|undefined;model?:string|undefined;mcpEndpoint?:string|undefined;toolHook?:ClaudeToolHook|undefined}) {
+export function claudeResidentArguments(request:AgentRunRequest,options:{systemPrompt?:string|undefined;model?:string|undefined;mcpEndpoint?:string|undefined;toolHook?:ClaudeToolHook|undefined;checkpoint?:boolean|undefined}) {
   // The no-local-file-memory rule is the last part of the system prompt of every run. It is a rule text, never memory content.
-  // The checkpoint line is only for a resident process (CliTalkAgent CHECKPOINT_TOOL_INSTRUCTION, appended to every resident system prompt).
-  const systemPrompt=[options.systemPrompt?.trim(),NO_LOCAL_FILE_MEMORY_RULE,CHECKPOINT_TOOL_INSTRUCTION].filter(part=>part).join('\n\n');
+  // The checkpoint line is only for a chat resident process (CliTalkAgent CHECKPOINT_TOOL_INSTRUCTION). A resident schedule process has no checkpoint line.
+  const systemPrompt=[options.systemPrompt?.trim(),NO_LOCAL_FILE_MEMORY_RULE,options.checkpoint===false?undefined:CHECKPOINT_TOOL_INSTRUCTION].filter(part=>part).join('\n\n');
   const model=options.model?.trim();
   return ['-p','--input-format','stream-json','--output-format','stream-json','--verbose','--include-partial-messages','--replay-user-messages','--setting-sources','project,local',
     '--append-system-prompt',systemPrompt,

@@ -10,7 +10,7 @@ import { createIpcAdapter, createReadAdapter } from './ipc.js';
 import { createDisconnectedFacade } from './service-facade.js';
 import type { DesktopServiceFacade } from './service-facade.js';
 import { createForwardNotifier } from './services/forward-notifier.js';
-import { MAX_INTERNAL_MCP_CAPABILITIES } from './services/internal-mcp-capabilities.js';
+import { INTERNAL_MCP_NON_CHAT_SLOTS, MAX_INTERNAL_MCP_CAPABILITIES } from './services/internal-mcp-capabilities.js';
 import { createConnectedFacade, type OfficialSnapshotImporter } from './connected-facade.js';
 import { createUtilityWorkerGateway, MAX_UTILITY_WORKERS } from './utility-worker-gateway.js';
 import { createReconnectSequence } from './services/reconnect-sequence.js';
@@ -343,7 +343,8 @@ async function initializeServices(): Promise<void> {
     codexPermissionHook: { runtime: process.execPath, script: codexPermissionHookFile, runtimeIsElectron: true },
     // The hook of Claude LINE jobs. A missing script file means the jobs run without the hook.
     ...(existsSync(claudeToolHookFile) ? { claudeToolHook: { runtime: process.execPath, script: claudeToolHookFile, runtimeIsElectron: true } } : {}),
-    maxResidents: MAX_INTERNAL_MCP_CAPABILITIES - 3 });
+    // Chat residents only: a resident schedule has a pinned process that the limit does not count.
+    maxResidents: MAX_INTERNAL_MCP_CAPABILITIES - INTERNAL_MCP_NON_CHAT_SLOTS });
   environmentBridge = bridge;
   startupCleanup.add(() => bridge.shutdown());
   // Old AGY conversation data holds the job token string, so it goes after 7 days. A failure is logged and never blocks the start.
@@ -405,6 +406,8 @@ async function initializeServices(): Promise<void> {
   const connected = await createConnectedFacade({ pool, workers, reconnectSequence, agent: bridge, segmentResume, workspaceAuthority, attachmentRoot: bootstrap.attachmentRoot, agentUpgradeNotice,
     // delete_files moves files to the Windows Recycle Bin; it never unlinks.
     trashItem: (target) => shell.trashItem(target),
+    // The authorization page of an MCP OAuth login opens in the system browser.
+    openExternal: (url) => shell.openExternal(url),
     accountsDirectory: path.join(app.getPath('userData'), 'llm-accounts'),
     // A click on a message-rule notification shows and focuses the main window, then asks the renderer to open the chat.
     forwardNotify: createForwardNotifier({ Notification, onError: (error) => audit.failure(diagnosticFailure('agent', 'execute', error)),

@@ -26,7 +26,7 @@
 </tr>
 </table>
 
-v1.0.550 adds a community member grant screen, brings folders, to-dos, commands, schedules, attachment downloads and threads to LINE communities, adds a one-off `/agent <provider>` choice, archives finished one-time schedules, and lets external monitoring download videos and detect unsend, deletion and edits of messages from the last 3 hours. Since v1.0.395 the app updates itself: a new version downloads in the background and installs when the app is idle, then the app reopens. Older versions update once with the app's **Check for updates**. See the [v1.0.541 → v1.0.550 release notes](docs/releases/v1.0.550.md) for the changes, and the [v1.0.541 release notes](docs/releases/v1.0.541.md) for the previous version.
+v1.0.556 sends only to friends or existing chats (please update: older versions can let the Agent message a non-friend, which LINE punishes), adds OAuth sign-in for web MCP servers, lets the Agent register MCP servers that the Primary Admin confirms before install, and adds resident schedules that keep earlier conversations. Since v1.0.395 the app updates itself: a new version downloads in the background and installs when the app is idle, then the app reopens. Older versions update once with the app's **Check for updates**. See the [v1.0.550 → v1.0.556 release notes](docs/releases/v1.0.556.md) for the changes, and the [v1.0.550 release notes](docs/releases/v1.0.550.md) for the previous version.
 
 ## Installation
 

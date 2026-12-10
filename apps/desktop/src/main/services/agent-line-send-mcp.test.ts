@@ -294,7 +294,7 @@ database('send tools end to end (real database, fake worker)', () => {
     } finally { await h.close(); }
   });
 
-  it('sends to a friend or group member MID without a chat, creates the row after a sent item, and refuses strangers, blocked, own and group ids', async () => {
+  it('sends to a friend MID without a chat, creates the row after a sent item, and refuses group members, strangers, blocked and own MIDs with not_friend, and group ids', async () => {
     const mid = (digit: string) => `u${digit.repeat(32)}`;
     const [friend, failing, blocked, own, member, stranger] = [mid('a'), mid('b'), mid('c'), mid('d'), mid('e'), mid('f')];
     const rowCount = async (chatId: string) => Number((await pool.query(
@@ -315,11 +315,6 @@ database('send tools end to end (real database, fake worker)', () => {
       expect(sent).toEqual([{ chatType: 'direct', chatId: friend, text: 'hi friend' }]);
       expect(await rowCount(friend)).toBe(1);
 
-      expect(await rowCount(member)).toBe(0);
-      const viaGroup = await call('send_to_target', { chatType: 'direct', chatId: member, items: [{ type: 'text', text: 'hi member' }] });
-      expect(viaGroup.result?.structuredContent?.results).toEqual([{ index: 0, status: 'sent' }]);
-      expect(await rowCount(member)).toBe(1);
-
       failSends = true;
       const failed = await call('send_to_target', { chatType: 'direct', chatId: failing, items: [{ type: 'text', text: 'x' }] });
       failSends = false;
@@ -327,9 +322,10 @@ database('send tools end to end (real database, fake worker)', () => {
       expect(await rowCount(failing)).toBe(0);
 
       sent.length = 0;
-      for (const chatId of [stranger, blocked, own]) {
+      for (const chatId of [member, stranger, blocked, own]) {
         const refused = await call('send_to_target', { chatType: 'direct', chatId, items: [{ type: 'text', text: 'x' }] });
-        expect(refused.result?.structuredContent?.results).toEqual([{ index: 0, status: 'failed', code: 'send_target_invalid' }]);
+        expect(refused.result?.structuredContent?.results).toEqual([{ index: 0, status: 'failed', code: 'not_friend',
+          message: expect.stringContaining('請對方先加 Agent 為好友') }]);
         expect(await rowCount(chatId)).toBe(0);
       }
       const group = await call('send_to_target', { chatType: 'group', chatId: `c${'e'.repeat(32)}`, items: [{ type: 'text', text: 'x' }] });

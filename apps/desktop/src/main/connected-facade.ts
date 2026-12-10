@@ -80,6 +80,8 @@ import { composeSummaryGuide, loadLinejsMcpSkill, loadLinejsSummarySkill, readCh
 import { AgentJobEnvironmentService } from './services/agent-job-environment.js';
 import { mapNetworkDrivePaths } from './services/network-drive-path.js';
 import { AgentExtensionsService, BackendSecretCodec } from './services/agent-extensions-service.js';
+import { AgentMcpRegistrationService } from './services/agent-mcp-registration-service.js';
+import { McpOAuthService } from './services/mcp-oauth.js';
 import { defaultImportLocations, type AgentExtensionImportLocations } from './services/agent-extension-import.js';
 import { ChatFolderService } from './services/chat-folders.js';
 import { mapDispatchError } from './facade/ipc-dispatch/error-map.js';
@@ -338,6 +340,8 @@ export interface ConnectedFacadeOptions {
   /** Injectable sources of the Agent extension import and the seal for their secrets; production uses the user's config files and DPAPI. */
   agentExtensionImport?: Partial<AgentExtensionImportLocations>;
   agentExtensionSecretBackend?: SecretBackend;
+  /** Opens a URL in the system browser (Electron `shell.openExternal`): the authorization page of an MCP OAuth login. Absent means a login fails with `open_browser_failed`. */
+  openExternal?: (url: string) => Promise<void>;
   mcpLocalClientExecPath?: string;
   mcpLocalClientBridgePath?: string;
   mcpLocalClientAppPath?: string;
@@ -1004,9 +1008,19 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
   const chatResourceAdmission = new ChatResourceAccountAdmission(chatResources,
     (binding) => lineService.isAuthenticatedReady(binding) && options.workers.isCurrentActiveControlBinding(binding));
   startupCleanup.add(() => chatResources.shutdown());
+  const agentExtensionsRepository = new AgentExtensionsRepository(options.pool, new BackendSecretCodec(options.agentExtensionSecretBackend ?? new DpapiUserSecretBackend()));
+  // OAuth login of http MCP servers. The notice to the Primary Admin goes through agentMcpRegistration (created below; set right after it).
+  let notifyOAuthLoginRequired: (name: string) => Promise<void> = async () => undefined;
+  const mcpOAuth = new McpOAuthService({
+    repository: agentExtensionsRepository,
+    openExternal: (url) => options.openExternal ? options.openExternal(url) : Promise.reject(new Error('External browser unavailable')),
+    notifyLoginRequired: (name) => notifyOAuthLoginRequired(name),
+    onChanged: () => { options.publish?.({ type: 'agentExtensionsChanged' }); },
+    onError: (error) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); } });
+  startupCleanup.add(() => mcpOAuth.dispose());
   const agentExtensions = new AgentExtensionsService(
-    new AgentExtensionsRepository(options.pool, new BackendSecretCodec(options.agentExtensionSecretBackend ?? new DpapiUserSecretBackend())),
-    () => ({ ...defaultImportLocations(), ...options.agentExtensionImport }));
+    agentExtensionsRepository,
+    () =>({ ...defaultImportLocations(), ...options.agentExtensionImport }), mcpOAuth);
   // Chat work notes: the tools, the 筆記 window and the prompt block of a chat job share this one service.
   const chatNotes = new ChatNotesService({ notes: new ChatNotesRepository(options.pool), folders: permissionRepository });
   // Group todo list: the 待辦 page and the todo tools share this repository. A closed todo is deleted 90 days later (at startup, then daily).
@@ -1131,6 +1145,8 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     readMessages: createScheduleMessageReader((tool, context) => mcpService.callInternalTool(tool, context ?? { sourceType: 'schedule', accountScope: null }),
       (accountRef) => resolveAccountRef(options.pool, accountRef)),
     publish: () => { options.publish?.({ type: 'agentSchedulesChanged' }); },
+    // A resident schedule that was edited, disabled or deleted: its old process closes (agentService is built later; the call comes after both exist).
+    onResidentRetire: (scheduleId, epoch) => agentService?.retireScheduleResident(scheduleId, epoch),
     onError: (error) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); } });
   const scheduleForward=new ScheduleForwardService({store:forwardStore,messages,sender:agentLineSend,
     ...(options.forwardNotify ? {notify:options.forwardNotify} : {}),
@@ -1160,7 +1176,15 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     residentInfos: (predicate) => options.agent.residentInfos?.(predicate) ?? [],
     arm: (key, nowMs) => options.agent.armResidentCheckpoint?.(key, nowMs) ?? false,
     now: () => Date.now() });
-  mcpService = new McpService({ pool: options.pool, tokens: mcpTokens, messages, approvalBroker, lineSend: agentLineSend,
+  // Agent registration of MCP servers: the four Agent tools and `/擴充 確認` share this one service. The notice goes to the Primary Admin.
+  const agentMcpRegistration = new AgentMcpRegistrationService({ repository: agentExtensionsRepository,
+    sendSystemText: (input) => agentLineSend.sendSystemText(input),
+    primaryAdminChat: async () => { const chat = await agentSchedules.primaryAdminChat(); return chat ? { accountId: chat.accountId, chatId: chat.chatId } : null; },
+    onChanged: () => { options.publish?.({ type: 'agentExtensionsChanged' }); agentService?.noteAgentPolicyChanged(); },
+    onOAuthDeleted: agentExtensions.revokeDeleted,
+    locale: options.locale ?? 'en', onError: (error) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); } });
+  notifyOAuthLoginRequired = (name) => agentMcpRegistration.notifyLoginRequired(name);
+  mcpService = new McpService({ pool: options.pool, tokens: mcpTokens, messages, approvalBroker, lineSend: agentLineSend, mcpExtensions: agentMcpRegistration,
     agentMemory: { checkpoint: (jobId) => checkpoint.request(jobId), duplicateThreshold: memoryDuplicateThreshold, vectorMinMargin: memoryVectorMinMargin, ...(memoryEmbedder ? { embedder: memoryEmbedder } : {}) }, schedules: agentSchedules, tasks: new AgentTaskRepository(options.pool), chatFolders: attachmentStorageService,
     ...(codexAssist ? { codexAssist } : {}),
     ...(options.trashItem ? { deleteFiles: { writableFolders: (jobId: string) => agentJobEnvironment.writableFolders(jobId), trash: options.trashItem } } : {}),
@@ -1497,7 +1521,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     // attachmentService is created below; the resolver reads it only when a LINE reply job runs.
     createReplyContextResolver({ database: options.pool, attachments: { resolveReadyPath: (attachmentId) => attachmentService.resolveReadyPath(attachmentId),
       downloadById: (attachmentId, signal) => attachmentService.downloadById(attachmentId, signal) } }),
-    { accountSources, failover, attachmentAutoAttemptLimit: () => runtimeSettings.get('conversationSettings').attachmentAutoAttemptLimit, tasks: new AgentTaskRepository(options.pool), ...(options.agentUpgradeNotice ? { upgradeNotice: options.agentUpgradeNotice } : {}), residentTurnTimeoutMs: agentRuntime.turnTimeoutSeconds * 1000, residentStallMs: agentRuntime.turnStallSeconds * 1000,
+    { accountSources, failover, scheduleResident: { plan: (sourceRequestId) => agentSchedules.residentPlan(sourceRequestId) }, attachmentAutoAttemptLimit: () => runtimeSettings.get('conversationSettings').attachmentAutoAttemptLimit, tasks: new AgentTaskRepository(options.pool), ...(options.agentUpgradeNotice ? { upgradeNotice: options.agentUpgradeNotice } : {}), residentTurnTimeoutMs: agentRuntime.turnTimeoutSeconds * 1000, residentStallMs: agentRuntime.turnStallSeconds * 1000,
       // Decision D1: a job with a committed LINE send is never replayed by the self-heal.
       committedLineSends: (jobId) => messages.countJobLineSends(jobId),
       // The Claude sub-agents of a LINE main Agent job (agent_workers).
@@ -1857,7 +1881,7 @@ async function createConnectedFacadeInternal(options: ConnectedFacadeOptions, st
     () => acpBotsForPermission,
     async (accountId) => (await communityGrants.listPermissionChats(accountId)).map((chat) => ({ chatId: chat.chatId, title: chat.title,
       members: chat.members.map((member) => ({ memberMid: member.memberMid, name: member.name })) })));
-  const extensionCommands = new ExtensionCommandService({ store: agentExtensions, sendSystemText: (input) => agentLineSend.sendSystemText(input),
+  const extensionCommands = new ExtensionCommandService({ store: agentExtensions, confirmations: agentMcpRegistration, sendSystemText: (input) => agentLineSend.sendSystemText(input),
     locale: options.locale ?? 'en', onError: (error) => { options.audit?.failure(diagnosticFailure('agent', 'execute', error)); } });
   // Group free mode: durable window per chat, debounced member messages, one room-member Agent job per batch.
   freeMode = new FreeModeService({ store: freeModeStore,

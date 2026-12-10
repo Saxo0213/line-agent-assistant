@@ -103,6 +103,8 @@ export interface AgyResidentTurnInput {
   stallMs:number;
   startTimeoutMs?:number|undefined;
   cancelled():boolean;
+  /** True for the process of a resident schedule (see ResidentInfo.pinned). */
+  pinned?:boolean|undefined;
   /** Called when the host entry exists (the caller keeps its process for the job cancel). */
   onReady?:(()=>void)|undefined;
   createClient?:(()=>AgyAcpClient)|undefined;
@@ -173,7 +175,7 @@ export class AgyResidents {
           if(created.cwd!==undefined) await removeAgyCwd(created.cwd);
         });
         return created;
-      },{cwd:workspace});
+      },{cwd:workspace,...(input.pinned===true?{pinned:true}:{})});
       active=this.processes.get(key);
       input.onReady?.();
       if(active===undefined||!host.beginExternalTurn(key,request.jobId)) {

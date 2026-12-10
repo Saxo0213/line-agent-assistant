@@ -19,7 +19,7 @@ const rule = { when: { metric: 'chat.messageCount', op: '>', value: 20 }, then: 
 
 function schedule(task: AgentSchedule['task'], extra: Partial<AgentSchedule> = {}): AgentSchedule {
   return { scheduleId: SCHEDULE_ID, title: 't', prompt: '', provider: 'codex', recurrence, timezone: 'Asia/Taipei', targets: [], task, window: { mode: 'since_last_run' },
-    delivery: { mode: 'primary_admin' }, enabled: true, jitterMinutes: 0, execution: scheduleExecutionKind(task), mayUseLlm: scheduleMayUseLlm(task),
+    delivery: { mode: 'primary_admin' }, enabled: true, jitterMinutes: 0, resident: false, residentRestartHours: null, execution: scheduleExecutionKind(task), mayUseLlm: scheduleMayUseLlm(task),
     nextFireAt: '2026-10-02T01:00:00.000Z', lastFireAt: null, lastOutcome: null, createdAt: '2026-10-01T00:00:00.000Z', updatedAt: '2026-10-01T00:00:00.000Z', ...extra };
 }
 

@@ -79,6 +79,7 @@ import { chatFolderHandler } from './mcp/tools/chat-folder.js';
 import { sendHandler } from './mcp/tools/send.js';
 import { replyPlanHandler } from './mcp/tools/reply-plan.js';
 import { workerHandler } from './mcp/tools/worker.js';
+import { mcpExtensionHandler } from './mcp/tools/mcp-extension.js';
 import { memoryHandler } from './mcp/tools/memory.js';
 import { scheduleHandler } from './mcp/tools/schedule.js';
 import { isPlainObject } from './mcp/tools/shared.js';
@@ -153,7 +154,7 @@ export class McpService {
   private readonly internalTools = createInternalToolTable([
     roomHistoryHandler, summaryGuideHandler, chatRulesHandler, notesHandler, todoHandler,
     forwardToSessionHandler, readMessageAttachmentHandler, codexAssistHandler, taskHandler, deleteFilesHandler, saveMessageAttachmentHandler, chatFolderHandler,
-    sendHandler, replyPlanHandler, workerHandler, memoryHandler, scheduleHandler,
+    sendHandler, replyPlanHandler, workerHandler, memoryHandler, scheduleHandler, mcpExtensionHandler,
   ]);
   private readonly externalTools = createExternalToolTable([
     externalChatNotesHandler, externalTodoListHandler, externalSendHandler, externalSessionsHandler, externalReadMessageAttachmentHandler, externalScheduleHandler,

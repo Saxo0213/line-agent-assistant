@@ -2864,9 +2864,10 @@ export class MessageRepository {
 
   /**
    * Agent send only: the existing conversation (as getSendTarget) or, for a direct chat id that is a user MID without a row, a new
-   * direct target. The MID must be a FRIEND contact of the account (native_status 1) or a member of a group or room of the account
-   * (not the local Agent room). Refused (null): the own MID, a contact that LINE marks blocked (ContactStatus 2 FRIEND_BLOCKED,
-   * 4 RECOMMEND_BLOCKED, 6 DELETED_BLOCKED, also when it shares a group) and every other MID (a stranger).
+   * direct target. The MID must be a FRIEND contact of the account (native_status 1). Membership of a group or room gives no right
+   * to a new direct chat: LINE invalidates the device login (NOT_AUTHORIZED_DEVICE) after a first message to a non-friend.
+   * Refused (null): the own MID, a contact that LINE marks blocked (ContactStatus 2 FRIEND_BLOCKED, 4 RECOMMEND_BLOCKED,
+   * 6 DELETED_BLOCKED) and every other MID (a group or room member, a stranger). The caller maps a null result for a user MID to `not_friend`.
    * Group and room ids still need an existing row.
    */
   async getAgentSendTarget(
@@ -2876,16 +2877,14 @@ export class MessageRepository {
     const existing = await this.getSendTarget(accountId, chatType, chatId, queryable);
     if (existing) return { ...existing, newDirect: false };
     if (chatType !== 'direct' || !/^u[0-9a-f]{32}$/.test(chatId)) return null;
-    const known = await queryable.query<{ refused: boolean; friend: boolean; shared: boolean }>(
+    const known = await queryable.query<{ refused: boolean; friend: boolean }>(
       `SELECT
          (EXISTS (SELECT 1 FROM line_accounts WHERE account_id = $1 AND own_mid = $2)
            OR EXISTS (SELECT 1 FROM line_contacts WHERE account_id = $1 AND mid = $2 AND native_status IN (2, 4, 6))) AS refused,
-         EXISTS (SELECT 1 FROM line_contacts WHERE account_id = $1 AND mid = $2 AND native_status = 1) AS friend,
-         EXISTS (SELECT 1 FROM conversation_members
-                  WHERE account_id = $1 AND member_id = $2 AND chat_type IN ('group', 'room') AND chat_id <> '__local_agent_room__') AS shared`,
+         EXISTS (SELECT 1 FROM line_contacts WHERE account_id = $1 AND mid = $2 AND native_status = 1) AS friend`,
       [accountId, chatId]);
     const row = known.rows[0];
-    if (!row || row.refused || !(row.friend || row.shared)) return null;
+    if (!row || row.refused || !row.friend) return null;
     return { accountId, chatType: 'direct', chatId, newDirect: true };
   }
 

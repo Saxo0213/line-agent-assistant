@@ -16,7 +16,7 @@ const target = (chatId: string, title: string, chatType: AgentScheduleTarget['ch
 const base: AgentSchedule = {
   scheduleId: '11111111-1111-4111-8111-111111111111', title: '晨間提醒', prompt: '整理待辦', provider: 'claude',
   recurrence: { kind: 'daily', time: '09:00' }, timezone: 'Asia/Taipei', targets: [], task: { type: 'custom' }, window: { mode: 'since_last_run' },
-  delivery: { mode: 'record_only' }, enabled: true, jitterMinutes: 0, execution: 'agent', mayUseLlm: true, nextFireAt: '2026-10-29T01:00:00.000Z', lastFireAt: '2026-10-28T01:00:00.000Z', lastOutcome: 'submitted',
+  delivery: { mode: 'record_only' }, enabled: true, jitterMinutes: 0, resident: false, residentRestartHours: null, execution: 'agent', mayUseLlm: true, nextFireAt: '2026-10-29T01:00:00.000Z', lastFireAt: '2026-10-28T01:00:00.000Z', lastOutcome: 'submitted',
   createdAt: '2026-10-01T00:00:00.000Z', updatedAt: '2026-10-01T00:00:00.000Z',
 };
 const leaf = (metric: string, op: string, value: unknown, extra: Record<string, unknown> = {}) => ({ metric, op, value, ...extra });

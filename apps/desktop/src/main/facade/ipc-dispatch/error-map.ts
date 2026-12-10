@@ -31,6 +31,7 @@ export function mapDispatchError(error: unknown, context: DispatchErrorContext):
   if (error instanceof AgentScheduleError) {
     return failure(requestId, error.code, error.code === 'SCHEDULE_NOT_FOUND' ? '找不到這個排程。'
       : error.code === 'SCHEDULE_LIMIT' ? '啟用中的排程最多 50 個。'
+      : error.code === 'SCHEDULE_RESIDENT_LIMIT' ? '啟用中的常駐排程最多 5 個。'
       : error.code === 'SCHEDULE_INVALID_TARGET' ? '找不到指定的聊天室，或這個聊天室不能使用。'
       : error.code === 'SCHEDULE_INVALID' ? error.message : '這個排程沒有未來的觸發時間。');
   }

@@ -11,7 +11,9 @@ import { asciiText, EXPIRED_NOTICE_MS, isDone, isNumbersOnly, parseSelection, PE
  */
 export type ExtensionCommand =
   | { type: 'extension'; action: 'list' | 'off' | 'usage' }
-  | { type: 'extension'; action: 'toggle'; numbers: number[] };
+  | { type: 'extension'; action: 'toggle'; numbers: number[] }
+  /** `/擴充 確認 <名稱>`: the Primary Admin confirms one MCP server that the Agent saved (docs/architecture/agent-mcp-extensions.md). */
+  | { type: 'extension'; action: 'confirm'; name: string };
 
 /** The reply instructions under every list. The one shared text of the dialogue. */
 const EXTENSION_USAGE_BLOCK = [
@@ -45,6 +47,8 @@ export function parseExtensionCommand(text: string): ExtensionCommand | null {
   const argument = (match[1] ?? '').trim();
   if (argument === '') return { type: 'extension', action: 'list' };
   if (/^off$/i.test(argument)) return { type: 'extension', action: 'off' };
+  const confirmation = /^(?:確認|confirm)\s+(\S{1,64})$/i.exec(argument);
+  if (confirmation) return { type: 'extension', action: 'confirm', name: confirmation[1]!.toLowerCase() };
   if (!/^\d{1,9}(?:\s+\d{1,9})*$/.test(argument)) return { type: 'extension', action: 'usage' };
   return { type: 'extension', action: 'toggle', numbers: [...new Set(argument.split(/\s+/).map(Number))] };
 }
@@ -56,8 +60,15 @@ export interface ExtensionCommandStore {
   clearChat(key: { accountId: string; chatType: string; chatId: string }, actor: string): Promise<string[]>;
 }
 
+/** The confirmation of an Agent-saved MCP server (AgentMcpRegistrationService). Returns the reply text. */
+export interface ExtensionConfirmations {
+  confirmByCommand(name: string, actor: string): Promise<string>;
+}
+
 export interface ExtensionCommandServiceOptions {
   store: ExtensionCommandStore;
+  /** The confirmation of `/擴充 確認`. Absent: the command answers with the usage text. */
+  confirmations?: ExtensionConfirmations;
   sendSystemText(input: SystemTextInput): Promise<SystemTextResult>;
   /** The app locale of the system prefix of the replies (default en). */
   locale?: string;
@@ -256,6 +267,13 @@ export class ExtensionCommandService {
   /** `/擴充`, `/擴充 off`, `/擴充 <n…>`: the command changes the bindings by the current list, then opens the dialogue. */
   private async command(key: ReplyConversationKey, actor: string, command: ExtensionCommand): Promise<void> {
     const store = this.options.store;
+    // A confirmation does not open the selection dialogue: it answers once. The sender is the Primary Admin (checked when the command was routed).
+    if (command.action === 'confirm') {
+      if (!this.options.confirmations) { await this.notify(key, EXTENSION_COMMAND_TEXT.usage); return; }
+      const reply = await this.options.confirmations.confirmByCommand(command.name, actor);
+      if (!this.closed) await this.notify(key, reply);
+      return;
+    }
     if (command.action === 'off') {
       if (this.closed) return;
       await store.clearChat(key, actor);

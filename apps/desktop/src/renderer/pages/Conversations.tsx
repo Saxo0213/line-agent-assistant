@@ -828,7 +828,7 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
         ? await api.replyText(writableRoute, current.replyToMessageId, current.text, ...retryMentions)
         : await api.sendText(writableRoute, current.text, ...retryMentions);
       if (result.ok) settleFeedback(current.id, 'remove');
-      else settleFeedback(current.id, result.type === 'error' && result.code === 'LINE_SEND_NOT_STARTED' ? 'failed' : 'unknown');
+      else settleFeedback(current.id, result.type === 'error' && ['LINE_SEND_NOT_STARTED', 'not_friend', 'send_target_invalid'].includes(result.code) ? 'failed' : 'unknown');
     } catch { settleFeedback(current.id, 'unknown'); }
   }
 
@@ -1102,7 +1102,7 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
           settleFeedback(id, 'remove');
           if (currentRoute.current === routeKey) setComposerNotice(desktopText('sentToLine'));
         } else {
-          const notStarted = result.type === 'error' && result.code === 'LINE_SEND_NOT_STARTED';
+          const notStarted = result.type === 'error' && ['LINE_SEND_NOT_STARTED', 'not_friend', 'send_target_invalid'].includes(result.code);
           settleFeedback(id, notStarted ? 'failed' : 'unknown');
           if (currentRoute.current === routeKey) setComposerError(notStarted
             ? safeErrorTextFor(locale, result, desktopText('messageWasNotSentTryAgain'))
@@ -1120,7 +1120,7 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
         if (!result.ok) {
           const notStarted = result.type === 'error' && ['LINE_SEND_NOT_STARTED', 'LINE_MEDIA_BUSY', 'LINE_MEDIA_UNAVAILABLE',
             'LINE_MEDIA_UNSUPPORTED_CHAT', 'ACCOUNT_NOT_READY', 'ACCOUNT_NOT_ACTIVE', 'EXTERNAL_MONITOR_READ_ONLY',
-            'MANUAL_MEDIA_INVALID', 'MANUAL_MEDIA_LIMIT', 'MANUAL_MEDIA_STAGE_FAILED', 'SERVICE_CLOSING', 'COMMUNITY_SEND_UNSUPPORTED'].includes(result.code);
+            'MANUAL_MEDIA_INVALID', 'MANUAL_MEDIA_LIMIT', 'MANUAL_MEDIA_STAGE_FAILED', 'SERVICE_CLOSING', 'COMMUNITY_SEND_UNSUPPORTED', 'not_friend', 'send_target_invalid'].includes(result.code);
           if (currentRoute.current === routeKey) setComposerError(notStarted
             ? safeErrorTextFor(locale, result, desktopText('mediaWasNotSentTryAgain'))
             : desktopText('deliveryCouldNotBeConfirmedCheckLineBeforeRetrying'));

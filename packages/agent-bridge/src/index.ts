@@ -30,7 +30,7 @@ import {AgyResidents} from './agy-resident.js';
 import {LINEJS_MCP_TOOLS} from './mcp.js';
 import {NO_LOCAL_FILE_MEMORY_RULE} from './project-instructions.js';
 
-/** Default limit of resident Claude processes (the internal MCP slot count 8, less 3 slots kept for one-shot jobs). */
+/** Default limit of resident Claude processes of chats (the internal MCP slot count 14, less 5 slots of resident schedules and 4 slots kept for one-shot jobs). */
 export const DEFAULT_MAX_RESIDENTS=5;
 
 export interface BridgeOptions {
@@ -92,6 +92,8 @@ export interface ResidentTurnOptions {
   timeoutMs:number;
   /** 0 = stall check off. */
   stallMs:number;
+  /** True for the process of a resident schedule: the idle reap and the capacity limit skip it (see ResidentInfo.pinned). */
+  pinned?:boolean;
 }
 interface JobSlot {job?:Job;jobId?:string}
 type Prepared=
@@ -792,6 +794,7 @@ export class AgentCliBridge {
         protectedDirectories:this.options.agyProtectedDirectories,parentEnv,systemPrompt,
         ...(token!==undefined&&turn.mcpEndpoint!==null?{mcp:{endpoint:turn.mcpEndpoint,token}}:{}),
         toolScope:LINEJS_MCP_TOOLS,timeoutMs:turn.timeoutMs,stallMs:turn.stallMs,cancelled:()=>job.cancelled,
+        ...(turn.pinned===true?{pinned:true}:{}),
         onReady:()=>{const child=this.host.child(turn.key);if(child) job.child=child;},
         ...(this.options.agyClientFactory?{createClient:this.options.agyClientFactory}:{})});
       for await(const event of events) {
@@ -838,7 +841,7 @@ export class AgentCliBridge {
       const prepared=await this.prepare(input,slot,'claude');
       if(!prepared.ok) {yield prepared.event;return;}
       const {job,request,workspace,executionRequest,executable,accountEnv}=prepared;
-      const args=[...executable.prefixArgs,...this.spillClaude(claudeResidentArguments(executionRequest,{systemPrompt:turn.systemPrompt,model:turn.model,mcpEndpoint:turn.mcpEndpoint ?? undefined,toolHook:this.claudeToolHook()}))];
+      const args=[...executable.prefixArgs,...this.spillClaude(claudeResidentArguments(executionRequest,{systemPrompt:turn.systemPrompt,model:turn.model,mcpEndpoint:turn.mcpEndpoint ?? undefined,toolHook:this.claudeToolHook(),...(turn.pinned===true?{checkpoint:false}:{})}))];
       const extensionEnv=executionRequest.extensions?extensionEnvironment(executionRequest):{};
       const gitBashEnv=this.claudeChildExtraEnvironment();
       const argsHash=residentArgsHash(args,executionRequest.resumeSessionId,workspace,gitBashEnv[CLAUDE_GIT_BASH_PATH_ENV] ?? '',extensionEnv,accountEnv);
@@ -862,7 +865,7 @@ export class AgentCliBridge {
         ...(token!==undefined?{mcpToken:token}:{}),
         ...(Object.keys(extraEnv).length?{extraEnv}:{}),
         ...(Object.keys(accountEnv).length?{accountEnv}:{}),
-      }),{cwd:workspace,...(accountEnv.CLAUDE_CONFIG_DIR===undefined?{}:{claudeConfigDir:accountEnv.CLAUDE_CONFIG_DIR})});
+      }),{cwd:workspace,...(accountEnv.CLAUDE_CONFIG_DIR===undefined?{}:{claudeConfigDir:accountEnv.CLAUDE_CONFIG_DIR}),...(turn.pinned===true?{pinned:true}:{})});
       const residentChild=this.host.child(turn.key);
       if(residentChild) job.child=residentChild;
       job.finishLaunch();

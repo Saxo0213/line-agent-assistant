@@ -43,6 +43,21 @@ export function parseResidentKey(key: string): { provider: ResidentProvider; ide
   return null;
 }
 
+/**
+ * Resident key of a resident schedule: `schedule:<scheduleId>:<epoch>`. The epoch is a counter in memory (AgentScheduleService) that rises when
+ * the process of the schedule must be replaced. It is not a ResidentIdentity key: parseResidentKey returns null for it, so the chat rules
+ * (reset of a chat, account source, auto-slim, checkpoint) never touch it.
+ */
+export function scheduleResidentKey(scheduleId: string, epoch: number): string {
+  return `schedule:${scheduleId}:${epoch}`;
+}
+
+/** Splits a key made by scheduleResidentKey. Returns null for any other key. */
+export function parseScheduleResidentKey(key: string): { scheduleId: string; epoch: number } | null {
+  const match = /^schedule:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(\d{1,9})$/i.exec(key);
+  return match ? { scheduleId: match[1]!, epoch: Number(match[2]) } : null;
+}
+
 /** The provider session key of a resident identity, as the pump builds it (Claude, or AGY when given). A LINE chat key has no account. */
 export function residentSessionKey<P extends ResidentProvider = 'claude'>(identity: ResidentIdentity, provider: P = 'claude' as P):
   { accountId: null; chatType: null; chatId: null; provider: P; sourceType: 'ui' }
@@ -52,7 +67,7 @@ export function residentSessionKey<P extends ResidentProvider = 'claude'>(identi
 }
 
 export interface ResidentPromptInput {
-  sourceType: 'line' | 'ui';
+  sourceType: 'line' | 'ui' | 'schedule';
   /** The Skill text. Null: none. Used only when `mcp` is true. */
   skill: string | null;
   /** True when the Agent has the internal MCP. Without it the Skill, output-channel line, history hint and identity block are left out (as in the one-shot prompt). */

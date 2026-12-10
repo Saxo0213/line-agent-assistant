@@ -1,6 +1,7 @@
 import {
   AGENT_SCHEDULE_REQUEST_PREFIX,
   agentScheduleShapeError,
+  clearIneligibleResident,
   resolveScheduleMessagePlaceholders,
   scheduleForwardActions,
   type AgentProvider,
@@ -78,6 +79,11 @@ export interface AgentScheduleServiceOptions {
   primaryAdminChat?: () => Promise<AgentSchedulePrimaryAdminChat | null>;
   /** The summary rules (linejs-summary) with the chat rule of each given chat; null when unavailable. Used by summary runs. */
   summaryGuide?: (chats: readonly AgentScheduleTarget[]) => Promise<string | null>;
+  /**
+   * Called when the resident process of a schedule must be replaced (its epoch rose to `epoch`): the schedule was edited in a field that
+   * the process depends on, disabled or deleted. The owner closes the process of each lower epoch (AgentService.retireScheduleResident).
+   */
+  onResidentRetire?: (scheduleId: string, epoch: number) => void;
   /** Tells subscribers that a schedule or a run changed. */
   publish?: () => void;
   now?: () => Date;
@@ -103,6 +109,18 @@ export function parseForwardRequestId(sourceRequestId: string | null | undefined
 export const isScheduledRunRequestId = (sourceRequestId: string | null | undefined): boolean =>
   typeof sourceRequestId === 'string' && sourceRequestId.startsWith(AGENT_SCHEDULE_REQUEST_PREFIX);
 
+/** The fields of a chat target that a run uses: the account, the chat type and the chat id. A new title does not change a run. */
+const runTargetKey = (target: { accountId: string; chatType: string; chatId: string }): string => `${target.accountId}\u0000${target.chatType}\u0000${target.chatId}`;
+const runDeliveryKey = (delivery: AgentSchedule['delivery']): string => delivery.mode === 'line_target' ? `line_target:${runTargetKey(delivery.target)}` : delivery.mode;
+
+/** The fields of a schedule that its resident process depends on: a change of one of them (or a disable) ends the process and its conversation. */
+function residentProcessChanged(before: AgentSchedule, after: AgentSchedule): boolean {
+  if (!before.resident) return false;
+  if (!after.enabled || !after.resident || after.residentRestartHours !== before.residentRestartHours) return true;
+  return before.prompt !== after.prompt || before.provider !== after.provider || JSON.stringify(before.task) !== JSON.stringify(after.task)
+    || before.targets.map(runTargetKey).join('\n') !== after.targets.map(runTargetKey).join('\n') || runDeliveryKey(before.delivery) !== runDeliveryKey(after.delivery);
+}
+
 /**
  * Scheduled Agent triggers (docs/architecture/agent-schedules.md). Every 30 s the service claims due schedules in one
  * database transaction, then, outside that transaction, submits each Agent claim as an isolated schedule job or sends each system
@@ -113,6 +131,8 @@ export class AgentScheduleService {
   private running: Promise<void> | undefined;
   private stopped = false;
   private readonly now: () => Date;
+  /** Epoch of the resident process of each schedule, in memory only (a restart of the app has no process, so every epoch starts at 0). */
+  private readonly residentEpochs = new Map<string, number>();
 
   constructor(private readonly options: AgentScheduleServiceOptions) {
     this.now = options.now ?? (() => new Date());
@@ -319,6 +339,27 @@ export class AgentScheduleService {
     });
   }
 
+  /**
+   * The resident plan of the job with this request id (`schedule:<id>:<scheduledFor ISO>`): the schedule id, the epoch of its process and the
+   * restart hours. Null for any other request id, and for a schedule that is not resident, is disabled or is gone (the job then runs one-shot).
+   */
+  async residentPlan(sourceRequestId: string): Promise<{ scheduleId: string; epoch: number; restartHours: number } | null> {
+    if (!isScheduledRunRequestId(sourceRequestId) || isSessionDistillRequestId(sourceRequestId) || parseForwardRequestId(sourceRequestId)) return null;
+    const match = /^schedule:([0-9a-f-]{36}):(.+)$/i.exec(sourceRequestId);
+    if (!match || Number.isNaN(new Date(match[2]!).getTime())) return null;
+    const schedule = await this.options.store.get(match[1]!);
+    if (!schedule || !schedule.enabled || !schedule.resident || schedule.residentRestartHours === null) return null;
+    return { scheduleId: schedule.scheduleId, epoch: this.residentEpochs.get(schedule.scheduleId) ?? 0, restartHours: schedule.residentRestartHours };
+  }
+
+  /** Raises the epoch of a schedule and tells the owner to close the processes of the lower epochs. A running job keeps its process until it ends. */
+  private retireResident(scheduleId: string, forget = false): void {
+    const epoch = (this.residentEpochs.get(scheduleId) ?? 0) + 1;
+    this.residentEpochs.set(scheduleId, epoch);
+    try { this.options.onResidentRetire?.(scheduleId, epoch); } catch (error) { this.options.onError?.(error); }
+    if (forget) this.residentEpochs.delete(scheduleId);
+  }
+
   /** The hidden context of a mention Agent job. Null when the rule is gone or has no Agent action. A missing work row or message gives a short context. */
   private async forwardRunContext(scheduleId: string, workId: string): Promise<string | null> {
     const schedule = await this.options.store.get(scheduleId);
@@ -453,7 +494,8 @@ export class AgentScheduleService {
   }
 
   private async createWithAccountScope(input: AgentScheduleCreateInput, accountScope: readonly string[] | null, signal?: AbortSignal): Promise<AgentSchedule> {
-    const invalid = agentScheduleShapeError({ prompt: input.prompt, targets: input.targets, task: input.task, delivery: input.delivery });
+    const invalid = agentScheduleShapeError({ prompt: input.prompt, targets: input.targets, task: input.task, delivery: input.delivery,
+      recurrence: input.recurrence, provider: input.provider, resident: input.resident, residentRestartHours: input.residentRestartHours });
     if (invalid) throw new AgentScheduleError('SCHEDULE_INVALID', invalid);
     const resolved: AgentScheduleCreateInput = {
       ...input,
@@ -468,12 +510,16 @@ export class AgentScheduleService {
     return schedule;
   }
 
-  async update(scheduleId: string, patch: AgentScheduleUpdatePatch): Promise<AgentSchedule> {
+  async update(scheduleId: string, rawPatch: AgentScheduleUpdatePatch): Promise<AgentSchedule> {
     const current = await this.options.store.get(scheduleId);
     if (!current) throw new AgentScheduleError('SCHEDULE_NOT_FOUND', 'Schedule not found.');
+    // A patch that does not name `resident` and makes a resident schedule not eligible (Codex, a program task, `once`) clears the option.
+    const patch = clearIneligibleResident(current, rawPatch);
+    const resident = patch.resident ?? current.resident;
     const invalid = agentScheduleShapeError({
       prompt: patch.prompt ?? current.prompt, targets: patch.targets ?? current.targets, task: patch.task ?? current.task,
-      delivery: patch.delivery ?? current.delivery });
+      delivery: patch.delivery ?? current.delivery, recurrence: patch.recurrence ?? current.recurrence, provider: patch.provider ?? current.provider, resident,
+      residentRestartHours: resident ? patch.residentRestartHours ?? current.residentRestartHours : patch.residentRestartHours ?? null });
     if (invalid) throw new AgentScheduleError('SCHEDULE_INVALID', invalid);
     const resolved: AgentScheduleUpdatePatch = { ...patch };
     if (patch.task) resolved.task = await this.resolveForwardTask(patch.task);
@@ -483,6 +529,7 @@ export class AgentScheduleService {
     }
     await this.options.targets?.validateForward?.({targets:resolved.targets??current.targets,task:resolved.task??current.task,delivery:resolved.delivery??current.delivery});
     const schedule = await this.options.store.update(scheduleId, resolved, this.now());
+    if (residentProcessChanged(current, schedule)) this.retireResident(scheduleId);
     this.changed();
     return schedule;
   }
@@ -504,20 +551,21 @@ export class AgentScheduleService {
     if (!this.options.store.updateExternalScoped) throw new AgentScheduleError('SCHEDULE_NOT_FOUND', 'Schedule not found.');
     if (signal?.aborted) throw signal.reason ?? new Error('Schedule request cancelled before database mutation.');
     const schedule = await this.options.store.updateExternalScoped(scheduleId, resolved, allowedAccountIds, required, this.now());
+    if (current && residentProcessChanged(current, schedule)) this.retireResident(scheduleId);
     this.changed();
     return schedule;
   }
 
   async delete(scheduleId: string): Promise<boolean> {
     const deleted = await this.options.store.delete(scheduleId);
-    if (deleted) this.options.publish?.();
+    if (deleted) { this.retireResident(scheduleId, true); this.options.publish?.(); }
     return deleted;
   }
 
   async deleteExternal(scheduleId: string, allowedAccountIds: readonly string[], signal?: AbortSignal): Promise<boolean> {
     if (signal?.aborted) throw signal.reason ?? new Error('Schedule request cancelled before database mutation.');
     const deleted = await this.options.store.deleteExternalScoped?.(scheduleId, allowedAccountIds) ?? false;
-    if (deleted) this.changed();
+    if (deleted) { this.retireResident(scheduleId, true); this.changed(); }
     return deleted;
   }
 

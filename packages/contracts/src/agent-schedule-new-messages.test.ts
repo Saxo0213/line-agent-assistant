@@ -193,7 +193,7 @@ describe('new_messages helpers and shape', () => {
     expect(AgentScheduleRunOutcomeSchema.safeParse('no_messages').success).toBe(true);
     const base = { scheduleId: '11111111-1111-4111-8111-111111111111', title: 't', prompt: '', provider: 'claude', recurrence, timezone: 'Asia/Taipei', targets: [],
       task: { type: 'new_messages', maxMessagesPerChat: 20, maxTextChars: 200, sendWhenEmpty: false }, window: { mode: 'since_last_run' }, delivery: { mode: 'primary_admin' },
-      jitterMinutes: 0, enabled: true, nextFireAt: null, lastFireAt: null, lastOutcome: 'no_messages', createdAt: '2026-10-01T00:00:00.000Z', updatedAt: '2026-10-01T00:00:00.000Z' };
+      jitterMinutes: 0, resident: false, residentRestartHours: null, enabled: true, nextFireAt: null, lastFireAt: null, lastOutcome: 'no_messages', createdAt: '2026-10-01T00:00:00.000Z', updatedAt: '2026-10-01T00:00:00.000Z' };
     expect(AgentScheduleSchema.safeParse({ ...base, execution: 'program', mayUseLlm: false }).success).toBe(true);
     expect(AgentScheduleSchema.safeParse(base).success).toBe(false);
     expect(AgentScheduleSchema.safeParse({ ...base, execution: 'robot', mayUseLlm: false }).success).toBe(false);

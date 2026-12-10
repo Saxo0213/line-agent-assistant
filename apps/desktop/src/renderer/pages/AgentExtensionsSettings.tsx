@@ -14,8 +14,9 @@ type Provider = 'claude' | 'codex';
 const NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const HEADER_KEY_PATTERN = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/;
-const SOURCE_LABEL = { manual: 'sourceManual', 'claude-code': 'sourceClaudeCode', 'claude-desktop': 'sourceClaudeDesktop', codex: 'sourceCodex' } as const satisfies Record<string, ExtensionsCopyKey>;
+const SOURCE_LABEL = { manual: 'sourceManual', 'claude-code': 'sourceClaudeCode', 'claude-desktop': 'sourceClaudeDesktop', codex: 'sourceCodex', agent: 'sourceAgent' } as const satisfies Record<string, ExtensionsCopyKey>;
 const PROVIDER_LABEL: Record<Provider, string> = { claude: 'Claude', codex: 'Codex' };
+const OAUTH_STATUS_LABEL = { logged_in: 'oauthLoggedIn', login_required: 'oauthLoginRequired', relogin_required: 'oauthReloginRequired' } as const satisfies Record<string, ExtensionsCopyKey>;
 
 /** Same dialog conventions as the other Settings dialogs: focus on open, Tab trapped, Esc closes, focus returns to the opener. */
 export function useDialog(onClose: () => void, busy: boolean) {
@@ -51,17 +52,19 @@ function Switch({ checked, label, disabled, onChange }: { checked: boolean; labe
 interface Pair { key: string; value: string; stored: boolean }
 export interface FormState {
   name: string; transport: 'stdio' | 'http'; providers: Record<Provider, boolean>; command: string; args: string; env: Pair[];
-  url: string; headers: Pair[]; enabled: boolean;
+  url: string; headers: Pair[]; enabled: boolean; auth: 'headers' | 'oauth';
 }
 interface PairError { key?: ExtensionsCopyKey; value?: ExtensionsCopyKey }
 interface FormErrors { name?: ExtensionsCopyKey; command?: ExtensionsCopyKey; url?: ExtensionsCopyKey; providers?: ExtensionsCopyKey; env: Record<number, PairError>; headers: Record<number, PairError> }
 
 function initialForm(server: AgentMcpServerSummary | null): FormState {
-  if (!server) return { name: '', transport: 'stdio', providers: { claude: true, codex: true }, command: '', args: '', env: [], url: '', headers: [], enabled: true };
+  if (!server) return { name: '', transport: 'stdio', providers: { claude: true, codex: true }, command: '', args: '', env: [], url: '', headers: [], enabled: true, auth: 'headers' };
   return {
     name: server.name, transport: server.transport, providers: { claude: server.providers.includes('claude'), codex: server.providers.includes('codex') },
-    command: server.command ?? '', args: server.args.join('\n'), env: Object.keys(server.env).map((key) => ({ key, value: '', stored: true })),
-    url: server.url ?? '', headers: Object.keys(server.headers).map((key) => ({ key, value: '', stored: true })), enabled: server.enabled,
+    // A key to fill has no stored value, so the edit dialog asks for one.
+    command: server.command ?? '', args: server.args.join('\n'), env: Object.keys(server.env).map((key) => ({ key, value: '', stored: !server.keysToFill.includes(key) })),
+    url: server.url ?? '', headers: Object.keys(server.headers).map((key) => ({ key, value: '', stored: !server.keysToFill.includes(key) })), enabled: server.enabled,
+    auth: server.auth,
   };
 }
 
@@ -96,6 +99,12 @@ export function validateServerForm(form: FormState): FormErrors {
     try { const url = new URL(form.url.trim()); if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('protocol'); }
     catch { errors.url = 'errUrlInvalid'; }
     errors.headers = validPairs(form.headers, HEADER_KEY_PATTERN, 'errHeaderInvalid', true);
+    // An OAuth server gets its Authorization header from the login, so the user cannot add one.
+    if (form.auth === 'oauth') {
+      form.headers.forEach((pair, index) => {
+        if (pair.key.trim().toLowerCase() === 'authorization') errors.headers[index] = { ...errors.headers[index], key: 'errAuthorizationHeader' };
+      });
+    }
   }
   return errors;
 }
@@ -109,6 +118,7 @@ export function buildServerInput(form: FormState, id: string | undefined): Agent
     args: form.transport === 'stdio' ? form.args.split(/\r?\n/).map((line) => line.trimEnd()).filter((line) => line.trim() !== '') : [],
     env: form.transport === 'stdio' ? pairs(form.env) : {},
     headers: form.transport === 'http' ? pairs(form.headers) : {},
+    auth: form.transport === 'http' ? form.auth : 'headers',
     ...(form.transport === 'stdio' ? { command: form.command.trim() } : { url: form.url.trim() }),
   };
 }
@@ -229,6 +239,14 @@ function ServerDialog({ server, text, existingNames, onSave, onClose }: {
                 aria-invalid={visible.url ? true : undefined} aria-describedby={visible.url ? ids.urlError : undefined} />
               {visible.url && <p id={ids.urlError} role="alert" className="schedule-error">{text(visible.url)}</p>}
             </div>
+            <fieldset className="schedule-field">
+              <legend className="schedule-label">{text('fieldAuth')}</legend>
+              <div className="segmented schedule-segmented" role="radiogroup" aria-label={text('fieldAuth')}>
+                {(['headers', 'oauth'] as const).map((value) => <button key={value} type="button" role="radio" aria-checked={form.auth === value} className={form.auth === value ? 'active' : undefined}
+                  onClick={() => update({ auth: value })}>{text(value === 'headers' ? 'authHeaders' : 'authOAuth')}</button>)}
+              </div>
+              {form.auth === 'oauth' && <p className="schedule-hint">{text('authOAuthHint')}</p>}
+            </fieldset>
             <PairEditor legend={text('fieldHeaders')} pairs={form.headers} errors={visible.headers} header text={text} onChange={(headers) => update({ headers })} />
           </>}
           <p className="schedule-hint">{text('secretNote')} {form.transport === 'stdio' ? text('argsNote') : ''}</p>
@@ -514,6 +532,9 @@ export function AgentExtensionsSettings({ api }: { api: DesktopApi }) {
   const [dialog, setDialog] = useState<{ kind: 'edit'; server: AgentMcpServerSummary | null } | { kind: 'import' } | { kind: 'delete'; server: AgentMcpServerSummary } | { kind: 'chats'; server: AgentMcpServerSummary } | null>(null);
   const [deleteState, setDeleteState] = useState<{ busy: boolean; failed: boolean }>({ busy: false, failed: false });
   const [pendingId, setPendingId] = useState<string | null>(null);
+  /** The server whose browser login runs now, and the text of the last login result. */
+  const [loginId, setLoginId] = useState<string | null>(null);
+  const [loginMessage, setLoginMessage] = useState<string | null>(null);
   const mounted = useRef(true);
   const headingId = useId(); const noteId = useId();
 
@@ -560,6 +581,29 @@ export function AgentExtensionsSettings({ api }: { api: DesktopApi }) {
     finally { if (mounted.current) setPendingId(null); await load(); }
   }
 
+  async function confirmServer(server: AgentMcpServerSummary) {
+    setPendingId(server.id); setNotice(null);
+    try {
+      const result = await api.confirmAgentMcpServer(server.id);
+      if (result.type !== 'confirmAgentMcpServer') setNotice('actionFailed');
+    } catch { setNotice('actionFailed'); }
+    finally { if (mounted.current) setPendingId(null); await load(); }
+  }
+
+  /** The 「登入」 button: the call returns when the browser flow ends (success, cancelled, timeout or an error code). */
+  async function loginServer(server: AgentMcpServerSummary) {
+    setLoginId(server.id); setLoginMessage(null); setNotice(null);
+    try {
+      const result = await api.loginAgentMcpServer(server.id);
+      if (!mounted.current) return;
+      if (result.type !== 'loginAgentMcpServer') setLoginMessage(text('actionFailed'));
+      else if (result.login.outcome === 'cancelled') setLoginMessage(text('loginCancelled'));
+      else if (result.login.outcome === 'timeout') setLoginMessage(text('loginTimeout'));
+      else if (result.login.outcome === 'error') setLoginMessage(text('loginFailed', { arg0: result.login.code ?? 'unknown' }));
+    } catch { if (mounted.current) setLoginMessage(text('actionFailed')); }
+    finally { if (mounted.current) setLoginId(null); await load(); }
+  }
+
   async function setTool(key: ToolKey, value: boolean) {
     if (!state) return;
     const previous = state.tools;
@@ -591,6 +635,8 @@ export function AgentExtensionsSettings({ api }: { api: DesktopApi }) {
       </div>
     </div>
     {notice && <p role="alert" className="schedule-error">{text(notice)}</p>}
+    {loginId && <p role="status" className="muted">{text('loginWaiting')}</p>}
+    {loginMessage && <p role="alert" className="schedule-error">{loginMessage}</p>}
     {!state && !loadFailed && <p role="status" className="muted">{text('loading')}</p>}
     {loadFailed && <div role="alert" className="schedule-error">{text('loadFailed')} <button type="button" onClick={() => void load()}>{text('retry')}</button></div>}
     {state && <>
@@ -602,11 +648,20 @@ export function AgentExtensionsSettings({ api }: { api: DesktopApi }) {
               <div className="extension-row-title"><strong>{server.name}</strong>
                 <span className="badge">{text(SOURCE_LABEL[server.source])}</span>
                 <span className="badge">{server.transport === 'stdio' ? 'stdio' : 'HTTP'}</span>
+                {server.awaitingConfirmation && <span className="badge">{text('awaitingConfirmation')}</span>}
+                {server.keysToFill.length > 0 && <span className="badge">{text('keysToFill')}</span>}
+                {server.auth === 'oauth' && server.oauthStatus && <span className="badge">{text(OAUTH_STATUS_LABEL[server.oauthStatus])}</span>}
               </div>
               <small className="muted">{text('appliesTo', { arg0: server.providers.map((provider) => PROVIDER_LABEL[provider]).join(' / ') })}</small>
+              {server.awaitingConfirmation && <small className="muted">{server.keysToFill.length > 0 ? text('keysToFillNames', { arg0: server.keysToFill.join(', ') })
+                : server.auth === 'oauth' && server.oauthStatus !== 'logged_in' ? text('loginConfirmHint') : text('confirmHint')}</small>}
             </div>
             <div className="extension-row-actions">
-              <Switch checked={server.enabled} label={text('enableServer', { arg0: server.name })} disabled={pendingId === server.id} onChange={(next) => void setEnabled(server, next)} />
+              {server.auth === 'oauth' && <button type="button" className={server.oauthStatus === 'logged_in' ? undefined : 'primary'} aria-label={text('loginServer', { arg0: server.name })}
+                disabled={loginId !== null} onClick={() => void loginServer(server)}>{text('login')}</button>}
+              {server.awaitingConfirmation && (server.auth !== 'oauth' || server.oauthStatus === 'logged_in') && <button type="button" className="primary" aria-label={text('confirmServer', { arg0: server.name })}
+                disabled={pendingId === server.id || server.keysToFill.length > 0} onClick={() => void confirmServer(server)}>{text('confirm')}</button>}
+              <Switch checked={server.enabled} label={text('enableServer', { arg0: server.name })} disabled={pendingId === server.id || server.awaitingConfirmation} onChange={(next) => void setEnabled(server, next)} />
               <button type="button" aria-label={text('settingsServer', { arg0: server.name })} onClick={() => setDialog({ kind: 'chats', server })}>{text('settings')}</button>
               <button type="button" aria-label={text('editServer', { arg0: server.name })} onClick={() => setDialog({ kind: 'edit', server })}>{text('edit')}</button>
               <button type="button" aria-label={text('deleteServer', { arg0: server.name })} onClick={() => { setDeleteState({ busy: false, failed: false }); setDialog({ kind: 'delete', server }); }}>{text('delete')}</button>

@@ -4,9 +4,9 @@ import type { AgentExtensionsService } from '../../services/agent-extensions-ser
 import type { AgentService } from '../../services/agent-service.js';
 
 const AGENT_CONFIG_REQUEST_TYPE_LIST = [
-  'getAgentExtensions', 'saveAgentMcpServer', 'deleteAgentMcpServer', 'setAgentMcpServerEnabled',
+  'getAgentExtensions', 'saveAgentMcpServer', 'deleteAgentMcpServer', 'setAgentMcpServerEnabled', 'confirmAgentMcpServer',
   'setAgentExtensionTools', 'listAgentMcpImportCandidates', 'importAgentMcpServers',
-  'listAgentMcpServerChats', 'setAgentMcpServerChats',
+  'listAgentMcpServerChats', 'setAgentMcpServerChats', 'loginAgentMcpServer',
 ] as const;
 
 /** The actor that the audit rows of a chat binding change carry when the operator changes it in the UI. */
@@ -23,7 +23,7 @@ export function isAgentConfigRequest(request: IpcRequest): request is AgentConfi
 
 /** The values that the agent config handler reads. */
 export interface AgentConfigDispatchDeps {
-  agentExtensions: Pick<AgentExtensionsService, 'state' | 'save' | 'delete' | 'setEnabled' | 'setTools' | 'listImportCandidates' | 'importSelected' | 'listChats' | 'replaceChats'>;
+  agentExtensions: Pick<AgentExtensionsService, 'state' | 'save' | 'delete' | 'setEnabled' | 'confirm' | 'setTools' | 'listImportCandidates' | 'importSelected' | 'listChats' | 'replaceChats' | 'login'>;
   /** A getter: the service is set after the facade is built. */
   agentService: () => Pick<AgentService, 'noteAgentPolicyChanged'>;
   failure: (requestId: string, code: string, message: string) => IpcResult;
@@ -36,10 +36,16 @@ export async function handleAgentConfigRequest(request: AgentConfigRequest, deps
   if (request.type === 'getAgentExtensions') {
     return { type: request.type, requestId, ok: true, extensions: await agentExtensions.state() };
   }
-  if (request.type === 'saveAgentMcpServer' || request.type === 'deleteAgentMcpServer' || request.type === 'setAgentMcpServerEnabled'
+  if (request.type === 'saveAgentMcpServer' || request.type === 'deleteAgentMcpServer' || request.type === 'setAgentMcpServerEnabled' || request.type === 'confirmAgentMcpServer'
     || request.type === 'setAgentExtensionTools' || request.type === 'listAgentMcpImportCandidates' || request.type === 'importAgentMcpServers'
-    || request.type === 'listAgentMcpServerChats' || request.type === 'setAgentMcpServerChats') {
+    || request.type === 'listAgentMcpServerChats' || request.type === 'setAgentMcpServerChats' || request.type === 'loginAgentMcpServer') {
     try {
+      // The login returns when the browser flow ends (at most 5 minutes). A success enables a server that waited for confirmation, so the policy changed.
+      if (request.type === 'loginAgentMcpServer') {
+        const login = await agentExtensions.login(request.serverId);
+        if (login.outcome === 'success') agentService().noteAgentPolicyChanged();
+        return { type: request.type, requestId, ok: true, login };
+      }
       if (request.type === 'listAgentMcpServerChats') return { type: request.type, requestId, ok: true, chats: await agentExtensions.listChats(request.serverId) };
       if (request.type === 'setAgentMcpServerChats') {
         const chats = await agentExtensions.replaceChats(request.serverId, request.chats, OPERATOR_ACTOR);
@@ -49,6 +55,7 @@ export async function handleAgentConfigRequest(request: AgentConfigRequest, deps
       if (request.type === 'saveAgentMcpServer') { const server = await agentExtensions.save(request.server); agentService().noteAgentPolicyChanged(); return { type: request.type, requestId, ok: true, server }; }
       if (request.type === 'deleteAgentMcpServer') { await agentExtensions.delete(request.serverId); agentService().noteAgentPolicyChanged(); return { type: request.type, requestId, ok: true }; }
       if (request.type === 'setAgentMcpServerEnabled') { const server = await agentExtensions.setEnabled(request.serverId, request.enabled); agentService().noteAgentPolicyChanged(); return { type: request.type, requestId, ok: true, server }; }
+      if (request.type === 'confirmAgentMcpServer') { const server = await agentExtensions.confirm(request.serverId, OPERATOR_ACTOR); agentService().noteAgentPolicyChanged(); return { type: request.type, requestId, ok: true, server }; }
       if (request.type === 'setAgentExtensionTools') { const tools = await agentExtensions.setTools(request.tools); agentService().noteAgentPolicyChanged(); return { type: request.type, requestId, ok: true, tools }; }
       if (request.type === 'listAgentMcpImportCandidates') return { type: request.type, requestId, ok: true, listing: await agentExtensions.listImportCandidates() };
       const result = await agentExtensions.importSelected(request.items);

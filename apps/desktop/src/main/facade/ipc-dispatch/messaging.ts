@@ -44,7 +44,7 @@ export interface MessagingDispatchDeps {
   attachmentService: () => Pick<AttachmentService, 'storeSentMedia'>;
   supervisor: Pick<AccountSupervisor, 'runLifecycle'>;
   accounts: Pick<AccountRepository, 'getAccount'>;
-  messages: Pick<MessageRepository, 'getContactRelation' | 'getChatCanAddMemberAsFriend' | 'getMessage' | 'recordManualUnsend'>;
+  messages: Pick<MessageRepository, 'getContactRelation' | 'getChatCanAddMemberAsFriend' | 'getMessage' | 'recordManualUnsend' | 'getAgentSendTarget'>;
   settings: Pick<SettingsRepository, 'setLineAddFriendBasis' | 'getLineAddFriendBasis'>;
   /** The holder of the runtime settings. Only the write that the handler uses. */
   runtimeSettings: { set(key: 'addFriendBasisEnabled', value: boolean): void };
@@ -70,6 +70,22 @@ export interface MessagingDispatchDeps {
   failure: (requestId: string, code: string, message: string, retryable?: boolean, serverErrorCode?: LineServerErrorCode) => IpcResult;
 }
 
+const USER_MID_PATTERN = /^u[0-9a-f]{32}$/;
+/** The codes that a refused manual send target returns as the IPC error code (the renderer has text for both). */
+const TARGET_REFUSAL_CODES: ReadonlySet<string> = new Set(['not_friend', 'send_target_invalid']);
+
+/**
+ * A manual send goes only to a chat that has a conversation row, or to a direct user MID that is a friend of the account.
+ * A direct user MID that is neither gets `not_friend`; every other target without a row gets `send_target_invalid`.
+ */
+async function manualTargetRefusal(messages: Pick<MessageRepository, 'getAgentSendTarget'>,
+  key: { accountId: string; chatType: string; chatId: string }): Promise<{ code: string; message: string } | null> {
+  if (await messages.getAgentSendTarget(key.accountId, key.chatType, key.chatId)) return null;
+  return key.chatType === 'direct' && USER_MID_PATTERN.test(key.chatId)
+    ? { code: 'not_friend', message: 'This user is not a friend of the account, so the message was not sent.' }
+    : { code: 'send_target_invalid', message: 'This chat does not exist, so the message was not sent.' };
+}
+
 /** Serve one messaging request. An error goes to the caller, which maps it. */
 export async function handleMessagingRequest(request: MessagingRequest, deps: MessagingDispatchDeps): Promise<IpcResult> {
   const { signal, publishSnapshot, lineService, attachmentService, supervisor, accounts, messages, settings, runtimeSettings,
@@ -91,6 +107,9 @@ export async function handleMessagingRequest(request: MessagingRequest, deps: Me
       if (!lineService().isAuthenticatedReady(binding)) {
         return { code: 'ACCOUNT_NOT_READY', message: 'LINE account has not completed native login and connection readiness.' };
       }
+      // The target must have a conversation row or be a friend (a direct user MID). Nothing is queued otherwise.
+      const refusal = await manualTargetRefusal(messages, request);
+      if (refusal) return refusal;
       // Queue the send while lifecycle transitions are serialized, then
       // await its physical outcome after releasing the lifecycle lane.
       sendResult = options.workers.sendManual({ type: 'sendText', ...binding, accountId: request.accountId,
@@ -99,7 +118,7 @@ export async function handleMessagingRequest(request: MessagingRequest, deps: Me
         ...(request.mentions?.length ? { mentions: request.mentions } : {}) });
       return null;
     });
-    if (admissionFailure) return failure(request.requestId, 'LINE_SEND_NOT_STARTED', admissionFailure.message);
+    if (admissionFailure) return failure(request.requestId, TARGET_REFUSAL_CODES.has(admissionFailure.code) ? admissionFailure.code : 'LINE_SEND_NOT_STARTED', admissionFailure.message);
     if (!sendResult) return failure(request.requestId, 'LINE_SEND_NOT_STARTED', 'LINE account is not ready for manual sending.');
     const result = await sendResult;
     if (result.status === 'sent') return accepted(request.requestId);
@@ -279,6 +298,8 @@ export async function handleMessagingRequest(request: MessagingRequest, deps: Me
         return { failure: { code: 'ACCOUNT_NOT_ACTIVE', message: 'LINE worker is not ready for manual sending.' } };
       }
       if (!lineService().isAuthenticatedReady(current)) return { failure: { code: 'ACCOUNT_NOT_READY', message: 'LINE account has not completed native login and connection readiness.' } };
+      const refusal = await manualTargetRefusal(messages, request);
+      if (refusal) return { failure: refusal };
       if (request.files.length > 0 && !options.workers.sendMedia) return { failure: { code: 'LINE_MEDIA_UNAVAILABLE', message: 'LINE media sending is unavailable.' } };
       return { binding: current, chatType: request.chatType };
     });

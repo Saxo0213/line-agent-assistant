@@ -1,8 +1,9 @@
 import {
-  AgentExtensionsError, AgentExtensionsRepository, type SecretCodec,
+  AgentExtensionsError, AgentExtensionsRepository, type DeletedOAuthServer, type SecretCodec,
 } from '@line-agent/database';
+import type { McpOAuthService } from './mcp-oauth.js';
 import type {
-  AgentExtensionScope, AgentExtensionTools, AgentExtensionsState, AgentMcpImportCandidate, AgentMcpImportListing, AgentMcpImportResult, AgentMcpServerChat, AgentMcpServerInput,
+  AgentMcpLoginResult, AgentExtensionScope, AgentExtensionTools, AgentExtensionsState, AgentMcpImportCandidate, AgentMcpImportListing, AgentMcpImportResult, AgentMcpServerChat, AgentMcpServerInput,
   AgentMcpServerSummary, AgentRunExtensions,
 } from '@line-agent/contracts';
 import { readImportSources, type AgentExtensionImportLocations, type ImportEntry } from './agent-extension-import.js';
@@ -16,12 +17,20 @@ export class BackendSecretCodec implements SecretCodec {
 }
 
 export class AgentExtensionsServiceError extends Error {
-  constructor(public readonly code: 'NAME_TAKEN' | 'NOT_FOUND' | 'LIMIT' | 'INVALID', message: string) { super(message); this.name = 'AgentExtensionsServiceError'; }
+  constructor(public readonly code: 'NAME_TAKEN' | 'NOT_FOUND' | 'LIMIT' | 'INVALID' | 'AWAITING_CONFIRMATION' | 'CONFLICT', message: string) { super(message); this.name = 'AgentExtensionsServiceError'; }
 }
 
 /** Main-side owner of the extra Agent tools: stored servers, built-in tool additions, local imports and the per-run resolution. */
 export class AgentExtensionsService {
-  constructor(private readonly repository: AgentExtensionsRepository, private readonly locations: () => AgentExtensionImportLocations) {}
+  /** `oauth` is the OAuth client of Main; without it an `oauth` server never loads and its delete revokes nothing. */
+  constructor(private readonly repository: AgentExtensionsRepository, private readonly locations: () => AgentExtensionImportLocations,
+    private readonly oauth?: McpOAuthService) {}
+
+  /** The 「登入」 button of an `oauth` server. Returns when the flow ends. */
+  login(id: string): Promise<AgentMcpLoginResult> {
+    if (!this.oauth) return Promise.resolve({ outcome: 'error', code: 'not_found' });
+    return this.oauth.login(id);
+  }
 
   async state(): Promise<AgentExtensionsState> {
     return { servers: await this.repository.list(), tools: await this.repository.getTools() };
@@ -36,8 +45,19 @@ export class AgentExtensionsService {
   }
 
   save(input: AgentMcpServerInput): Promise<AgentMcpServerSummary> { return this.guard(() => this.repository.save(input)); }
-  delete(id: string): Promise<void> { return this.guard(() => this.repository.delete(id)); }
+  /** Deletes the server. The refresh token of an `oauth` server is revoked in the background (best effort; the delete never waits for it). */
+  delete(id: string): Promise<void> { return this.guard(() => this.repository.delete(id, (deleted) => { void this.oauth?.revoke(deleted); })); }
+  /** The callback of `AgentExtensionsRepository.deleteByName` that revokes the refresh token of a deleted `oauth` server. */
+  readonly revokeDeleted = (deleted: DeletedOAuthServer): void => { void this.oauth?.revoke(deleted); };
   setEnabled(id: string, enabled: boolean): Promise<AgentMcpServerSummary> { return this.guard(() => this.repository.setEnabled(id, enabled)); }
+  /** The Settings 「確認」 button: confirms a server that the Agent saved (`awaiting_confirmation = false`, `enabled = true`). A server with a key to fill is refused with INVALID. */
+  async confirm(id: string, actor: string): Promise<AgentMcpServerSummary> {
+    const result = await this.guard(() => this.repository.confirm({ id }, actor));
+    if (result.outcome === 'confirmed') return result.server;
+    if (result.outcome === 'not_found') throw new AgentExtensionsServiceError('NOT_FOUND', 'The MCP server no longer exists.');
+    throw new AgentExtensionsServiceError('INVALID', result.outcome === 'needs_secrets' ? 'Some keys have no value yet.'
+      : result.outcome === 'needs_login' ? 'The MCP server needs a login first.' : 'The MCP server is not waiting for confirmation.');
+  }
   setTools(tools: AgentExtensionTools): Promise<AgentExtensionTools> { return this.repository.setTools(tools); }
   /** The chats that one server is bound to, with display names. */
   listChats(serverId: string): Promise<AgentMcpServerChat[]> { return this.guard(() => this.repository.listChats(serverId)); }
@@ -132,5 +152,8 @@ export class AgentExtensionsService {
   clearChat(key: { accountId: string; chatType: string; chatId: string }, actor: string) { return this.repository.clearChat(key, actor); }
 
   /** Decrypted extras for one eligible run; null when there is nothing to add. */
-  resolveForRun(scope: AgentExtensionScope = { kind: 'all' }): Promise<AgentRunExtensions | null> { return this.repository.resolveForRun(scope); }
+  resolveForRun(scope: AgentExtensionScope = { kind: 'all' }): Promise<AgentRunExtensions | null> {
+    const oauth = this.oauth;
+    return this.repository.resolveForRun(scope, oauth ? (server) => oauth.accessTokenFor(server) : undefined);
+  }
 }

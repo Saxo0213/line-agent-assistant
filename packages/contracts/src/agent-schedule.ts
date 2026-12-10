@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { AgentProviderSchema } from './agent.js';
+import { AgentProviderSchema, type AgentProvider } from './agent.js';
 import { ChatTypeSchema } from './account.js';
 
 /** Scheduled Agent triggers (docs/architecture/agent-schedules.md). Time math is in-house: no cron dependency. */
@@ -12,6 +12,12 @@ export const AGENT_SCHEDULE_INTERVAL_MAX_MINUTES = 10_080;
 export const AGENT_SCHEDULE_RUNS_MAX_LIMIT = 50;
 /** A run may start a random 0..N minutes after its nominal time (never before it). */
 export const AGENT_SCHEDULE_JITTER_MAX_MINUTES = 5;
+/** Most enabled schedules that keep a resident provider process. */
+export const AGENT_SCHEDULE_MAX_RESIDENT = 5;
+/** A resident schedule starts a new process when the process age reaches this many hours (1..168, default 24). */
+export const AGENT_SCHEDULE_RESIDENT_RESTART_MIN_HOURS = 1;
+export const AGENT_SCHEDULE_RESIDENT_RESTART_MAX_HOURS = 168;
+export const AGENT_SCHEDULE_RESIDENT_RESTART_DEFAULT_HOURS = 24;
 /** Prefix of the job `source_request_id` created by a schedule: `schedule:<scheduleId>:<scheduledFor ISO>`. */
 export const AGENT_SCHEDULE_REQUEST_PREFIX = 'schedule:';
 /** Prefix of a scheduled job's prompt. */
@@ -336,6 +342,25 @@ export type AgentScheduleExecution = 'program' | 'agent';
 export function scheduleExecutionKind(task: Pick<AgentScheduleTask, 'type'>): AgentScheduleExecution {
   return task.type === 'message' || task.type === 'new_messages' || task.type === 'message_forward' ? 'program' : 'agent';
 }
+/**
+ * True when a schedule can be resident: provider claude or agy, a task that can start an LLM (every Agent task, or a new_messages task with a rule
+ * that says llm), and a recurrence that is not `once`. A message_forward task is never resident.
+ */
+export function scheduleResidentEligible(shape: { provider: AgentProvider; task: AgentScheduleTask; recurrence: Pick<AgentScheduleRecurrence, 'kind'> }): boolean {
+  return (shape.provider === 'claude' || shape.provider === 'agy') && shape.task.type !== 'message_forward' && scheduleMayUseLlm(shape.task) && shape.recurrence.kind !== 'once';
+}
+/**
+ * An update patch that does not name `resident` and makes a resident schedule not eligible (provider, task or recurrence changed) also clears the option.
+ * A patch that names `resident: true` for such a schedule is not changed, so the shape rules reject it.
+ */
+export function clearIneligibleResident<T extends { provider?: AgentProvider | undefined; task?: AgentScheduleTask | undefined; recurrence?: AgentScheduleRecurrence | undefined; resident?: boolean | undefined; residentRestartHours?: number | undefined }>(
+  current: { provider: AgentProvider; task: AgentScheduleTask; recurrence: AgentScheduleRecurrence; resident: boolean }, patch: T): T {
+  if (!current.resident || patch.resident !== undefined) return patch;
+  const merged = { provider: patch.provider ?? current.provider, task: patch.task ?? current.task, recurrence: patch.recurrence ?? current.recurrence };
+  if (scheduleResidentEligible(merged)) return patch;
+  const { residentRestartHours: _hours, ...rest } = patch;
+  return { ...rest, resident: false } as T;
+}
 /** True when a run of the task can start an LLM: every Agent task, and a new_messages task with a rule that says llm. */
 export function scheduleMayUseLlm(task: AgentScheduleTask): boolean {
   if (task.type === 'message_forward') return task.match.mode === 'image_text' && task.match.verifyUnclear;
@@ -364,9 +389,20 @@ export type AgentScheduleDelivery = z.infer<typeof AgentScheduleDeliverySchema>;
 /** Cross-field rules shared by create, update (on the merged result) and the MCP tools. Returns an error message or null. */
 export function agentScheduleShapeError(shape: {
   prompt: string; targets: readonly AgentScheduleTarget[]; task: AgentScheduleTask; delivery?: AgentScheduleDelivery | undefined; recurrence?: AgentScheduleRecurrence | undefined;
+  /** The resident option. An absent provider is not checked (a patch without a provider is checked on the merged shape). */
+  provider?: AgentProvider | undefined; resident?: boolean | undefined; residentRestartHours?: number | null | undefined;
 }): string | null {
   const keys = new Set(shape.targets.map(scheduleTargetKey));
   if (keys.size !== shape.targets.length) return 'Targets must be unique';
+  if (shape.resident === true) {
+    if (shape.provider !== undefined && shape.provider !== 'claude' && shape.provider !== 'agy') return 'A resident schedule needs the Claude or AGY provider';
+    if (shape.task.type === 'message_forward' || !scheduleMayUseLlm(shape.task)) return 'Only a schedule that can start an Agent can be resident';
+    if (shape.recurrence?.kind === 'once') return 'A one-time schedule cannot be resident';
+    const hours = shape.residentRestartHours;
+    if (hours != null && (!Number.isInteger(hours) || hours < AGENT_SCHEDULE_RESIDENT_RESTART_MIN_HOURS || hours > AGENT_SCHEDULE_RESIDENT_RESTART_MAX_HOURS)) {
+      return `Restart hours must be ${AGENT_SCHEDULE_RESIDENT_RESTART_MIN_HOURS} to ${AGENT_SCHEDULE_RESIDENT_RESTART_MAX_HOURS}`;
+    }
+  } else if (shape.residentRestartHours != null) return 'Restart hours need a resident schedule';
   if (shape.recurrence && (shape.recurrence.kind === 'message') !== (shape.task.type === 'message_forward')) return 'Message event recurrence is only valid for message forwarding';
   if (shape.task.type === 'message_forward') {
     // Empty targets mean all readable chats of the Agent and Primary Admin accounts.
@@ -399,9 +435,11 @@ const shapeRefine = (shape: {
   prompt?: string | undefined; targets?: readonly AgentScheduleTarget[] | undefined; task?: AgentScheduleTask | undefined;
   delivery?: AgentScheduleDelivery | undefined;
   recurrence?: AgentScheduleRecurrence | undefined;
+  provider?: AgentProvider | undefined; resident?: boolean | undefined; residentRestartHours?: number | null | undefined;
 }, ctx: z.RefinementCtx) => {
   const message = agentScheduleShapeError({ prompt: shape.prompt ?? '', targets: shape.targets ?? [], task: shape.task ?? { type: 'custom' },
-    delivery: shape.delivery ?? { mode: 'primary_admin' }, recurrence: shape.recurrence });
+    delivery: shape.delivery ?? { mode: 'primary_admin' }, recurrence: shape.recurrence,
+    provider: shape.provider, resident: shape.resident, residentRestartHours: shape.residentRestartHours });
   if (message) ctx.addIssue({ code: 'custom', message });
 };
 
@@ -417,6 +455,10 @@ export const AgentScheduleSchema = z.strictObject({
   window: AgentScheduleWindowSchema,
   delivery: AgentScheduleDeliverySchema,
   jitterMinutes: z.number().int().min(0).max(AGENT_SCHEDULE_JITTER_MAX_MINUTES),
+  /** True: the runs share one resident provider process. Only an Agent schedule with provider claude or agy. */
+  resident: z.boolean(),
+  /** Process age in hours at which the next run starts a new process; null when the schedule is not resident. */
+  residentRestartHours: z.number().int().min(AGENT_SCHEDULE_RESIDENT_RESTART_MIN_HOURS).max(AGENT_SCHEDULE_RESIDENT_RESTART_MAX_HOURS).nullable(),
   enabled: z.boolean(),
   /** Derived from the task (scheduleExecutionKind / scheduleMayUseLlm); never stored. */
   execution: z.enum(['program', 'agent']),
@@ -461,6 +503,9 @@ const scheduleFields = {
   /** Random delay of 0..5 minutes after each nominal time; 0 = none. */
   jitterMinutes: z.number().int().min(0).max(AGENT_SCHEDULE_JITTER_MAX_MINUTES),
   enabled: z.boolean(),
+  /** Resident process option. The UI sets it; the MCP tools never do. */
+  resident: z.boolean(),
+  residentRestartHours: z.number().int().min(AGENT_SCHEDULE_RESIDENT_RESTART_MIN_HOURS).max(AGENT_SCHEDULE_RESIDENT_RESTART_MAX_HOURS),
 };
 export const AgentScheduleCreateInputSchema = z.strictObject({
   title: scheduleFields.title,
@@ -474,6 +519,10 @@ export const AgentScheduleCreateInputSchema = z.strictObject({
   delivery: scheduleFields.delivery.default({ mode: 'primary_admin' }),
   jitterMinutes: scheduleFields.jitterMinutes.default(0),
   enabled: scheduleFields.enabled.default(true),
+  /** Absent = not resident. */
+  resident: scheduleFields.resident.optional(),
+  /** Default 24 when the schedule is resident and the field is absent (applied by the schedule repository). */
+  residentRestartHours: scheduleFields.residentRestartHours.optional(),
 }).superRefine(shapeRefine);
 export type AgentScheduleCreateInput = z.infer<typeof AgentScheduleCreateInputSchema>;
 export const AgentScheduleUpdatePatchSchema = z.strictObject({
@@ -488,6 +537,8 @@ export const AgentScheduleUpdatePatchSchema = z.strictObject({
   delivery: scheduleFields.delivery.optional(),
   jitterMinutes: scheduleFields.jitterMinutes.optional(),
   enabled: scheduleFields.enabled.optional(),
+  resident: scheduleFields.resident.optional(),
+  residentRestartHours: scheduleFields.residentRestartHours.optional(),
 }).refine((patch) => Object.keys(patch).length > 0, 'At least one field is required');
 export type AgentScheduleUpdatePatch = z.infer<typeof AgentScheduleUpdatePatchSchema>;
 

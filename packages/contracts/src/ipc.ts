@@ -7,7 +7,7 @@ import { AgentAttachmentSummarySchema, AgentAttachmentUploadsSchema, AgentCliPro
 import { AgentStatusIconsSchema } from './agent-status-icons.js';
 import { AgentPersonaSchema } from './agent-persona.js';
 import { AccountSourceIdSchema, AccountSourceLabelSchema, AgentAccountSourceSchema, AgentAccountSourceUsageSchema } from './agent-account-sources.js';
-import { AGENT_MCP_MAX_CHATS_PER_SERVER, AgentExtensionToolsSchema, AgentExtensionsStateSchema, AgentMcpImportListingSchema, AgentMcpImportResultSchema, AgentMcpImportSelectionSchema, AgentMcpServerChatSchema, AgentMcpServerInputSchema, AgentMcpServerSummarySchema } from './agent-extensions.js';
+import { AGENT_MCP_MAX_CHATS_PER_SERVER, AgentExtensionToolsSchema, AgentExtensionsStateSchema, AgentMcpImportListingSchema, AgentMcpImportResultSchema, AgentMcpImportSelectionSchema, AgentMcpLoginResultSchema, AgentMcpServerChatSchema, AgentMcpServerInputSchema, AgentMcpServerSummarySchema } from './agent-extensions.js';
 import { AgentScheduleCreateInputSchema, AgentScheduleListRunsInputSchema, AgentScheduleListTargetsInputSchema, AgentSchedulePreviewNewMessagesInputSchema, AgentSchedulePreviewNewMessagesOutputSchema, AgentScheduleRunSchema, AgentScheduleSchema, AgentScheduleTargetOptionSchema, AgentScheduleUpdatePatchSchema } from './agent-schedule.js';
 import { AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MAX, AGENT_STATUS_ROTATION_INTERVAL_SECONDS_MIN } from './agent-status-rotation.js';
 import { DownloadBridgeIntervalsSchema } from './download-bridge-intervals.js';
@@ -323,11 +323,13 @@ export const IpcRequestSchema = z.discriminatedUnion('type', [
   RequestIdSchema.extend({ type: z.literal('saveAgentMcpServer'), server: AgentMcpServerInputSchema }),
   RequestIdSchema.extend({ type: z.literal('deleteAgentMcpServer'), serverId: z.uuid() }),
   RequestIdSchema.extend({ type: z.literal('setAgentMcpServerEnabled'), serverId: z.uuid(), enabled: z.boolean() }),
+  RequestIdSchema.extend({ type: z.literal('confirmAgentMcpServer'), serverId: z.uuid() }),
   RequestIdSchema.extend({ type: z.literal('setAgentExtensionTools'), tools: AgentExtensionToolsSchema }),
   RequestIdSchema.extend({ type: z.literal('listAgentMcpImportCandidates') }),
   RequestIdSchema.extend({ type: z.literal('importAgentMcpServers'), items: z.array(AgentMcpImportSelectionSchema).min(1).max(64) }),
   RequestIdSchema.extend({ type: z.literal('listAgentMcpServerChats'), serverId: z.uuid() }),
   RequestIdSchema.extend({ type: z.literal('setAgentMcpServerChats'), serverId: z.uuid(), chats: z.array(AgentMcpServerChatSchema).max(AGENT_MCP_MAX_CHATS_PER_SERVER) }),
+  RequestIdSchema.extend({ type: z.literal('loginAgentMcpServer'), serverId: z.uuid() }),
   // Chat work notes (the 筆記 window of the chat header). A save writes a new version with the author `admin`; a restore saves an old text.
   RequestIdSchema.merge(ChatNotesChatSchema).extend({ type: z.literal('getChatWorkNotes') }),
   RequestIdSchema.merge(ChatNotesChatSchema).extend({ type: z.literal('getChatWorkNoteVersion'), version: z.number().int().positive() }),
@@ -736,11 +738,13 @@ export const IpcResultSchema = z.union([
     z.strictObject({ type: z.literal('saveAgentMcpServer'), requestId: IdSchema, ok: z.literal(true), server: AgentMcpServerSummarySchema }),
     z.strictObject({ type: z.literal('deleteAgentMcpServer'), requestId: IdSchema, ok: z.literal(true) }),
     z.strictObject({ type: z.literal('setAgentMcpServerEnabled'), requestId: IdSchema, ok: z.literal(true), server: AgentMcpServerSummarySchema }),
+    z.strictObject({ type: z.literal('confirmAgentMcpServer'), requestId: IdSchema, ok: z.literal(true), server: AgentMcpServerSummarySchema }),
     z.strictObject({ type: z.literal('setAgentExtensionTools'), requestId: IdSchema, ok: z.literal(true), tools: AgentExtensionToolsSchema }),
     z.strictObject({ type: z.literal('listAgentMcpImportCandidates'), requestId: IdSchema, ok: z.literal(true), listing: AgentMcpImportListingSchema }),
     z.strictObject({ type: z.literal('importAgentMcpServers'), requestId: IdSchema, ok: z.literal(true), result: AgentMcpImportResultSchema }),
     z.strictObject({ type: z.literal('listAgentMcpServerChats'), requestId: IdSchema, ok: z.literal(true), chats: z.array(AgentMcpServerChatSchema).max(AGENT_MCP_MAX_CHATS_PER_SERVER) }),
     z.strictObject({ type: z.literal('setAgentMcpServerChats'), requestId: IdSchema, ok: z.literal(true), chats: z.array(AgentMcpServerChatSchema).max(AGENT_MCP_MAX_CHATS_PER_SERVER) }),
+    z.strictObject({ type: z.literal('loginAgentMcpServer'), requestId: IdSchema, ok: z.literal(true), login: AgentMcpLoginResultSchema }),
     z.strictObject({ type: z.literal('getChatWorkNotes'), requestId: IdSchema, ok: z.literal(true), view: ChatNotesViewSchema }),
     z.strictObject({ type: z.literal('getChatWorkNoteVersion'), requestId: IdSchema, ok: z.literal(true), version: ChatNotesVersionTextSchema }),
     z.strictObject({ type: z.literal('saveChatWorkNote'), requestId: IdSchema, ok: z.literal(true), result: ChatNotesSaveResultSchema }),

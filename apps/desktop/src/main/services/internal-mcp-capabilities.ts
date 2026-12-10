@@ -1,7 +1,10 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
 export const INTERNAL_MCP_TOKEN_PREFIX = 'li_job_';
-export const MAX_INTERNAL_MCP_CAPABILITIES = 8;
+/** Most capability slots: 4 one-shot jobs (2 main, 1 task, 1 non-resident schedule), 5 chat residents, and 5 resident schedules (AGENT_SCHEDULE_MAX_RESIDENT). */
+export const MAX_INTERNAL_MCP_CAPABILITIES = 14;
+/** Slots that are not for chat residents: 4 one-shot jobs and 5 resident schedules. */
+export const INTERNAL_MCP_NON_CHAT_SLOTS = 9;
 
 export function isInternalMcpToken(value: string | null): value is string {
   return value !== null && /^li_job_[A-Za-z0-9_-]{43}$/.test(value);

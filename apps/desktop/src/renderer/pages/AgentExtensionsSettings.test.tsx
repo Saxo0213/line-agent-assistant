@@ -10,8 +10,8 @@ import { AgentExtensionsSettings, buildServerInput, validateServerForm } from '.
 
 afterEach(cleanup);
 
-const files: AgentMcpServerSummary = { id: '8f1b6f5e-6b0a-4c3a-9d49-2c2f5c9f9f10', name: 'files', transport: 'stdio', command: 'node', args: ['server.js'], env: { API_KEY: '********' }, headers: {}, enabled: true, source: 'claude-code', providers: ['claude', 'codex'] };
-const remote: AgentMcpServerSummary = { id: '9a1b6f5e-6b0a-4c3a-9d49-2c2f5c9f9f11', name: 'remote', transport: 'http', args: [], env: {}, url: 'https://example.com/mcp', headers: { Authorization: '********' }, enabled: false, source: 'manual', providers: ['claude'] };
+const files: AgentMcpServerSummary = { id: '8f1b6f5e-6b0a-4c3a-9d49-2c2f5c9f9f10', name: 'files', transport: 'stdio', command: 'node', args: ['server.js'], env: { API_KEY: '********' }, headers: {}, auth: 'headers', enabled: true, source: 'claude-code', providers: ['claude', 'codex'], awaitingConfirmation: false, keysToFill: [] };
+const remote: AgentMcpServerSummary = { id: '9a1b6f5e-6b0a-4c3a-9d49-2c2f5c9f9f11', name: 'remote', transport: 'http', args: [], env: {}, url: 'https://example.com/mcp', headers: { Authorization: '********' }, auth: 'headers', enabled: false, source: 'manual', providers: ['claude'], awaitingConfirmation: false, keysToFill: [] };
 const off = { webSearch: false, webFetch: false, bash: false, fileRead: false, fileWrite: false };
 
 const ok = (type: string, extra: object = {}) => ({ type, requestId: 'r', ok: true, ...extra });
@@ -85,7 +85,7 @@ describe('AgentExtensionsSettings', () => {
     fireEvent.change(within(dialog).getByLabelText('值', { selector: 'input[name="env-value-0"]' }), { target: { value: 'sk-1' } });
     fireEvent.click(within(dialog).getByRole('button', { name: '儲存' }));
     await waitFor(() => expect(api.saveAgentMcpServer).toHaveBeenCalledWith({
-      name: 'notes', transport: 'stdio', enabled: true, providers: ['claude', 'codex'], args: ['a.js', '--x'], env: { API_KEY: 'sk-1' }, headers: {}, command: 'node' }));
+      name: 'notes', transport: 'stdio', enabled: true, providers: ['claude', 'codex'], args: ['a.js', '--x'], env: { API_KEY: 'sk-1' }, headers: {}, auth: 'headers', command: 'node' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 
@@ -252,8 +252,8 @@ describe('extension copy and form helpers', () => {
   });
   it('builds the input without secrets for unchanged keys and drops the other transport fields', () => {
     const form = { name: ' a ', transport: 'http' as const, providers: { claude: true, codex: false }, command: 'node', args: 'x', env: [{ key: 'K', value: 'v', stored: false }],
-      url: ' https://e.example ', headers: [{ key: 'Authorization', value: '', stored: true }], enabled: true };
-    expect(buildServerInput(form, 'id-1')).toEqual({ id: 'id-1', name: 'a', transport: 'http', enabled: true, providers: ['claude'], args: [], env: {}, headers: { Authorization: '' }, url: 'https://e.example' });
+      url: ' https://e.example ', headers: [{ key: 'Authorization', value: '', stored: true }], enabled: true, auth: 'headers' as const };
+    expect(buildServerInput(form, 'id-1')).toEqual({ id: 'id-1', name: 'a', transport: 'http', enabled: true, providers: ['claude'], args: [], env: {}, headers: { Authorization: '' }, auth: 'headers', url: 'https://e.example' });
     expect(validateServerForm(form)).toMatchObject({ env: {}, headers: {} });
     expect(validateServerForm({ ...form, headers: [{ key: 'A', value: '1', stored: false }, { key: 'a', value: '2', stored: false }] }).headers[1]?.key).toBe('errKeyDuplicate');
   });

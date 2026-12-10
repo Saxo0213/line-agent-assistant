@@ -20,7 +20,7 @@ import { decideSelfHeal, emptyReplyFailure, isBlankCompletion, markAfterSelfHeal
 import { formatAskerLine, formatIdentityBlock, withAgentRoomHistoryHint, withIdentityBlock, withMcpSkill, withOutputChannel, type JobIdentityView } from './mcp-skill.js';
 import { buildTranscript, withTranscriptPreamble } from './agent-transcript.js';
 import { agentUpgradeNoticeText, type AgentUpgradeNotice } from './agent-upgrade-notice.js';
-import { buildResidentPrompt, parseResidentKey, residentIdentity, residentKey, type ResidentIdentity, type ResidentProvider } from './agent-resident.js';
+import { buildResidentPrompt, parseResidentKey, parseScheduleResidentKey, residentIdentity, residentKey, scheduleResidentKey, type ResidentIdentity, type ResidentProvider } from './agent-resident.js';
 import { isScheduledRunRequestId } from './agent-schedule-service.js';
 import { REQUESTER_LINES, type AgentJobEnvironment, type AgentJobPlan } from './agent-job-environment.js';
 import { formatSpeakerBlock } from './speaker-block.js';
@@ -143,7 +143,7 @@ export interface AgentRunner {
   /** Subscribes to the idle reap of a resident process (Auto-Slim input). Returns the unsubscribe function. */
   onResidentReaped?(listener: (event: ResidentReaped) => void): (() => void) | void;
   /** The snapshots of the live resident processes whose key the predicate accepts (checkpoint_session reads the Turn count). */
-  residentInfos?(predicate: (key: string) => boolean): Array<{ key: string; turnsCompleted: number; currentJobId: string | undefined; openSubagents?: number }>;
+  residentInfos?(predicate: (key: string) => boolean): Array<{ key: string; turnsCompleted: number; currentJobId: string | undefined; openSubagents?: number; spawnedAt?: number }>;
   /** Sets the checkpoint flag of a live resident process (in memory). False when the process is not live. */
   armResidentCheckpoint?(key: string, nowMs: number): boolean;
   /** Subscribes to the result of a resident turn that no job started. The texts are ready to deliver. */
@@ -208,6 +208,11 @@ export interface AgentServiceResidentOptions {
   residentTurnTimeoutMs?: number;
   /** Stall time of one resident turn (no CLI output). 0 = off. Default 120 000 ms. */
   residentStallMs?: number;
+  /**
+   * The resident plan of a schedule job (request id `schedule:<id>:<scheduledFor ISO>`): the schedule id, the epoch of its process
+   * and the restart hours. Null when the schedule is not resident, is disabled or is gone. Without it every schedule job is a one-shot run.
+   */
+  scheduleResident?: { plan(sourceRequestId: string): Promise<{ scheduleId: string; epoch: number; restartHours: number } | null> };
   /**
    * The number of committed LINE sends of a job (decision D1: no self-heal after a LINE side effect).
    * Without it, or when it throws, a failed first attempt is final.
@@ -927,6 +932,43 @@ export class AgentService {
   /** Called when the execution policy or the extension (external MCP server) settings changed: every resident process is replaced at its next turn. */
   noteAgentPolicyChanged(): void {
     try { this.bridge.markResidentsStale?.(() => true); } catch { /* A resident that stays is replaced by the arguments hash check. */ }
+  }
+
+  /**
+   * Retires the resident processes of a schedule whose epoch is below `epoch` (the schedule changed, was disabled or deleted). An idle process
+   * closes now; a process that runs a job is marked stale and closes after its turn (the host reaps a stale pinned process when it is idle).
+   * It never stops a running job. The next run of the schedule uses the key of the new epoch, so it starts a new process.
+   */
+  retireScheduleResident(scheduleId: string, epoch: number): void {
+    try {
+      this.bridge.markResidentsStale?.((key) => {
+        const parsed = parseScheduleResidentKey(key);
+        return parsed !== null && parsed.scheduleId === scheduleId && parsed.epoch < epoch;
+      });
+    } catch (error) { this.reportFailure('execute', error); }
+  }
+
+  /** After a resident schedule run: closes (or marks stale) the process of the run when its schedule has another epoch now, is not resident, is disabled or is gone. */
+  private async retireOutdatedScheduleResident(sourceRequestId: string, run: { key: string; epoch: number }): Promise<void> {
+    try {
+      const port = this.residentOptions.scheduleResident;
+      if (!port) return;
+      const now = await port.plan(sourceRequestId);
+      if (now !== null && now.epoch === run.epoch) return;
+      this.bridge.markResidentsStale?.((candidate) => candidate === run.key);
+    } catch (error) { this.reportFailure('execute', error); }
+  }
+
+  /**
+   * Before a run of a resident schedule: when the live process of the key is as old as the restart time, it is marked stale. An idle process
+   * closes now; the next ensure of the key replaces a stale one. It never closes a process while its turn runs (the host marks a busy one only).
+   */
+  private restartAgedScheduleResident(key: string, restartHours: number): void {
+    try {
+      const info = this.bridge.residentInfos?.((candidate) => candidate === key)?.[0];
+      if (info?.spawnedAt === undefined || Date.now() - info.spawnedAt < restartHours * 3_600_000) return;
+      this.bridge.markResidentsStale?.((candidate) => candidate === key);
+    } catch (error) { this.reportFailure('execute', error); }
   }
 
   /**
@@ -1923,6 +1965,8 @@ export class AgentService {
       let foldWorkspace: string | null = null;
       // Set when quoted files were copied into the job directory; the directory is removed when the job ends.
       let replyFilesWorkspace: string | null = null;
+      /** The key, plan and epoch of a resident schedule run; set when the run starts on the resident process. */
+      let scheduleResident: { key: string; scheduleId: string; epoch: number; restartHours: number } | null = null;
       const source: AgentRunRequest['source'] = job.sourceType === 'line'
         ? { type: 'line', accountId: job.accountId, chatType: job.chatType, chatId: job.chatId, messageId: job.sourceMessageId! }
         : { type: job.sourceType, requestId: job.sourceRequestId! };
@@ -2170,10 +2214,20 @@ export class AgentService {
           if (current?.status === 'running') { const projection = await this.agents.cancelJobForKey(key, job.jobId); if (projection) this.publishLifecycle(projection); }
           continue;
         }
-        // Claude and AGY LINE and room jobs run on a resident process; schedule runs and Codex keep the one-shot path.
+        // Claude and AGY LINE and room jobs run on a resident process; Codex and a schedule that is not resident keep the one-shot path.
         // A resident AGY process is one `agy acp` process with an open ACP session (bridge: agy-resident.ts).
-        const resident = (job.provider === 'claude' || job.provider === 'agy') && !isolatedRun && sessionKey !== undefined
-          && typeof this.bridge.runResident === 'function';
+        // A run of a resident schedule shares the process of the key `schedule:<scheduleId>:<epoch>`: no agent_sessions row, no resume id.
+        // The plan is read again for each run, so a schedule that was disabled, edited or deleted after the job was queued runs one-shot.
+        let schedulePlan: { scheduleId: string; epoch: number; restartHours: number } | null = null;
+        if (job.sourceType === 'schedule' && (job.provider === 'claude' || job.provider === 'agy') && job.sourceRequestId
+          && this.residentOptions.scheduleResident && typeof this.bridge.runResident === 'function') {
+          try { schedulePlan = await this.residentOptions.scheduleResident.plan(job.sourceRequestId); }
+          catch (error) { this.reportFailure('prepare', error, job.jobId); }
+        }
+        const scheduleKey = schedulePlan ? scheduleResidentKey(schedulePlan.scheduleId, schedulePlan.epoch) : null;
+        scheduleResident = schedulePlan && scheduleKey ? { key: scheduleKey, ...schedulePlan } : null;
+        const resident = scheduleKey !== null || ((job.provider === 'claude' || job.provider === 'agy') && !isolatedRun && sessionKey !== undefined
+          && typeof this.bridge.runResident === 'function');
         let runRequest = request;
         // The 發問者 line of a LINE job : run request only.
         const requesterLine = job.sourceType === 'line' && plan.requester ? REQUESTER_LINES[plan.requester] : null;
@@ -2201,15 +2255,16 @@ export class AgentService {
         let adminDirectIdentity = false;
         // How a one-shot run wraps the text of the job (identity, skill, output channel). Without the MCP launch the text stays as it is.
         let wrapVisible: (text: string) => string = (text) => text;
-        if (resident && sessionKey) {
+        if (resident && (sessionKey || scheduleKey !== null)) {
           const mcpEndpoint = this.mcpLauncher?.endpoint?.() ?? null;
           const launcher = this.mcpLauncher;
           if (launcher && mcpEndpoint) {
             try {
               residentParts.skill = await launcher.skill();
               residentParts.mcp = true;
+              // A schedule job has no Agent room history (the schedule principal has none).
               residentParts.historyEligible = job.sourceType === 'ui'
-                || await (async () => this.agents.sharesAgentRoomHistory({ sourceType: job.sourceType, accountId: job.accountId, chatType: job.chatType, chatId: job.chatId }))().catch(() => false);
+                || job.sourceType !== 'schedule' && await (async () => this.agents.sharesAgentRoomHistory({ sourceType: job.sourceType, accountId: job.accountId, chatType: job.chatType, chatId: job.chatId }))().catch(() => false);
               residentParts.identity = await (async () => await this.agents.describeJobIdentity({
                 sourceType: job.sourceType, accountId: job.accountId, chatType: job.chatType, chatId: job.chatId, jobId: job.jobId }))().catch(() => null);
               adminDirectIdentity = residentParts.identity?.current?.isAdmin === true;
@@ -2220,13 +2275,19 @@ export class AgentService {
           residentParts.visiblePrompt = scheduleContext ? `${request.prompt}
 
 ${scheduleContext}` : request.prompt;
-          const turnKey = residentKey(residentIdentity(sessionKey), sessionGeneration, account.id, job.provider as ResidentProvider);
+          // A resident schedule run uses the key of its schedule and epoch. Before the run, a process as old as the restart time is marked stale:
+          // the ensure of the bridge then starts a new process (and so a new conversation). A running turn is never touched.
+          if (scheduleResident) this.restartAgedScheduleResident(scheduleResident.key, scheduleResident.restartHours);
+          const turnKey = scheduleResident ? scheduleResident.key
+            : residentKey(residentIdentity(sessionKey!), sessionGeneration, account.id, job.provider as ResidentProvider);
+          // Each job binds its own capability to the process token: the job id, the account scope of the job row (mcp_account_scope) and the approval
+          // binding are read per job. The approval key of a schedule job is unique to the job (no allowlist is shared between runs).
           const bindMcp = (fresh: boolean): { token: string } | 'rebound' | null => {
             if (!launcher || !mcpEndpoint) return fresh ? null : 'rebound';
             try {
               const approvalMode = toolApprovalMode(plan.tools);
               const approval = approvalMode !== 'none'
-                ? { sessionKey: approvalSessionKey(sessionKey, sessionGeneration), workspaceRoot: plan.workspacePath, mode: approvalMode } : null;
+                ? { sessionKey: approvalSessionKey(sessionKey ?? { schedule: job.jobId }, sessionGeneration), workspaceRoot: plan.workspacePath, mode: approvalMode } : null;
               const bound = launcher.bindResident?.({ residentKey: turnKey, fresh, jobId: job.jobId,
                 accountId: job.accountId, generation: job.generation, approval }) ?? null;
               if (bound === null) return null;
@@ -2234,8 +2295,10 @@ ${scheduleContext}` : request.prompt;
             } catch (error) { this.reportFailure('prepare', error, job.jobId); return null; }
           };
           residentTurn = { key: turnKey, mcpEndpoint, bindMcp,
-            timeoutMs: this.residentOptions.residentTurnTimeoutMs ?? RESIDENT_TURN_TIMEOUT_MS,
-            stallMs: this.residentOptions.residentStallMs ?? RESIDENT_STALL_MS };
+            // A resident schedule run keeps the time rules of a one-shot schedule run: the job time limit (maxExecutionMs) and no stall reset.
+            timeoutMs: scheduleResident ? this.maxExecutionMs : this.residentOptions.residentTurnTimeoutMs ?? RESIDENT_TURN_TIMEOUT_MS,
+            stallMs: scheduleResident ? 0 : this.residentOptions.residentStallMs ?? RESIDENT_STALL_MS,
+            ...(scheduleResident ? { pinned: true } : {}) };
           if (launcher) {
             const initial: AgentEvent = mcpEndpoint
               ? { type: 'mcp_status', status: 'configured', message: MCP_STATUS_MESSAGES.configured }
@@ -2392,10 +2455,11 @@ ${scheduleContext}` : request.prompt;
         if (!residentTurn) rebuildPrompt = (reply, freshMemorySection) => `${promptBeforeReply}${reply?.section ?? ''}${attachmentSectionOf(reply)}${oneShotTail}${freshMemorySection}`;
         if (residentTurn) {
           const residentSpeakerBlock = speakerBlockOf(residentParts.identity, residentParts.mcp);
-          const built = buildResidentPrompt({ sourceType: job.sourceType === 'ui' ? 'ui' : 'line', ...residentParts, requesterLine, speakerBlock: residentSpeakerBlock,
+          const promptSource = job.sourceType === 'ui' ? 'ui' : job.sourceType === 'schedule' ? 'schedule' : 'line';
+          const built = buildResidentPrompt({ sourceType: promptSource, ...residentParts, requesterLine, speakerBlock: residentSpeakerBlock,
             projectFolderSection, personaSection: residentPersonaSection, replySection: residentReplySection, attachmentSection: residentAttachmentSection,
             waitingSessionsSection: residentWaitingSessionsSection, chatNotesSection: residentChatNotesSection, memorySection });
-          rebuildPrompt = (reply, freshMemorySection) => buildResidentPrompt({ sourceType: job.sourceType === 'ui' ? 'ui' : 'line', ...residentParts, requesterLine, speakerBlock: residentSpeakerBlock,
+          rebuildPrompt = (reply, freshMemorySection) => buildResidentPrompt({ sourceType: promptSource, ...residentParts, requesterLine, speakerBlock: residentSpeakerBlock,
             projectFolderSection, personaSection: residentPersonaSection, replySection: reply?.section ?? '', attachmentSection: attachmentSectionOf(reply),
             waitingSessionsSection: residentWaitingSessionsSection, chatNotesSection: residentChatNotesSection, memorySection: freshMemorySection }).message;
           // CliTalkAgent prompt_user_with_session_context: a new process without a session to resume gets the recent turns in front of the message.
@@ -2403,7 +2467,8 @@ ${scheduleContext}` : request.prompt;
           let message = built.message;
           // A Turn job takes its earlier content from the earlier-Turns section of the Turn context, not from the transcript preamble.
           try {
-            if (job.turnId) { /* no preamble */ } else if (switchedFrom) {
+            // A resident schedule run has no earlier session: a new process starts a new conversation, so it gets no transcript either.
+            if (job.turnId || scheduleResident) { /* no preamble */ } else if (switchedFrom) {
               // A provider or source switch starts a new generation with nothing to resume: the turns of the previous generation come first.
               message = withTranscriptPreamble(message, buildTranscript(await this.agents.listTranscriptEvents({ jobId: job.jobId, generation: sessionGeneration, from: switchedFrom })));
             } else if (!request.resumeSessionId && !this.bridge.hasResident?.(residentTurn.key)) {
@@ -2438,7 +2503,8 @@ ${scheduleContext}` : request.prompt;
         }
         execution.fileAccess = { workspacePath: plan.workspacePath, fileRead: plan.tools.fileRead };
         // A resident job has its own turn timeout; this deadline is only a backstop above it.
-        execution.deadlineAt = Date.now() + (residentTurn ? 2 * residentTurn.timeoutMs + 60_000 : codexTimeoutMs !== undefined ? codexTimeoutMs + 60_000 : this.maxExecutionMs);
+        // A resident schedule run has the turn timeout maxExecutionMs, the same limit as a one-shot schedule run, so its backstop is 60 s above it.
+        execution.deadlineAt = Date.now() + (scheduleResident && residentTurn ? residentTurn.timeoutMs + 60_000 : residentTurn ? 2 * residentTurn.timeoutMs + 60_000 : codexTimeoutMs !== undefined ? codexTimeoutMs + 60_000 : this.maxExecutionMs);
         // The start of the job for the time limit of a segment job (maxExecutionMs). A REPLAN does not reset it.
         const jobStartedAt = Date.now();
         execution.nextHeartbeatAt = Date.now() + this.statusRotationIntervalMs;
@@ -2607,9 +2673,11 @@ ${scheduleContext}` : request.prompt;
           // then, and the text of the result is not sent. `cancelled`: the job ends as cancelled. `replanned`: the next generation runs.
           if (live?.generation && (event.type === 'interrupted' || event.type === 'completed') && await stopForInactiveGeneration()) break;
           // A blank final text is valid for a job that sent at least one answer with reply_item: the answers are the reply.
-          if (residentTurn && isBlankCompletion(event) && !(this.residentOptions.replyPlan?.sentTexts(job.jobId).length)) event = emptyReplyFailure();
+          // A resident schedule run keeps the rule of a one-shot schedule run: a blank final text is no failure (the work may be a tool call).
+          if (residentTurn && !scheduleResident && isBlankCompletion(event) && !(this.residentOptions.replyPlan?.sentTexts(job.jobId).length)) event = emptyReplyFailure();
           // A segment that was sent (or tried) already is a LINE side effect: the run is never replayed, so no segment is sent twice.
-          if (event.type === 'failed' && residentTurn && attempt === 1 && interim.tried === 0
+          // A resident schedule run has one attempt, as a one-shot schedule run has: a replay on a new process could repeat a send of the run.
+          if (event.type === 'failed' && residentTurn && !scheduleResident && attempt === 1 && interim.tried === 0
             && (await this.agents.getJob(job.jobId))?.status === 'running'
             && await this.shouldSelfHeal(job.jobId, event, execution.deadlineExceeded)) { heldFailure = event; break; }
           // CliTalkAgent should_retry_without_resume (decision D7): a Codex thread that is gone gets ONE more attempt without resume, under the D1 send rule.
@@ -2835,6 +2903,8 @@ ${scheduleContext}` : request.prompt;
         this.turnMessagesByJob.delete(job.jobId);
         // A protected job must leave the chat's rule files as it found them (restores and audits otherwise).
         await this.environment.finish?.(job.jobId).catch(() => undefined);
+        // A resident schedule run: when the schedule was edited, disabled or deleted during the run, its process closes now.
+        if (scheduleResident && job.sourceRequestId) await this.retireOutdatedScheduleResident(job.sourceRequestId, scheduleResident);
         const current = await this.agents.getJob(job.jobId).catch(() => null);
         // The one place where a task job ends its wake: completed is done, any other end is failed with the job status as the error.
         // A task job never queues a failover continuation (it has no session key), so no other job ends this wake for it.

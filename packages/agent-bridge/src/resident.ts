@@ -40,6 +40,8 @@ export interface ResidentInfo {
   toolCallsInFlight:number;currentJobId:string|undefined;
   /** The count of background sub-agents of this process that have not ended. */
   openSubagents:number;
+  /** True for an entry that the idle reap and the capacity limit skip (a resident schedule). A stale pinned entry is reaped like any idle entry. */
+  pinned:boolean;
 }
 export interface ResidentReaped {key:string;turnsCompleted:number;capturedSessionId:string|undefined;cwd:string|undefined;/** CLAUDE_CONFIG_DIR of the resident, when it had one. */claudeConfigDir?:string;
   /** The time (epoch ms) of the checkpoint request that the Agent made on this resident, when it made one. */checkpointRequested?:number}
@@ -96,6 +98,8 @@ interface Entry {
   stderrTail:Buffer;needsDrain:boolean;
   turn:TurnQueue|null;lock:Promise<void>;pending:number;
   closed:boolean;exited:boolean;
+  /** See ResidentInfo.pinned. Fixed when the process starts. */
+  pinned:boolean;
   /** True for a resident whose process the host does not read (AGY over ACP). The owner runs the turns (`beginExternalTurn`). */
   external:boolean;
   /** Relay signals (CliTalkAgent sink): see stream_json_host.rs StreamEntry. */
@@ -153,7 +157,7 @@ export class ResidentHost {
   setMaxResidents(maxResidents:number):void {
     const wanted=Number.isFinite(maxResidents)?Math.floor(maxResidents):this.hardMaxResidents;
     this.maxResidents=Math.min(this.hardMaxResidents,Math.max(1,wanted));
-    while(this.entries.size>this.maxResidents) {
+    while(this.unpinnedCount()>this.maxResidents) {
       const victim=this.oldestIdle(undefined);
       if(victim===undefined) return;
       this.close(victim,'idle',true);
@@ -272,13 +276,14 @@ export class ResidentHost {
    * An entry with another argsHash, or a stale entry, is killed and removed first.
    * Returns fresh=true when this call started a new process.
    */
-  ensure(key:string,argsHash:string,spawn:()=>RunningProcess,options:{cwd?:string;claudeConfigDir?:string;external?:boolean}={}):{fresh:boolean} {
+  ensure(key:string,argsHash:string,spawn:()=>RunningProcess,options:{cwd?:string;claudeConfigDir?:string;external?:boolean;pinned?:boolean}={}):{fresh:boolean} {
     const existing=this.entries.get(key);
     if(existing) {
       if(existing.argsHash===argsHash&&!existing.stale) return {fresh:false};
       this.close(existing,existing.stale?'stale':'replaced');
     }
-    this.makeRoom(key);
+    // A pinned entry takes no place of the capacity limit, so its spawn reaps no other entry.
+    if(options.pinned!==true) this.makeRoom(key);
     const child=spawn();
     const time=this.now();
     const entry:Entry={
@@ -286,7 +291,7 @@ export class ResidentHost {
       toolCallsInFlight:0,turnLocked:false,syncActive:false,currentJobId:undefined,lastJobId:undefined,subagents:new Map(),
       turnsCompleted:0,capturedSessionId:undefined,stale:false,
       stderrTail:Buffer.alloc(0),needsDrain:true,turn:null,lock:Promise.resolve(),pending:0,
-      closed:false,exited:false,external:options.external===true,
+      closed:false,exited:false,pinned:options.pinned===true,external:options.external===true,
       sawActivitySinceResult:false,originTaskNotification:false,resultSeq:0,relayQueue:[],relayHighWater:0,
       turnWritten:false,resultTaken:false,finalTaken:false,interruptRequested:false,steerPending:[],
     };
@@ -303,7 +308,7 @@ export class ResidentHost {
    * session). The host keeps the registry rules for it: key lock, idle reap, capacity, stale mark, reset, close listeners. It runs no turn
    * itself: the owner calls `beginExternalTurn` and `endExternalTurn`. When `process.exited` settles, the entry is removed with reason `ended`.
    */
-  ensureExternal(key:string,argsHash:string,spawn:()=>{cancel():Promise<void>;exited:Promise<unknown>},options:{cwd?:string}={}):{fresh:boolean} {
+  ensureExternal(key:string,argsHash:string,spawn:()=>{cancel():Promise<void>;exited:Promise<unknown>},options:{cwd?:string;pinned?:boolean}={}):{fresh:boolean} {
     return this.ensure(key,argsHash,()=>{
       const process=spawn();
       async function* nothing():AsyncGenerator<Uint8Array> {/* The host does not read this process. */}
@@ -352,10 +357,10 @@ export class ResidentHost {
    * If no entry can be reaped, the spawn still happens and the capacity listeners run.
    */
   private makeRoom(spawnKey:string):void {
-    while(this.entries.size>=this.maxResidents) {
+    while(this.unpinnedCount()>=this.maxResidents) {
       const victim=this.oldestIdle(spawnKey);
       if(victim===undefined) {
-        const event:ResidentCapacityExceeded={key:spawnKey,live:this.entries.size,max:this.maxResidents};
+        const event:ResidentCapacityExceeded={key:spawnKey,live:this.unpinnedCount(),max:this.maxResidents};
         for(const listener of [...this.capacityListeners]) {try {listener(event);} catch {/* Ignore. */}}
         return;
       }
@@ -363,11 +368,19 @@ export class ResidentHost {
     }
   }
 
-  /** The entry with the oldest lastActivity that is not busy. Skips the entry of skipKey. */
+  /** The live entries that count toward the capacity limit (a pinned entry does not). */
+  private unpinnedCount():number {
+    let count=0;
+    for(const entry of this.entries.values()) if(!entry.pinned) count++;
+    return count;
+  }
+
+  /** The entry with the oldest lastActivity that is not busy. Skips the entry of skipKey and a pinned entry (a stale pinned entry is not skipped). */
   private oldestIdle(skipKey:string|undefined):Entry|undefined {
     let victim:Entry|undefined;
     for(const entry of this.entries.values()) {
       if(entry.key===skipKey) continue;
+      if(entry.pinned&&!entry.stale) continue;
       if(entry.turnLocked||entry.pending>0||this.isKeyLocked(entry.key)) continue;
       // An entry with open sub-agents stays: closing it would end the sub-agents without a result.
       if(entry.subagents.size>0) continue;
@@ -557,7 +570,7 @@ export class ResidentHost {
     return {
       key:entry.key,argsHash:entry.argsHash,cwd:entry.cwd,spawnedAt:entry.spawnedAt,lastActivity:entry.lastActivity,
       turnsCompleted:entry.turnsCompleted,capturedSessionId:entry.capturedSessionId,turnLocked:entry.turnLocked,
-      stale:entry.stale,toolCallsInFlight:entry.toolCallsInFlight,currentJobId:entry.currentJobId,openSubagents:entry.subagents.size,
+      stale:entry.stale,toolCallsInFlight:entry.toolCallsInFlight,currentJobId:entry.currentJobId,openSubagents:entry.subagents.size,pinned:entry.pinned,
     };
   }
 
@@ -714,6 +727,8 @@ export class ResidentHost {
   /** One scan (public for tests). try_reap_if_idle (stream_json_host.rs:794-820): skip a locked entry, check again, then remove. */
   reapIdle():void {
     for(const entry of [...this.entries.values()]) {
+      // A pinned entry (resident schedule) is never reaped for idle time. It is reaped like any entry once it is stale.
+      if(entry.pinned&&!entry.stale) continue;
       if(this.now()-entry.lastActivity<this.idleMs) continue;
       if(entry.turnLocked||entry.pending>0||this.isKeyLocked(entry.key)) continue;
       // An entry with open sub-agents stays (the idle reap never ends a sub-agent without a result).

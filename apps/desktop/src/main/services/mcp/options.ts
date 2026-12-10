@@ -1,5 +1,5 @@
-import type { SafeDiagnostic, WorkerBinding } from '@line-agent/contracts';
-import type { McpTokenRepository, MessageRepository, TodoRepository, MemoryEmbedder } from '@line-agent/database';
+import type { AgentMcpServerOverview, SafeDiagnostic, SaveMcpServerToolInput, WorkerBinding } from '@line-agent/contracts';
+import type { AgentMcpBindOutcome, AgentMcpRequestChat, McpTokenRepository, MessageRepository, TodoRepository, MemoryEmbedder } from '@line-agent/database';
 import type { Pool } from 'pg';
 import type { InternalMcpObservation } from '../internal-mcp-capabilities.js';
 import type { TrashItem, WritableFolder } from '../agent-delete-files.js';
@@ -40,6 +40,18 @@ export interface McpWorkerAccess {
   list(chat: { accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string }): Promise<Array<{ workerId: string; title: string; status: string;
     createdAt: Date; startedAt: Date | null; endedAt: Date | null }>>;
   stop(chat: { accountId: string; chatType: 'direct' | 'group' | 'room'; chatId: string }, workerId: string): Promise<{ ok: true; workerId: string; status: string } | { ok: false; code: string }>;
+}
+
+/** The MCP server registration behind list_mcp_servers, save_mcp_server, delete_mcp_server and set_mcp_server_enabled (AgentMcpRegistrationService satisfies it). */
+export interface McpExtensionAccess {
+  list(): Promise<AgentMcpServerOverview[]>;
+  /** Saves the server disabled and waiting for confirmation, binds the request chat, and sends the notice to the Primary Admin. Throws AgentExtensionsError for a refused save. `notified` is true when the notice was sent. */
+  save(input: SaveMcpServerToolInput, actor: string, chat: AgentMcpRequestChat | null):
+    Promise<{ server: AgentMcpServerOverview; created: boolean; binding: AgentMcpBindOutcome; notified: boolean }>;
+  /** Deletes the server. Returns false when no server has this name. */
+  delete(name: string, actor: string, chat: AgentMcpRequestChat | null): Promise<boolean>;
+  /** Disables always; enables only a confirmed server (AgentExtensionsError AWAITING_CONFIRMATION otherwise, NOT_FOUND when the name is unknown). */
+  setEnabled(name: string, enabled: boolean, actor: string, chat: AgentMcpRequestChat | null): Promise<AgentMcpServerOverview>;
 }
 
 /** Memory tools: `false` never offers them. An object sets the options; the tools are offered to a job that has a principal. */
@@ -89,6 +101,8 @@ export interface McpServiceOptions {
   schedules?: AgentScheduleToolHandler;
   /** The Agent tasks behind the task_* tools; absent means the tools are never offered. */
   tasks?: AgentTaskToolStore;
+  /** The MCP server registration behind the four MCP extension tools; absent means the tools are never offered. */
+  mcpExtensions?: McpExtensionAccess;
   /** The Codex CLI behind codex_assist; absent means the tool is never offered. */
   codexAssist?: { run(input: CodexAssistInput): Promise<CodexAssistResult> };
   /** Download folders behind list/add/set/remove_chat_download_folder(s); absent means the tools are never offered. */

@@ -307,6 +307,7 @@ export type DesktopApi = {
   saveAgentMcpServer(server: AgentMcpServerInput): Promise<IpcResult>;
   deleteAgentMcpServer(serverId: string): Promise<IpcResult>;
   setAgentMcpServerEnabled(serverId: string, enabled: boolean): Promise<IpcResult>;
+  confirmAgentMcpServer(serverId: string): Promise<IpcResult>;
   setAgentExtensionTools(tools: AgentExtensionTools): Promise<IpcResult>;
   listAgentMcpImportCandidates(): Promise<AgentMcpImportListing>;
   importAgentMcpServers(items: Array<{ source: 'claude-code' | 'claude-desktop' | 'codex'; sourceName: string }>): Promise<IpcResult>;
@@ -324,6 +325,8 @@ export type DesktopApi = {
   setCommunityMemberGrant?(input: { accountId: string; chatId: string; memberMid: string;
     role: 'MEMBER' | 'PRIMARY_ADMIN'; level: 'AGENT_USE'; status: 'ACTIVE' | 'REVOKED' }): Promise<IpcResult>;
   setAgentMcpServerChats(serverId: string, chats: AgentMcpServerChat[]): Promise<IpcResult>;
+  /** The 「登入」 button of an `oauth` MCP server. Resolves to `{ type: 'loginAgentMcpServer', login }` when the browser flow ends (up to 5 minutes), or an error result. */
+  loginAgentMcpServer(serverId: string): Promise<IpcResult>;
   /** Scheduled Agent triggers. Live updates arrive as an `agentSchedulesChanged` event on onEvent; re-read with listAgentSchedules. */
   listAgentSchedules(): Promise<AgentSchedule[]>;
   /** Resolves to `{ type: 'createAgentSchedule', schedule }` or an error result (`SCHEDULE_LIMIT`, `SCHEDULE_NO_FUTURE_TIME`). */
@@ -630,6 +633,7 @@ export function createDesktopApi(transport: Transport): DesktopApi {
     saveAgentMcpServer: (server) => request({ type: 'saveAgentMcpServer', server }),
     deleteAgentMcpServer: (serverId) => request({ type: 'deleteAgentMcpServer', serverId }),
     setAgentMcpServerEnabled: (serverId, enabled) => request({ type: 'setAgentMcpServerEnabled', serverId, enabled }),
+    confirmAgentMcpServer: (serverId) => request({ type: 'confirmAgentMcpServer', serverId }),
     setAgentExtensionTools: (tools) => request({ type: 'setAgentExtensionTools', tools }),
     async listAgentMcpImportCandidates() {
       const result = await request({ type: 'listAgentMcpImportCandidates' });
@@ -639,6 +643,7 @@ export function createDesktopApi(transport: Transport): DesktopApi {
     importAgentMcpServers: (items) => request({ type: 'importAgentMcpServers', items }),
     listAgentMcpServerChats: (serverId) => request({ type: 'listAgentMcpServerChats', serverId }),
     setAgentMcpServerChats: (serverId, chats) => request({ type: 'setAgentMcpServerChats', serverId, chats }),
+    loginAgentMcpServer: (serverId) => request({ type: 'loginAgentMcpServer', serverId }),
     acpBotList: () => request({ type: 'acpBotList' }),
     acpBotSave: (bot) => request({ type: 'acpBotSave', bot }),
     acpBotDelete: (botId) => request({ type: 'acpBotDelete', botId }),

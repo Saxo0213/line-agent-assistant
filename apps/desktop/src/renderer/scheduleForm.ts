@@ -2,7 +2,8 @@ import { AgentScheduleForwardTaskSchema, agentScheduleShapeError, scheduleForwar
 import {
   AGENT_SCHEDULE_DEFAULT_TIMEZONE, AGENT_SCHEDULE_FOCUS_MAX, AGENT_SCHEDULE_JITTER_MAX_MINUTES, AGENT_SCHEDULE_INTERVAL_MAX_MINUTES, AGENT_SCHEDULE_INTERVAL_MIN_MINUTES,
   AGENT_SCHEDULE_KEYWORDS_MAX, AGENT_SCHEDULE_KEYWORD_MAX, AGENT_SCHEDULE_LOOKBACK_MAX_MINUTES, AGENT_SCHEDULE_LOOKBACK_MIN_MINUTES,
-  AGENT_SCHEDULE_MAX_TARGETS, AGENT_SCHEDULE_MESSAGE_MAX, AGENT_SCHEDULE_PROMPT_MAX, AGENT_SCHEDULE_TITLE_MAX, isValidTimeZone, nextFireAfter, scheduleTargetKey, validateCron,
+  AGENT_SCHEDULE_MAX_TARGETS, AGENT_SCHEDULE_MESSAGE_MAX, AGENT_SCHEDULE_PROMPT_MAX, AGENT_SCHEDULE_TITLE_MAX,
+  AGENT_SCHEDULE_RESIDENT_RESTART_DEFAULT_HOURS, AGENT_SCHEDULE_RESIDENT_RESTART_MAX_HOURS, AGENT_SCHEDULE_RESIDENT_RESTART_MIN_HOURS, isValidTimeZone, nextFireAfter, scheduleTargetKey, validateCron,
   type AgentSchedule, type AgentScheduleCreateInput, type AgentSchedulePreviewNewMessagesInput, type AgentScheduleRecurrence, type AgentScheduleNewMessagesTask, type AgentScheduleSendTarget, type AgentScheduleTarget, type AgentScheduleTask, type AgentScheduleWindow,
 } from '@line-agent/contracts';
 import type { ScheduleCopyKey } from '../desktop-schedule-copy.js';
@@ -57,10 +58,24 @@ export type ScheduleFormState = {
   timezone: string;
   /** Random start delay of 0..5 minutes after the nominal time. */
   jitterMinutes: number;
+  /** Resident process option of an Agent schedule (Claude and AGY only). */
+  resident: boolean;
+  /** Process age in hours at which the next run starts a new process (text of the number field). */
+  residentHours: string;
+  /** True when the stored schedule that the form edits is resident. */
+  residentStored: boolean;
   enabled: boolean;
 };
 export type FormError = { key: ScheduleCopyKey; values?: Record<string, unknown> };
-export type FormErrors = Partial<Record<'title' | 'mention' | 'actions' | 'agentPrompt' | 'agentTarget' | 'rules' | 'prompt' | 'messageText' | 'targets' | 'keywords' | 'focus' | 'recurrence' | 'window' | 'delivery' | 'timezone', FormError>>;
+export type FormErrors = Partial<Record<'title' | 'mention' | 'actions' | 'agentPrompt' | 'agentTarget' | 'rules' | 'prompt' | 'messageText' | 'targets' | 'keywords' | 'focus' | 'recurrence' | 'window' | 'delivery' | 'timezone' | 'residentHours', FormError>>;
+
+/**
+ * True for the schedules that can be resident: the Claude or AGY provider, a recurrence that is not `once`, and an Agent task
+ * or a new_messages task with a rule that says llm.
+ */
+export const canBeResident = (form: Pick<ScheduleFormState, 'taskType' | 'provider' | 'kind' | 'newMessages'>): boolean =>
+  (form.taskType === 'custom' || form.taskType === 'summary' || form.taskType === 'keyword_digest' || (form.taskType === 'new_messages' && hasLlmRule(form.newMessages)))
+  && (form.provider === 'claude' || form.provider === 'agy') && form.kind !== 'once';
 
 const dateTimeParts = (instant: Date, timezone: string) => {
   const out: Record<string, string> = {};
@@ -111,7 +126,8 @@ export function defaultFormState(provider: AgentProvider, now = new Date()): Sch
     keywords: [], newMessages: defaultNewMessagesDraft(), targets: [], prompt: '',
     kind: 'daily', onceAt: isoToWall(nextHour, timezone), time: '09:00', days: [1, 2, 3, 4, 5], everyMinutes: '60',
     anchorAt: isoToWall(now, timezone), cron: '0 9 * * 1-5', windowMode: 'since_last_run', lookbackMinutes: '1440',
-    deliveryMode: 'primary_admin', deliveryTarget: null, provider, timezone, jitterMinutes: AGENT_SCHEDULE_JITTER_MAX_MINUTES, enabled: true,
+    deliveryMode: 'primary_admin', deliveryTarget: null, provider, timezone, jitterMinutes: AGENT_SCHEDULE_JITTER_MAX_MINUTES,
+    resident: false, residentHours: String(AGENT_SCHEDULE_RESIDENT_RESTART_DEFAULT_HOURS), residentStored: false, enabled: true,
   };
 }
 
@@ -147,6 +163,7 @@ export function formStateFromSchedule(stored: AgentSchedule, accounts: ScheduleA
   const next: ScheduleFormState = {
     ...base, title: schedule.title, prompt: schedule.prompt, provider: schedule.provider, timezone: schedule.timezone,
     targets: schedule.targets.map((target) => ({ ...target })), taskType: schedule.task.type, enabled: schedule.enabled, jitterMinutes: schedule.jitterMinutes,
+    resident: schedule.resident, residentStored: schedule.resident, residentHours: String(schedule.residentRestartHours ?? AGENT_SCHEDULE_RESIDENT_RESTART_DEFAULT_HOURS),
     kind: schedule.recurrence.kind,
     windowMode: schedule.window.mode, lookbackMinutes: schedule.window.mode === 'lookback' ? String(schedule.window.minutes) : base.lookbackMinutes,
     deliveryMode: schedule.delivery.mode, deliveryTarget: schedule.delivery.mode === 'line_target' ? { ...schedule.delivery.target } : null,
@@ -304,6 +321,12 @@ export function buildScheduleInput(form: ScheduleFormState): { input: AgentSched
     if ('error' in result) errors.window = result.error; else window = result.window;
   }
   if (!isForward && form.deliveryMode === 'line_target' && !form.deliveryTarget) errors.delivery = { key: 'errDeliveryTarget' };
+  // The resident option counts only for a schedule that can start an Agent (Agent task, or new_messages with an llm rule) with the Claude or AGY provider; any other form sends resident = false (it clears a stored one).
+  const residentOn = form.resident && canBeResident(form);
+  const residentHours = Number(form.residentHours.trim());
+  if (residentOn && (!/^\d+$/.test(form.residentHours.trim()) || residentHours < AGENT_SCHEDULE_RESIDENT_RESTART_MIN_HOURS || residentHours > AGENT_SCHEDULE_RESIDENT_RESTART_MAX_HOURS)) {
+    errors.residentHours = { key: 'errMinutes', values: { arg0: AGENT_SCHEDULE_RESIDENT_RESTART_MIN_HOURS, arg1: AGENT_SCHEDULE_RESIDENT_RESTART_MAX_HOURS } };
+  }
   if (Object.keys(errors).length > 0 || 'error' in recurrence) return { errors, ...(ruleErrors ? { ruleErrors } : {}) };
   const task: AgentScheduleTask = forwardTask ?? newMessagesTask ?? (form.taskType === 'custom' ? { type: 'custom' }
     : isMessage ? { type: 'message', text: messageText }
@@ -317,6 +340,8 @@ export function buildScheduleInput(form: ScheduleFormState): { input: AgentSched
         : form.deliveryMode === 'line_target' && form.deliveryTarget ? { mode: 'line_target', target: form.deliveryTarget }
         : form.deliveryMode === 'record_only' && !isProgramTask(form.taskType) ? { mode: 'record_only' } : { mode: 'primary_admin' },
       jitterMinutes: isForward?0:Math.max(0, Math.min(AGENT_SCHEDULE_JITTER_MAX_MINUTES, Math.floor(form.jitterMinutes))),
+      // A form that was resident when it opened and is not resident now sends resident = false, so the update clears the stored option.
+      ...(residentOn ? { resident: true, residentRestartHours: residentHours } : form.residentStored ? { resident: false } : {}),
       enabled: form.enabled,
     },
   };
@@ -352,4 +377,5 @@ export function previewNextFire(form: ScheduleFormState, now = new Date()): Date
 }
 
 export const targetKeyOf = scheduleTargetKey;
+export { AGENT_SCHEDULE_RESIDENT_RESTART_MAX_HOURS, AGENT_SCHEDULE_RESIDENT_RESTART_MIN_HOURS };
 export { AGENT_SCHEDULE_JITTER_MAX_MINUTES, AGENT_SCHEDULE_KEYWORDS_MAX, AGENT_SCHEDULE_KEYWORD_MAX, AGENT_SCHEDULE_MAX_TARGETS, AGENT_SCHEDULE_MESSAGE_MAX, AGENT_SCHEDULE_PROMPT_MAX, AGENT_SCHEDULE_TITLE_MAX };
