@@ -77,6 +77,7 @@ export const JAPANESE_DESKTOP_COPY_PART3: Partial<Record<keyof typeof ENGLISH_DE
   lineContact: 'LINE の連絡先',
   location: '位置情報',
   richMessage: 'リッチメッセージ',
+  viewFullMessageInLine: 'メッセージの全文はLINEアプリでこのトークを開いてご確認ください。',
   unsupportedMessageTypeArg0: '未対応のメッセージ形式（{arg0}）',
   lineSticker: 'LINE スタンプ',
   imagePreviewUnavailable: '画像をプレビューできません',

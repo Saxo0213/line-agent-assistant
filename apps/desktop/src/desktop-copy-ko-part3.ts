@@ -78,6 +78,7 @@ export const KOREAN_DESKTOP_COPY_PART3 = {
   lineContact: 'LINE 연락처',
   location: '위치',
   richMessage: '리치 메시지',
+  viewFullMessageInLine: 'LINE 앱에서 이 대화방을 열어 전체 메시지를 확인하세요.',
   unsupportedMessageTypeArg0: '지원하지 않는 메시지 유형({arg0})',
   lineSticker: 'LINE 스티커',
   imagePreviewUnavailable: '이미지 미리보기를 사용할 수 없습니다',

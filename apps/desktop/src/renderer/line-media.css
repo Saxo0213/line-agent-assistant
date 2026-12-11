@@ -393,6 +393,7 @@
 .location-content-card > span:last-child:not(.location-pin-icon) { grid-column: 2; color: var(--secondary); font-size: 12px; overflow-wrap: anywhere; }
 .location-pin-icon { grid-column: 1; grid-row: 1 / span 2; width: 24px; height: 24px; color: var(--primary); }
 .rich-content-card, .unsupported-content-card { white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal; }
+.rich-content-card > small, .unsupported-content-card > small { color: var(--secondary); font-size: 12px; }
 
 .attachment-wrap {
   display: grid;

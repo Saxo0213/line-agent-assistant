@@ -1336,6 +1336,27 @@ describe('operator console', () => {
     expect(container.querySelector('#message-contact .contact-placeholder')).toBeTruthy();
   });
 
+  it('keeps card summaries and points to the LINE app only on partial cards', async () => {
+    const api = fakeApi();
+    api.listMessages = vi.fn(async () => ({ messages: [
+      { ...message('account-A', 'flex-summary'), text: null, kind: 'rich' as const,
+        content: { format: 1 as const, type: 'rich' as const, variant: 'flex' as const, altText: '2段階認証番号' } },
+      { ...message('account-A', 'rich-summary'), text: null, kind: 'rich' as const,
+        content: { format: 1 as const, type: 'rich' as const, variant: 'rich' as const, altText: '配送通知' } },
+      { ...message('account-A', 'unsupported-summary'), text: null, kind: 'event' as const,
+        content: { format: 1 as const, type: 'unsupported' as const, nativeContentType: 42, fallbackText: '活動邀請' } },
+      { ...message('account-A', 'plain-text'), text: '一般文字' },
+    ], olderCursor: null }));
+    await renderLineApp(api);
+    const timeline = within(document.getElementById('timeline')!);
+    await timeline.findByText('一般文字');
+    const hint = '請在 LINE 官方 App 開啟此聊天室，查看完整訊息。';
+    for (const summary of ['2段階認証番号', '配送通知', '活動邀請']) {
+      expect(timeline.getByText(summary).closest('.message-content-card')?.textContent).toContain(hint);
+    }
+    expect(timeline.getAllByText(hint)).toHaveLength(3);
+  });
+
   it('renders normalized content cards, system events, fallbacks, and media duration', async () => {
     const api = fakeApi();
     api.listMessages = vi.fn(async () => ({ messages: [

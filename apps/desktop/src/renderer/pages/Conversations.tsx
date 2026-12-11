@@ -1319,11 +1319,17 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
                     : renderMessageText(message.text, openMessageUrl, message.mentionRanges)}</div>}
                     {shown.content?.type === 'contact' && <div className="message-content-card contact-content-card"><AvatarPlaceholder kind="person" className="content-contact-avatar" /><strong>{shown.content.displayName ?? desktopText('sharedLineContact')}</strong>{shown.content.displayName !== null && <span>{desktopText('lineContact')}</span>}</div>}
                     {shown.content?.type === 'location' && <div className="message-content-card location-content-card"><PinIcon /><strong>{shown.content.title || message.text || desktopText('location')}</strong>{shown.content.address && <span>{shown.content.address}</span>}</div>}
-                    {shown.content?.type === 'rich' && <div className="message-content-card rich-content-card">{shown.content.altText || desktopText('richMessage')}</div>}
+                    {shown.content?.type === 'rich' && <div className="message-content-card rich-content-card">
+                      <span>{shown.content.altText || desktopText('richMessage')}</span>
+                      <small>{desktopText('viewFullMessageInLine')}</small>
+                    </div>}
                 {shown.content?.type === 'event' && (senderNotification ? <div className="message-text">{systemEventLabel(locale, shown.content.nativeContentType, shown.content.text, shown.postNotificationType)}</div> : <div className="message-system-event">{shown.content.nativeContentType === 6 && shown.content.call
                       ? formatCallLabelFor(locale, shown.content.call, message.direction, shown.content.nativeContentType, shown.content.text)
                   : systemEventLabel(locale, shown.content.nativeContentType, shown.content.text, shown.postNotificationType)}</div>)}
-                    {shown.content?.type === 'unsupported' && <div className="message-content-card unsupported-content-card">{shown.content.fallbackText || desktopText('unsupportedMessageTypeArg0', { arg0: shown.content.nativeContentType ?? '?' })}</div>}
+                    {shown.content?.type === 'unsupported' && <div className="message-content-card unsupported-content-card">
+                      <span>{shown.content.fallbackText || desktopText('unsupportedMessageTypeArg0', { arg0: shown.content.nativeContentType ?? '?' })}</span>
+                      <small>{desktopText('viewFullMessageInLine')}</small>
+                    </div>}
                     {!shown.content && shown.kind === 'contact' && !message.text?.trim() && <div className="message-text contact-placeholder">{desktopText('sharedLineContact')}</div>}
                     {shown.kind === 'sticker' && (!message.deleted || recalledOriginal) && <div className="message-sticker">
                       {message.sticker
