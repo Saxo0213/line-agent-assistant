@@ -2,6 +2,7 @@ import { safeErrorTextFor, desktopTextFor, callSummaryFor, generatedPreviewFor, 
 import { buildOutgoingMentions, filterMentionMembers, findMentionQuery, insertMention, mentionDisplayName, reconcileMentionRecords, type MentionMember, type MentionRecord } from '../mention-composer.js';
 import type { Locale } from '../../locale.js';
 import { AgentStatusMarker } from '../AgentStatusMarker.js';
+import { FlexCard } from '../addons/FlexCard.js';
 import { providerLabel } from '../providerLabel.js';
 import { MessageReactions } from './MessageReactions.js';
 import { MessageReactionPicker } from './MessageReactionPicker.js';
@@ -1321,6 +1322,7 @@ export function Conversations({ api, snapshot, conversation, selected, onSelect,
                     {shown.content?.type === 'location' && <div className="message-content-card location-content-card"><PinIcon /><strong>{shown.content.title || message.text || desktopText('location')}</strong>{shown.content.address && <span>{shown.content.address}</span>}</div>}
                     {shown.content?.type === 'rich' && <div className="message-content-card rich-content-card">
                       <span>{shown.content.altText || desktopText('richMessage')}</span>
+                      <FlexCard content={shown.content} />
                       <small>{desktopText('viewFullMessageInLine')}</small>
                     </div>}
                 {shown.content?.type === 'event' && (senderNotification ? <div className="message-text">{systemEventLabel(locale, shown.content.nativeContentType, shown.content.text, shown.postNotificationType)}</div> : <div className="message-system-event">{shown.content.nativeContentType === 6 && shown.content.call

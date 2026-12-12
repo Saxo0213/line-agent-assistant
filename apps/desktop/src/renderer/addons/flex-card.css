@@ -1,0 +1,2 @@
+.flex-card-details { display: grid; gap: 8px; margin: 5px 0; min-width: 0; }
+.flex-card-bubble { display: grid; gap: 3px; border-top: 1px solid var(--border); padding-top: 6px; }

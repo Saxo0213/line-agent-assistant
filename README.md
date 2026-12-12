@@ -26,7 +26,7 @@
 </tr>
 </table>
 
-v1.0.557 keeps the summaries for Rich, Flex, and unsupported message cards and points you to the official LINE app to read the full message. See the [v1.0.556 → v1.0.557 release notes](docs/releases/v1.0.557.md) and the [v1.0.556 release notes](docs/releases/v1.0.556.md).
+v1.0.558 displays supported delivery, order, booking, menu, and event Flex card text in the chat. See the [v1.0.557 → v1.0.558 release notes](docs/releases/v1.0.558.md) and the [previous release](docs/releases/v1.0.557.md).
 
 ## Installation
 

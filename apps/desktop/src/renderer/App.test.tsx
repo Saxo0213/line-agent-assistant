@@ -1342,7 +1342,11 @@ describe('operator console', () => {
       { ...message('account-A', 'flex-summary'), text: null, kind: 'rich' as const,
         content: { format: 1 as const, type: 'rich' as const, variant: 'flex' as const, altText: '2段階認証番号' } },
       { ...message('account-A', 'rich-summary'), text: null, kind: 'rich' as const,
-        content: { format: 1 as const, type: 'rich' as const, variant: 'rich' as const, altText: '配送通知' } },
+        content: { format: 1 as const, type: 'rich' as const, variant: 'rich' as const, altText: '配送通知',
+          cards: [[{ text: '寄送進度', bold: true }, { text: '包裹已到店', bold: false }]] } },
+      { ...message('account-A', 'untrusted-card'), text: null, kind: 'rich' as const,
+        content: { format: 1 as const, type: 'rich' as const, variant: 'flex' as const, altText: '訂單通知',
+          cards: [[{ text: 'Ｖｅｒｉｆｉｃａｔｉｏｎ', bold: false }]] } },
       { ...message('account-A', 'unsupported-summary'), text: null, kind: 'event' as const,
         content: { format: 1 as const, type: 'unsupported' as const, nativeContentType: 42, fallbackText: '活動邀請' } },
       { ...message('account-A', 'plain-text'), text: '一般文字' },
@@ -1354,7 +1358,11 @@ describe('operator console', () => {
     for (const summary of ['2段階認証番号', '配送通知', '活動邀請']) {
       expect(timeline.getByText(summary).closest('.message-content-card')?.textContent).toContain(hint);
     }
-    expect(timeline.getAllByText(hint)).toHaveLength(3);
+    expect(timeline.getAllByText(hint)).toHaveLength(4);
+    expect(timeline.getByText('訂單通知').closest('.rich-content-card')?.querySelector('.flex-card-details')).toBeNull();
+    expect(timeline.getByText('寄送進度').tagName).toBe('STRONG');
+    expect(timeline.getByText('包裹已到店').closest('.rich-content-card')?.textContent).toContain('配送通知');
+    expect(timeline.getByText('2段階認証番号').closest('.rich-content-card')?.querySelector('.flex-card-details')).toBeNull();
   });
 
   it('renders normalized content cards, system events, fallbacks, and media duration', async () => {

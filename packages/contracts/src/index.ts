@@ -1,4 +1,5 @@
 export * from './account.js';
+export * from './addons/flex-card.js';
 export * from './autoresponder.js';
 export * from './agent.js';
 export * from './agent-permissions.js';

@@ -26,7 +26,7 @@
 </tr>
 </table>
 
-v1.0.557 保留 Rich、Flex 與不支援的訊息卡片摘要，並提示到 LINE 官方 App 查看完整訊息。請見 [v1.0.556 → v1.0.557 版本說明](docs/releases/v1.0.557.md)及[前一版說明](docs/releases/v1.0.556.md)。
+v1.0.558 在聊天室顯示支援的配送、訂單、預約、菜單與活動 Flex 卡片文字。詳見 [v1.0.557 → v1.0.558 版本說明](docs/releases/v1.0.558.md)及[前一版說明](docs/releases/v1.0.557.md)。
 
 ## 安裝
 

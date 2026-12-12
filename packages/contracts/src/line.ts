@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { FlexCardSchema } from './addons/flex-card.js';
 import { isLineServerErrorCode } from './line-server-error.js';
 import { JsonValueSchema } from './json.js';
 import { AccountModeSchema, ChatTypeSchema, ReplyChatTypeSchema, ControlEpochSchema, WritableConversationKeySchema, WorkerBindingSchema } from './account.js';
@@ -36,7 +37,7 @@ export const MessageContentSchema = z.discriminatedUnion('type', [
   z.strictObject({ format: z.literal(1), type: z.literal('unsent') }),
   z.strictObject({ format: z.literal(1), type: z.literal('contact'), mid: z.string().max(512).nullable(), displayName: z.string().max(1024).nullable() }),
   z.strictObject({ format: z.literal(1), type: z.literal('location'), title: z.string().max(1024).nullable(), address: z.string().max(2048).nullable(), latitude: z.number().finite().nullable(), longitude: z.number().finite().nullable() }),
-  z.strictObject({ format: z.literal(1), type: z.literal('rich'), variant: z.enum(['rich', 'flex']), altText: z.string().max(4096).nullable() }),
+  z.strictObject({ format: z.literal(1), type: z.literal('rich'), variant: z.enum(['rich', 'flex']), altText: z.string().max(4096).nullable(), cards: FlexCardSchema.optional() }),
   z.strictObject({ format: z.literal(1), type: z.literal('media'), durationMs: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable() }),
   z.strictObject({ format: z.literal(1), type: z.literal('event'), nativeContentType: z.number().int().nullable(), text: z.string().max(4096).nullable(),
     call: z.strictObject({ media: z.enum(['audio', 'video']).nullable(), result: z.string().regex(/^[A-Z0-9_]{1,32}$/).nullable(),

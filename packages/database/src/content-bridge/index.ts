@@ -1,5 +1,7 @@
 import { LINE_CONTENT_KIND_BY_TYPE, LINE_CONTENT_TYPE_NUMBER_BY_NAME, NativeSourceEnvelopeSchema, parseSticonRanges, redactMessageContent, redactSensitiveText, STICON_REPLACE_MAX_BYTES, type ContactDescriptor, type MessageContent, type MessageKind, type NativeSourceEnvelope, type SticonRange } from '@line-agent/contracts';
 
+import { projectFlexCards } from './addons/flex-card.js';
+
 /**
  * Layer 2 of the two-layer message storage (docs/architecture/content-bridge-two-layer.md).
  * Layer 1 (messages.raw / raw.native) is never rewritten here. This module is the only place that parses
@@ -56,8 +58,10 @@ const convertContact = (f: BridgeFields): MessageContent => ({ format: 1, type: 
 const convertLocation = (f: BridgeFields): MessageContent => ({ format: 1, type: 'location',
   title: boundedText(f.location?.title, 1024), address: boundedText(f.location?.address, 2048),
   latitude: finiteWithin(f.location?.latitude, 90), longitude: finiteWithin(f.location?.longitude, 180) });
-const convertRich = (variant: 'rich' | 'flex') => (f: BridgeFields): MessageContent => ({ format: 1, type: 'rich',
-  variant, altText: boundedText(f.metadata.ALT_TEXT) });
+const convertRich = (variant: 'rich' | 'flex') => (f: BridgeFields): MessageContent => {
+  const altText = boundedText(f.metadata.ALT_TEXT);
+  return { format: 1, type: 'rich', variant, altText, ...projectFlexCards(altText, f.metadata.FLEX_JSON) };
+};
 const convertMedia = (f: BridgeFields): MessageContent => {
   const duration = f.metadata.DURATION;
   const text = typeof duration === 'string' ? duration
@@ -163,7 +167,7 @@ const TYPE_TABLE: ReadonlyArray<readonly [number, (f: BridgeFields) => MessageCo
   [0, noProjection, 0], [1, noProjection, 0], [7, noProjection, 0], [14, noProjection, 0],
   [2, convertMedia, 1], [3, convertMedia, 1],
   [13, convertContact, 1], [15, convertLocation, 1],
-  [17, convertRich('rich'), 1], [22, convertRich('flex'), 1],
+  [17, convertRich('rich'), 2], [22, convertRich('flex'), 2],
   [6, convertCall, 1], [9, convertEvent(9), 1], [16, convertEvent(16), 1], [18, convertChatEvent, 2],
 ];
 

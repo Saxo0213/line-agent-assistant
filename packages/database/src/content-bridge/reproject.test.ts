@@ -49,7 +49,7 @@ database('content bridge write-time conversion and re-projection (PostgreSQL)', 
     await insertRow('l-failed', { contentState: 'decrypt_failed', message: { contentType: 6 } });
     await insertRow('l-contact', {});
     await insertRow('l-current', liveRaw({ contentType: 17, contentMetadata: { ALT_TEXT: 'kept' } }),
-      { version: 1, content: { format: 1, type: 'rich', variant: 'rich', altText: 'already current' } });
+      { version: 2, content: { format: 1, type: 'rich', variant: 'rich', altText: 'already current' } });
 
     const hashBefore = await layerOneHash();
     const first = await reprojectContent(pool);
@@ -57,12 +57,12 @@ database('content bridge write-time conversion and re-projection (PostgreSQL)', 
     expect((await byId('n-contact'))).toMatchObject({ content: { type: 'contact', mid: 'u1', displayName: 'Friend' }, content_rule_version: 1 });
     expect((await byId('n-call'))).toMatchObject({ content: { type: 'event', nativeContentType: 6, text: 'call' }, content_rule_version: 1 });
     expect((await byId('l-call'))).toMatchObject({ content: { type: 'event', nativeContentType: 6, text: 'live call' }, content_rule_version: 1 });
-    // Untouched: text rules have no projection, dpapi / decrypt-failed / contact-only raws are unreadable, current rows stay.
-    expect(await byId('n-text')).toMatchObject({ content: null, content_rule_version: 1 });
+    // Native text has a v2 event rule. Plain text still has no projected content.
+    expect(await byId('n-text')).toMatchObject({ content: null, content_rule_version: 2 });
     for (const id of ['n-dpapi', 'l-text', 'l-failed', 'l-contact']) {
       expect(await byId(id)).toMatchObject({ content: null, content_rule_version: 0 });
     }
-    expect(await byId('l-current')).toMatchObject({ content: { altText: 'already current' }, content_rule_version: 1 });
+    expect(await byId('l-current')).toMatchObject({ content: { altText: 'already current' }, content_rule_version: 2 });
     expect(await layerOneHash()).toBe(hashBefore);
     expect(await reprojectContent(pool)).toMatchObject({ rows: 0, batches: 0 });
 
@@ -79,6 +79,21 @@ database('content bridge write-time conversion and re-projection (PostgreSQL)', 
     }
     expect(await layerOneHash()).toBe(hashBefore);
     expect(await reprojectContent(pool, { rules: bumped })).toMatchObject({ rows: 0 });
+  });
+
+  it('reprojects existing version-one notice cards once, leaving both raw sources unchanged', async () => {
+    const contentMetadata = { ALT_TEXT: '配送通知', FLEX_JSON: { type: 'bubble',
+      body: { type: 'box', layout: 'vertical', contents: [{ type: 'text', text: '已出貨' }] } } };
+    const existing = { version: 1, content: { format: 1, type: 'rich', variant: 'flex', altText: '配送通知' } } as const;
+    await insertRow('notice-native', nativeRaw({ _contentType: 22, _contentMetadata: JSON.stringify(contentMetadata) }), existing);
+    await insertRow('notice-live', liveRaw({ contentType: 'FLEX', contentMetadata }), existing);
+    const before = await layerOneHash();
+    await reprojectContent(pool);
+    for (const id of ['notice-native', 'notice-live']) {
+      expect(await byId(id)).toMatchObject({ content_rule_version: 2, content: { cards: [[{ text: '已出貨', bold: false }]] } });
+    }
+    expect(await layerOneHash()).toBe(before);
+    expect(await reprojectContent(pool)).toMatchObject({ rows: 0 });
   });
 
   it('C4: a cancel keeps the committed batches, a restart resumes, and no timer or listener remains after the drain', async () => {
