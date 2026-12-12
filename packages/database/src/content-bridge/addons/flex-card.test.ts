@@ -24,12 +24,27 @@ function projections(flex: unknown, altText = '配送通知') {
 describe('Flex notice add-on', () => {
   it('projects only safe lines and emphasis across both sources and variants', () => {
     for (const result of projections(bubble('包裹已送達門市'))) {
-      expect(result?.version).toBe(2);
+      expect(result?.version).toBe(3);
       expect(MessageContentSchema.parse(result?.content)).toMatchObject({
         type: 'rich', altText: '配送通知', cards: [[{ text: '寄送進度', bold: true }, { text: '包裹已送達門市', bold: false }]],
       });
       expect(JSON.stringify(result)).not.toContain('example.org');
     }
+  });
+  it('orders ordinary notice sections and joins styled text spans before validation', () => {
+    const box = (...contents: unknown[]) => ({ type: 'box', layout: 'vertical', contents });
+    const card = {
+      type: 'bubble', hero: box({ type: 'text', text: '寄送狀態' }),
+      body: box({ type: 'text', contents: [{ type: 'span', text: '包裹' }, { type: 'span', text: '已到店' }] }),
+      footer: box({ type: 'text', text: '請於營業時間取貨' }),
+    };
+    for (const result of projections(card)) {
+      expect(result?.content).toMatchObject({ cards: [[{ text: '寄送狀態' }, { text: '包裹已到店' }, { text: '請於營業時間取貨' }]] });
+    }
+    const unsafe = box({ type: 'text', contents: [{ type: 'span', text: '登' }, { type: 'span', text: '入' }] });
+    expect(projectFlexCards('配送通知', { ...card, footer: unsafe })).toEqual({});
+    expect(projectFlexCards('配送通知', { ...card, body: box({ type: 'text',
+      contents: Array(130).fill({ type: 'span', text: '卡' }) }) })).toEqual({});
   });
   it('preserves bubble order in a JSON carousel', () => {
     for (const result of projections(JSON.stringify({ type: 'carousel', contents: [bubble('已出貨'), bubble('運送中')] }))) {
@@ -41,6 +56,19 @@ describe('Flex notice add-on', () => {
       for (const result of projections(bubble(text), '您訂購的包裹即將送達')) {
         expect(result?.content).toMatchObject({ cards: [[{}, { text }]] });
       }
+    }
+  });
+  it('projects the exact LINE two-step authentication notification text', () => {
+    const card = {
+      type: 'bubble',
+      header: { type: 'box', layout: 'vertical', contents: [{ type: 'text', text: '2段階認証番号' }] },
+      body: { type: 'box', layout: 'vertical', contents: [{ type: 'text', text: '123456' }] },
+    };
+    for (const result of projections(card, '2段階認証番号')) {
+      expect(MessageContentSchema.parse(result?.content)).toMatchObject({
+        altText: '2段階認証番号',
+        cards: [[{ text: '2段階認証番号', bold: false }, { text: '123456', bold: false }]],
+      });
     }
   });
   it('rejects restricted terms and number words split between bubbles', () => {
@@ -58,7 +86,7 @@ describe('Flex notice add-on', () => {
     } finally { parse.mockRestore(); }
   });
   it('retains the summary alone for unknown or sensitive headings and unsupported data', () => {
-    for (const heading of ['2段階認証番号', 'Account recovery', '登入通知', '訂單驗證', 'Order Ｌｏｇｉｎ', 'Unknown']) {
+    for (const heading of ['Account recovery', '登入通知', '訂單驗證', 'Order Ｌｏｇｉｎ', 'Unknown']) {
       for (const result of projections(bubble('已出貨'), heading)) expect(result?.content).not.toHaveProperty('cards');
     }
     for (const invalid of [null, '{bad', { type: 'unknown' }, bubble('請重新登入'), bubble('超商 １２３'),

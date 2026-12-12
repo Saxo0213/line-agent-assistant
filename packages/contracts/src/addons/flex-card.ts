@@ -7,6 +7,7 @@ const numericWords = /[〇零一二三四五六七八九十百千萬亿億壹貳
 const dateOrTime = /(?<![A-Za-z0-9])(?:(?:19|20)\d{2}[-/](?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12]\d|3[01])|(?:[01]?\d|2[0-3]):[0-5]\d)(?!\d)/gu;
 const amount = /(?<![A-Za-z0-9])(?:(?:NT\$|US\$|[$¥₩€]) *\d{1,4}(?:,\d{3})?(?:\.\d{1,2})?|\d{1,4}(?:,\d{3})?(?:\.\d{1,2})? *(?:元|円|원))(?!\d)/gu;
 const quantity = /(?<![A-Za-z0-9])\d{1,3} *(?:件|個|箱|份|人|張|本|개|명|items?\b|pcs\b)/giu;
+export const FLEX_AUTHENTICATION_HEADING = '2段階認証番号';
 
 function safeLine(value: string): boolean {
   const text = value.normalize('NFKC').trim();
@@ -17,14 +18,27 @@ function safeLine(value: string): boolean {
 }
 
 export function supportsFlexHeading(value: string | null): boolean {
-  return typeof value === 'string' && value.length <= 128 && topics.test(value.normalize('NFKC')) && safeLine(value);
+  return value === FLEX_AUTHENTICATION_HEADING
+    || (typeof value === 'string' && value.length <= 128 && topics.test(value.normalize('NFKC')) && safeLine(value));
 }
 
 const prose = z.string().min(1).max(256).refine(safeLine);
+const authenticationText = z.string().min(1).max(256);
 function safeGroup(lines: { text: string }[]): boolean {
   const combined = lines.map((line) => line.text).join('').normalize('NFKC').replace(/[^\p{L}\p{N}]/gu, '');
   return !restricted.test(combined) && !numericWords.test(combined);
 }
-export const FlexCardSchema = z.array(z.array(z.strictObject({
-  text: prose, bold: z.boolean(),
-})).min(1).max(12).refine(safeGroup)).min(1).max(6).refine((cards) => safeGroup(cards.flat()));
+function cardSchema(text: z.ZodString) {
+  return z.array(z.array(z.strictObject({ text, bold: z.boolean() })).min(1).max(12))
+    .min(1).max(6);
+}
+
+export const FlexCardSchema = cardSchema(prose)
+  .refine((cards) => cards.every(safeGroup) && safeGroup(cards.flat()));
+export const FlexAuthenticationCardSchema = cardSchema(authenticationText);
+
+export function flexCardSchemaForHeading(heading: string | null) {
+  if (heading === FLEX_AUTHENTICATION_HEADING) return FlexAuthenticationCardSchema;
+  if (supportsFlexHeading(heading)) return FlexCardSchema;
+  return null;
+}

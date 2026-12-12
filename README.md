@@ -26,7 +26,7 @@
 </tr>
 </table>
 
-v1.0.558 displays supported delivery, order, booking, menu, and event Flex card text in the chat. See the [v1.0.557 → v1.0.558 release notes](docs/releases/v1.0.558.md) and the [previous release](docs/releases/v1.0.557.md).
+v1.0.559 displays the Flex content of LINE account transfer notifications in chat, including the “2段階認証番号” notification. See the [v1.0.558 → v1.0.559 release notes](docs/releases/v1.0.559.md) and the [previous release](docs/releases/v1.0.558.md).
 
 ## Installation
 

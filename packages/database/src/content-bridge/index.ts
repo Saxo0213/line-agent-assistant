@@ -167,7 +167,7 @@ const TYPE_TABLE: ReadonlyArray<readonly [number, (f: BridgeFields) => MessageCo
   [0, noProjection, 0], [1, noProjection, 0], [7, noProjection, 0], [14, noProjection, 0],
   [2, convertMedia, 1], [3, convertMedia, 1],
   [13, convertContact, 1], [15, convertLocation, 1],
-  [17, convertRich('rich'), 2], [22, convertRich('flex'), 2],
+  [17, convertRich('rich'), 3], [22, convertRich('flex'), 3],
   [6, convertCall, 1], [9, convertEvent(9), 1], [16, convertEvent(16), 1], [18, convertChatEvent, 2],
 ];
 

@@ -49,7 +49,7 @@ database('content bridge write-time conversion and re-projection (PostgreSQL)', 
     await insertRow('l-failed', { contentState: 'decrypt_failed', message: { contentType: 6 } });
     await insertRow('l-contact', {});
     await insertRow('l-current', liveRaw({ contentType: 17, contentMetadata: { ALT_TEXT: 'kept' } }),
-      { version: 2, content: { format: 1, type: 'rich', variant: 'rich', altText: 'already current' } });
+      { version: 3, content: { format: 1, type: 'rich', variant: 'rich', altText: 'already current' } });
 
     const hashBefore = await layerOneHash();
     const first = await reprojectContent(pool);
@@ -62,7 +62,7 @@ database('content bridge write-time conversion and re-projection (PostgreSQL)', 
     for (const id of ['n-dpapi', 'l-text', 'l-failed', 'l-contact']) {
       expect(await byId(id)).toMatchObject({ content: null, content_rule_version: 0 });
     }
-    expect(await byId('l-current')).toMatchObject({ content: { altText: 'already current' }, content_rule_version: 2 });
+    expect(await byId('l-current')).toMatchObject({ content: { altText: 'already current' }, content_rule_version: 3 });
     expect(await layerOneHash()).toBe(hashBefore);
     expect(await reprojectContent(pool)).toMatchObject({ rows: 0, batches: 0 });
 
@@ -81,17 +81,25 @@ database('content bridge write-time conversion and re-projection (PostgreSQL)', 
     expect(await reprojectContent(pool, { rules: bumped })).toMatchObject({ rows: 0 });
   });
 
-  it('reprojects existing version-one notice cards once, leaving both raw sources unchanged', async () => {
+  it('reprojects existing v1 and v2 notice cards once, leaving both raw sources unchanged', async () => {
     const contentMetadata = { ALT_TEXT: '配送通知', FLEX_JSON: { type: 'bubble',
-      body: { type: 'box', layout: 'vertical', contents: [{ type: 'text', text: '已出貨' }] } } };
+      body: { type: 'box', layout: 'vertical', contents: [{ type: 'text', text: '已出貨' }] },
+      footer: { type: 'box', layout: 'vertical', contents: [{ type: 'text', text: '配送中' }] } } };
     const existing = { version: 1, content: { format: 1, type: 'rich', variant: 'flex', altText: '配送通知' } } as const;
     await insertRow('notice-native', nativeRaw({ _contentType: 22, _contentMetadata: JSON.stringify(contentMetadata) }), existing);
-    await insertRow('notice-live', liveRaw({ contentType: 'FLEX', contentMetadata }), existing);
+    await insertRow('notice-live', liveRaw({ contentType: 'FLEX', contentMetadata }), { ...existing, version: 2 });
+    const authenticationMetadata = { ALT_TEXT: '2段階認証番号', FLEX_JSON: { type: 'bubble',
+      body: { type: 'box', layout: 'vertical', contents: [{ type: 'text', text: '123456' }] } } };
+    await insertRow('authentication-live', liveRaw({ contentType: 'FLEX', contentMetadata: authenticationMetadata }),
+      { ...existing, version: 2 });
     const before = await layerOneHash();
     await reprojectContent(pool);
     for (const id of ['notice-native', 'notice-live']) {
-      expect(await byId(id)).toMatchObject({ content_rule_version: 2, content: { cards: [[{ text: '已出貨', bold: false }]] } });
+      expect(await byId(id)).toMatchObject({ content_rule_version: 3, content: { cards: [[{ text: '已出貨', bold: false }, { text: '配送中', bold: false }]] } });
     }
+    expect(await byId('authentication-live')).toMatchObject({
+      content_rule_version: 3, content: { cards: [[{ text: '123456', bold: false }]] },
+    });
     expect(await layerOneHash()).toBe(before);
     expect(await reprojectContent(pool)).toMatchObject({ rows: 0 });
   });
