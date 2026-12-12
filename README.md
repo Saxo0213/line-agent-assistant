@@ -26,7 +26,7 @@
 </tr>
 </table>
 
-v1.0.559 displays the Flex content of LINE account transfer notifications in chat, including the “2段階認証番号” notification. See the [v1.0.558 → v1.0.559 release notes](docs/releases/v1.0.559.md) and the [previous release](docs/releases/v1.0.558.md).
+v1.0.560 · Fixes automatic updates on Windows. If you use v1.0.557–v1.0.559, download and run the new installer once. For the portable edition, extract the complete new ZIP to a fresh folder. [v1.0.559 → v1.0.560 Release notes](docs/releases/v1.0.560.md)
 
 ## Installation
 

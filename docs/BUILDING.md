@@ -19,4 +19,4 @@ npm run build
 npm run start --workspace @line-agent/desktop
 ```
 
-To build a Windows installer, run `npm run package`. Build outputs are generated locally and are not included in source control.
+Run `npm run package` to build the Windows installer and portable ZIP together. Run `npm run smoke:packaged` and `npm run smoke:auto-update` before release. The updater needs `resources/app-update.yml` inside each package and `latest.yml` on GitHub. Using `--prepackaged` skips the packaging hooks that validate the embedded configuration.

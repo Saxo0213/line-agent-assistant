@@ -6,11 +6,13 @@ import { flipFuses, getCurrentFuseWire, FuseV1Options, FuseVersion } from '@elec
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { verifyPackagedUpdater } from './verify-packaged-updater.mjs';
 
 const repositoryRoot = path.resolve(import.meta.dirname, '..');
 const unpackedRoot = path.join(repositoryRoot, 'release', 'win-unpacked');
 const executable = path.join(unpackedRoot, 'LINE Agent Assistant.exe');
 const resources = path.join(unpackedRoot, 'resources');
+await verifyPackagedUpdater(resources);
 
 async function mustExist(relativePath) {
   const absolute = path.join(resources, relativePath);

@@ -7,6 +7,7 @@ asarUnpack:
   - dist/js-external-reader/**/*
   - dist/mcp-stdio-bridge.js
 npmRebuild: false
+afterPack: ./scripts/verify-packaged-updater.mjs
 electronLanguages:
   - en-US
   - zh-TW
@@ -47,6 +48,7 @@ extraResources:
       - '!**/ltsmSandbox.js'
       - '!**/line-chrome/ltsm{,/**/*}'
 win:
+  artifactName: LINE-Agent-Assistant-${version}.${ext}
   executableName: LINE Agent Assistant
   icon: apps/desktop/assets/icons/line-agent-spring.ico
   target:
